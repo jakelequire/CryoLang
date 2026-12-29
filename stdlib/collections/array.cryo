@@ -23,6 +23,7 @@ import std::core::mem;
 import std::core::pointer;
 import std::core::pointer::{ NonNull };
 import std::core::drop::{ Drop };
+import std::core::constant::{ Constant };
 import std::core::clone::{ Clone };
 import std::core::cmp::{ Eq, Ord, Ordering };
 import std::core::hash::{ Hash, Hasher };
@@ -639,14 +640,24 @@ public type struct Array<T, A = GlobalAllocator> where A: Allocator {
     /// Fallible bulk append. Reserves space for all elements first so
     /// partial copies are impossible; either all elements are appended
     /// or none are. Gated on `T: Copy` (see `append`): the append is a
-    /// bitwise `memcpy` out of the borrowed `source`.
+    /// bitwise `memcpy` out of the borrowed `source`, which may be of this
+    /// array.
     public try_append(mut &this, source: &Slice<T>) -> Result<(), AllocationError> where T: Copy {
         const add: i64 = source.length();
         if (add == 0) { return Result::Ok(()); }
-        this.reserve_grow(add)?;
+        mut from: T* = source.as_pointer();
+        if (add > this.capacity - this.length) {
+            // Growing may free the storage a slice of this array points into,
+            // so such a slice is followed to where the elements move.
+            const start: u64 = this.ptr as u64;
+            const is_own: boolean = from as u64 >= start && (from as u64) < start + this.length as u64 * sizeof(T);
+            const first: u64 = if (is_own) { (from as u64 - start) / sizeof(T) } else { 0 };
+            this.reserve_grow(add)?;
+            if (is_own) { from = mem::offset(this.ptr, first as i64); }
+        }
         libc::memcpy(
             mem::offset(this.ptr, this.length),
-            source.as_pointer(),
+            from,
             (add as u64) * sizeof(T)
         );
         this.length = this.length + add;
@@ -815,6 +826,13 @@ implement<T, A> trait AsMutableSlice<T> for struct Array<T, A> {
     as_mutable_slice(mut &this) -> mut &Slice<T> {
         return Slice::from_raw_mutable(this.ptr, this.length);
     }
+}
+
+/// An array made while the program is compiled may be a constant: it is kept
+/// with no spare storage.  Each element answers for itself.
+implement<T, A> trait Constant for struct Array<T, A>
+where A: Allocator {
+    prepare_constant(mut &this) -> void { this.shrink_to_fit(); }
 }
 
 /// Release every initialized element (the `[0, length)` prefix) in place,

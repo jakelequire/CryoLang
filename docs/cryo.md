@@ -88,7 +88,7 @@ A member position is never a declaration or an operator, so the keyword is unamb
 
 The exceptions are the keywords a member position reads *first*: `public`, `internal` and `private` open a visibility label, `static` and `async` are member modifiers, and `protected`, `virtual` and `override` are read there to be refused (`E0117`). A field with one of those eight names cannot be declared, and a C struct carrying one still needs a `![repr(C)]` shadow struct.
 
-A **binding** is the other way round. A statement that begins with a keyword opening a declaration is parsed as that declaration, so a local named by one could never be assigned or called through: `module = q;` is not an assignment. The 20 keywords that open a declaration - `function`, `const`, `mut`, `type`, `struct`, `class`, `enum`, `trait`, `import`, `module`, `extern`, `implement`, `public`, `internal`, `private`, `protected`, `namespace`, `intrinsic`, `static`, `async` - therefore cannot name a variable, a parameter, a pattern binding or a destructured local (`E0100`): a keyword is never an identifier. The same holds for the 23 keywords a statement or an expression begins with - `if`, `while`, `do`, `loop`, `for`, `match`, `return`, `break`, `continue`, `unsafe`, `asm`, `true`, `false`, `null`, `this`, `new`, `sizeof`, `alignof`, `typeof`, `delete`, `await`, `yield`, `move` - since every bare use of such a name reads as the keyword: `delete()` is the delete operator and `match;` the head of a match. A **free function** is named bare too, so neither group names one; a method, reached only after `.` or `::`, may take any of them (`Router.delete`). `this` stays a parameter name: it is the by-value receiver. A scalar type's name - `i8` through `i128`, `u8` through `u128`, `isize`, `usize`, `f32`, `f64`, `char`, `boolean` - names no variable, parameter, pattern binding or destructured local either (`E0100`): such a value would stand in front of the type wherever the type is written bare, so `i8::MIN` would look its path up in the value, and a type's name always means the type. The 5 words reserved for future use - `auto`, `unsigned`, `tuple`, `optional`, `macro` - name nothing either (`E0100`): a program that named something by one would change meaning when the form it is kept for arrives. Keywords that open nothing and are kept for nothing (`default`, `string`) remain legal names, and so do the alias keywords (`int`, `float`, ...), which also name modules; a destructuring shorthand over a field named by one of these keywords needs a rename: `const { type: t }: S = s;`.
+A **binding** is the other way round. A statement that begins with a keyword opening a declaration is parsed as that declaration, so a local named by one could never be assigned or called through: `module = q;` is not an assignment. The 21 keywords that open a declaration - `function`, `macro`, `const`, `mut`, `type`, `struct`, `class`, `enum`, `trait`, `import`, `module`, `extern`, `implement`, `public`, `internal`, `private`, `protected`, `namespace`, `intrinsic`, `static`, `async` - therefore cannot name a variable, a parameter, a pattern binding or a destructured local (`E0100`): a keyword is never an identifier. The same holds for the 23 keywords a statement or an expression begins with - `if`, `while`, `do`, `loop`, `for`, `match`, `return`, `break`, `continue`, `unsafe`, `asm`, `true`, `false`, `null`, `this`, `new`, `sizeof`, `alignof`, `typeof`, `delete`, `await`, `yield`, `move` - since every bare use of such a name reads as the keyword: `delete()` is the delete operator and `match;` the head of a match. A **free function** is named bare too, so neither group names one; a method, reached only after `.` or `::`, may take any of them (`Router.delete`). `this` stays a parameter name: it is the by-value receiver. A scalar type's name - `i8` through `i128`, `u8` through `u128`, `isize`, `usize`, `f32`, `f64`, `char`, `boolean` - names no variable, parameter, pattern binding or destructured local either (`E0100`): such a value would stand in front of the type wherever the type is written bare, so `i8::MIN` would look its path up in the value, and a type's name always means the type. The 4 words reserved for future use - `auto`, `unsigned`, `tuple`, `optional` - name nothing either (`E0100`): a program that named something by one would change meaning when the form it is kept for arrives. Keywords that open nothing and are kept for nothing (`default`, `string`) remain legal names, and so do the alias keywords (`int`, `float`, ...), which also name modules; a destructuring shorthand over a field named by one of these keywords needs a rename: `const { type: t }: S = s;`.
 
 ```cryo
 const module: i32 = 42;                  // error[E0100]: expected a variable name, found `module`, which is a reserved word
@@ -119,7 +119,7 @@ function main() -> i32 {
 | `match`      | `struct`        | `implement` | `static`    | `sizeof`          | `null`         | `unsigned`              |
 | `while`      | `enum`          | `intrinsic` | `public`    | `alignof`         | `this`         | `tuple`                 |
 | `for`        | `trait`         | `where`     | `internal`  | `typeof`          | `This`         | `optional`              |
-|              |                 |             | `private`   |                   |                | `macro`                 |
+|              | `macro`         |             | `private`   |                   |                |                         |
 | `loop`       | `type`          | `extern`    | `protected` | `in`              |                |                         |
 | `do`         | `namespace`     | `with`      | `virtual`   | `as`              |                |                         |
 | `break`      | `module`        |             | `override`  | `await`           |                |                         |
@@ -287,9 +287,10 @@ function main() -> i32 {
     leftmost (`{−5:06}` → `-00005`, `{255:#06x}` → `0x00ff`).
   - `.precision` truncates a Display value to that many scalars
     (`{"hello":.3}` → `hel`) and sets the fractional digits of a float
-    (`{pi:.2}` → `3.14`). A float is rounded at the 17th place at most,
-    past the digits an `f64` carries; any further places requested are
-    written as zeros (`{1.5:.20}` → `1.50000000000000000000`).
+    (`{pi:.2}` → `3.14`), as many whatever the value is: `{1.0e-9:.2}` →
+    `0.00`, `{0.0:.1}` → `0.0`, `{1.0e20:.1}` → `100000000000000000000.0`.
+    The digits are those of the exact value, rounded at the last, a half away
+    from zero (`{2.5:.0}` → `3`, `{0.1:.20}` → `0.10000000000000000555`).
   - `type` selects an integer radix: `x`/`X` (hex), `o` (octal), `b`
     (binary); `#` adds the `0x`/`0o`/`0b` prefix. A radix formats the
     value's own-width two's-complement bits, so `{(-5i32):x}` → `fffffffb`.
@@ -517,7 +518,7 @@ Every length, capacity, position and size in the standard library is an `i64`, w
 - `reserve`, `reserve_exact` and `with_capacity` treat zero or less as nothing to do;
 - `take(n)` with `n` negative yields nothing, and `skip(n)` skips nothing; `nth(n)` answers `None` and takes nothing.
 
-The `N` in `[T; N]` is a **compile-time integer**: an integer literal, a named `const` (declared in this module or another, written bare or qualified, or a local `const` whose initializer is a compile-time integer, so `[0; n]` with `const n: i64 = 4;` is a `[T; 4]`), an enum variant, a cast between integer types, or arithmetic, comparison, logical, and bitwise operators over those. The repeat expression `[value; N]` accepts exactly the same set and yields `[T; N]`, so a field and the initializer that fills it can share one name for their length; a count that is *not* a compile-time integer is legal there and yields a dynamic `[T]` sized at run time. A size that is neither is E0239. `value` is evaluated once and the same bits are stored in every slot, so its type must be a plain-copy type (one that satisfies `Copy`); an element that releases what it owns would be released once per slot, and is refused (E0453).
+The `N` in `[T; N]` is a **compile-time integer**: an integer literal, a named `const` (declared in this module or another, written bare or qualified, or a local `const` whose initializer is a compile-time integer, so `[0; n]` with `const n: i64 = 4;` is a `[T; 4]`), an enum variant, a cast between integer types, what a function gives while compiling (`#size()`, [section 3.1](#31-running-code-while-compiling)), a macro's call whose value is one ([section 4.7](#47-macros)), or arithmetic, comparison, logical, and bitwise operators over those. The call of a function without the `#` runs only when the program does, so it is not one. The repeat expression `[value; N]` accepts exactly the same set and yields `[T; N]`, so a field and the initializer that fills it can share one name for their length; a count that is *not* a compile-time integer is legal there and yields a dynamic `[T]` sized at run time. A size that is neither is E0239. `value` is evaluated once and the same bits are stored in every slot, so its type must be a plain-copy type (one that satisfies `Copy`); an element that releases what it owns would be released once per slot, and is refused (E0453).
 
 A compile-time integer is the value the running program computes: each operation is computed in its operands' types, wherever the value lands - an array size, a constant of a wider type, a static assertion. An operand has the type it has in the program: a constant its declared type (an unannotated one its initializer's, and one made only of literals `i32`, or `i64` or `u64` where `i32` does not hold its value), a cast its target type, a suffixed literal its suffix, `sizeof` and `alignof` `u64`. An operation is computed in the wider of its operands' types, a shift in its left operand's, so a complement flips the bits of its operand's width and a left shift drops the bits shifted past it: with `const N: u8 = 0xF0;`, `const W: u16 = ~N;` is `15`, `N << 4` is `0`, and `[T; ~N]` is a `[T; 15]`. An expression made only of unsuffixed literals has no type of its own: it is computed exactly, as a number from `i128::MIN` to `u128::MAX`, so `0xFFFF_FFFF_FFFF_FFFF >> 60` is `15` and `u128::MAX / 2 + 1` is `i128::MAX as u128 + 1`; beside a typed operand, or as a constant's initializer, it takes that type, a complement as its bit pattern ([section 1.4](#14-literals)). A step whose result leaves that range, and a division by zero, are not compile-time integers. An operation whose value its type does not hold overflows and is refused (E0465), an array size's included. A cast to an integer type wraps the value to that type as the running program does, so `-1 as u64` is `0xFFFF_FFFF_FFFF_FFFF`. An array's length is at most `i64::MAX`; a larger size is refused (E0010).
 
@@ -1306,6 +1307,935 @@ function main() -> i32 {
 
 ---
 
+**Code that runs or is chosen while compiling.** The rest of this section, [macros](#47-macros) and [attributes that a program declares](#164-attributes-a-program-declares) belong together. This is what each piece is for:
+
+| Written | What it does | Described in |
+|---|---|---|
+| `#f(x)` | calls the function `f` while the program is compiled, and stands for what it gave | [3.1](#31-running-code-while-compiling) |
+| `#execute { ... }` | runs a block of code while the program is compiled, and stands for what the block returned | [3.1](#31-running-code-while-compiling) |
+| `#const n = ...;` | names a value that is worked out while compiling | [3.2](#32-choosing-code) |
+| `#if (...) { ... } #else { ... }` | keeps one of two pieces of code | [3.2](#32-choosing-code) |
+| `#error("...")`, `#warning("...")` | reports something about the program while it is compiled | [3.2](#32-choosing-code) |
+| `fields_of(T)`, `#type T` | ask what the program declares | [3.3](#33-looking-at-the-program) |
+| `functions_with(![name])`, `types_with(![name])`, `constants_with(![name])` | find everything in the program that an attribute is written on | [16.8](#168-finding-everything-with-an-attribute) |
+| `#expression ...`, `#block { ... }` | a piece of code as a value, which a function may build and give back | [3.3](#33-looking-at-the-program) |
+| `#expression::parse(text)`, `#block::parse(text)` | reads a piece of code from a text | [3.3](#33-looking-at-the-program) |
+| `$name`, `($name + "_x")` | puts a piece of code, a type or a name into the code around it | [3.3](#33-looking-at-the-program), [3.4](#34-repeating-code) |
+| `#for (item in items) { ... }` | writes its code once for each item | [3.4](#34-repeating-code) |
+| `macro name(...) { ... }`, `name!(...)` | declares a macro, and calls it: it writes code where it is called | [4.7](#47-macros) |
+| `macro ![name];`, `![name]` | declares an attribute, and writes it on a declaration | [16.4](#164-attributes-a-program-declares) |
+| `macro ![name] on target: #struct { ... }` | declares an attribute that adds code beside what it is written on | [16.5](#165-attributes-that-add-code) |
+| `#replace target { }`, `#original()` | gives the function an attribute is on another body, and calls it as it was | [16.6](#166-attributes-that-replace-a-body) |
+| `#replace target { }` on a type | gives the struct or the union an attribute is on other fields, or the enum other variants | [16.7](#167-attributes-that-replace-fields-or-variants) |
+
+What begins with `#` happens while the program is compiled, and `$` puts something into the code that is written there. The examples use functions, types, generics and traits, which have sections of their own further on, and some use a macro. If these are new to you, read [section 4](#4-functions), [section 8](#8-structs) and [section 10](#10-traits) first, and [section 4.7](#47-macros) before [section 3.3](#33-looking-at-the-program). A program needs none of this until it repeats itself in a way that a function cannot take away.
+
+### 3.1 Running Code While Compiling
+
+`#f(x)` calls `f` while the program is compiled, and stands for what the call gave. The function is an ordinary one: nothing marks it, and the running program may call it too.
+
+```cryo
+function squares() -> [i32; 5] {
+    mut made: [i32; 5] = [0; 5];
+    for (mut i: i64 = 0; i < 5; i++) { made[i] = (i * i) as i32; }
+    return made;
+}
+
+const SQUARES: [i32; 5] = #squares();   // lies in the program: nothing is computed at start
+const LARGEST: i32 = SQUARES[4];
+
+function main() -> i32 {
+    const room: [u8; #size_for(3)] = [0; #size_for(3)];
+    return room[0] as i32 + LARGEST - 16;
+}
+
+function size_for(items: i64) -> i64 { return items * 16; }
+```
+
+**Where it stands.** Wherever a value does: in a body, as the initializer of a global, of a type's constant or of a field's default, in a `static_assert`, as the value of an enum's variant, and, giving an integer, as the length or the repeat count of an array. A constant made of one is a constant like any other: a pattern may name it and an array may be sized by it, wherever the constant is declared. In the body of a generic function code runs for each set of types the function is used with ([section 3.2](#32-choosing-code)).
+
+**Code written where it runs.** `#execute { ... }` runs a block while the program is compiled, with no function to write for it:
+
+```cryo
+import std::fmt;
+
+#execute { fmt::println("building the game"); }     // printed by the build
+
+const SQUARES: [i32; 5] = #execute {
+    mut made: [i32; 5] = [0; 5];
+    for (mut i: i64 = 0; i < 5; i++) { made[i] = (i * i) as i32; }
+    return made;
+};
+
+function main() -> i32 {
+    #execute { fmt::println("Hello comp time!"); }  // printed by the build too
+    fmt::println("Hello runtime!");                 // printed by the program
+    return SQUARES[4] - 16;
+}
+```
+
+It stands where `#f()` does and keeps the rules of this section, as if the block were the body of a function called there. `return` leaves the block, not the function around it, and gives the block its value. The type wanted where the block stands is that of each value returned, so `const N: i64 = #execute { ... };` may return an `i32` on one path and an `i64` on another. Where no type is wanted, or the first value does not become one of it, the first value returned says the type, and the others are of the same (`E0200`). Each path returns one where any does (`E0403`), and a block that returns none gives none. A last line without `;` is no value here (`E0100`). A `?` leaves the block as well, and needs to be told the type: by what is wanted where the block stands, or by a value returned before it (`E0235`). `break` and `continue` reach no loop around the block (`E0400`, `E0401`), `await` waits for nothing in it (`E0600`), and it reads the locals around it that an argument of `#f()` may read (`E0650`).
+
+As a statement, and among the declarations of a file or the members of a type, its `}` is its end and no `;` follows (`E0102`). Among declarations it only runs where it returns nothing, and declares what is in the code it returns, `#execute { return #block { ... }; }` ([section 3.3](#33-looking-at-the-program)); any other value is refused there (`E0111`). The same goes for a call: `#hello();` of a function that returns nothing stands outside functions as it does in one, and only runs. A `#` in the block runs before the block does. What the block prints is printed whenever the program is compiled, and not by a `cryo build` that finds it up to date. Followed by anything but `{`, `execute` is a name like any other, and `#execute()` calls a function of the program.
+
+**In what a declaration is made of.** The length of an array in a field, in what a function takes or returns or in the type of a global, and the value of a variant, are part of a declaration, and so is a type that code gives there ([section 3.3](#33-looking-at-the-program)):
+
+```cryo
+type struct Header { kind: u32; length: u32; }
+
+function room_for(items: i64) -> i64 { return items * sizeof(Header) as i64; }
+
+type struct Table {
+    headers: [u8; #room_for(4)];
+    used:    i32;
+}
+
+function main() -> i32 { return sizeof(Table) as i32 - 36; }
+```
+
+Such code runs before the declaration is there, once all that it uses is: `Header` and `room_for` come before `Table`, in whichever order and whichever files they are written. Code that uses the declaration it is part of, directly or through another, can never run and is refused (`E0120`). In the members of a generic type it may ask about the type's own parameters, and runs for each type that is given ([section 3.2](#32-choosing-code)). Code that depends on a type parameter of a function or of an alias, or on the `This` of a trait, is refused there (`E0120`), since it runs once, before any type is given.
+
+**What it is given.** The arguments are part of what runs: `#f(g(2))` calls `g` while compiling too. They may read literals, globals, what `#const` names, and each `const` local and parameter of a macro whose value is a constant; any other local is known only when the program runs, and reading it is refused (`E0650`), with a note at its declaration.
+
+**What it gives.** A value of any type made of numbers, addresses and values that own nothing, by whatever path the function computed it: a pointer, a slice or a string in it leads to a copy of what it led to, which lies in the program and lasts as long as it does. A borrow that only reads it, `&#table()`, is of the value that lies in the program, and may be returned; a writable one, where a `mut &T` is taken, is of a copy of its own. One that leads to something that does not outlive the call is no constant (`E0651`), and one that owns something is where its type allows it, as text and arrays do.
+
+**What owns something.** A constant is never released, so a type with a destructor says whether its values may be constants by implementing `Constant` (`std::core::constant`). In the standard library these do: `String`, `Array`, `Box`, `Deque`, `BinaryHeap`, `BTreeMap`, `BTreeSet`, `HashMap`, `HashSet` and `PathBuf`, `Rc`, `Arc` and their `Weak`, a parsed `Value` or `Object` of `std::encoding` with the errors of its parsers, `Headers` and `WeightedIndex`. A type that is released only through its fields is one where each of them is. Anything else is refused (`E0651`), naming the part and its type. Given to a `const` global as its whole initializer, the value is the one that lies in the program, and it stays there: like any `const` global that owns something it is borrowed, and never moved out (`E0453`, [section 15.3](#153-move-checking)). Everywhere else - a local, an argument, a field's default, a part of a larger initializer, a `mut` global - each use is a copy, made with `clone()` when it is reached, which may be changed and is released like any other; its type has to implement `Clone` (`E0651`), a tuple or an array of a fixed length copying as its parts do. A use that only borrows it to read, as a `&this` method, `[]`, a borrow written `&` and an interpolation do, reads the one in the program and copies nothing.
+
+```cryo
+import std::collections::string::{ String };
+import std::fmt;
+
+function planets() -> [String] {
+    mut found: [String] = [];
+    for (mut i: i32 = 1; i <= 3; i++) { found.push(f"planet {i}"); }
+    return found;
+}
+
+const PLANETS: [String] = #planets();   // lies in the program, its texts too: nothing is allocated
+
+function main() -> i32 {
+    mut mine: [String] = #planets();    // a copy, made here
+    mine.push(f"planet {9}");
+    fmt::println(f"{PLANETS.length()} {mine.length()} {PLANETS[2]}");
+    return 0;
+}
+```
+
+A constant `HashMap` or `HashSet` hashes under a key that is chosen while compiling, the same in each build of the same program. Anyone can read that key in the program, which does no harm in a map that takes no more entries; a copy of it, which does, draws a random key of its own where it hashes with `SipHasher`, as a map does by default.
+
+A constant `Rc` or `Arc` leads to its value in the program, which nothing releases. Each copy of it is a handle to that same value, so using one anywhere allocates nothing, and nothing counts them: `strong_count` gives the greatest `u64`, and `get_mutable` gives `None`. A `Weak` in a constant keeps its value there with it, and one whose value was dropped by the end of the call upgrades to `None`.
+
+The trait's one method, `prepare_constant(mut &this)`, runs while compiling on each value about to be kept, the outer one first: it gives back what a constant has no use for, as `String` and `Array` do with spare capacity. A type implements the trait where its fields, and what they lead to, are all there is to a value. Memory it allocated is; an open file, a lock or a thread is not. Where such a type holds a raw pointer to memory, everything from there to the end of the block goes with it: room nothing was written to stays empty, and `prepare_constant` clears out a value that was released and still lies there. Where what lies there is raw pointers, as in the buckets of a table, the same holds of what each leads to. A `mut &` borrow is refused in such a type as in any other: the type answers for its raw pointers only.
+
+**Each call starts afresh.** Globals have their first values at the start of each `#` call, and what the call leaves in them is seen by nothing, the running program included.
+
+**When it fails.** A panic, an `exit` or a crash of the code stops the build (`E0650`), said at the call, with the place it stopped and each call that led there. A call that needs its own result, through a constant or a function it uses, is refused the same way. What is made of a call that failed says nothing more. There is no limit on how long the code runs: once it has run for three seconds the build says which it is, on standard error. Each such piece of code may take 1 GB of memory at one time, with the items a `#for` goes through and the pieces of code it makes, and is refused (`E0650`) where it would take more, as one with a loop that never ends soon does. `compile_time_memory` in `cryoconfig` gives it more or less ([section 23.2](#232-compiler)). Nothing runs in a program whose names or declarations are refused. An editor runs the code of a project after a save, once its user has allowed that for the folder, and stops it after 5 seconds, or what `cryo.languageServer.codeRunLimit` says. Before that, while the user types, it works out what declares something, such as a `#for` in an attribute, only where that asks about the program and calls nothing but the standard library, for a short time and with no way to reach a file, a process or the network: `#for (field in target.fields)` is known at once, and one that calls a function of the project is known after the save.
+
+**What cannot run while compiling.** A function gives the value it gives in the running program, and may use whatever that program could: files, other processes, threads, `async` functions, C libraries. The exceptions are few. Code that comes to one of them stops the build at the call (`E0650`, "the compiler cannot run this code"), and code that has one and does not come to it runs:
+
+- inline assembly;
+- a cast to an integer of a float that the integer's type cannot hold;
+- a value of four gigabytes or more;
+- a signal handler for a fault (`SIGSEGV`, `SIGBUS`, `SIGFPE`, `SIGILL`), or one that is told where the signal came from;
+- in calls of C: `setjmp`, `longjmp` and `vfork`, a call from C of a function with variable arguments, and the parts of the system's own thread, lock and wait calls that the standard library does not use.
+
+**Building for another machine.** The code still runs on the machine that compiles, as a program of that machine: when a build on Windows makes a Linux program, a `#` call that comes to a function written once for each system runs the `![windows]` one, and it opens this machine's files with this machine's calls.
+
+```cryo
+![linux]
+function separator() -> string { return "/"; }
+![windows]
+function separator() -> string { return "\\"; }
+
+const HERE: string = #separator();      // the machine that compiles
+
+function main() -> i32 {
+    const there: string = separator();  // the machine the program runs on
+    return HERE.length() as i32 - there.length() as i32;
+}
+```
+
+What is written after the `#` is a part of the program, though, and is read as the program has it: in `#size_for(LONG_BYTES)` the constant is the target's, and so is a `sizeof` among the arguments. The value given back becomes one of the program's own: a function in it is the program's function, and a number, a field and a variant keep their values where the two machines lay a type out differently.
+
+The two machines must agree on what passes between them. A function, a type or a constant that only the target has, one that takes, gives or holds something else on this machine, and a function whose body does not compile here are refused at the call (`E0650`), with what differs and where it is declared. Such code is declared for both machines, or runs when the program does, without `#`. A program that runs nothing while compiling needs none of this and is read once.
+
+An address of a constant that the result leads to is the constant's own where the constant is named after the `#`, and may be that of a copy of it where only a function that was called names it: compare what is there, not the addresses.
+
+**Without the standard library.** `#` calls, `#if`, `#const`, `#error`, `#warning`, macros and the questions code asks about the program need nothing of the standard library or the runtime, so a freestanding program may use them all, `new`, `delete` and panics in the code that runs included. What the language makes out of the library stays out of reach there as it does in the rest of the program: a growable array, `[T]`, is refused where nothing claims the `array` item (`E0203`), and an f-string where nothing makes its text (`E0202`); the message of `#error` is then a string literal.
+
+### 3.2 Choosing Code
+
+`#if` decides while compiling which code there is, and `#const` names a value that is worked out while compiling, by an expression that needs no `#` of its own:
+
+```cryo
+const POINTER_BITS: i32 = 64;
+
+function widest(row: i32) -> i32 {
+    #const half = POINTER_BITS / 2;
+    #if (half == 32) {
+        const scale: i32 = half / 8;
+        return row * scale;
+    } #else #if (half == 16) {
+        return row * 2;
+    } #else {
+        return row;
+    }
+}
+
+function name_of(code: i32) -> string {
+    return match (code) {
+        1 => { "one" }
+        #if (POINTER_BITS == 64) { 2 => { "two" } }
+        _ => { "other" }
+    };
+}
+
+const SIZES: [i32; 3] = [1, #if (POINTER_BITS == 64) { 8, 16 } #else { 4, 8 }];
+
+function main() -> i32 { return widest(2) - SIZES[1] + name_of(3).length() as i32 - 5; }
+```
+
+An `#if` stands among the declarations of a file, the members of a type, a trait, an `implement` block or an `extern` block, the statements of a body, the arms of a `match`, the elements of an array, the arguments of a call and the fields of a struct literal, and its braces hold what that list does: any number of entries, or none. Its condition is a `boolean` and may read what an argument of a `#` call may; `#else` needs its `#`. Of the code that is not chosen the names are checked and the types are not, so it may use what only the other case has. Statements in the braces are a block: what they declare ends with them, and a name used after them is refused with a note at its declaration (`E0201`). A macro whose last line is an `#if` has the value that ends the code chosen, and none where nothing is chosen.
+
+A directive above an `#if`, a `#for` or a macro's call among declarations or members is one of each declaration that it leaves there: `![test] #for (i in 0..3) { ... }` makes a test of each function, and they run in their place among the other tests of the file. Where it does not apply to one of them it is refused, as it is when written on that one (`E0151`). A platform gate above it, `![config(linux)] #if (ready()) { ... }`, is decided first: where the gate does not hold, nothing is left there and the condition is not looked at. Fields and variants take no gate: a constant that is gated says which platform it is, and an `#if` around the field asks it.
+
+`#const` stands among statements, and is refused among the declarations of a file and the members of a type (`E0111`): a constant there is written `const NAME: i32 = #f();`. Its value is a constant by the rules above, may be taken apart (`#const (a, b) = pair();`), and is written with the declaration (`E0248`). Code that runs while compiling is part of no function that runs: a `return`, a `#return` or a `?` in it that would leave one is refused (`E0111`), and so is `#` before the name of a macro, whose code is pasted and not called. In a `static match` and among a macro's arguments these forms are refused (`E0120`).
+
+**Among the declarations of a file.** An `#if` around declarations says which of them the file has:
+
+```cryo
+const SMALL_BUFFERS: boolean = false;
+
+function room_for(items: i64) -> i64 { return items * 16; }
+
+#if (SMALL_BUFFERS) {
+    type Size = u16;
+    const ROOM: i64 = room_for(8);
+} #else {
+    type Size = u64;
+    const ROOM: i64 = room_for(1024);
+}
+
+function main() -> i32 {
+    const size: Size = ROOM as Size;
+    return (size / 1024) as i32 - 16;
+}
+```
+
+What is chosen is declared as though it were written there without the braces: the whole file may use it, above and below, and so may every file that imports it. A global is computed in its place among the others ([section 3](#3-variables-and-constants)), whichever way it was chosen. What is not chosen is not declared, and none of its names are looked up, so it may name what only the other case has. A name that only a branch which was not chosen declares is refused where it is used, with a note at that branch. The braces hold declarations of a file, and an `#if` in them is decided once the one around it is. An `import` in them reads its file only where it is chosen ([section 13.3](#133-imports)).
+
+The condition may call the program's own functions and read its constants, those another `#if` declares among them, in this file or another: each is decided once what it needs is declared, in whichever order they are written. An `#if` that needs what it declares itself, directly or through another, is never decided, and is refused at the name it needs (`E0201`, `E0202`, `E0203`).
+
+**What runs first.** An `#if`, a `#for`, a macro's call and a `#` call that stand among declarations are called forms here: each leaves declarations in its place. `#for` and `$`, which the examples use, are described in [section 3.4](#34-repeating-code), and `#type` in [section 3.3](#33-looking-at-the-program).
+
+Code that runs while compiling means by a name what the finished program means by it. So it runs once everything is declared that waits for no code itself, what a form leaves included, whichever name it declares and whichever type it implements a trait for or gives a method. That holds for all code that a declaration needs, as in the length `[u8; #size()]`, the value of a variant or a constant. `has::<Dog>()` below finds the implementation, though it is written after it.
+
+```cryo
+type trait Named { name(&this) -> string; }
+type struct Dog { age: i32; }
+
+function has<T>() -> boolean { return (#type T).implements(Named); }
+
+#if (has::<Dog>()) { const NAMED: boolean = true; }
+#if (true) { implement trait Named for struct Dog { name(&this) -> string { return "dog"; } } }
+```
+
+A name in the body of a function may be known only once the body is checked: one that `$` makes, as in `($name)(n)`, or one in code that a `#` call makes from a text. Such a name may be that of anything, and is one of those that may get no other meaning after the code ran (`E0654`, below). A function that waits for that code itself is refused where the body names it (`E0650`).
+
+A function's body says nothing of what the program declares, so a function is declared even where only its body names what is not there yet, and the body is read once that is. Two bodies may name each other's functions, and a name in a body has the meaning it has once every form is decided. Code that runs waits for the body of each function it calls, and of each those call:
+
+```cryo
+function first() -> i32 { return second() + 1; }
+
+function names() -> [string] { return ["second"]; }
+#for (name in names()) { function ($name)() -> i32 { return 4; } }
+
+#if (first() == 5) { function third() -> i32 { return first() * 2; } }
+
+function main() -> i32 { return third() - 10; }
+```
+
+Two kinds of function are declared only with their body, since it says what they are: one whose result is written `implement Trait`, and one whose body is `asm` alone.
+
+Where two pieces of such code may each need what the other declares, the one written first runs first, and what it declares is there for the other:
+
+```cryo
+function base() -> i64 { return 2; }
+
+function first_count() -> i64 { mut count: i64 = 0; #for (name in ["base"]) { count = ($name)(); } return count; }
+function second_count() -> i64 { mut count: i64 = 0; #for (name in ["made1"]) { count = ($name)(); } return count; }
+
+#for (slot in 0..first_count()) { function ($f"made{slot}")() -> i64 { return 3; } }    // runs first: `made0` and `made1`
+#for (slot in 0..second_count()) { const ($f"SLOT{slot}"): i64 = slot; }                // finds `made1`: SLOT0, SLOT1 and SLOT2
+```
+
+With the last two lines the other way around, `second_count` runs before `made1` is there, and is refused at the name (`E0202`), with a note at the `#for` that may declare it. What the second declares may change nothing of what the first saw either (`E0654`, below).
+
+Where the code decides that very declaration it goes first, and the declaration may then change nothing of what the code saw. `#if (!has::<Dog>()) { implement trait Named for struct Dog { ... } }` is refused (`E0654`), at the implementation and with a note where the question was asked, and so is one more function or method of a name that the code already used, a method of a type whose methods were gone through, `Drop` for a type that code had a value of, and a name that code took from an `import ...::*`. The one more is refused whatever it takes: after `#if (area(2) == 4)` no second `area` is declared, not even one for another type, so that the functions of a name are all known before the first of them runs.
+
+**Asking which system the program is for.** `target::OS` of the standard library is the operating system the program is built for, an `Os`: `Windows`, `Linux` or `Macos`. `is_unix()` holds for the last two, as `![unix]` does.
+
+```cryo
+import std::target;
+import std::target::{ Os };
+
+type struct File {
+    #if (target::OS == Os::Windows) { handle: i64; } #else { descriptor: i32; }
+}
+
+function main() -> i32 {
+    if (target::OS.is_unix()) { return sizeof(File) as i32 - 4; }
+    return sizeof(File) as i32 - 8;
+}
+```
+
+In a build for another machine, `target::OS` written in the condition is that machine's. A function the condition calls runs on the machine that compiles, and reads its own machine's there, so give it the system as an argument: `#if (is_supported(target::OS))`. The same holds for every constant that a platform gate chooses ([section 3.1](#31-running-code-while-compiling)).
+
+**Among members.** An `#if` in the braces of a type says which fields, variants, methods and constants the type has; in those of a trait, an `implement` block or an `extern` block, which functions and types stand there:
+
+```cryo
+const KEEPS_NAMES: boolean = true;
+
+type struct Token {
+    kind: i32;
+    #if (KEEPS_NAMES) {
+        name: string;
+        length(&this) -> i64 { return this.name.length(); }
+    } #else {
+        length(&this) -> i64 { return 1; }
+    }
+}
+
+type enum Step {
+    Next;
+    #if (KEEPS_NAMES) { Named(string); }
+}
+
+implement enum Step {
+    #if (KEEPS_NAMES) {
+        is_named(&this) -> boolean { return match (this) { Step::Named(_) => { true } _ => { false } }; }
+    }
+}
+
+function main() -> i32 {
+    const token: Token = Token { kind: 1, name: "plus" };
+    return if (Step::Named(token.name).is_named()) { token.length() as i32 - 4 } else { 1 };
+}
+```
+
+What is chosen is a member as though it were written there without the braces: fields and variants have the place they are written in, and `private:` and the like hold for the members in the braces too, while one that is written in the braces ends with them. A member that was not chosen is not there, and where it is used the error has a note at the `#if`.
+
+The type is declared once all that its members ask is known, so the condition cannot ask about the type itself: `sizeof(Token)`, `fields_of(This)` or a constant of the type is refused in its own braces (`E0203`). An `implement` block is no part of the type it is for: what it asks about `This` is answered.
+
+**Among the members of a generic type.** What decides them may ask about the type parameters, and each type that is given has members of its own:
+
+```cryo
+macro counted(T: #type) {
+    #if (T.is_struct()) { parts: i64 = #fields_of(T).length(); } #else { parts: i64 = 1; }
+}
+
+type struct Point { x: i32; y: i32; }
+
+type struct Slot<T> {
+    held: T;
+    #if (sizeof(T) < 8) { padding: i32 = 0; }
+    counted!(T);
+    is_padded(&this) -> boolean {
+        #if (sizeof(T) < 8) { return this.padding == 0; } #else { return false; }
+    }
+}
+
+type struct Columns<T> {
+    #for (field in fields_of(T)) { ($field.name): [($field.type)] = []; }
+}
+
+type enum Reply<T> {
+    Nothing;
+    #if (sizeof(T) > 0) { Some(T); }
+}
+
+function main() -> i32 {
+    const small: Slot<i32> = Slot::<i32> { held: 4 };
+    const point: Slot<Point> = Slot::<Point> { held: Point { x: 1, y: 2 } };
+    mut columns: Columns<Point> = Columns::<Point> { };
+    columns.x.push(point.held.x);
+    const reply: Reply<i32> = Reply::Some(3);
+    const given: i32 = match (reply) { Reply::Some(value) => { value } Reply::Nothing => { 0 } };
+    return if (small.is_padded() && !point.is_padded() && point.parts == 2) { given - 3 + columns.y.length() as i32 } else { 1 };
+}
+```
+
+`Slot<i32>` has a field `padding`, and `Slot<Point>` has none. A name that only another type's members have is refused with a note at the form (`E0204`, `E0358`), and so is a variant where it is written of a type that lacks it (`E0640`, `E0233` with the values it would hold, `E0406` in a pattern); where nothing says which type is meant, whether the enum has the variant cannot be told (`E0307`). What a `with` clause derives is derived of the members each type has. An `implement` block for a generic type may choose its methods so too, but neither a trait nor an implementation of one may: whoever uses a trait counts on the same methods for every type (`E0111`). A form that asks about no type parameter is decided once, for every type. What is wrong in a member that is there for some types is refused for the first of them that is used, which the error names.
+
+**In a generic function.** The body of a generic function or method, of a method of a generic type, and of one a trait gives may hold any of these forms, itself or by a macro it calls, and they ask about the types it is used with:
+
+```cryo
+type struct Player { score: i64; lives: i64; }
+type struct Point { x: i64; y: i64; }
+
+function total<T>(value: &T) -> i64 {
+    mut sum: i64 = 0;
+    #for (field in fields_of(T)) { sum += value.$field; }
+    return sum;
+}
+
+function main() -> i32 {
+    const player: Player = Player { score: 40, lives: 2 };
+    const point: Point = Point { x: -40, y: -2 };
+    return (total(&player) + total(&point)) as i32;
+}
+```
+
+Such a function is made and checked once for each set of types it is used with, as if they were written in it where the type parameters are: `total(&player)` reads `score` and `lives`, and `total(&point)` reads `x` and `y`. So its body may do what the types it is given can do, whether or not a `where` clause says so, and `T::Low` is the variant, the constant or the method of that name that `T` has there, in a pattern too (the length of an array takes one through a `#const`: `#const room = T::ROOM;` and `[i32; room]`); a call is still judged by the function's signature and its `where` clause, as any call is. What is wrong in the body for some types is reported where it stands, with a note that names those types and the first use with them, and what is wrong for types nothing uses it with is not reported. The names in it are checked once, whatever it is used with. A generic function that holds none of these forms is checked once, by what its `where` clause says of its type parameters ([section 10.3](#103-trait-bounds-with-where)).
+
+A chain of such functions in which each needs, while compiling, the next at a larger type has no end and is refused (`E0323`). Where the function is written to return `implement Trait`, the type it returns is one for every type it is used with, so code that looks at those may not decide it (`E0120`). And one whose body keeps a piece of the program for some types, such as a field in a plain `const`, runs only while compiling with those (`E0653`).
+
+**Reporting.** `#error("message")` stops the build with the message (`E0652`), and `#warning("message")` says it and lets the build go on (`W0024`):
+
+```cryo
+const SLOTS: i32 = 12;
+
+macro slot(index: i32) {
+    #if (index >= SLOTS) { #error(f"there is no slot {index}: there are {SLOTS}"); }
+    index
+}
+
+function main() -> i32 { return slot!(3) - 3; }   // slot!(12) would stop the build, at this call
+```
+
+Written in a macro, either is said at each call of the macro, with a note at its line in the macro. The message is one text, a `string`, `Str` or `String`, and is worked out while compiling by the rules of a `#` call's arguments, so an f-string may put values into it. Both report wherever their code is compiled, whether or not it would ever run: an `#if` around one decides, and an ordinary `if` does not. `#error` has the type `never`, so the code it stands in needs no value or `return` after it. In a function that a `#` call runs, a panic is the error at that call. Among the declarations of a file both stand by themselves, as `#error("...");`, and an `#if` around one decides there too.
+
+After the message, `at:` names what the report is about, which is then underlined in the place of the line itself: the code a macro is given, a piece of the program that is declared somewhere, such as a field, or a part of a text that the program writes. `help:` is a text that says what to do about it. Each is written at most once (`E0111`, `E0200`). Where `#error` reports what a macro is given, no other error is reported of what that call pastes.
+
+### 3.3 Looking at the Program
+
+Code that runs while compiling may ask what the program declares. A piece of the program is a value to it, of one of the types `#field`, `#variant`, `#function`, `#parameter`, `#constant`, `#type`, `#expression`, `#block` and `#loop`, which copies as a number does and may be kept in a variable, a struct or an array, passed and returned:
+
+```cryo
+type struct Player {
+    name: string;
+    private score: i32 = 3;
+}
+
+function readable(kind: #type) -> i64 {
+    mut count: i64 = 0;
+    for (field in fields_of(kind)) {
+        if (!field.is_private() && field.type.is(string)) { count++; }
+    }
+    return count;
+}
+
+function main() -> i32 {
+    #const all = fields_of(Player).length();
+    return (all - #readable(#type Player)) as i32 - 1;
+}
+```
+
+Six functions are there in every program, with nothing to import and without the standard library; a function of the program's own of the same name is called before them:
+
+| Function | Gives |
+|---|---|
+| `fields_of(T)` | the fields of the struct or the union `T`, as `#field`s |
+| `variants_of(T)` | the variants of the enum `T`, as `#variant`s |
+| `methods_of(T)` | the methods `T` is declared with and those of its `implement` blocks that implement no trait, as `#function`s |
+| `functions_with(![name])` | the functions and methods of the whole program with the attribute `![name]`, as `#function`s |
+| `types_with(![name])` | the structs, unions and enums of the whole program with the attribute `![name]`, as `#type`s |
+| `constants_with(![name])` | the constants and global variables of the whole program with the attribute `![name]`, as `#constant`s |
+
+Each lists them in the order they are written, private ones among them. The last three are described in [section 16.8](#168-finding-everything-with-an-attribute). `T` is a type as it is written anywhere, or a `#type`. Everywhere else a type given as a value is written `#type T`: `#readable(#type Player)`.
+
+A piece answers these questions. A fact is asked without parentheses; what is done, and whether something is so, with them (`E0204`):
+
+| Of a | Questions |
+|---|---|
+| `#field` | `name`, `type`, `offset` in bytes, `documentation`, `is_private()`, `is_internal()`, `has_default()`, `default`, an `#expression`, `declaration`, a `#block`, `has(![name])`, `get(![name])` |
+| `#variant` | `name`, `value`, `types` of what it holds, `documentation`, `declaration`, a `#block`, `has(![name])`, `get(![name])` |
+| `#function` | `name`, `parameters`, `result`, `type_parameters`, `documentation`, `is_private()`, `is_internal()`, `is_async()`, `is_method()`, `owner`, the `#type` a method belongs to, `has_body()`, `body`, a `#block`, `has(![name])`, `get(![name])` |
+| `#parameter` | `name`, `type` |
+| `#constant` | `name`, `type`, `documentation`, `is_private()`, `is_internal()`, `is_mutable()`, whether a program may assign to it, `has(![name])`, `get(![name])` |
+| `#struct`, `#union` | `name`, `fields`, `methods`, `type`, `documentation`, `is_private()`, `is_internal()`, `has(![name])`, `get(![name])` |
+| `#enum` | `name`, `variants`, `methods`, `type`, `documentation`, `is_private()`, `is_internal()`, `has(![name])`, `get(![name])` |
+| `#type` | `text()`, `size` in bytes, `arguments`, `is(T)`, `implements(Trait)`, `is_struct()`, `is_union()`, `is_enum()`, `has(![name])`, `get(![name])` |
+| `#expression` | `text()`, `type`, `is_comparison()`, `left`, `right`, `operator`, `is_call()`, `called`, `arguments`, `is_name()`, `is_literal()` |
+| `#block`, `#loop` | `text()`, `statements`, `expressions` |
+
+A `#struct`, a `#union` and an `#enum` are what an attribute on such a type is given ([section 16.5](#165-attributes-that-add-code)). `declaration` is all that a field or a variant is written with, as code ([section 16.7](#167-attributes-that-replace-fields-or-variants)), and `body` the statements of a function ([section 16.6](#166-attributes-that-replace-a-body)).
+
+A method's receiver is its first parameter, named `this`. `type_parameters` are those the function itself is declared with, as `#type`s, and none of its type's. `is_method()` holds for a static method too, and for what is no method `owner` has no answer. The `owner` of a method that a trait declares is the trait: it can be named with `text()`, but is no type to insert (`E0313`). `text()` is the type as a program writes it, by the last part of its name: `Array<i32>`. `documentation` is the text of the `///` comment above, and is empty where there is none. What `is` takes is a type and what `implements` takes a trait, written in the parentheses (`E0200`). `has` and `get` ask for an attribute written above the declaration ([section 16.4](#164-attributes-a-program-declares)). Pieces are compared by what they say of themselves and not with `==` (`E0229`), and nothing they say can be assigned (`E0232`). A question that has no answer, such as the fields of an enum or the left side of a call, stops the build at the `#` call (`E0650`).
+
+A generic type may be asked about before it is given anything, as `#type Pair`. Its `arguments` are then its own parameters, `implements` says whether it has the trait whatever it is given, and as what `is` takes, it stands for all that is made from it: `#type Pair<i32, i64>` answers `is(Pair)` with `true`. It has no `size`, and its fields no `offset`, since those depend on what it is given (`E0650`); `#type Pair<i32, i64>` has both.
+
+The same goes for a type that is written with a type parameter, as the `type` of a field `first: A` is: a question whose answer depends on what `A` is given has none before that (`E0650`), be it its `size`, whether it `is(i32)` or `implements(Copy)`, or which fields it has. Whatever is the same for every type is answered: `Array<A>` is no `i32`. A trait that is implemented under a condition is had by some types alone, as `Clone` is by `Array<A>`, unless what `A` is bounded by meets the condition. In the body of a function or a method, code that runs while compiling is made for each set of types that the function is used with, and is answered there for the types it has:
+
+```cryo
+type struct Pair<A, B> {
+    first: A;
+    second: B;
+    numbers(&this) -> i32 {
+        mut count: i32 = 0;
+        #for (field in fields_of(This)) { #if (field.type.is(i32)) { count += 1; } }
+        return count;
+    }
+}
+
+function main() -> i32 {
+    const one: Pair<i32, string> = Pair::<i32, string> { first: 1, second: "b" };
+    const two: Pair<i32, i32> = Pair::<i32, i32> { first: 1, second: 2 };
+    return one.numbers() + two.numbers() - 3;
+}
+```
+
+None of it is there when the program runs. A function that asks about the program or holds a piece of it is no part of the program built, so code that runs in the program can only call it with `#`, and a global that asks is refused as well (`E0653`); so is a trait's method that asks, unless its parameters or result are pieces of the program, since a program may call it through the trait. A `const` that names a piece already known while compiling, such as `const kind = field.type;` in a `#for`, holds none: the program has no variable for it, and what is asked of it is answered in its place. In a build for another machine the answers are those of the program being built: its fields, their offsets and its sizes.
+
+**Looking at code.** In a macro, the name of a parameter that is given code is that code as a value, where `$name` pastes it. It may be asked how it is written and what it is made of, handed to a function that `#` runs, and each part of it may be pasted:
+
+```cryo
+import std::fmt;
+
+macro check(condition: #expression) {
+    #if (!condition.is_comparison()) {
+        #error("`check` needs a comparison", at: condition, help: "write it like `check!(count == 3)`");
+    }
+    if (!$condition) {
+        fmt::println(f"failed: {condition.text()}");
+        fmt::println(f"  {condition.left.text()} is {($condition.left)}");
+    }
+}
+
+function main() -> i32 {
+    const score: i32 = 7;
+    check!(score == 10);   // failed: score == 10
+    return 0;              //   score is 7
+}
+```
+
+`text()` is the code as the caller wrote it, its comments with it. Where the code holds a `$name` of another macro, that is written as what was given for it, in parentheses where an operator stands beside it: `score + 1` given to a macro that writes `$value * 2` reads `(score + 1) * 2`. An `#if` or a `#for` in it is written as it stands.
+
+`is_comparison()` is so for `==`, `!=`, `<`, `<=`, `>` and `>=`. `left`, `right` and `operator`, a text, are there for every operator between two values; `called` and `arguments` for the call of a function or a method. `type` is the type of the value the code gives. Parentheses around the whole of the code are looked through. `statements` lists the statements of a block, its last value among them, and `expressions` every expression anywhere in it, in the order they are written, each before its own parts:
+
+```cryo
+function may_panic(body: #block) -> boolean {
+    for (part in body.expressions) {
+        if (part.is_call() && part.called.text() == "panic") { return true; }
+    }
+    return false;
+}
+```
+
+A part is pasted as any code is, by its name, or in parentheses where it is a member: `($condition.left)`. It means what it means where the caller wrote it, and stands on its own: a statement that uses a variable another statement of the block declares is refused when it is pasted without it (`E0201`). A field's `default` means what it means where the field is declared. `$` pastes one piece, so a list is gone through with `#for` (`E0111`), or one item of it is pasted by its position, in the parentheses: `($body.statements[0])`, or `($values[1])` for a `values: #expression...`. The position is known while compiling, and one that the list does not have is refused, saying how many it has (`E0650`). Without parentheses `$value[0]` pastes the code `value` and takes an element of what that gives.
+
+**Writing code as a value.** `#block`, `#expression` or `#type` before some code gives the code itself and not what it comes to. A function gives it back like any other value, and `$` puts it where it belongs:
+
+```cryo
+import std::fmt;
+
+function times(factor: i32) -> #expression { return #expression { 10 * factor }; }
+
+function summed(parts: [#expression]) -> #expression {
+    mut result: #expression = #expression 0;
+    for (part in parts) { result = #expression { $result + $part }; }
+    return result;
+}
+
+function announced(name: string, count: i32) -> #block {
+    return #block {
+        #for (at in 0..count) { fmt::println(f"{name}, {at + 1} of {count}"); }
+    };
+}
+
+function row_of(kind: #type) -> #type { return #type [$kind; 2]; }
+
+function main() -> i32 {
+    #const total = summed([times(3), #expression 12]);   // ((0 + (10 * 3)) + 12)
+    #announced("ready", 2);
+    const both: #row_of(#type i32) = [$total, #times(4)];
+    return both[0] + both[1] - 82;
+}
+```
+
+The braces are a block's own; those of an expression or a type may be left out where the code ends with what follows, `#expression 12`. Such a value is used as any piece of code is: kept in a variable, a struct or an array, passed on, asked what it is made of, given to a macro and pasted, any number of times. Only code that runs while compiling has it (`E0653`), so the function that writes it is called for a `#const` or with `#`.
+
+`#` before the call of such a function puts the code it gives where the call stands: a block as a statement or as a value, an expression as a value, and a type wherever one is written. In a body it is the same as naming the code with `#const` and pasting that with `$`, and what is wrong with the code is reported at the call. To have the code itself, in a function that runs while compiling, the function is called without `#` (`E0200`). Code that puts more of itself each time is refused (`E0323`). In a declaration such a type is `#f()` or `$T`, where a `#for` around the declaration names `T`; the name of a trait is written, and no code gives it (`E0111`).
+
+The code remembers what it reads of the function that writes it. A variable or a parameter of that function, such as `factor`, is in the code the value it has when the code is written, whatever it becomes later, and a type parameter is the type it is then. What is remembered becomes a part of the program, so it is a value a constant may hold (`E0651`), and it has nowhere to be assigned (`E0232`). A variable that code written in the program's own function names, `#const more = #block { count += 1; };`, is that variable itself. What the code declares is its own, and is not seen where the code is put.
+
+Each other name means what it does where the code is written, in that module. A value or a function that nothing there has the name of is looked up where the code is put, as `this` and `other` are here:
+
+```cryo
+function all_equal<T>() -> #expression {
+    mut result = #expression true;
+    for (field in fields_of(T)) { result = #expression { $result && this.$field == other.$field }; }
+    return result;
+}
+
+type struct Point {
+    x: i32;
+    y: i32;
+
+    is_same(&this, other: &Point) -> boolean { return #all_equal::<Point>(); }   // this.x == other.x && this.y == other.y
+}
+
+function main() -> i32 {
+    const point: Point = Point { x: 1, y: 2 };
+    return if (point.is_same(&Point { x: 1, y: 2 })) { 0 } else { 1 };
+}
+```
+
+It is then the nearest one declared before that place, and among the declarations of a file it is one that the file declares or imports. Where other code is around it there, that is what this code declares, and then what is around it in turn. For code that `replace` put in place of a part, that is what the part could name, and then what there is where the changed code is put. A variable of a function that ran while compiling is over by then and is never meant. A name found in neither place is refused where the code is put, with a note at the name (`E0201`, `E0202`), so a misspelled name in code that is put nowhere is not reported. A type and a macro are always those where the code is written.
+
+`$name` in it puts other code in, and is one operand there: an `$result + $part` put before `* 2` is multiplied as a whole. `$` inserts code or a name and never a number or a text, which are written by their names (`E0111`). An `#if` or a `#for` in it is decided when the code is put somewhere, by the values the code remembers.
+
+`#return` in it returns from the function the code is put in, and a plain `return` is refused (`E0111`). `break` and `continue` are of a loop the code has itself, and never of one around the place it is written or put (`E0400`, `E0401`). An error in such code is reported where it is put, with a note that shows its line in the function that wrote it.
+
+**Building code piece by piece.** A variable that holds code is changed in place:
+
+| Written | Does |
+|---|---|
+| `code.add(more)` | puts the `#block` `more` at the end of the `#block` `code` |
+| `code.replace(part, new)` | puts `new` where `part` is in the `#block` or `#expression` `code` |
+
+```cryo
+import std::fmt;
+
+function check_slot(slot: i32) -> void { fmt::println(f"slot {slot}"); }
+
+function make_checks(count: i32) -> #block {
+    mut result = #block { };
+    for (slot in 0..count) { result.add(#block { check_slot(slot); }); }
+    return result;
+}
+
+function risky(n: i32) -> i32 { return n; }
+function calm(n: i32) -> i32 { return n * 10; }
+
+function calmer(body: #block) -> #block {
+    mut changed = body;
+    for (part in body.expressions) {
+        if (part.is_call() && part.called.text() == "risky") { changed.replace(part, #expression calm($part)); }
+    }
+    return changed;
+}
+
+macro calmly(body: #block) { #calmer(body); }
+
+function main() -> i32 {
+    #make_checks(3);                                   // check_slot(0); check_slot(1); check_slot(2);
+    calmly!({ fmt::println(f"{risky(1) + 1}"); });     // prints 11
+    return 0;
+}
+```
+
+A piece copies as a number does, so only that variable is changed, and the program is once the code is put in it. Both need a variable that may be changed: a `const` or a parameter is copied into a `mut` first (`E0250`), and what is no variable is refused (`E0232`).
+
+What a block declares is seen by the blocks added after it, as if they were one block. The value of the whole is that of the last of them that is not empty. A block that takes values is not added (`E0650`).
+
+A part is what the code was asked for: one of its `statements` or `expressions`, its `left`, or the code as a whole. Its place is what counts and not its text, so a piece that only reads the same is no part of it (`E0650`). A block takes the place of a statement, and an expression that of an expression (`E0200`). What stands there may hold the part itself, as `calm($part)` does. Once a part is gone, replacing it changes nothing. A name that a replaced statement declared is refused where the rest of the code still reads it (`E0201`).
+
+**Code made from a text.** A function may write code as a text and have it read:
+
+| Written | Gives |
+|---|---|
+| `#block::parse(text)` | the statements that `text` is, as a `#block` |
+| `#expression::parse(text)` | the one expression that `text` is, as an `#expression` |
+| `#type::parse(text)` | the one type that `text` is, as a `#type` |
+
+```cryo
+import std::collections::string::{ String };
+
+type struct Point { x: i32; y: i32; }
+
+function sum_of<T>(object: string) -> #expression {
+    mut text: String = String::from("0");
+    for (field in fields_of(T)) { text.append(f" + {object}.{field.name}"); }
+    return #expression::parse(text);
+}
+
+function counted(name: string, count: i32) -> #block {
+    return #block::parse(f"for (n in 0..{count}) {{ {name} += n; }}");
+}
+
+function main() -> i32 {
+    const point: Point = Point { x: 3, y: 4 };
+    mut total: i32 = #sum_of::<Point>("point");    // 0 + point.x + point.y
+    #counted("total", 3);                          // for (n in 0..3) { total += n; }
+    return total - 10;
+}
+```
+
+The text is a `string`, a `Str` or a `String` (`E0200`). What comes out is a piece of code as any other: it is given back, put in place with `#` or `$`, added, replaced and asked about, and `cryo expand` prints it as the text spells it. A value goes into the text by its own text, `{count}` here, and code by its `text()`; a `$` in a text inserts nothing (`E0111`).
+
+A text may hold declarations too: `#block::parse("function one() -> i32 { return 1; }")` is a block of declarations, and is put where one that is written as `#block { ... }` may be, among the declarations of a file or the members of a type ([section 3.4](#34-repeating-code)).
+
+A value or a function that nothing in the text declares is what its name means where the code is put, as `total` and `point` are here, never a variable of the function that makes the text. In a macro that is the macro's own code, which does not see its caller's names: code that holds what a macro was given is better written with `#expression` or `#block`, where `$value` keeps what the caller meant. A type, a macro and a path are what they mean where the program has the function run.
+
+**Reading a text that is given.** With this an ordinary function can read a language of its own. What it is given may be a text the program writes, and each part of that text knows where it is written, so a mistake is shown inside the string:
+
+```cryo
+import std::collections::str::{ Str };
+import std::collections::string::{ String };
+
+type struct User { id: i32; name: string; }
+
+type struct Database {
+    users: [User];
+
+    name_of(&this, id: i32) -> String {
+        for (user in this.users.iterate_references()) { if (user.id == id) { return String::from(user.name); } }
+        return String::from("nobody");
+    }
+}
+
+/// Reads `select name from users where id = {<value>}`.
+function sql(query: string) -> #expression {
+    const text: Str = Str::new(query);
+    const column: Str = text.byte_substring(7, text.find(Str::new(" from ")).unwrap());
+    if (column != Str::new("name")) { return #expression #error(f"a user has no `{column}`", at: column); }
+    const open: i64 = text.find(Str::new("{")).unwrap();
+    const value: #expression = #expression::parse(text.byte_substring(open + 1, text.length() - 1));
+    return #expression database.name_of($value);
+}
+
+function main() -> i32 {
+    const database: Database = Database { users: [User { id: 7, name: "bo" }] };
+    const user_id: i32 = 7;
+    const name: String = #sql("select name from users where id = {user_id}");   // database.name_of(user_id)
+    return name.length() as i32 - 2;
+}
+```
+
+An `#error` in the code that a function gives back is reported where that code is put, and an ordinary `if` decides which code that is: so `sql` refuses a column it does not know.
+
+The `{user_id}` in the text is the caller's variable, for a name in a text means what it does where the code is put. A name or a type that is wrong in it is underlined there, and so is what `at:` is given:
+
+```text
+error[E0652]: a user has no `nme`
+ --> src/main.cryo:28:39
+28 |     const name: String = #sql("select nme from users where id = {user_id}");
+   |                                       ^~~ a user has no `nme`
+```
+
+A part is what `byte_substring`, `trim`, `split` and the other methods of a `Str` give, or the text as a whole, and an empty part is the place between two characters. It is found whatever the string is written with: escapes, several lines, literals joined one after another, a `const` or a macro's argument. Where the string is not in the call itself, a note shows the call.
+
+A text that the function puts together, such as an f-string or a `String` that is added to, is no part of one that is written. What is wrong in it is an error where the code is put, with the line of the made text and the call that made it into code:
+
+```text
+error[E0202]: cannot find function `shwo` where this code is put
+ --> src/main.cryo:8:5
+ 8 |     #calls();
+   |     ^~~~~~~~ in the code placed here
+ note: the code is in the text made while compiling
+ --> <text made at src/main.cryo:3:37>:2:1
+ 1 | show(1);
+ 2 | shwo(2);
+   | ^~~~ not found there
+ note: the text is made into code here
+ --> src/main.cryo:3:37
+```
+
+An `at:` that is given such a text has no place to show, and says so in a note.
+
+### 3.4 Repeating Code
+
+`#for` writes the code in its braces once for each item of what it goes through:
+
+```cryo
+import std::fmt;
+
+type struct Player { name: string; score: i32; }
+type enum Color { Red; Green; Mixed(i32, i32); }
+
+macro print_fields<T>(value: T) {
+    #for (field in fields_of(T)) { fmt::println(f"{field.name} = {value.$field}"); }
+}
+
+function name_of(color: &Color) -> string {
+    return match (color) {
+        #for (variant in variants_of(Color)) { Color::$variant => { variant.name } }
+    };
+}
+
+function main() -> i32 {
+    print_fields!(Player { name: "ada", score: 3 });
+    return name_of(&Color::Green).length() as i32 - 5;
+}
+```
+
+What it goes through is worked out while compiling, by the rules of a `#` call's arguments, and is whatever a `for` takes: a range, an array, the fields of a type, a value with an iterator of its own. In a freestanding program that is an array of a fixed length, or the pieces `fields_of` and the functions beside it give. An item may be taken apart, `#for ((name, value) in pairs())`. All the items are worked out before the code is written once, so a range needs an end: `#for (slot in 0..)` goes on until it has taken all the memory it may (`E0650`), and the build warns of it as it begins (`W0026`). A `#for` stands wherever an `#if` does ([section 3.2](#32-choosing-code)). A `match` with an arm for every variant needs no `_`.
+
+Each time the code is written, called a pass, the name after `#for` is that item. It is a value known while compiling: `#if`, `#const`, a `#` call and a `#for` inside may read it, and the program that runs may where the item is a value it can hold. A piece of the program is none, so there only what the piece says of itself is read, such as `field.name`. Each pass is a block of its own: what it declares is not seen by the next one, and different passes may give the same name another type. A `#for` is no loop of the program: a `break` or `continue` in it is of the loop around it, and is refused where there is none (`E0400`). An error in one pass says which pass it is and what the item is there.
+
+**Names that are put together.** `$` writes a name that is worked out while compiling:
+
+| Written | Is the name |
+|---|---|
+| `value.$field`, `value.$method(1)`, `Color::$variant` | of that piece of the program |
+| `($field.name)` | which that text is |
+| `($fields[0])` | of that item of a list, or which that text is |
+| `($"LIMIT_" + which)` | which the parts of the sum are when put together |
+
+A borrow of a piece or of a text is read through, so what `enumerate()` gives is inserted as an item of the list itself is: `#for ((i, field) in fields_of(T).enumerate()) { ... value.$field ... }`.
+
+What `$` writes stands where a name of a member, a variant, a function or a constant does in a body: in what is read, called, borrowed or assigned, and in the pattern of a variant. The name means what it would mean written there by hand. One made from text is looked up where the `$` is written: among the locals of the function or the macro it stands in, and then among what the module declares and imports. So a macro does not find a local of its caller by a text; it is given the variable as an `#expression` instead. Such a name is refused as any other is where there is none (`E0201`, `E0202`, `E0204`). A `$` before a piece stands for exactly that piece: `value.$field` reads a private field of a type of another module, as `fields_of` lists it, and the `$variant` of one enum is no pattern of another (`E0640`). A type is written the same way, `($field.type)` or `$kind`, wherever a body writes one: `const copy: ($field.type) = value.$field;`. Text that is no name, and a piece where another kind of thing stands, are refused (`E0111`).
+
+**Putting declarations in a file.** A `#` call of a function that gives a block, followed by `;`, stands among the declarations of a file, and puts there what the block declares:
+
+```cryo
+type struct Unit { name: string; seconds: i64; }
+
+function units() -> [Unit] { return [Unit { name: "minute", seconds: 60 }, Unit { name: "hour", seconds: 3600 }]; }
+
+function lengths() -> #block {
+    mut all: #block = #block { };
+    for (unit in units()) { all.add(#block { const ($unit.name + "_length"): i64 = unit.seconds; }); }
+    return all;
+}
+
+#lengths();                                // minute_length and hour_length
+
+function getters() -> [#block] {
+    mut each: [#block] = [];
+    #for (name in ["low", "high"]) {
+        each.push(#block { function ($f"is_{name}")(text: string) -> boolean { return text == name; } });
+    }
+    return each;
+}
+
+#for (getter in getters()) { $getter; }    // is_low and is_high
+
+function main() -> i32 { return if (is_high("high")) { (hour_length / minute_length) as i32 - 60 } else { 1 }; }
+```
+
+It is the file's as though it were written there: the whole file may use it, above and below, and so may every file that imports it. A piece of code that holds a function, a type, an `implement` block or a macro is made of declarations only, the `#if`s, `#for`s and calls that put more of them included, and one with a statement beside them is refused (`E0111`). A block of constants and variables alone is good in both places. Such a block may name anything the file declares, what the call it is given to and the calls after it declare included: a function whose body it is put in waits for that. Where a macro puts a block nowhere, what is wrong in it is refused all the same. What gives statements, a value or a type is refused among declarations, and what declares something for a file is refused in a body (`E0111`). The function that gives the code runs before what it gives is there, so it may not need any of that (`E0201`, `E0202`, `E0203`). A macro is called there too ([section 4.7](#47-macros)).
+
+**Putting members in a type.** The same call stands among the members of a type, a trait, an `implement` block or an `extern` block, and among the variants of an enum. So does a macro's call, and `$code;` for a block that a macro is given:
+
+```cryo
+function readable(names: [string]) -> #block {
+    return #block {
+        #for (name in names) {
+            private ($"held_" + name): i32;
+            ($name)(&this) -> i32 { return this.($"held_" + name); }
+        }
+    };
+}
+
+macro counted() {
+    count: i32;
+    count_on(mut &this) -> void { this.count += 1; }
+}
+
+macro choice(name: string, variants: #block) {
+    type enum ($name) { Unset; $variants; }
+}
+
+type struct Reading {
+    #readable(["low", "high"]);
+    counted!();
+}
+
+choice!("Answer", { Yes; No; Other(string); });
+
+function main() -> i32 {
+    mut reading: Reading = Reading { held_low: 3, held_high: 9, count: 0 };
+    reading.count_on();
+    const answer: Answer = Answer::Yes;
+    return match (answer) { Answer::Yes => { reading.low() + reading.high() - reading.count - 11 } _ => { 1 } };
+}
+```
+
+They are members as though they were written there: fields and variants have the place of the call, and `private:` before it holds for them. Code that holds members of a type holds nothing else, and has the kind of members that the place takes: fields put in an enum, variants put in a struct, and either put in a file or a body are refused (`E0111`). `Name;` and `Name(value);` may be a variant or a statement, so where such code is put decides which it is; in a macro or a function's code, which may be put in either, a name that is no value is a variant's. What the type asks while it is made cannot ask about the type itself, as in an `#if` ([section 3.2](#32-choosing-code)).
+
+**Repeating declarations.** A `#for` around declarations of a file declares what is in it once for each item. What the passes declare is the file's, so each needs a name of its own, put together the same way:
+
+```cryo
+import std::fmt::{ println };
+
+type trait Labeled { label(&this) -> string; }
+
+const UNITS: [(string, i64); 3] = [("minutes", 60), ("hours", 3600), ("days", 86400)];
+
+#for ((name, seconds) in UNITS) {
+    /// How many seconds `count` of the unit are.
+    function ($name)(count: i64) -> i64 { return count * seconds; }
+
+    type struct ($name + "_left") { count: i64; }
+}
+
+#for (T in [#type i32, #type i64]) {
+    implement trait Labeled for $T { label(&this) -> string { return T.text(); } }
+}
+
+function main() -> i32 {
+    const left: days_left = days_left { count: 2 };
+    const small: i32 = 1;
+    println(f"{days(left.count)} {small.label()}");    // 172800 i32
+    return 0;
+}
+```
+
+A name that is put together stands wherever a declaration writes one: as the name of a function, a constant, a global, a type, a trait or a macro, of a parameter's or a field's type, of what an `implement` block is for, and of a trait. A word of the language is such a name only where a written one may be: a member may be called `type`, and a constant may not (`E0111`). In a declaration a type may be named by a text too, as `($name + "_left")` is one. `$T` is the type itself, and an `implement` block for it is written as one for that type is, with `struct`, `enum` or `union` before one that is declared so.
+
+All that a pass declares may be used by the whole file, above and below, by the other passes and by every file that imports it, and what is written in the declaration, the bodies of its functions included, reads the item of its pass. A name that is the same in two passes is declared twice, and is refused as two such declarations are (`E0205`, `E0206`, `E0207`, `E0308`). The items may be other `#for`s and `#if`s, decided in each pass, and `import`s, whose paths and names a pass may put together ([section 13.3](#133-imports)). What a `#for` goes through may call the program's own functions and read its constants, as the condition of an `#if` there may, and not what the `#for` itself declares. An error in what a pass declares says which pass it is.
+
+**Repeating the fields of a literal.** A `#for` among the fields of a struct literal gives one for each item, so a value of a type can be made whatever its fields are. An `#if` in it leaves some to their defaults:
+
+```cryo
+type struct Settings { width: i32; height: i32; depth: i32 = 24; }
+
+macro ![scaled] on target: #struct {
+    implement struct $target {
+        scaled(&this, by: i32) -> $target {
+            return $target { #for (field in target.fields) { #if (!field.has_default()) { $field: this.$field * by } } };
+        }
+    }
+}
+
+![scaled]
+type struct Window { width: i32; height: i32; border: i32 = 1; }
+
+function square<T>(side: i32) -> T {
+    return T { #for (field in fields_of(T)) { $field: side } };
+}
+
+function main() -> i32 {
+    const window: Window = Window { width: 2, height: 3, border: 9 }.scaled(10);     // 20, 30, 1
+    return window.width + window.height + window.border - square::<Settings>(17).depth * 3;
+}
+```
+
+No `,` is needed after such a `#for` or `#if`. A macro's call gives no fields (`E0111`): it gives the value of one, `width: size!()`, or the whole literal.
+
+**Repeating members.** A `#for` stands among the members of a type, a trait, an `implement` block or an `extern` block too, and leaves there what its braces hold once for each item:
+
+```cryo
+type struct Color {
+    #for (name in ["red", "green", "blue"]) {
+        ($name): i32;
+        ($"twice_" + name)(&this) -> i32 { return this.$name * 2; }
+    }
+}
+
+type struct Point { x: i32; y: i32; }
+
+implement struct Point {
+    #for (field in fields_of(This)) {
+        ($"with_" + field.name)(&this, value: ($field.type)) -> Point {
+            mut changed: Point = Point { x: this.x, y: this.y };
+            changed.$field = value;
+            return changed;
+        }
+    }
+}
+
+function main() -> i32 {
+    const color: Color = Color { red: 1, green: 2, blue: 3 };
+    const point: Point = Point { x: 0, y: 0 }.with_x(4).with_y(2);
+    return color.twice_blue() - point.x - point.y;
+}
+```
+
+The fields, variants, methods and constants of the passes are those of one type, so each needs a name of its own (`E0356` for a field, `E0205` for a variant). What the `#for` goes through may ask what the condition of an `#if` among members may ([section 3.2](#32-choosing-code)).
+
 ## 4. Functions
 
 ### 4.1 Function Declarations
@@ -1383,7 +2313,7 @@ Without the turbofish the type arguments are inferred from the arguments: each a
 
 Each call produces a fully specialised version of the function. See [section 11.6 Monomorphisation](#116-monomorphisation).
 
-In expression position `<` opens generic arguments **only immediately after `::`**; anywhere else it is the comparison operator. So `identity::<int>(42)`, `Array::<int>::new()`, `Pair::<int, int> { first: 1, second: 2 }`, `obj.method::<T>(x)` and `Scope::method::<T>(x)` name a specialization, while `g(LIMIT < x, MAXV > (y))` is two comparisons whatever `LIMIT` and `MAXV` are - the same text never means two things by where its names were declared. Every `::` after the arguments is an ordinary path step. Type position is unaffected: `Array<int>` in an annotation, a `where` bound or a `static match` arm, and `new Array<int>(..)`, are written as before, because a `<` after a type name is never a comparison.
+In expression position `<` opens generic arguments **only immediately after `::`**; anywhere else it is the comparison operator. So `identity::<int>(42)`, `Array::<int>::new()`, `Pair::<int, int> { first: 1, second: 2 }`, `obj.method::<T>(x)` and `Scope::method::<T>(x)` name a specialization, while `g(LIMIT < x, MAXV > (y))` is two comparisons whatever `LIMIT` and `MAXV` are - the same text never means two things by where its names were declared. Every `::` after the arguments is an ordinary path step. Type position is unaffected: `Array<int>` in an annotation, a `where` bound or a `static match` arm, and `new Array<int>(..)`, are written as before, because a `<` after a type name is never a comparison. The functions of `Array` are written after an array type as well: `[i32]::new()` is `Array::<i32>::new()`, and `[HashMap<string, i32>]::with_capacity(4)`, `[[i32]]::new()` and `[T]::new()` in a generic body name an array of those elements. It is the library's `Array` even where a program declares another type of that name. A type of a fixed length, `[i32; 3]`, has no functions, and what is written after a value is a member, with `.` (`E0101`).
 
 To require capabilities of `T` (such as the ability to compare it with `<`), use a `where` clause:
 
@@ -1523,7 +2453,7 @@ function main() -> i32 {
 }
 ```
 
-`panic` takes the place as a `Location`, `panic(message, intrinsics::location())`, and a panic's report names all of it: `panicked at <file>:<line>:<column> in <function>: <message>`, here the file, line and column of `expect_positive(-1)` and the qualified name of `main`.  The checks the compiler inserts (division by zero, a `match` with no arm for its value, an out-of-range index) report their place the same way.  A place with no column leaves it out, and one with no function leaves out `in ...`.
+`panic` takes the place as a `Location`, `panic(message, intrinsics::location())`, and a panic's report names all of it: `panicked at <file>:<line>:<column> in <function>: <message>`, here the file, line and column of `expect_positive(-1)` and the qualified name of `main`.  The checks the compiler inserts (division by zero, a `match` with no arm for its value, an out-of-range index) report their place the same way.  A place with no column leaves it out, and one with no function leaves out `in ...`. In code a macro pasted, the place is the call of the macro that the program writes, and `<function>` goes on to say which macro's code it is and the line there: ``main, from macro `check` at src/tools.cryo:4:9``; `location().function()` answers the same.  Code that is handed to a macro is the caller's: its place is its own line, wherever the macro puts it.
 
 ### 4.6 Overloading
 
@@ -1557,6 +2487,223 @@ const c: i32 = same("seven");    // the generic function: only it accepts a `str
 ```
 
 An overloaded name used as a value without a call is picked by its expected function type ([section 2.5](#25-function-types)).
+
+Overloads may differ in visibility. The one a call or an expected type selects is asked whether it is visible, once it is selected: a call that means a `private` overload of another module is refused (`E0353`), and never goes to a public one instead.
+
+### 4.7 Macros
+
+A **macro** writes code where it is called. It is declared, exported and imported like a function, and a call has a `!` between its name and what it is given:
+
+```cryo
+import std::fmt;
+
+macro repeated(times: i32, body: #block) {
+    for (_ in 0..times) { $body; }
+}
+
+macro largest<T>(a: T, b: T) where T: Ord {
+    if (a > b) { a } else { b }
+}
+
+function main() -> i32 {
+    mut steps: i32 = 0;
+    repeated!(3, { steps += 2; });              // the block is pasted in the loop
+    const most: i32 = largest!(steps, 4);       // a value: the macro's last line
+    fmt::println(f"{most}");
+    return most - 6;
+}
+```
+
+A function does for most things and is the first choice. A macro is for what a function cannot do: take code and decide how often it runs, return from the function around the call, show how what it was given is written, or write code that differs with the fields or the type of a value.
+
+**The `!`.** It tells a macro's call from a function's where the call is read, and stands before any type arguments, `largest!::<i64>(a, b)`. A macro called without one, and anything else called with one, is refused with the fix (`E0111`), and a name with a `!` that no macro has is not looked for among functions (`E0202`). A declaration, an import and an export name the macro without it. The arguments are in parentheses (`E0100`).
+
+**What a parameter takes.**
+
+| The parameter's type | Is given | Stands for it in the macro |
+|---|---|---|
+| any type, `i32`, `&T` | a value of that type, which may be a block that gives one ([section 6.13](#613-blocks-that-give-a-value)) | its name, a variable |
+| `#expression` | an expression | `$name` |
+| `#block` | statements in braces, `{ ... }` | `$name` |
+| `#block(i32, i32)` | a block that is given values, `(column, row) { ... }` | `$name(x, y)` |
+| `#loop`, `#loop(i32)` | a block that is the body of a loop of the macro | `$name`, `$name(x)` |
+| `#type` | a type | `$name` |
+
+A value is worked out once, in the order the call is written, before the macro's code. What it borrows of a value that nothing names lives until the macro's code ends, as it lives until a function that is given it returns: with `macro show(text: &String)`, `show!(&greeting())` is good in all of the code, and what `greeting()` gave is released where the code ends or is left. So the macro may not give a borrow of it (`E0460`), nor of a local its own code declares (`E0455`). Code is worked out wherever the macro pastes it: as often as that is, or never. The name of such a parameter without `$` is the code itself, which may be asked how it is written ([section 3.3](#33-looking-at-the-program)). The last parameter, written `values: T...`, takes any number of arguments.
+
+**A path that begins with a type.** A `#type` stands wherever the name of the type would: before `::` and before the braces of a struct literal too, in a value, a pattern, a `new` and the length of an array.
+
+```cryo
+type struct Point { x: i32; const SIDES: i32 = 3; static new() -> Point { return Point { x: 7 }; } }
+type enum Color { Red; Mixed(i32); }
+
+macro total(T: #type) {
+    {
+        const values: [i32; $T::SIDES] = [1, 2, 3];
+        $T::new().x + $T { x: 4 }.x + values[2]
+    }
+}
+macro amount(T: #type, color: #expression) { match ($color) { $T::Mixed(n) => { n } _ => { 0 } } }
+
+function main() -> i32 { return total!(Point) + amount!(Color, Color::Mixed(6)) - 20; }
+```
+
+The type is the one the call gives, with its arguments: `$T::new(3)` for `Held<i32>` is `Held::<i32>::new(3)`, and a list `[i32]` is `Array<i32>`. A generic type given without its arguments takes them as its name does: with `Held` given, `$T<i32>` is `Held<i32>`, `$T::<i32> { value: 3 }` is a literal of it, and `new $T<i32>` makes one. Arguments for a type that has none, that has them already, or that takes another number of them are refused where the `$` is (`E0307`). A pattern names the enum alone, as every pattern does. What the type does not have is refused at the call, by the name of the type (`E0233`, `E0201`, `E0204`, `E0406`). In a body, a type that a `#const` or a `#for` names begins a path in the same way; the name of a type, a text, begins none there (`E0200`), and does in what code declares. `T::new()` without the `$` is refused (`E0203`): `T` is a value while compiling, and only a type parameter, `macro total<T>()`, is written so.
+
+Arguments are given in order and then by name, `retry!(3, body: { ... })`, the named ones in any order (`E0214`, `E0215`, `E0216`). An argument given by name, as a block that names its values or as a type, and a comma after the last argument, belong to a macro's call alone (`E0111`).
+
+**What the code means.** The names in a macro's body are resolved in the macro's own module, once, so a macro may use what is private there, wherever it is called. Code the caller gives means what it does where the caller wrote it. No name in the macro's code is the caller's, and in a body none of its own is seen by the caller, so neither has to avoid the other's. The name of the macro itself is the one the module declares or imports, whatever the locals of the function are.
+
+**The value of a call** is the macro's last line, written without its `;`. A macro declares no return type.
+
+Where that value is a constant and nothing but constants are declared before it, the call is a constant too: it may be the length of an array, the value of an enum's variant or the value of a `const`, as the code would be if it were written there. The same goes for code that a function gives and for what `#if` chooses:
+
+```cryo
+macro padded(size: i32) { const block: i32 = 8; (size + block - 1) / block * block }
+
+type struct Packet { header: [u8; padded!(5)]; body: [u8; padded!(20)]; }
+type enum Room { Small = padded!(1); Large = padded!(100); }
+
+function main() -> i32 { return sizeof(Packet) as i32 + Room::Large as i32 - 136; }
+```
+
+A value given to a parameter with a type is a constant of that type, so an operation on it is computed in that type.
+
+**Type parameters.** A macro may have type parameters and a `where` clause. A call's type arguments are found from what it gives, or written, and held to the bounds as a function's are (`E0214`, `E0306`, `E0307`). In the pasted code each parameter is the type that call gives it.
+
+**Blocks that are given values.**
+
+```cryo
+import std::fmt;
+
+macro each_cell(columns: i32, rows: i32, body: #loop(i32, i32)) {
+    for (row in 0..rows) {
+        for (column in 0..columns) { $body(column, row); }
+    }
+}
+
+function main() -> i32 {
+    mut seen: i32 = 0;
+    each_cell!(3, 2, (column, row) {
+        if (column == 1) { continue; }          // the next cell
+        seen += column + row;
+    });
+    return seen - 6;
+}
+```
+
+The caller names the values before the block, or leaves one unread with `_`. Each value is worked out once for each paste, in order, as the type the macro says (`E0200`), and the names are as many as the values (`E0214`, `E0215`, `E0216`). Code handed on to another macro, `$body` where a parameter takes code, is of the kind that parameter takes and is given as many values (`E0214`).
+
+**Any number of arguments.** The last parameter of a macro may take every argument that is left. Its type is what each of them is, with `...` after it:
+
+```cryo
+import std::fmt;
+
+macro show(level: string, values: #expression...) {
+    fmt::println(f"[{level}] {values.length()}");
+    #for (value in values) { fmt::println(f"  {value.text()} = {$value}"); }
+}
+
+macro largest_of<T>(first: T, others: T...) where T: Ord {
+    mut most: T = first;
+    for (other in others) { if (other > most) { most = other; } }
+    most
+}
+
+function main() -> i32 {
+    const score: i32 = 7;
+    show!("info", score, score * 2);
+    return largest_of!(1, score, 3) - 7;
+}
+```
+
+Given no argument, it is an empty list. They are given in order, after what the other parameters take, and not by name (`E0111`); a call that lacks one of the others is refused (`E0216`), and each argument is held to the type or the kind of code (`E0214`). Where code is taken, the name is the list of its pieces, which has `length()` and is read by index, `values[0]`, while compiling: `#for` pastes each where it writes `$value`. An item of code that takes a block is handed on to another macro as a block, `run!({ $body })`. Where values are taken, each is worked out once, in order, before the macro's code, and the name is an array of them, `[T]`, that the macro owns. Code that runs while compiling may read it where every one of them is known then (`E0650`). A macro of the same name that takes exactly as many arguments as a call gives is called before one that takes any number. `this` is one value, no parameter follows one that takes what is left, and a function takes no `...` of this kind: it takes a `&Slice<T>` (`E0111`).
+
+**Declaring with a macro.** A macro whose code is declarations is called among the declarations of a file, with a `;`, and what it declares is the file's:
+
+```cryo
+type trait Named { name(&this) -> string; }
+
+macro counter(name: string, start: i32) {
+    mut ($name): i32 = start;
+
+    function ($"next_" + name)() -> i32 {
+        ($name) += 1;
+        return ($name);
+    }
+}
+
+macro named(T: #type, body: #block) {
+    implement trait Named for $T { name(&this) -> string { return T.text(); } }
+    $body;
+}
+
+counter!("tickets", 40);
+named!(i32, { const FIRST: i32 = 1; });
+
+function main() -> i32 {
+    next_tickets();
+    return next_tickets() - 42 + FIRST.name().length() as i32 - 3;
+}
+```
+
+Its functions, types and globals are visible to the whole file and to the files that import it, as any others, and are declared in the file that calls the macro. A second call declares them again, which is refused where the names are the same (`E0205`, `E0206`), so a macro that is called more than once is given a name to make them of. The names it uses still mean what they do where the macro is written, private ones included, and those of a block it is given mean what they do where the caller wrote them. A value the macro is given is worked out while compiling, once, and is a constant in what the macro declares (`E0651`).
+
+A macro whose code is members, `name: T;`, methods or the variants of an enum, is called in the braces of a type, a trait, an `implement` block or an `extern` block in the same way ([section 3.4](#34-repeating-code) has the rules).
+
+**Leaving.** What leads out of a macro's call depends on who wrote it:
+
+| Written | In code the caller gives | In the macro's own code |
+|---|---|---|
+| `return value;` | returns from the caller's function | refused (`E0111`): the macro gives its last line |
+| `#return value;` | | returns from the function the macro is called in |
+| `break`, `continue` in a `#block` | of the loop around the call | of a loop of the macro |
+| `break`, `continue` in a `#loop` | `continue` goes on to the next time the macro's loop runs, `break` leaves the outermost loop of the macro around it | of a loop of the macro |
+
+A caller's block awaits as it reads, too. A `#loop` is pasted in a loop (`E0400`). Neither `return` nor `#return` leaves a function from inside a lambda the code is pasted in (`E0111`).
+
+**Called on a value.** A macro whose first parameter is named `this` may also be called on a value: `player.scaled!(2)` is the call `scaled!(player, 2)`.
+
+```cryo
+type struct Player { score: i32; }
+
+macro scaled(this: &Player, times: i32) { this.score * times }
+
+function main() -> i32 {
+    const player: Player = Player { score: 4 };
+    return player.scaled!(2) - 8;
+}
+```
+
+The value is given to `this`, borrowed where that is a reference, and the rest is given as in any call of a macro. `this` has a written type, since a macro belongs to no type; it takes a value, not code; and no other parameter is named `this` (`E0111`). A member of the value's type may have the macro's name, a method or a field that holds a function: `player.scaled(2)` is always the member, and `player.scaled!(2)` always the macro, so no macro, declared or imported, changes what a call of a member does.
+
+**Macros of one name.** Macros share the names of functions, and a macro and a function of one module do not have the same name (`E0205`). Macros of a module may share one: a call means those that take as many arguments, by the names it gives them by (`E0215`, `E0216`). Where that is one, it is called as a macro with a name of its own is. Where it is several, the types of the values choose among them by the rules for overloaded functions ([section 4.6](#46-overloading)) (`E0154`, `E0214`), and one the caller may not call is refused, never passed over for another (`E0353`). Two that have as many parameters take the same code in the same places, by the same names (`E0205`), and differ in the types of the values they take (`E0206`). On a value, those whose first parameter is `this` are the ones the call may mean, and whether each takes the value itself or a reference to it does not choose between them.
+
+**A macro that calls itself** ends by an `#if` ([section 3.2](#32-choosing-code)). Macros that paste each other without end are refused (`E0323`).
+
+**Errors and panics.** An error in the code a macro pastes is reported at the call the program writes, with a note that shows the line in the macro and one for each call between the two, and what the call gives that line is marked in the call. An error in code the call gives is reported where that is written, and where the error is of the whole of it, a note shows where the macro uses it. A value of the wrong type that a macro's call gives is shown with the macro's last line, which gives it. What a macro's own code is warned of is shown in the macro, once, with a note of a call. A value that must be used and that a call gives is dropped by whoever writes the call, so `W0017` is reported at each such call. A panic in a macro's code, and `location()` written there, give the line of the call and name the macro and its own line after the function ([section 4.5](#45-intrinsic-functions)). A macro refuses what it cannot use with a message of its own, `#error` ([section 3.2](#32-choosing-code)).
+
+**Seeing what a call becomes.** `cryo expand` prints a file with its calls filled in ([section 24.1](#241-commands)). A debugger is shown a macro as a function whose code stands in line at the call: it steps into the macro's own lines or over them, stops at the macro by its name or at a line of it, and shows the code a call gives in the function that wrote it.
+
+#### Macros a Library Offers
+
+A macro of a library runs its code in the program that calls it, so what a new version of the library may change needs saying. The library's version says it, as for everything else a library offers ([section 23.5](#235-dependencies)).
+
+**What a version promises.** Until the next version that may break a program, for each macro the library lets other packages name:
+
+- its name and where it is imported from;
+- every call that is accepted. The names of its parameters are part of that, since a call may give arguments by name, and so are their order, the kind of code each takes, the bounds of its type parameters, and whether it may be called on a value;
+- the type of what a call gives, and what the documentation says the call does: how often and in what order it runs the code it is given, and whether it may return from the caller's function.
+
+A new version may take more: another macro of the same name for a call that was refused before, or a bound left out. A macro that refuses a call it accepted, with an `#error` of its own as much as by its parameters, breaks the programs that make it.
+
+**What it does not promise.** The code a macro writes is the library's own business, as the body of a function is: which functions it calls, what `cryo expand` prints, and the wording of its errors. What it writes may name what is `private` or `internal` in the library, so a macro never makes a helper public, and the helper may change with the macro.
+
+The private and the internal fields of a library's types are not promised either, although `fields_of` lists them: code that goes through the fields of another package's type is to expect fields it has not seen.
+
+**What its documentation says.** What a caller cannot see from the call: whether a block runs more than once or not at all, whether the macro returns from the function around it, and, where its code runs while compiling, which files, programs or hosts it reaches.
+
+**What it may reach while compiling.** Code a library runs while compiling runs on the machine that builds the program, with all that whoever builds may do ([section 3.1](#31-running-code-while-compiling)). Building a program is trusting the packages it depends on, as running it is ([section 23.5](#235-dependencies)).
 
 ---
 
@@ -1669,7 +2816,7 @@ function holds(r: &Point, p: Point*) -> boolean {
 
 ```cryo
 function check(n: i64, p: i64*, f: () -> void) -> boolean {
-    return n == p;                  // error[E0229]: Cannot compare Int and Pointer
+    return n == p;                  // error[E0229]: cannot compare `i32` with `i32*`
     return n == *p;                 // the values
     return (&n as i64*) == p;       // the addresses
     return n == f;                  // error[E0229]: Cannot compare Int and Function
@@ -1905,7 +3052,7 @@ function describe(x: i32) -> void {
 }
 ```
 
-`if` may also be used as an **expression** that evaluates to the value of the chosen branch. When used this way, both arms are required and must produce the same type. Arms of which one converts to the other implicitly and not back (`u32` and `u64`) produce the wider: the expression has that type, whichever arm it is in, and the narrower arm's value is widened. Arms of which neither converts to the other implicitly - `i32` and `u32`, which convert each way only by a cast, as well as unrelated types - are refused (E0238), since either arm's type would reinterpret the other's value; the help is the cast, which the program writes on the arm it means to convert. An arm that is `null` beside a reference arm is refused the same way, since `null` converts to a pointer and not to a reference. An arm that is a numeric constant - `1`, `-1`, `1 << 40` - beside an arm that is not one takes that arm's type, by the rule a constant operand takes the other operand's type in `a + 1`: whichever arm comes first, and whatever is expected where the expression stands. So `(if (c) { 1 } else { wide }) as u64` with `wide: u64` is a `u64` and never narrows `wide`, and `const x: u32 = if (c) { 1 } else { wide };` is a `u64` too and is refused (E0200), as `wide` alone would be. As beside an operand, a bare literal the other arm's type does not hold is refused there (`if (c) { 300 } else { byte }` with `byte: u8` is E0010), and a constant written with an operator that the type does not hold keeps its own type, so `if (c) { -1 } else { wide }` is refused (E0238). Two arms that are both constants take the type expected where the expression stands. An arm that is `null` converts to any pointer, so the expression has the other arm's type, whichever arm the `null` is in: `if (c) { null } else { b }` is a `B*` for `b: B*`, and is refused where an unrelated pointer type is declared. Likewise, an arm that constructs a variant of a generic enum without naming its instance, `Option::None` or a `Result::Ok(x)` whose payload binds only some of the enum's parameters, takes the instance of that enum another arm has, so `if (c) { Option::None } else { Option::Some(4) }` is an `Option<i32>` where no type is expected of it. An arm of another type names no instance for it, and a variant no arm, payload or expected type names one for is refused (E0307). The conditional form `c ? x : y` follows the same rules, and so do the arms of a `match` expression.
+`if` may also be used as an **expression** that evaluates to the value of the chosen branch. When used this way, both arms are required and must produce the same type. Arms of which one converts to the other implicitly and not back (`u32` and `u64`) produce the wider: the expression has that type, whichever arm it is in, and the narrower arm's value is widened. Of a `mut T*` and a `T*` that is the `T*`, which only reads. Arms of which neither converts to the other implicitly - `i32` and `u32`, which convert each way only by a cast, as well as unrelated types - are refused (E0238), since either arm's type would reinterpret the other's value; the help is the cast, which the program writes on the arm it means to convert. An arm that is `null` beside a reference arm is refused the same way, since `null` converts to a pointer and not to a reference. An arm that is a numeric constant - `1`, `-1`, `1 << 40` - beside an arm that is not one takes that arm's type, by the rule a constant operand takes the other operand's type in `a + 1`: whichever arm comes first, and whatever is expected where the expression stands. So `(if (c) { 1 } else { wide }) as u64` with `wide: u64` is a `u64` and never narrows `wide`, and `const x: u32 = if (c) { 1 } else { wide };` is a `u64` too and is refused (E0200), as `wide` alone would be. As beside an operand, a bare literal the other arm's type does not hold is refused there (`if (c) { 300 } else { byte }` with `byte: u8` is E0010), and a constant written with an operator that the type does not hold keeps its own type, so `if (c) { -1 } else { wide }` is refused (E0238). Two arms that are both constants take the type expected where the expression stands. An arm that is `null` converts to any pointer, so the expression has the other arm's type, whichever arm the `null` is in: `if (c) { null } else { b }` is a `B*` for `b: B*`, and is refused where an unrelated pointer type is declared. Likewise, an arm that constructs a variant of a generic enum without naming its instance, `Option::None` or a `Result::Ok(x)` whose payload binds only some of the enum's parameters, takes the instance of that enum another arm has, so `if (c) { Option::None } else { Option::Some(4) }` is an `Option<i32>` where no type is expected of it. An arm of another type names no instance for it, and a variant no arm, payload or expected type names one for is refused (E0307). The conditional form `c ? x : y` follows the same rules, and so do the arms of a `match` expression.
 
 ```cryo
 function is_even(n: i32) -> boolean {
@@ -1914,16 +3061,18 @@ function is_even(n: i32) -> boolean {
 }
 ```
 
-The expression form has exactly two arms and no `else if` chain: `if (a) { 1 } else if (b) { 2 } else { 3 }` is a parse error in expression position. Nest the second `if` inside the `else` arm's braces, or use a `match`:
+Each branch is a block that gives a value ([section 6.13](#613-blocks-that-give-a-value)), so it may hold statements before the line that is its value, and `else if` chains as it does in the statement form:
 
 ```cryo
 function sign_of(n: i32) -> i32 {
-    const sign: i32 = if (n > 0) { 1 } else { if (n < 0) { -1 } else { 0 } };
+    const sign: i32 = if (n > 0) { 1 } else if (n < 0) { -1 } else { 0 };
     return sign;
 }
-```
 
-`else if` is fine in the statement form above.
+function clamped(n: i32, limit: i32) -> i32 {
+    return if (n > limit) { const over: i32 = n - limit; limit - over } else { n };
+}
+```
 
 ### 6.2 While Loops
 
@@ -2182,7 +3331,7 @@ function fill(count: u64) -> u8 {
 
 **`unsafe` relaxes nothing else.** Every other check stays in force inside the block - use after a move, a value released twice, a reference outliving what it names, the borrow rules, bounds, initialisation. An operation that is refused outside `unsafe` for any reason but being unsafe is refused inside it too, so wrapping code in `unsafe` never silences a diagnostic it did not name. Making a raw pointer, copying one and comparing one are safe and need no block; so is `null` as a value.
 
-An unsafe operation outside `unsafe` is reported as a warning (`W0024`) while existing code moves its operations into blocks, and becomes an error (`E0462`) at 2.0. *Not yet enforced, and `unsafe function` and `unsafe implement` are not yet accepted; see the rollout in [section 15.5](#155-memory-safety).*
+An unsafe operation outside `unsafe` is reported as a warning (`W0025`) while existing code moves its operations into blocks, and becomes an error (`E0462`) at 2.0. *Not yet enforced, and `unsafe function` and `unsafe implement` are not yet accepted; see the rollout in [section 15.5](#155-memory-safety).*
 
 ### 6.12 Inline Assembly
 
@@ -2268,6 +3417,33 @@ function write_stdout(buf: u8*, len: u64) -> void {
 
 ---
 
+### 6.13 Blocks That Give a Value
+
+A block stands wherever a value does. Its last line, written without `;`, is the value, as in a `match` arm, and the names it declares end with it:
+
+```cryo
+function add(a: i32, b: i32) -> i32 { return a + b; }
+
+function main() -> i32 {
+    const total: i32 = { const base: i32 = 4; base * 10 };
+    const sum: i32 = add({ const side: i32 = 5; side * side }, 1);
+    return total + sum - 66;
+}
+```
+
+The type expected where the block stands is expected of its last line. What the block owns is dropped once the value is made, in the order the locals of any block are, and a local that is the value is moved out. `return`, `break`, `continue`, `?` and `await` in it mean what they do around it: `return` leaves the function, and gives the block no value. The block of an `#execute` is the exception: `return` leaves that block and gives its value ([section 3.1](#31-running-code-while-compiling)).
+
+The last line may itself be a block, a `match`, or an `if` with an `else`, which gives its value in the same way. A block whose last line ends with `;`, whose last line is a declaration or a loop, or that is empty gives no value, and is refused where one is used (`E0200`, or `E0238` for a branch).
+
+**Where `{` already means something else.**
+
+- Where a statement begins, `{` opens a block that is the whole statement. To go on with its value, put it in parentheses: `({ make() }).run();`. Without them, what follows the `}` is refused (`E0102`).
+- In a condition written without parentheses, `{` opens the body. `if n == ({ limit() }) { ... }` compares with a block, and so does `if (n == { limit() }) { ... }`.
+- After the name of a struct, `{` holds its fields. Braces that hold `name: value` with no name before them are refused (`E0102`): a struct literal is written with its name.
+- As an argument of a macro, a block is given as code to a `#block` or `#loop` parameter, and as its value to any other.
+
+---
+
 ## 7. Pattern Matching
 
 A pattern describes the shape of a value. When a value matches, any variables in the pattern are bound to the corresponding parts.
@@ -2288,7 +3464,7 @@ A pattern describes the shape of a value. When a value matches, any variables in
 
 A name in a pattern - on its own or in a payload position - is a constant pattern when it names a constant where the pattern is written, wherever the constant is declared: in the same module, brought in by an import, or reached through a module path (`codes::NOT_FOUND`, `C::NOT_FOUND` through `import codes as C;`). It compares the subject against the constant. Any other name, including a local spelled like a constant, binds. A path naming a function or a `mut` global is refused (`E0113`), and a constant the writer cannot reach is refused as it is anywhere else (`E0353`).
 
-A payload-less path whose leading segments name a type means what the same path means as a value. A constant the type declares (`u32::MAX`, `Limits::TOP`, an enum's own constant, one reached through an alias of the type) is a constant pattern; a variant of an enum stays that variant. A type cannot declare a constant and another member by one name, so the two never compete. Through a type that is not an enum, a leaf naming no constant is refused: a method is not a constant (`E0113`), and a leaf the type does not declare names nothing (`E0201`).
+A payload-less path whose leading segments name a type means what the same path means as a value. A constant the type declares (`u32::MAX`, `Limits::TOP`, an enum's own constant, one reached through an alias of the type) is a constant pattern; a variant of an enum stays that variant. A type cannot declare a constant and another member by one name, so the two never compete. Through a type that is not an enum, a leaf naming no constant is refused: a method is not a constant (`E0113`), and a leaf the type does not declare names nothing (`E0201`). A type parameter may stand for any type, so a path through one is no pattern (`E0113`), but in a generic function that is checked for each type it is used with ([section 3.2](#32-choosing-code)), where it is that type.
 
 ```cryo
 // src/errors.cryo
@@ -2383,7 +3559,7 @@ function main() -> i32 {
 }
 ```
 
-If you don't need a payload, use `_`: `Option::Some(_) => { ... }`. A name an arm's pattern binds - a payload's, a tuple element's, or the whole subject's - that neither the arm nor its guard reads is warned about as an unused local is (`W0001`), with `_` in its place as the fix, in every alternative of the arm; a name written `mut` is renamed `_name` instead. A name that begins with `_` is not warned about.
+If you don't need a payload, use `_`: `Option::Some(_) => { ... }`. A name an arm's pattern binds - a payload's, a tuple element's, or the whole subject's - that neither the arm nor its guard reads is warned about as an unused local is (`W0001`), with `_` in its place as the fix, in every alternative of the arm; a name written `mut` is renamed `_name` instead. A name that begins with `_` is not warned about. A name for the whole subject is the value matched: in a `match` on a `&Kind`, `other => { weight(other) }` gives that `&Kind` on, while a variant beside it is looked for in the `Kind` it leads to.
 
 **An arm that gives away a value its pattern bound takes the subject apart.** A payload that is not `Copy` lies in the subject, so when an arm moves one out - passes it to a function that takes it by value, returns it, stores it - the subject is moved there, and using it afterwards is refused (`E0452`). The arm then owns every element its pattern reaches: each one it does not give away, whether a name binds it or a `_` stands for it, nested patterns included, is released when the arm ends, on whichever path it ends by, in element order, as the subject's own release would release it. An arm that only reads what it bound leaves the subject whole, released where it goes out of scope. A value whose type implements `Drop` is never taken apart, as a field is never moved out of a struct whose type does: its `drop` runs over the whole value, so giving away a name a pattern bound inside such a value, at any depth the pattern reaches, is refused (`E0453`). Read the payload where it lies, clone it, or match on a borrow (`match (&value)`); a name that binds the whole value may still be given away.
 
@@ -2538,6 +3714,13 @@ type struct Point {
 }
 ```
 
+A value has a size, so neither a struct nor an enum may hold itself by value (`E0236`), whatever the value lies in: another type of the program, a tuple, an array or an `Option`. Hold it behind an address, which has a size of its own:
+
+```cryo
+type struct Node { value: int; next: Node?; }   // error[E0236]: an `Option<Node>` holds a `Node`
+type struct Link { value: int; next: Box<Link>?; }   // fine
+```
+
 ### 8.2 Fields and Visibility
 
 Struct fields are **public by default** - readable and writable wherever the struct itself is visible. Restrict a field with `private`; a private field is then accessible only from the **module that declares the struct** (enforced as `E0353`). Calling a function-typed field, `h.run(1)`, reads it, so a private one is refused outside that module as reading it is. Which module code is in is the module whose file it is written in, not the type it belongs to: a free function beside the struct may read the field, and an `implement` block written in another module may not, however it names the type. Visibility blocks group fields that share an access level:
@@ -2570,7 +3753,7 @@ const d: Cents = Cents::of(5);         // fine
 
 Visibility may also be declared per-field with a leading `private` / `public`. Within a struct, only `public:` and `private:` blocks are valid; `protected:` is refused (`E0117`).
 
-A method is declared in the module its declaration is written in: a `private` method in an `implement` block is private to the block's module, not to the module of the type it extends. A private method, static or not, is refused outside its module whether it is called or its path is named as a value: `Cents::round(5)` and `const f: (i64) -> i64 = Cents::round;` are both `E0353` in `app::report` when `static round(n: i64) -> i64` is private.
+A member that a macro or a `#` call puts in a type is private to the module of the type and may also be used by the module its code is written in, so that code may use a member it adds. A method is declared in the module its declaration is written in: a `private` method in an `implement` block is private to the block's module, not to the module of the type it extends. A private method, static or not, is refused outside its module whether it is called or its path is named as a value: `Cents::round(5)` and `const f: (i64) -> i64 = Cents::round;` are both `E0353` in `app::report` when `static round(n: i64) -> i64` is private.
 
 A destructure (`const { n: x }: Cents = c;`) binds every field of the type, so like a literal it may be written only where every field it binds is visible.
 
@@ -2617,7 +3800,7 @@ type struct Settings<T> {
 const s: Settings<i64> = Settings::<i64> { inner: 1 };  // -> { 10, 1, None }
 
 type struct Counter<T> {
-    start: T = 1;       // E0200: `1` is a value of `T` only for some `T`
+    start: T = 1;       // error[E0200]: `1` is a value of `T` only for some `T`
 }
 ```
 
@@ -2713,6 +3896,8 @@ type struct Point { x: int; y: int; }
 
 const p: Point = Point { y: 20, x: 10 };
 ```
+
+An `#if` or a `#for` among the fields gives those in its braces, and `$` inserts the name of one ([section 3.4](#34-repeating-code)). The fields that are given are held to the same rules: each once, each declared, and every one that has no default.
 
 ### 8.6 Generic Structs
 
@@ -2888,7 +4073,7 @@ type enum ErrorCode {
 }
 ```
 
-A variant's value is its **discriminant**, and it is written as a compile-time integer: the set an array size accepts (an integer literal, a named `const`, a variant written through its enum, a cast between integer types, and arithmetic, comparison, logical and bitwise operators over those). A variant with none takes the one after its predecessor's, and a first variant with none 0, so `{ A = 4; B; }` is 4 and 5.
+A variant's value is its **discriminant**, and it is written as a compile-time integer: the set an array size accepts (an integer literal, a named `const`, a variant written through its enum, a cast between integer types, what a function gives while compiling, a macro's call whose value is one, and arithmetic, comparison, logical and bitwise operators over those). A variant with none takes the one after its predecessor's, and a first variant with none 0, so `{ A = 4; B; }` is 4 and 5.
 
 ```cryo
 type enum Access : u32 {
@@ -2903,7 +4088,7 @@ A discriminant's names mean what they mean where the enum is declared, as a cons
 
 An enum value is not an integer, and an integer is not an enum value: one passed for the other's parameter is refused (E0214). `as` converts a variant to its discriminant (`Access::Read as u32`).
 
-Refused at the variant:
+A base that is no integer type is refused where it is written (E0066): `: string`, `: f64`, and `: boolean` and `: char` too. Refused at the variant:
 
 - a discriminant that is not a compile-time integer - a float literal, a call, two that name each other (E0065);
 - an operation in one that overflows its operands' type (E0465);
@@ -3936,7 +5121,7 @@ type struct Pair<T: Display>
 }
 ```
 
-Eight traits can be derived, and the six text-format traits through two of them (below). Each generated method works through the type's parts in declaration order:
+Nine traits can be derived, and the six text-format traits through two of them (below). Each generated method works through the type's parts in declaration order:
 
 | Trait     | The generated method                                                                                                                   |
 | --------- | -------------------------------------------------------------------------------------------------------------------------------------- |
@@ -3946,6 +5131,7 @@ Eight traits can be derived, and the six text-format traits through two of them 
 | `Clone`   | A new value built from each field's `clone()`; an enum rebuilds the variant from its payloads' clones.                                |
 | `Debug`   | `Point { x: 1, y: 2 }` through the formatter's `debug_struct`, a variant as `Segment(.., ..)` through `debug_tuple` and a variant without a payload as its name; `{x:#?}` writes the same members one per line. |
 | `Default` | A field with a written default takes it, every other field its type's `Default`. An enum cannot derive `Default`: which variant is the default is the type's own choice. |
+| `Described` | None: the trait's own methods look at the type while the program is compiled, and list its fields or its variants and hand out its fields by name ([section 10.9](#109-described-types)). It asks nothing of the fields' types or of a type parameter. |
 | `ToValue`  | A struct as a JSON object holding each field's `to_value()` under the field's name, in declaration order; an enum as the string naming its variant. |
 | `FromValue` | A struct from an object: each field from the member under its name through its type's `from_value`, a refusal there reported at that member (`at .limits.count: expected an i64, found a string`). Members the struct does not name are ignored. An absent member reads as whatever the field's type reads `null` as - an `Option` field is `None` - and a type that reads nothing from `null` refuses it as missing (`at .count: expected a value, found nothing`). An enum from the string naming one of its variants. |
 
@@ -3971,11 +5157,55 @@ type struct Server with [ToValue, FromValue] {
 
 `rename` names the member in both directions. `skip` leaves the field out of both: it is never written and is read as its type's `default()`. `default` reads an absent member as the type's `default()` instead of as `null`. `skip_none` leaves out of the written object a member whose value writes `null`, which `FromValue` then reads back as `null` reads. A `skip` or `default` field's type must have `Default`; a type parameter has only the `FromValue` bound the derived implementation places on it, so such a field of a parameter's type is refused.
 
-A generic type gets one implementation of each trait, which requires the trait of every type parameter and keeps the type's own bounds: `Pair<T>` above derives `Eq` as `implement<T> trait Eq for Pair<T> where T: Eq, T: Display, T: Hash`. Apart from a JSON member's options there is no per-field control; a type that needs one field skipped or compared differently implements the trait by hand. `Copy` is never listed: whether a type is `Copy` is decided from its fields ([section 15.1](#151-the-copy-trait)). Since `f32` and `f64` have `Eq` and `Hash` but no `Ord`, a type with a float field derives `Eq` and `Hash` and is refused `Ord` at that field.
+A generic type gets one implementation of each trait, which requires the trait of every type parameter (`Described` requires nothing of one) and keeps the type's own bounds: `Pair<T>` above derives `Eq` as `implement<T> trait Eq for Pair<T> where T: Eq, T: Display, T: Hash`. Apart from a JSON member's options there is no per-field control; a type that needs one field skipped or compared differently implements the trait by hand. `Copy` is never listed: whether a type is `Copy` is decided from its fields ([section 15.1](#151-the-copy-trait)). Since `f32` and `f64` have `Eq` and `Hash` but no `Ord`, a type with a float field derives `Eq` and `Hash` and is refused `Ord` at that field.
 
 The entry chooses what is generated by its spelling, `Eq` or `cmp::Eq`, which must name the standard library's trait where the type is declared: a module's own trait spelled `Eq` is refused, and so is a trait imported under another name (`import std::core::hash::{ Hash as H };` then `with [H]`). Everything the generated code calls - the traits' methods, `Ordering`, `Formatter` - is the standard library's own, whatever the module declares under those names.
 
 Each refusal is `E0318`, at the entry or the field it is about: an empty list, a trait listed twice, a trait that cannot be derived, a union, `Default` on an enum, `ToValue` or `FromValue` on an enum whose variants carry values, a type declared in a function body (the implementations are module items), a field or payload whose type lacks the trait ("`Wrapper` cannot derive `Hash`: field `inner` has type `Opaque`, which does not implement `Hash`"), and a `skip` or `default` field whose type lacks `Default`. A derived `Default` or `FromValue` (and so `FromJson`, `FromYaml`, `FromToml`) reaches each field's implementation through the impl-qualified path `(Trait for Type)::member`, which names a type as an implementation head does, so a field whose type is a fixed array, a tuple, a pointer, a reference or a function type is refused too ("`Sized` cannot derive `Default`: field `a` has type `[i32; 4]`, which the derived code cannot name"); `[T]` is the array type and is named. An option `![json]` does not know is `E0152`, and the directive anywhere but on a field is `E0151`. `with` written after `where` is refused as out of order (`E0101`), and a trait both derived and implemented by hand is a conflicting implementation (`E0308`). A type whose declaration has a syntax error derives nothing: its own errors are the only ones reported. A `rename` key is the text its string literal stands for, quotes and backslashes included.
+
+### 10.9 Described Types
+
+A type that lists `Described` (`std::described`) can be asked while the program runs what it is made of. `T::description()` gives a `&TypeDescription`: the type's name and size, and its `fields` or its `variants` in the order they are declared. Code that knows only a field's name, from a file, a command or an inspector, reads the field by it:
+
+```cryo
+import std::described::{ Described };
+import std::fmt;
+
+type struct Player with [Described] {
+    name:           string;
+    score:          i32;
+    private secret: i64;
+}
+
+type enum Status with [Described] { Idle; Running = 5; }
+
+function print_all<T>(value: &T) -> void where T: Described {
+    for (field in T::description().fields.iterate_references()) {
+        match (value.text_of(field.name)) {
+            Option::Some(text) => { fmt::println(f"{field.name} = {text}"); }
+            Option::None       => { fmt::println(f"{field.name}: {field.type_name}"); }
+        }
+    }
+}
+
+function main() -> i32 {
+    const player: Player = Player { name: "ada", score: 40, secret: 9 };
+    print_all(&player);                                    // name = ada, score = 40, secret: i64
+    const score: Option<&i32> = player.read("score");      // Some(&40)
+    const wrong: Option<&i64> = player.read("score");      // None: it is an `i32`
+    const now: string = Status::Running.variant().unwrap().name;   // "Running"
+    return (*score.unwrap() - 40) + wrong.is_some() as i32 + (now.length() - 7) as i32;
+}
+```
+
+| Method | Gives |
+| --- | --- |
+| `T::description()` | What there is to know of the type. Each field has a `name`, a `type_name`, an `offset` and a `size` in bytes, `is_private` and `is_internal`; each variant a `name` and the integer it stands for, `value`. |
+| `value.text_of(name)` | The field as `Display` writes it; `None` where there is no such field, or its type has no `Display`. |
+| `value.read::<V>(name)` | A reference to the field; `None` where there is no such field, or its type is not `V`. |
+| `value.variant()` | The variant an enum's value is; `None` for a struct. |
+
+A field that is `private` or `internal` is listed and marked, and its value is not handed out: `text_of` and `read` give `None` for it, in the type's own module too. Nothing here writes a field. A description is made while the program is compiled and lies in the program only for a type that lists `Described`; every other type costs nothing. A value of a type that does not list it, given where a bound asks for it, is refused (`E0306`) with the clause to write.
 
 ---
 
@@ -4031,13 +5261,15 @@ The standard library declares `Array<T, A = GlobalAllocator>` and `HashMap<K, V,
 
 Calling `Array::<int>::new()` uses `GlobalAllocator`; calling `Array::<int, Arena>::new_in(my_arena)` parameterises the container over a custom allocator.
 
-A written type takes at most as many type arguments as its declaration has parameters, and at least as many as it has parameters without a default: with `type struct Box<T>`, `Box<i32, i64>` is refused where it is written (E0307, "`Box` has 1 type parameter, and 2 type arguments are written"), and so is `Pair<i32>` for `type struct Pair<A, B>`.  An enum and a generic alias are counted the same way.  A call writing more type arguments on a method than the method has type parameters of its own is refused the same way, `s.pick::<i32, u8>(4)` for `pick<T>`, and so is a call writing fewer, `c.map::<i64>(f)` for `map<U, F>`: a call writes every type argument, `_` for one it leaves to inference ([section 4.2](#42-generic-functions)).
+A written type takes at most as many type arguments as its declaration has parameters, and at least as many as it has parameters without a default: with `type struct Box<T>`, `Box<i32, i64>` is refused where it is written (E0307, "`Box` has 1 type parameter, and 2 type arguments are written"), and so is `Pair<i32>` for `type struct Pair<A, B>`.  An enum, a union and a generic alias are counted the same way, and so are the arguments on a literal's path, `Pair::<i32> { .. }`.  A type that has no parameters takes none (`Plain<i32>`), nor does a type parameter (`T<i32>`).  A call writing more type arguments on a method than the method has type parameters of its own is refused the same way, `s.pick::<i32, u8>(4)` for `pick<T>`, and so is a call writing fewer, `c.map::<i64>(f)` for `map<U, F>`: a call writes every type argument, `_` for one it leaves to inference ([section 4.2](#42-generic-functions)).
+
+The name of a generic type alone is no type of a value while a parameter of it has no default: `b: Box`, `sizeof(Box)` and `[Box]` are refused where they are written (E0307, "`Box` has 1 type parameter, and no type arguments are written"). The name stands alone where something else gives the arguments or none are needed: in a literal and in a path to a member, which infer them (`Box { v: 1 }`, `Box::new(1)`), and where code asks about the type or is given it (`fields_of(Box)`, `#type Box`, `made!(Box)`). What `$` inserts is held to the same rule where it stands: with `Box` given for `kind`, `$kind { v: 1 }` and `$kind<i32>` are right, and `x: $kind` is refused.
 
 A default resolves **in the module where the type is declared**, not at the use site: writing `Array<int>` fills in `GlobalAllocator` as `collections::array`'s own scope sees it, so the user never imports `GlobalAllocator` to use the default. A user who writes `Array<int, GlobalAllocator>` names `GlobalAllocator` themselves and needs it in scope, because they wrote it. This is the general rule - a name resolves in the scope where it is written - and it is also why a function body, a type alias's right-hand side and an `implement` body resolve where they are written. A name that exists nowhere is an error in every position, expression and type-argument positions included: `sizeof(Nope)`, `1 as Nope` and `Array<Nope>` are refused, not silently accepted.
 
 A use leaves out only trailing arguments, so in any list of type parameters - a type's, a trait's or a function's - a parameter with no default may not follow one with a default (`type struct Middle<T = i64, U>` is refused at `U`, `E0321`: "the type parameter `U` has no default, and follows `T`, which has one"). A default may name the parameters ahead of it (`<A, B = A>`) and no other: it is resolved without its own parameter and the ones after it in scope, so `<A = B, B = i64>` and `<T = T>` look the name up where the declaration is written, and are refused when nothing there has it (`E0203`, "cannot find type `B` in this scope"). A default is checked against the declaration's bounds where it fills a parameter, as a written argument is: with `type struct Bounded<T = String> where T: Copy`, a `Bounded` written without its argument is refused there (`E0306`).
 
-A use inside the type's own body is a use like any other, so a spelling means one thing wherever it is written: in `String<A>`'s methods a bare `String` in a signature is `String<GlobalAllocator>`, not the `String<A>` the method belongs to. A signature that means the owner itself names its arguments: `String<A>`.
+A use inside the type's own body is a use like any other, so a spelling means one thing wherever it is written: in `String<A>`'s methods a bare `String` in a signature is `String<GlobalAllocator>`, not the `String<A>` the method belongs to. A signature that means the owner itself names its arguments, `String<A>`, or writes `This`. Where the type has a parameter without a default, its bare name is refused there as it is anywhere: a node of `Node<T>` holds `next: This*;` or `next: Node<T>*;`, not `next: Node*;`.
 
 The owner of a static call written without type arguments is not such a use: its arguments are inferred at the call, and the defaults fill only the parameters nothing there decides. With `type struct Defaulted<T = i64>` and `small: i8`, `Defaulted::plain(small)` is `Defaulted<i8>` (from the argument), `const d: Defaulted<u8> = Defaulted::zero();` is `Defaulted<u8>` (from the expected type), and `Defaulted::plain(7)` and `Defaulted::zero()` with nothing expected are `Defaulted<i64>`: the default, not the literal's own type. `String::new()` is `String<GlobalAllocator>` the same way. A parameter with no default that only a numeric literal argument could decide is refused (E0307) whatever the parameters after it default to: with `type struct Box<T, A = GlobalAllocator>`, `Box::new(41)` with nothing expected is refused, and the fix writes the parameters without a default, `Box::<T>::new(41)`, `T` to be replaced by the type meant. The expected type of a method call reaches a static call written as its receiver through what the method returns on it: in `const b: Box<i64> = Box::try_new(41).unwrap();`, `unwrap` on the `Result<Box<T>, AllocationError>` that `try_new` returns gives a `Box<T>`, which the expected `Box<i64>` makes `Box<i64>`, so `T` is `i64`. The same holds for any method of the receiver's type without type parameters of its own (`expect`, `unwrap_or`, `ok`); a method whose return names none of the owner's parameters (`is_ok()`) binds nothing, and the literal alone is refused as above.
 
@@ -4115,7 +5347,7 @@ implement enum Outcome<T, E> {
 
 `Outcome`'s parameters `<T, E>` are fixed by the type; `map` introduces an additional `<U>`.
 
-**Naming the enclosing type.** Inside an implement block (a trait's included) or a type body, generic or not, `This` is the enclosing type with its own parameters as arguments, so `This::of(..)` in `implement struct Pair<T>` means `Pair<T>::of(..)`, and a parameter typed `&This` there is `&Pair<T>`: on a `Pair<i32>` it takes a `&Pair<i32>`. A generic type's bare name written there without arguments, `Pair::of(..)`, infers its arguments from the call:
+**Naming the enclosing type.** Inside an implement block (a trait's included) or a type body, generic or not, `This` is the enclosing type with its own parameters as arguments, so `This::of(..)` in `implement struct Pair<T>` means `Pair<T>::of(..)`, and a parameter typed `&This` there is `&Pair<T>`: on a `Pair<i32>` it takes a `&Pair<i32>`. A generic type's bare name written there without arguments, `Pair::of(..)`, infers its arguments from the call. The types a declaration writes for its own fields, and for what its variants hold, read `This` the same way, so a node may write `next: This*;` and a buffer `data: [u8; This::SIZE];`:
 
 ```cryo
 type struct Pair<T> { a: T; b: T; }
@@ -4125,6 +5357,21 @@ implement struct Pair<T> {
 
     swapped(&this) -> Pair<T> where T: Copy { return This::of(this.b, this.a); }   // the enclosing Pair<T>
     copy(&this)    -> Pair<T> where T: Copy { return Pair::of(this.a, this.b); }   // arguments inferred from the call
+}
+```
+
+A pattern names the enclosing type the same way: `This::Low` is the variant or the constant `Low` of the type it is written in, and `This::High(n)` takes the variant apart. As with an enum's own name, a generic enum's arguments are those of the value matched. In a trait's own declaration `This` is no type yet, so a pattern that names a member of it is refused (`E0113`).
+
+```cryo
+type enum Level { Low; High(i32); }
+
+implement enum Level {
+    rank(&this) -> i32 {
+        return match (this) {
+            This::Low     => { 0 }
+            This::High(n) => { n }
+        };
+    }
 }
 ```
 
@@ -4162,7 +5409,9 @@ it generates two independent types and two specialised function bodies, one for 
 
 Generic bodies are type-checked once, as templates, **before** monomorphisation: a body is checked against its parameters' bounds, never against the types it is later instantiated with, so an error in a generic body is reported whether or not anything instantiates it. That includes a path through a type parameter naming a member none of its bounds declares (`T::m()`, `T::m`, `(Tr for T)::m`): it is reported once, where the template is checked, for a body nothing instantiates as for one instantiated many times (section on calls through a bound). Monomorphisation then copies each instantiated body with its type arguments substituted and binds every call in the copy to its concrete callee; the copies are not type-checked again, so a call the template check accepts must be one every copy can bind. A method call on the body's own instantiation of a generic type (`xs.get(i)` with `xs: &Array<T>`) is therefore refused where it is written when its arguments bind to no method of the name, by the rule a call's arguments bind by - a `u64` passed for `get`'s `i64` index is refused (E0214), as is an overload set none of whose members takes the arguments. Which copies a build needs, and the types and callees of each, are worked out while the MIR is built, over the one MIR body the copies of a function share ([`compiler/src/compiler/mir/`](../compiler/src/compiler/mir/), `building.cryo` and `instances.cryo`), and code generation writes each copy from that body.
 
-Each copy is one level deeper than the copy whose body or fields asked for it, and a chain of copies may be at most 128 deep. A generic that asks for itself at type arguments built from its own has no last copy: `nest<T>` calling `nest(Wrap { inner: value })` asks for `nest<Wrap<T>>`, which asks for `nest<Wrap<Wrap<T>>>`, and so on, and a type `Grow<T>` with a field of type `Grow<Grow<T> >*` does the same through its fields. Such a chain is refused at the generic that started it, once per build (`E0323`: "`nest` asks for copies without end: instantiating `Wrap` from it reached the instantiation depth limit of 128"). A recursion that names the type arguments it was given (`nest::<T>` inside `nest<T>`) asks for the copy being made, which ends the chain.
+Each copy is one level deeper than the copy whose body or fields asked for it, and a chain of copies may be at most 128 deep. A generic that asks for itself at type arguments built from its own has no last copy: `nest<T>` calling `nest(Wrap { inner: value })` asks for `nest<Wrap<T>>`, which asks for `nest<Wrap<Wrap<T>>>`, and so on, and a type `Grow<T>` with a field of type `Grow<Grow<T> >*` does the same through its fields. Such a chain is refused at the generic that started it, once per build (`E0323`: "`nest` asks for copies without end: instantiating `Wrap` from it reached the instantiation depth limit of 128"). A recursion that names the type arguments it was given (`nest::<T>` inside `nest<T>`) asks for the copy being made, which ends the chain. One that asks for two larger ones (`visit::<Option<T>>` and `visit::<[T]>` inside `visit<T>`) is refused at the end of the first way down, and so is a type that points at two larger instances of itself. A type that holds a larger instance of itself **by value** has no size, whatever the depth, and is refused as any type is that holds itself (`E0236`): "its variant `Two` holds a `Tree<Option<i32>>` by value".
+
+The type arguments of one copy are written with at most 16384 types, counting each as often as it stands there. A chain that gives its own type argument more than once, `nest::<(T, T)>` inside `nest<T>`, doubles it at each level, and is refused there (`E0323`: "the type arguments of `nest` grew past 16384 types"), whether or not it would end.
 
 Once monomorphisation has bound every call it will, each call is checked to have something to call: the function, method or implementation it was bound to, or the value it calls through (a local, a global or a field of function type, an enum variant, a trait object's table, a release). A call with neither is refused at the call with an internal compiler error (`E0910`), naming the callee as written and the function whose body holds it - for a copy, where its template is written - instead of being compiled into a call to nothing. Every such call is one analysis accepted that it should have refused where it is written: a gap in the compiler's checks, not an error in the program, so it is reported as a bug to report. A note names the forms that let a call name one callee, which may avoid it meanwhile: its type arguments, the impl-qualified path `(Trait for Type)::member(...)`, or the method form `value.member(...)`.
 
@@ -4755,6 +6004,66 @@ function main() -> i32 {
 }
 ```
 
+**Imports that code chooses.** An `import` or an `export` stands in the braces of an `#if` or a `#for` among the declarations of a file, and in the code that a macro's call or a `#` call puts there. It does what the same line does in the file: the whole file may use what it names, above and below, and an `export` offers its names to whoever imports the file.
+
+```cryo
+// src/drivers/disk.cryo
+namespace Main::drivers::disk;
+
+function open() -> i32 { return 1; }
+```
+
+```cryo
+// src/drivers/net.cryo
+namespace Main::drivers::net;
+
+function open() -> i32 { return 2; }
+```
+
+```cryo
+// src/unix.cryo
+namespace Main::unix;
+
+function open_file() -> i32 { return 3; }
+```
+
+```cryo
+// src/windows.cryo
+namespace Main::windows;
+
+function open_file() -> i32 { return 3; }
+```
+
+```cryo
+// src/main.cryo
+namespace Main;
+
+import std::target;
+import std::target::{ Os };
+
+const DRIVERS: [string; 2] = ["disk", "net"];
+
+#if (target::OS == Os::Windows) { import Main::windows::{ open_file }; } #else { import Main::unix::{ open_file }; }
+
+#for (name in DRIVERS) { import Main::drivers::$name::{ open as ($"open_" + name) }; }    // open_disk, open_net
+
+macro uses_maps() { import std::collections::hashmap::{ HashMap }; }
+uses_maps!();
+
+function main() -> i32 {
+    mut seen: HashMap<i32, boolean> = HashMap::<i32, boolean>::new();
+    for (opened in [open_file(), open_disk(), open_net()]) { seen.insert(opened, true); }
+    return seen.length() as i32 - 3;
+}
+```
+
+A file is read when a line that is chosen names it, and one that no such line names is not read at all: what is wrong in it is not said, and it may be missing. Where a line that is chosen names no module, or a name the module does not offer, that is refused as in the file (`E0500`, `E0502`), with where the code comes from. A name that only a branch which was not chosen imports is refused where it is used, with a note at that branch.
+
+- `$` inserts any name of the line: a part of the path, an entry of the braces or what follows `as`. Each is one name, and a path of several is written with a `::` between them.
+- Code that asks about a name waits for an `#if` or a `#for` that imports it, as it waits for one that declares it ([section 3.1](#31-running-code-while-compiling)), and asks once the module is there with what it implements.
+- Code that a call puts in a file may import what the file, or the same code called before, imports already. Two lines that the file writes itself are refused then (`E0243`), in an `#if` too.
+- A `module` line stands in no braces and in no code (`E0111`): it says what the package is made of, which is known before any code runs. None of the three lines stands in a function's body (`E0111`).
+
 ### 13.4 Visibility
 
 | Modifier            | Meaning                                                                                  |
@@ -4947,7 +6256,11 @@ function main() -> i32 {
 
 Two candidates are ambiguous only within one tier: two wildcards offering one name (E0154), two brace entries binding it (E0243).
 
+What a type is called and what a function, a macro, a constant or a variable is called are two sets of names, and each is looked up on its own: a file that declares a function `Shape` still sees the type `Shape` it imports, and one that declares a type sees an imported function of that name.
+
 Nothing outside the tiers is reachable. A name declared exactly once in the whole program still does not resolve where nothing brings it into scope, and a path whose first segment no tier binds is not found, however fully it is spelled: `std::math::power(2.0, 3.0)` in a file that imports no `std::math` is E0203.
+
+When a name is found nowhere in the program, and nothing there is spelled nearly like it, the error says where the standard library offers it. If one public declaration is meant, the error names its module and offers the `import` as an edit: `println("hi")` without an import of `std::fmt` offers `import std::fmt::{ println };`, and `fmt::println("hi")` offers `import std::fmt;`. If several modules declare the name, the error lists them and chooses none. A function called with `!`, or a macro called without it, is said to be one. What the library keeps to itself is never named, and a program built with `no_std` is offered nothing from it.
 
 A path resolves one segment at a time. Its first segment is a bare name, looked up as above in the type namespace, since it names what owns the rest of the path - a type or a module, never a function or a variable; each later segment is looked up in what the segment before it named. A first segment spelled like a primitive type (`u16`, `boolean`, `string`) names that type before any tier is asked, as it does in a type annotation, so a function named `u16` neither hides `u16::MAX` nor is reached by it, and a plain call `u16()` still names the function:
 
@@ -5076,7 +6389,7 @@ type trait Allocate {
 
 **When there is no memory.** `new`, `new T[n]`, a boxed enum variant and the heap storage of an array literal store into the storage their allocator returns without checking it, so no allocator that serves them returns null. The global allocator does not: when it has no memory it writes `out of memory allocating <size> bytes` to stderr and ends the process with exit code 101. It does not unwind, under either panic strategy, since an unwind runs drops and a drop may need memory; no `catch_unwind` sees it. A type's own `allocate` keeps the same contract: with no memory left it ends the program itself (a panic) rather than returning null. A program that can recover from running out allocates through an `Allocator` (`GlobalAllocator::allocate`, `Box::try_new`), which returns the error instead.
 
-`delete p` releases `*p` as a scope exit releases a value of `p`'s pointee type: that type's `Drop`, if it has one, then the values its fields own, each released the same way. Then `delete p` hands `p` to the same implementation's `release` with the pointee type's alignment, instead of freeing it. `release` does nothing unless an implementation writes it, which is what an arena wants: its storage is reclaimed whole, never one object at a time. An allocator that does free single objects writes both methods.
+`delete p` releases `*p` as a scope exit releases a value of `p`'s pointee type: that type's `Drop`, if it has one, then the values its fields own, each released the same way. Then `delete p` hands `p` to the same implementation's `release` with the pointee type's alignment, instead of freeing it. `release` does nothing unless an implementation writes it, which is what an arena wants: its storage is reclaimed whole, never one object at a time. An allocator that does free single objects writes both methods. Where `p` is null, `delete p` does nothing, whatever the type: no `Drop` runs and no `release` is called.
 
 ```cryo
 mut g_pool: [u8; 4096] = [0; 4096];
@@ -5201,13 +6514,15 @@ Implementing `Drop` declares "I own resources that must be released." The compil
 - **Scope exit**, in reverse declaration order, at every exit from the declaring scope (block end, early `return`, `break`, `continue`). Within one value the parts are released in order: a struct's fields as its type declares them, a fixed-size array's elements by index. A local declared without an initialiser and given its fields or elements one at a time is released in that same order, whatever order they were given in.
 - **Assignment over a live value**: `x = new_value` releases whatever `x` held. Without this every reassignment of an owning type leaks the previous value, without bound in a loop.
 - **A discarded result**: an expression statement whose value is owning - a call result nobody binds, such as the option `o.replace(v)` hands back - releases it at the end of the statement.
-- **A borrowed temporary**: a call result or struct literal that is only borrowed - `f(&make())`, `make()` passed to a `&T` parameter, `make().len()` with a borrowing receiver, an f-string hole `f"{make()}"`, a `Copy` field read off it through any number of fields `make().inner.tag` - releases it at the end of the statement that made it, after every call that borrows it has returned. The condition of an `if`, `while`, `do`-`while` or `for` is a statement of its own for this rule: its temporaries are released before the branch, at every test of a loop. So is each arm of a `match` or `static match`, as an expression as well as a statement: the temporaries an arm's value borrows are released when the arm ends, before the arm's own locals (a temporary may borrow one) and before the statement holding the `match` goes on, so in `take(match (k) { A => { peek(&make()) } ... })` the temporary is released before `take` runs. An `if` expression's branch is not a statement: its value's temporaries are released with the enclosing statement's, after `take(if (c) { peek(&make()) } else { 0 })` has called `take`. A `match` statement keeps its subject's temporaries until the whole `match` ends, and a `for (x in <expr>)` loop keeps its iterable's until the loop ends: the iterator may borrow one (`for (word in make().iterate_references())`), so they are released after the loop, on every way out of it - in an `async` function too, where a body that suspends runs the loop across several polls and the function's frame holds them until the loop ends. A `return`, `break` or `continue` that leaves a statement early releases the temporaries made so far, and one made on a path that was not taken (`ready && f(&make())`) is not released at all.
+- **A borrowed temporary**: a call result or struct literal that is only borrowed - `f(&make())`, `make()` passed to a `&T` parameter, `make().len()` with a borrowing receiver, an f-string hole `f"{make()}"`, a `Copy` field read off it through any number of fields `make().inner.tag` - releases it at the end of the statement that made it, after every call that borrows it has returned. The condition of an `if`, `while`, `do`-`while` or `for` is a statement of its own for this rule: its temporaries are released before the branch, at every test of a loop. So is each arm of a `match` or `static match`, as an expression as well as a statement: the temporaries an arm's value borrows are released when the arm ends, before the arm's own locals (a temporary may borrow one) and before the statement holding the `match` goes on, so in `take(match (k) { A => { peek(&make()) } ... })` the temporary is released before `take` runs. An `if` expression's branch is not a statement: its value's temporaries are released with the enclosing statement's, after `take(if (c) { peek(&make()) } else { 0 })` has called `take`. A `match` statement keeps its subject's temporaries until the whole `match` ends, a macro's code keeps those of the values it is given until it ends ([section 4.7](#47-macros)), and a `for (x in <expr>)` loop keeps its iterable's until the loop ends: the iterator may borrow one (`for (word in make().iterate_references())`), so they are released after the loop, on every way out of it - in an `async` function too, where a body that suspends runs the loop across several polls and the function's frame holds them until the loop ends. A `return`, `break` or `continue` that leaves a statement early releases the temporaries made so far, and one made on a path that was not taken (`ready && f(&make())`) is not released at all.
 
 The last three are released at the statement that performs them, and every statement counts as one wherever it stands: a braceless loop body or `if` branch, and a `for` loop's update clause, release exactly as they would inside braces.
 
 A statement's temporaries are released in reverse order of creation, and a discarded result counts as the last one created: it is released first, before any temporary it may borrow. `watch(&make());`, where `watch` returns a value holding the reference it was given, releases what `watch` returned while `make()`'s value is still alive, then `make()`'s value; `watch_two(&make(1), &make(2));` releases the result, then `make(2)`'s value, then `make(1)`'s. A temporary is created when its value is complete, after the temporaries its own members made: `peek(&(T { f: peek(&(T { f: 0 })) }))` releases the outer `T` first, then the inner one. The value an assignment displaces - what its destination held before the store - is older than every value its statement makes, so it is released last, after all of the statement's temporaries: `v = combine(&make(1), &make(2));` releases `make(2)`'s value, then `make(1)`'s, then the value `v` held. Such an assignment stores between the two: the right side is evaluated, the statement's temporaries are released, the new value is stored, and the displaced value is released last, so a temporary's release that reads the destination still finds the value it held before the statement. An assignment whose destination has nothing to release - its type has no destructor, as an `i64` has none - stores its value as soon as the right side is evaluated, before the statement's temporaries are released, so a temporary's release that reads that destination finds the new value: in `plain = plain_make(2, &(PlainWatcher { target: plain_pointer }));`, where `plain` is an `i64` holding 1, `plain_pointer` points at it and the watcher's release reads `*target`, the watcher reads 2.
 
-A reference into a borrowed temporary does not outlive its statement: `const s: Str = make_string().as_str();` would leave `s` pointing at released storage, and is refused (`E0460`). Bind the value first (`const text: String = make_string();`) and borrow the binding. The compiler cannot see what a call's result points into, so it refuses a local declaration whose initializer borrows an owning temporary - a borrowing method's receiver, an argument passed by reference, the operand of `&`, or the value a field of one is read from - when the local's type has room for an address and owns nothing, and the borrow reaches it through results of such types (`make_words().get_reference(0).unwrap().as_str()`). An assignment to an existing local is a statement of its own whose temporaries are released when it ends, so it is refused the same way (`s = make_string().as_str();`), whether the local was declared with a value or without one. So is an assignment to a place that outlives the statement as a local does - a field (`holder.s = make_string().as_str();`), a field reached through a pointer, an array's element, or what a pointer points at (`*p = ...`). A result that owns something is a value of its own (`make_string().clone()`), and a scalar holds no address (`make_words().length()`), so neither is refused; a type that is still generic is not judged. A method that returns a view of something other than its receiver (a string literal, say) is refused all the same when called on a temporary: bind the temporary first. A temporary that owns nothing has nothing to release, and its storage lasts until the enclosing block ends: with `pair()` a function that returns an `Option<Pair>` of two integers, `const p: Pair* = &pair()?;` leaves `p` good for the rest of the block.
+A reference into a borrowed temporary does not outlive its statement: `const s: Str = make_string().as_str();` would leave `s` pointing at released storage, and is refused (`E0460`). Bind the value first (`const text: String = make_string();`) and borrow the binding. The compiler cannot see what a call's result points into, so it refuses a local declaration whose initializer borrows an owning temporary - a borrowing method's receiver, an argument passed by reference, the operand of `&`, or the value a field of one is read from - when the local's type has room for an address and owns nothing, and the borrow reaches it through results of such types (`make_words().get_reference(0).unwrap().as_str()`). An assignment to an existing local is a statement of its own whose temporaries are released when it ends, so it is refused the same way (`s = make_string().as_str();`), whether the local was declared with a value or without one. So is an assignment to a place that outlives the statement as a local does - a field (`holder.s = make_string().as_str();`), a field reached through a pointer, an array's element, or what a pointer points at (`*p = ...`). A result that owns something is a value of its own (`make_string().clone()`), and a scalar holds no address (`make_words().length()`), so neither is refused; a type that is still generic is not judged. A method that returns a view of something other than its receiver (a string literal, say) is refused all the same when called on a temporary: bind the temporary first. The borrow is found wherever the value holds it: in a field of a struct literal (`Holder { token: &make() }`), an element of a tuple or an array, a variant's payload (`Option::Some(&make())`), behind `?` or `??`, in the branch of an `if` or the arm of a `match`, and through a name a `match` binds out of a temporary subject. A block releases the temporaries of its own value when it ends, so one that gives a borrow of such a temporary is refused too: `match (k) { 1 => { make().name.as_str() } ... }`. A macro's code is such a block, for what it is given as well: `macro same(token: &Token) { token }` called as `same!(&make())` is refused. An array literal owns its elements, so `const numbers: &[i32] = &[7, 8, 9];` is refused as any other borrow of a temporary is: declare the array, and borrow that. A temporary whose type cannot lead to what the result points at is not counted: a `string` leads to characters alone, so one a call gives is never a borrow of a list of integers.
+
+A temporary that owns nothing has nothing to release, and its storage lasts until the enclosing block ends: with `pair()` a function that returns an `Option<Pair>` of two integers, `const p: Pair* = &pair()?;` leaves `p` good for the rest of the block.
 
 Auto-drop covers `const x: T = ...` and `mut x: T = ...` declarations, and members of such a local reached by field or constant-index access (`x.f`, `x[0]`). It does **not** yet cover pattern bindings (`match` arms).
 
@@ -5357,6 +6672,8 @@ A branching expression's value is the value of the branch that ran, so where an 
 
 A `break` leaves its loop with whatever was moved on the path that reached it. A binding declared outside the loop and moved before a `break` (`while (more()) { if (done()) { take(a); break; } }`) is possibly moved after the loop, and at scope exit it is released only when the loop ended some other way. A binding moved before a loop and assigned a new value only in its body is the other way round: it holds a value after the loop on the paths that ran the body and none on the path that ran it zero times. Its release at scope exit runs only where it holds one, and each value the body displaces is released when the next is stored; using it after a `while` or `for` is a use after a move (`E0452`), since such a loop may be left before its body runs, with the moves it began with. After a loop a binding is moved if it is moved on any path that leaves the loop: a `do-while` runs its body at least once and is left by its condition, and a `loop` is left by a `break` alone, so a binding either one assigns on every path to its exits holds a value after it and may be used there.
 
+**A global is not moved out.** A global that owns something, `const` or `mut`, holds it for as long as the program runs, so nothing takes it, a field or an element of it, or what a `match` on it by value would bind (`E0453`): what took it would release it, and the global would be used afterwards. Borrow it, `f(&NAMES)` and `for (name in NAMES.iterate_references())`, or take a copy, `NAMES.clone()`. What a `mut` global holds is taken by leaving another value in its place, `mem::swap(&mine, &current)`, or `None` in an `Option`, `waiting.take()`.
+
 References (`&T` / `mut &T`) and raw pointers borrow; passing `&x` keeps `x` usable. Reassigning a binding re-initialises it, so `consume(x); x = make();` is legal and `x` is live again after the assignment. A moved-from binding holds nothing, so that second assignment releases nothing - the callee owns what it took (see [section 15.2](#152-the-drop-trait) for what assignment does release).
 
 A generic body is checked once, over its own type parameters, and not again for each instance: a value of a parameter that no bound in scope makes `Copy` ([section 15.1](#151-the-copy-trait)) is moved where it is used, whatever the calls instantiate the body at. So `function twice<T>(p: T) -> (T, T) { return (p, p); }` is refused (`E0452`) even when every call passes an integer, and is accepted written `where T: Copy`; a field read by value through `&this` in a method of `Holder<T>` (`return this.value;`) is refused the same way (`E0453`) unless `T` is bounded `Copy`. This holds for a function nothing calls, for a trait's default method, and for an `async` function or method, whose body is checked under its own bounds and its owner's.
@@ -5381,7 +6698,7 @@ function main() -> i32 {
 Two move/ownership hazards that are unambiguous memory errors, called out as their own hard-error classes for clearer diagnostics, are:
 
 - **Loop-carried move** (`E0452`) - a value moved inside a loop and re-read on the next iteration would be freed twice.  A loop's condition, and a `for`'s update, run again at every back edge, so a value or field moved in them is refused, even when the body assigns it a new one, unless the body always leaves the loop with `break` or `return`.  A binding the condition or update declares itself - the residual a `?` in `while (f()?)` binds, a `match` arm's payload inside the condition - is made afresh at every test, so moving it is not carried; a binding an enclosing loop's body declares is the same binding at every test of an inner loop, and moving it there is refused.  An assignment moves its value as an initializer does, whatever it writes: `slot = value;`, `p.field = value;` and `values[i] = value;` in a loop body move `value` again on every pass, unless the body gives `value` a new one before the next.
-- **Returning the address of a local** (`E0455`) - `return &local;` hands back a pointer into the stack frame that is freed when the function returns. The same holds for every value the function owns: a by-value parameter and a by-value receiver (`this`, `mut this`) are released when it returns too, so `return &param;` is refused for a by-value parameter and `return &this.name;` for a by-value receiver, and so is a reference to one of them carried out through a reference local (`const r: &i64 = &x; return r;`), on any path that reaches the `return` - a local assigned one in a branch or a loop counts - or through a field or element of one. A reference parameter, a `&this` or `mut &this` receiver and what they reach are the caller's, and are returned freely; so is a `match` binding over a subject reached through one, and a reference a call returns (whose arguments [section 15.5](#155-memory-safety)'s loans govern). A reference kept in a struct or a global is a view's question ([section 15.5](#155-memory-safety), rule 3), not yet enforced.
+- **Returning the address of a local** (`E0455`) - `return &local;` hands back a pointer into the stack frame that is freed when the function returns. The same holds for every value the function owns: a by-value parameter and a by-value receiver (`this`, `mut this`) are released when it returns too, so `return &param;` is refused for a by-value parameter and `return &this.name;` for a by-value receiver, and so is a reference to one of them carried out through a reference local (`const r: &i64 = &x; return r;`), on any path that reaches the `return` - a local assigned one in a branch or a loop counts - or through a field or element of one. A value that nothing names is the function's too, so `return &make();` and `return &make().name;` are refused. A block releases its own locals when it ends, so one that gives a borrow of such a local is refused where it is written: `const x: &Token = { const t = make(); &t };`. That borrow is found in a field, an element or a payload of what the block gives, in a branch or an arm, and through a reference that is given no other value; a macro's code is such a block. A reference parameter, a `&this` or `mut &this` receiver and what they reach are the caller's, and are returned freely; so is a `match` binding over a subject reached through one, and a reference a call returns (whose arguments [section 15.5](#155-memory-safety)'s loans govern). A reference kept in a struct or a global is a view's question ([section 15.5](#155-memory-safety), rule 3), not yet enforced.
 - **A field moved out on some paths only** (`E0453`) - a field moved out of a local runs its owner's release without that field at scope exit, which is sound only when the move certainly happened.  So a field may be moved out of a local of a struct with no destructor at the nesting level the local is declared at, and is refused inside an `if`, `match` or loop body, on the right of `&&` or `||`, and in an arm of `?:` or of an `if` expression entered after the local's declaration - each runs on some paths only.  A local declared inside a loop body, a branch or an arm is created and released within that one pass, so a field moved out of it at its own level is moved on every path to its release:
 
 ```cryo
@@ -5678,7 +6995,7 @@ warning, so that existing code can move to them, and becomes an error at 2.0
 | phase | rules | today |
 |---|---|---|
 | 1 | initialisation of every local (rule 2: `E0219`); a reference carried out of its function through a local, a by-value parameter or a by-value receiver (rule 4, `E0455`); generic bodies checked once against their own type parameters; the shift check; `unsafe` no longer accepting the reads of [section 15.3](#153-move-checking) that release a value twice | initialisation enforced, for a local of every type; a reference carried out of its function enforced; `unsafe` accepting none of those reads enforced, a take written `pointer::read`; generic bodies checked once enforced; the shift check enforced (`E0464` for a constant amount) |
-| 2 | unsafe operations (rule 7): warning `W0024`, then `E0462` | not yet |
+| 2 | unsafe operations (rule 7): warning `W0025`, then `E0462` | not yet |
 | 3 | views (rule 3): warning `W0020`, then `E0461` | not yet |
 | 4 | loans and shared-or-writable (rules 5 and 6): warnings `W0021` and `W0022`, then `E0450` and `E0451` | not yet |
 | 5 | threads (rule 8) | not yet |
@@ -5715,7 +7032,7 @@ releases as warnings, and become errors at 2.0.
 
 ## 16. Directives and Attributes
 
-Directives are compile-time annotations attached to declarations using `![...]` syntax. They modify how the compiler treats the declaration without changing its semantic meaning at the call site.
+Directives are compile-time annotations attached to declarations using `![...]` syntax. Those of the compiler, described first, say how it treats the declaration. A program may declare attributes of its own ([section 16.4](#164-attributes-a-program-declares)), which hold values for code that asks, add code beside the declaration, or change it.
 
 ```cryo
 ![inline]
@@ -5762,13 +7079,13 @@ type struct Gauge {
 | `![naked]`                                                | function                           | Emit no prologue/epilogue (sets LLVM's `naked` attribute); the body must be a single `asm { … }` block that provides its own `ret`/`jmp`/exit. For a freestanding `_start` and other raw entry points. A non-`asm` body is an error (`E0151`).                                                                                                                                                                                  |
 | `![allow(name)]` / `![warn(name)]` / `![deny(name)]`      | any decl                           | Intended to adjust a named lint's level. *Parsed and validated; lint-level adjustment is not yet implemented.* Each takes at most one `reason = "..."`, a non-empty string; a lint name is not checked, so an unknown one is accepted.                                                                                                                                                                                       |
 | `![implicit]`                                             | function / method                  | Two roles. On a **generic** function or method it lets a call omit the generic type arguments: the compiler recovers them by unifying the declared return type against the call's *expected* type (the type of the `const x: T = ...` it initialises). Every type parameter must appear in the return type. A call with no expected type reports `E0307`; write the arguments explicitly (`f::<T>(...)`) there. Used by `VariadicArguments::next` so `const n: i64 = va.next()` reads cleanly. On a **non-generic** function or static method of one parameter it makes the function a *converter*: a value of the parameter's type is converted to the return type where that type is declared. See [section 16.1.1](#1611-implicit-converters). |
-| `![config(<atom>)]` / `![target(<atom>)]` / `![<atom>]`   | any decl, block, asm block         | Platform / build-flavor gate. `<atom>` is `windows`, `linux`, `macos`, `unix`, or `not(<atom>)`. The bare-atom form (`![windows]`) is sugar for `![config(windows)]`. The decl, block or `asm` block is stripped from the AST when the gate doesn't match.                                                                                                                                                                       |
+| `![config(<atom>)]` / `![target(<atom>)]` / `![<atom>]`   | any decl, `static_assert`, block, asm block | Platform / build-flavor gate. `<atom>` is `windows`, `linux`, `macos`, `unix`, or `not(<atom>)`. The bare-atom form (`![windows]`) is sugar for `![config(windows)]`. The decl, `static_assert`, block or `asm` block is stripped from the AST when the gate doesn't match. A field or a variant takes none (`E0151`).                                                                                                                            |
 | `![repr(C)]` / `![repr(packed)]` / `![repr(transparent)]` | struct / union / enum              | Memory layout control. See [section 16.3](#163-memory-layout).                                                                                                                                                                                                                                                                                                                                                                  |
 | `![align(N)]`                                             | struct / union / enum / variable   | Minimum alignment in bytes; N must be a power of two. See [section 16.3](#163-memory-layout).                                                                                                                                                                                                                                                                                                                                   |
 | `![arch(<arch>, <dialect>)]`                              | asm block                          | Required directly above an `asm { ... }` block (see [section 6.12](#612-inline-assembly)). Names the target architecture - which *gates* the block, like `![config]` - and the assembly dialect (`intel` or `att`).                                                                                                                                                                                                             |
 | `![clobber(...)]`                                         | asm block                          | Lists registers, `flags`, or `memory` that an `asm` block overwrites but does not bind as operands.                                                                                                                                                                                                                                                                                                                             |
 | `![language("name")]`                                     | function / method / trait method / struct / enum / enum variant / trait | Marks the declaration as the language item `name`: a declaration the compiler reasons about by identity, such as the trait an operator lowers to or a function generated code calls. Only the standard library marks items: a declaration outside it is refused (`E0151`) and claims nothing. It marks each of its items so, and the compiler finds them by the directive and by nothing else; a call the compiler generates names its item and is never refused for visibility. `name` must be one of the compiler's items (`E0152`), and an item has one declaration: a second is refused at both (`E0152`).                                                                                          |
-| `![must_use]`                                             | function / method / struct / union / enum | The value must be read. A statement that discards a value of the type, or the value the function or method returns, warns (`W0017`). A value bound to a name, assigned, returned, passed on, matched, or produced as the value of a `match` expression's arm is read. To discard one on purpose, bind it to `_` with its type: `const _: Token = make_token();`. Takes no arguments. |
+| `![must_use]`                                             | function / method / struct / union / enum | The value must be read. A statement that discards a value of the type, or the value the function or method returns, warns (`W0017`). A value bound to a name, assigned, returned, passed on, matched, or produced as the value of a `match` expression's arm is read. Where a `?` after the call would return its error from the function, the warning shows the call with one. To discard one on purpose, bind it to `_` with its type: `const _: Token = make_token();`. Takes no arguments. |
 | `![json(rename = "key", skip, default, skip_none)]`       | field                              | Adjusts the field's member in a derived `ToValue` / `FromValue`: its key, left out entirely, read as `default()` when absent, left out when it writes `null`. See [section 10.8](#108-derived-implementations-with-). An unknown option is `E0152`. |
 
 A method declared in a trait body takes `![language]` and no other directive (`E0151`), and a directive written above an associated type is refused (`E0151`). An enum variant takes `![language]` and no other directive (`E0151`).
@@ -5835,7 +7152,7 @@ A converter is one call, not a chain: a value is never converted twice to reach 
 
 The test-mode directives (`![config(testing)]`, `![test]`, `![ignore]`, `![should_panic]`, `![test_child]`) are documented in the next subsection.
 
-Other names that appear with `![...]` syntax are accepted by the parser and recorded so user tooling can observe them, but the compiler emits a warning for any non-builtin name and applies no semantics. A list of reserved-but-unimplemented directive names is in [section 21](#21-reserved-syntax).
+A program may declare attributes of its own ([section 16.4](#164-attributes-a-program-declares)). A name that neither the compiler nor the program declares is warned about (`E0153`) and means nothing. A list of reserved-but-unimplemented directive names is in [section 21](#21-reserved-syntax).
 
 ### 16.2 Test Directives
 
@@ -5844,7 +7161,7 @@ The test framework introduces a small set of directives recognised by the compil
 | Directive            | Description                                                        |
 | -------------------- | ------------------------------------------------------------------ |
 | `![config(testing)]` | Marks a file as a test source. May appear next to its `namespace`. |
-| `![test]`            | Marks a function as a discoverable test.                           |
+| `![test]`            | Marks a function, `async` or not, as a discoverable test. One that takes parameters or returns anything but `Result<(), TestError>` is refused (`E0151`). |
 | `![ignore]`          | Skips the test unless `cryo test --ignored` is passed.             |
 | `![should_panic]`    | Asserts the test panics; passing the test means observing a panic. |
 | `![test_child]`      | Not a test: a function a test starts as a child process by name, through `std::test::test_child::TestChild::command`. The runner neither runs nor lists it. |
@@ -5982,6 +7299,627 @@ function timespec_matches_c() -> Result<(), TestError> {
     return expect_equal(alignof(timespec), 8 as u64);
 }
 ```
+
+### 16.4 Attributes a Program Declares
+
+A program declares attributes of its own with `macro` and the attribute as it is written. One that ends in `;` changes nothing about what it is written on ([sections 16.5](#165-attributes-that-add-code) to [16.7](#167-attributes-that-replace-fields-or-variants) have those that do). It holds what it is given, and code that runs while compiling asks for that:
+
+```cryo
+import std::fmt;
+
+/// The least and the most a number may be.
+macro ![range(min: i32, max: i32)];
+
+type struct Player {
+    ![range(0, 100)] health: i32;
+    ![range(min: 1, max: 60)] level: i32;
+    name: string;
+}
+
+function is_valid(player: &Player) -> boolean {
+    #for (field in fields_of(Player)) {
+        #if (field.has(![range])) {
+            #const range = field.get(![range]);
+            if (player.$field < range.min || player.$field > range.max) { return false; }
+        }
+    }
+    return true;
+}
+
+function main() -> i32 {
+    const good: Player = Player { health: 80, level: 3, name: "ada" };
+    const bad: Player = Player { health: 80, level: 61, name: "bob" };
+    return if (is_valid(&good) && !is_valid(&bad)) { 0 } else { 1 };
+}
+```
+
+**What it is given.** An attribute's parameters are a macro's ([section 4.7](#47-macros)): arguments are matched in order or by name, and the last parameter may take any number with `...`. Each is a value of a type, or a type where the parameter is a `#type`; the other kinds of code are refused (`E0111`). The values are worked out while compiling, by the rules of a `#` call's arguments, and see the names of the file and none of the declaration they are written on. An attribute without parameters is declared and written without parentheses, `macro ![saved];` and `![saved]`.
+
+**Asking for it.** A `#field`, a `#variant`, a `#function`, a `#constant`, a `#type` and what an attribute is given as its target answer two questions about what is written above their declaration:
+
+| Question | Gives |
+|---|---|
+| `has(![name])` | whether the attribute is written there |
+| `get(![name])` | what it holds, each value under its parameter's name; one with `...` is a list |
+
+The attribute is asked for by its name alone (`E0150`), and a name that nothing declares is refused there (`E0153`). Asking for one that is declared for another kind of declaration, a field for one that is `on target: #struct` ([section 16.5](#165-attributes-that-add-code)), is always `false` and is warned of (`W0027`). `get` of an attribute that is not there stops the build (`E0650`), so ask `has` first where it may be missing. `has` also answers for the attributes of the compiler, `method.has(![inline])`, and `get` does not: those hold nothing a program reads. A type that no declaration of a program makes, such as `i32` or a pointer, carries none.
+
+**Where it is written.** On a type, a function, a method, a field, a variant, a trait, a constant or a macro, once on each (`E0151`). On a local (`E0102`), an import, an `implement` block, an `extern` block or another name for a type (`E0151`) it is refused, since nothing could ask for it there.
+
+**Its name.** Attributes have a name space of their own: a program may have a type, a function and an attribute named `range`. Visibility and imports are those of any declaration, so `import game::rules::{ range };` brings in an attribute as it does a function, and `![rules::range(0, 9)]` names one by its module. The name of an attribute of the compiler cannot be declared again (`E0205`). A name that no import brings in is an unknown attribute, which is only warned about where it is written (`E0153`).
+
+### 16.5 Attributes That Add Code
+
+An attribute with a body puts the declarations in it beside what it is written on. `on` names that, and says which kind of declaration it is:
+
+```cryo
+import std::fmt;
+
+/// Gives a type a method for each of its fields, which reads the field.
+macro ![getters] on target: #struct {
+    implement struct $target {
+        #for (field in target.fields) {
+            ($f"get_{field.name}")(&this) -> &($field.type) { return &this.$field; }
+        }
+    }
+}
+
+![getters]
+type struct User { id: i32; age: i32; }
+
+![getters]
+type struct Pair<A, B> { first: A; second: B; }
+
+function main() -> i32 {
+    const user: User = User { id: 4, age: 30 };
+    const pair: Pair<i32, i64> = Pair::<i32, i64> { first: 6, second: 7 };
+    return *user.get_id() + *pair.get_first() - 10;
+}
+```
+
+**What it is written on.** `#struct`, `#union`, `#enum`, `#function`, `#field` or `#variant`, and the attribute is refused above anything else (`E0151`). A `#function` is a function, a method, or a method a trait asks for; a `#field` is one of a struct or a union, and a `#variant` one of an enum. The body reads it by its name, `target.fields`, `target.name`, `target.parameters`, as code that looks at the program does ([section 3.3](#33-looking-at-the-program)), and `$target` puts its name where a type stands. After `implement struct $target` a generic type has the type parameters and the bounds that it is declared with, without either being written.
+
+**On a generic type.** What an attribute adds is declared once for the generic type, so what decides which declarations and which members there are cannot ask what a type parameter is given (`E0650`). In the bodies that it adds, `target` is the type with what it is given, and so are its fields, its variants and its methods:
+
+```cryo
+import std::fmt;
+
+/// Gives a type a method that says how each of its fields is typed.
+macro ![described] on target: #struct {
+    implement struct $target {
+        describe(&this) -> void {
+            #for (field in target.fields) {
+                #if (field.type.implements(Copy)) { fmt::println(f"{field.name}: {field.type.text()}, copied"); }
+                #else { fmt::println(f"{field.name}: {field.type.text()}"); }
+            }
+        }
+    }
+}
+
+![described]
+type struct Held<T> { item: T; count: i32; }
+
+function main() -> i32 {
+    Held::<i64> { item: 6, count: 1 }.describe();       // item: i64, copied; count: i32, copied
+    Held::<[i32]> { item: [6], count: 1 }.describe();   // item: Array<i32>; count: i32, copied
+    return 0;
+}
+```
+
+The same holds for the body that an attribute gives a generic function: `target.parameters[0].type` is there what the function is used with.
+
+**What it adds.** Any declarations that may stand in a file: functions, types, globals, `implement` blocks, calls of macros. They are declared in the file the attribute is written in, beside the item it is on, or beside the type where it is on a field, a variant or a method, and the item itself is left as it is; [section 16.6](#166-attributes-that-replace-a-body) has how an attribute changes a function, and [section 16.7](#167-attributes-that-replace-fields-or-variants) how it changes a type. A name in the body means what it does where the attribute is declared, as in a macro, so an attribute of a library may use what is private there. Two uses of one attribute in a file declare its names twice, so an attribute makes them of the target's, `($f"about_{target.name}")`.
+
+**What it reaches.** `$target` reaches what the attribute is written on, private or not, wherever the attribute is declared: whoever wrote it there agreed to that. `$target(1)` and `value.$target()` call a private function or method, `$target { ... }` builds a type that has private fields, and `$target::LIMIT` and `$target::make()` are its private constant and its private static method. A field is read by `this.$field`, private or not. A member that the code spells, as in `this.secret`, is held to the rules of the module the attribute is declared in ([section 13.4](#134-visibility)), so a private one of another module is refused there (`E0353`).
+
+What the attribute is on may use what it adds: the body of the function, or of a method of the type, calls it as any other code does. What the item is declared with, a parameter's type or a field's, may not, since the attribute is told of that before it adds anything. Nor may a body that says what the function is: one whose result is `implement Trait`, which hides the type that the body returns, or one that is `asm` alone. The refusal of such a name says which attribute would declare it.
+
+```cryo
+macro ![counted] on target: #struct {
+    function ($f"fields_of_{target.name}")() -> i32 { return target.fields.length() as i32; }
+}
+
+![counted]
+type struct Player {
+    health: i32;
+    armor:  i32;
+    size(&this) -> i32 { return fields_of_Player(); }
+}
+
+function main() -> i32 { return Player { health: 1, armor: 2 }.size() - 2; }
+```
+
+An attribute on a union may refuse one of the wrong size, and one on a variant may declare what belongs to it:
+
+```cryo
+macro ![sized(bytes: i64)] on target: #union {
+    #if (target.type.size != bytes) { #error(f"`{target.name}` has {target.type.size} bytes, not {bytes}"); }
+}
+
+macro ![retry(times: i32)] on target: #variant {
+    function ($f"retries_{target.name}")() -> i32 { return times; }
+}
+
+![sized(8)]
+type union Packet { whole: u64; bytes: [u8; 8]; }
+
+type enum Fault { ![retry(3)] Timeout; Missing; }
+
+function main() -> i32 { return retries_Timeout() - 3; }
+```
+
+**What it is given.** An attribute with a body has parameters as one without has, and the body reads each by its name. What it is given is held as well: `has` and `get` ask for it as for any other.
+
+```cryo
+macro ![limit(low: i32, high: i32)] on target: #struct {
+    implement struct $target {
+        fits(&this, value: i32) -> boolean { return value >= low && value <= high; }
+    }
+}
+
+![limit(1, 10)]
+type struct Dial { value: i32; }
+
+function main() -> i32 {
+    #const limit = (#type Dial).get(![limit]);
+    const dial: Dial = Dial { value: 3 };
+    return if (dial.fits(7) && !dial.fits(11) && limit.high == 10) { 0 } else { 1 };
+}
+```
+
+**Several of them.** Each attribute above a declaration adds its own code, the first one first. What one adds may carry attributes in turn. An attribute may stand in the code of a macro, and the rest of that code may name what it declares; such code is checked where the macro is called. One whose code writes the attribute again without end is refused (`E0323`), and an `#if` in the body ends it.
+
+**Errors.** An error in the code an attribute adds is reported where the attribute is written, with a note that shows the line in its body. An attribute refuses what it cannot use with a message of its own, `#error`. `cryo expand` prints a file with what its attributes added. It leaves out an attribute that ran, which would add its code a second time, so a printed file that asks for one with `has` or `get` is not answered as the file is.
+
+### 16.6 Attributes That Replace a Body
+
+`#replace target { ... }` gives the function an attribute is on another body, and `#original()` in it calls the function as it was:
+
+```cryo
+import std::fmt;
+
+mut depth: i32 = 0;
+
+/// Prints when a function begins and what it gives.
+macro ![traced] on target: #function {
+    #replace target {
+        depth += 1;
+        fmt::println(f"{target.name} at depth {depth}");
+        const result = #original();
+        depth -= 1;
+        return result;
+    }
+}
+
+![traced]
+function sum_to(n: i32) -> i32 {
+    if (n == 0) { return 0; }
+    return n + sum_to(n - 1);
+}
+
+function main() -> i32 { return sum_to(3) - 6; }
+```
+
+Whoever calls the function runs the new body, the function itself where it calls itself too, so this prints four lines. Its name, its parameters, its result and its documentation stay. The attribute may stand on any function that has a body: a method, a static one, one that implements a trait or is a trait's default, `drop`, a generic or an `async` function, a test, `main`. A method that a trait only asks for has none (`E0151`).
+
+**The body as it was.** `#original()` is given nothing (`E0215`): it passes on the function's own parameters, with the values they have at that moment, and `this` in a method. It gives what the function gives, and in an `async` function that is the finished result, with nothing to await. It may be called on some ways through the body and not on others, or never. Each call runs the function once. A parameter that owns what it holds is moved by the call as by any other, so a second call, one in a loop, or a use of the parameter afterwards is refused (`E0452`), as is a call in a closure (`E0453`), and a parameter that no call took is released when the new body ends. A function that takes any number of values with `...` cannot have them passed on (`E0151`).
+
+**The names in it.** The new body is written without knowing the function, so it does not see the names of the parameters: a name in it means what it does where the attribute is declared. `$` puts a parameter there, one of `target.parameters` or one named by a text, and `this` is the receiver of a method:
+
+```cryo
+import std::fmt;
+
+/// Refuses a call that is given a number below zero.
+macro ![no_negatives] on target: #function {
+    #replace target {
+        #for (parameter in target.parameters) {
+            #if (parameter.type.is(i32)) {
+                if ($parameter < 0) { return -1; }
+            }
+        }
+        return #original();
+    }
+}
+
+/// Counts the calls of a method in the field `calls` of what it is called on.
+macro ![counted] on target: #function {
+    #replace target { this.calls += 1; return #original(); }
+}
+
+![no_negatives]
+function area(width: i32, height: i32) -> i32 { return width * height; }
+
+type struct Meter {
+    calls: i32;
+    ![counted]
+    read(mut &this) -> i32 { return this.calls * 10; }
+}
+
+function main() -> i32 {
+    mut meter: Meter = Meter { calls: 0 };
+    meter.read();
+    return area(-2, 4) + area(2, 4) + meter.read() - 27;
+}
+```
+
+A parameter is known in the function's own body only: one that `$` puts in another function has no value there (`E0201`).
+
+**What it gives back.** `return` leaves the function, with a value of its result's type. A body that calls `#original()` and gives nothing back is told to return what it gave (`E0403`). Where the result is `implement Trait`, the type behind it stays the one that the function had before the attribute: the new body gives back what `#original()` gives, or another value of that type, and one of another type is refused (`E0200`) even if that type implements the trait.
+
+**Deciding.** `#if` in the attribute decides whether it replaces. One that does not leaves the function as it is. An attribute gives one body (`E0151`), and may add declarations beside it.
+
+```cryo
+macro ![doubled] on target: #function {
+    #if (target.name != "exact") {
+        #replace target { return #original() * 2; }
+    }
+}
+macro ![one_more] on target: #function { #replace target { return #original() + 1; } }
+
+![doubled]
+function exact() -> i32 { return 4; }
+
+![doubled]
+![one_more]
+function both() -> i32 { return 5; }
+
+function main() -> i32 { return exact() + both() - 15; }
+```
+
+**Several of them.** They replace in the order they are written, so `#original()` of a lower one calls what the one above it left, and the lowest runs first: `both` gives `5 * 2 + 1`.
+
+**The order does not matter.** Code that runs while compiling and calls a function waits until its attributes have given it its body, wherever the two are written. There is no answer where what decides the body calls that function itself, through another function or through a constant, or where two attributes each call the function that the other is on. That is refused (`E0650`), with each step of the circle.
+
+**Changing the body.** `target.body` is the body the function is written with, as a `#block`. It can be looked at and changed like any other piece of code ([section 3.3](#33-looking-at-the-program)), and `($target.body)` puts it in the new one, where it reaches the function's own parameters by their names:
+
+```cryo
+import std::fmt;
+
+/// Prints each statement of the function before it runs.
+macro ![stepped] on target: #function {
+    #replace target {
+        #for (each in target.body.statements) {
+            fmt::println(f"{target.name}: {each.text()}");
+            $each;
+        }
+    }
+}
+
+/// `code` with each number in it a hundred times as large.
+function with_hundreds(code: #block) -> #block {
+    mut changed = code;
+    for (part in code.expressions) {
+        if (part.is_literal()) { changed.replace(part, #expression ($part * 100)); }
+    }
+    return changed;
+}
+macro ![in_cents] on target: #function { #replace target { #with_hundreds(target.body); } }
+
+![stepped]
+function area(mut width: i32, height: i32) -> i32 {
+    width *= height;
+    return width + 1;
+}
+
+![in_cents]
+function price(count: i32) -> i32 { return count * 3; }
+
+function main() -> i32 { return area(2, 3) + price(1) - 307; }
+```
+
+`area` prints `area: width *= height;` and then `area: return width + 1;`, and `price(1)` is `300`.
+
+- A `return` in the body leaves the function, so nothing the attribute writes after `($target.body)` runs once it is reached. To do something with the result, call `#original()`.
+- Statements put one by one, as in `stepped`, are each a block of their own: a variable that one of them declares is not known in the next (`E0201`). `($target.body)` keeps them together.
+- The names in the body mean what they mean where the function is written, and those of the attribute what they mean in the attribute: neither sees the variables of the other.
+- `target.body` is the body as it is written, also where an attribute above has replaced it. One that uses it in place of `#original()` would lose what the attribute above did, and is refused (`E0151`): write it above that one, so that it changes the code first. One that calls `#original()` as well, or that uses neither, is accepted.
+- `This` in the new body of a method is the type that has the method, as in the old one. In that of a function outside a type it is refused (`E0203`).
+- `target.body;` is the piece of code and does nothing. What runs is `($target.body)`, in parentheses, since `$target` alone puts the function's name.
+- A method that a trait only asks for, and a function of an `extern` block, have no body. `has_body()` says so, and `body` is refused there (`E0650`).
+- The body may be put in another function only where it names nothing of its own: a parameter has no value there (`E0201`), and a type parameter or `This` is no type there (`E0203`).
+
+A stack trace and a debugger show both functions, the one that was as `f$original`. `cryo expand` prints the new body in the function's place and after it the old one, where that is called, by a name that nothing in the file has.
+
+### 16.7 Attributes That Replace Fields or Variants
+
+In an attribute on a struct or a union, `#replace target { ... }` gives the type other fields. `($field.declaration);` in it keeps a field as it is written:
+
+```cryo
+/// Gives a type a number of its own, after the fields it has.
+macro ![numbered] on target: #struct {
+    #replace target {
+        #for (field in target.fields) { ($field.declaration); }
+        /// Which one it is.
+        id: i64 = 0;
+    }
+    implement struct $target { is_first(&this) -> boolean { return this.id == 0; } }
+}
+
+![numbered]
+type struct Player with [Eq, Clone] {
+    health: i32 = 10;
+
+    hurt(mut &this) -> void { this.health -= 1; }
+}
+
+function main() -> i32 {
+    mut player: Player = Player { id: 4 };
+    player.hurt();
+    const same: Player = player.clone();
+    return if (same == player && !same.is_first()) { player.health - 9 } else { 1 };
+}
+```
+
+`Player` has the fields `health` and `id` wherever a program names it, before and after the attribute, in this file and in others: in a literal, in a pattern, in its size, and in what `fields_of` lists.
+
+**On an enum** it gives other variants, and `($variant.declaration);` keeps one, with the values it holds. `$variant;` is a variant of that name with none.
+
+```cryo
+macro ![or_unknown] on target: #enum {
+    #replace target {
+        #for (variant in target.variants) { ($variant.declaration); }
+        Unknown(i32);
+    }
+}
+
+![or_unknown]
+type enum Color { Red; Mixed(i32, i32); }
+
+function code(color: Color) -> i32 {
+    return match (color) {
+        Color::Red         => { 1 }
+        Color::Mixed(a, b) => { a + b }
+        Color::Unknown(n)  => { n }
+    };
+}
+
+function main() -> i32 { return code(Color::Mixed(2, 3)) + code(Color::Unknown(4)) - 9; }
+```
+
+**What stays.** The name, the type parameters, the documentation, the methods and the constants of the type. A `#replace` holds fields alone, or variants alone (`E0111`): a method goes in an `implement` block beside it. A field that is kept has its default, its documentation, its attributes and its `private` as they are written, and the names in it mean what they mean there. A field that is not kept is gone, and a method that uses it is refused (`E0204`), with a note that shows the attribute. What was written must still be right by itself: a type that nothing declares is refused in it (`E0203`). An enum may be written empty where an attribute gives it its variants, such as one for each type that another attribute marks ([section 16.8](#168-finding-everything-with-an-attribute)); one that has none in the end is refused (`E0057`), and so is a union without a field (`E0054`). `This` in the new fields and variants is the type itself, so `[u8; This::WIDTH]` has the length that its constant `WIDTH` says.
+
+**What sees which.** `target.fields` and `target.variants` are those that the type had before this attribute, also after the `#replace`. Everything else sees the new ones: the implementations of a `with` clause, `target.type.size`, and `fields_of` and `variants_of`. An attribute on a field that is kept, or on a new one, runs once for it, and one on a field that is gone does not.
+
+**Only some fields.** An attribute on a field or a variant cannot replace it (`E0111`). Write the attribute on the type, and mark the fields or the variants with a tag, which `has` asks for:
+
+```cryo
+macro ![wide];
+
+/// Makes each field marked `![wide]` an `i64`.
+macro ![widened] on target: #struct {
+    #replace target {
+        #for (field in target.fields) {
+            #if (field.has(![wide])) { $field: i64; } #else { ($field.declaration); }
+        }
+    }
+}
+
+![widened]
+type struct Counters {
+    ![wide] total: i32;
+    last: i32;
+}
+
+function main() -> i32 { return (sizeof(Counters) - 16) as i32; }
+```
+
+**Code that asks waits.** Code that runs while compiling and asks for the fields or the size of a type waits until its attributes have run, wherever the two are written. Only where each needs the other, such as an attribute that gives `Half` a field when the size of `Pair` is above 8, and `Pair` holds a `Half`, is there no answer, and the code that asks is refused (`E0650`).
+
+**Deciding.** `#if` in the attribute decides whether it replaces, and one that does not leaves the type as it is. An attribute gives a type its contents once (`E0151`). Several attributes run in the order they are written, and each is given the fields that the ones above it left. That holds for one that only adds code too, so write an attribute that lists the fields below the one that adds some:
+
+```cryo
+macro ![with_id] on target: #struct {
+    #replace target {
+        id: i32 = 0;
+        #for (field in target.fields) { ($field.declaration); }
+    }
+}
+macro ![counts_written] on target: #struct { function written() -> i64 { return target.fields.length(); } }
+macro ![counts_all] on target: #struct { function in_all() -> i64 { return target.fields.length(); } }
+
+![counts_written]
+![with_id]
+![counts_all]
+type struct City { people: i32; }
+
+function main() -> i32 {
+    // 1 field above `![with_id]`, 2 below it.
+    return (written() * 10 + in_all() - 12) as i32;
+}
+```
+
+`cryo expand` prints the type once, with what it holds in the end.
+
+### 16.8 Finding Everything With an Attribute
+
+`functions_with(![name])` gives every function and method of the program that the attribute is written on, `types_with(![name])` every struct, union and enum, and `constants_with(![name])` every constant and global variable. So a program can list its commands, its settings or its event handlers without a table that someone has to keep up to date:
+
+```cryo
+import std::fmt;
+
+/// A function that the program can be told to run, by `name`.
+macro ![command(name: string)];
+
+![command("greet")]
+function say_hello() -> i32 { fmt::println("hello"); return 0; }
+
+![command("count")]
+function count_up() -> i32 { return 3; }
+
+type struct Files {
+    ![command("list")]
+    static list_all() -> i32 { return 4; }
+}
+
+/// Runs the command `wanted`; -1 where there is none of that name.
+function run(wanted: string) -> i32 {
+    #for (each in functions_with(![command])) {
+        if (wanted == each.get(![command]).name) { return $each(); }
+    }
+    return -1;
+}
+
+function main() -> i32 { return run("greet") + run("count") + run("list") + run("sing") - 6; }
+```
+
+A new command is a function with `![command(...)]` above it, in any file of the program, and `run` finds it.
+
+**What is listed.** Every module of the program, those of the packages it uses too. A file that nothing imports is no part of the program, so what it declares is not found. A type whose parameters all have defaults is listed with those, as its name alone means, and any other generic type before it is given anything ([section 3.3](#33-looking-at-the-program)). The modules come in the order of their names, and what is in a module in the order it is written, with the code that a `#for`, a macro or an attribute put there where that stands. The attribute is named as it is above a declaration, without values (`E0150`), and may be one of the compiler's, `functions_with(![inline])`. One that nothing declares is refused (`E0153`), and one that is written on nothing gives an empty list. One whose code is for another kind of declaration, `functions_with(![name])` where `name` is declared `on target: #struct`, can be on none of them, and is warned of (`W0027`).
+
+**Using what is found.** `$each` is that very function, whatever else has its name, and needs no import: `$each(1)` calls it and `$each` alone is the function as a value. It is held to the same rules as a call that is written out: a function that is private to another module is refused (`E0353`), and so is a call with other arguments than it takes (`E0216`). Only `$target`, in the code of an attribute, reaches what is private elsewhere ([section 16.5](#165-attributes-that-add-code)): whoever wrote the attribute there agreed to its code, and a function that is found did not. A method is called on a value, `value.$each()`, and a static one as it is. One that a trait declares is called on any value that has the trait, and is the one it has by that trait, also where the type has a method of its own by the name; a value without the trait is refused (`E0306`). `#if` leaves out what does not fit, or tells whoever wrote it:
+
+```cryo
+import std::fmt;
+
+/// A page of the site, found at `path`.
+macro ![handles(path: string)];
+
+![handles("/home")]
+function home() -> i32 { return 1; }
+
+type struct Site {
+    name: string;
+    ![handles("/about")]
+    about(&this) -> i32 { return 2; }
+}
+
+function main() -> i32 {
+    #for (each in functions_with(![handles])) {
+        #if (each.is_method()) {
+            #warning(f"`{each.name}` is a method of `{each.owner.text()}`, and a page is a function");
+        }
+        #else { fmt::println(f"{each.get(![handles]).path} {$each()}"); }
+    }
+    return 0;
+}
+```
+
+Types are found in the same way. Each is a `#type`, which is asked about or put in place with `$`:
+
+```cryo
+macro ![saved];
+
+![saved]
+type struct Player { health: i32; armor: i32; }
+![saved]
+type enum Color { Red; Green; Blue; }
+type struct Scratch { data: [i32; 100]; }
+
+/// The size of the largest type that is saved.
+function largest() -> i64 {
+    mut most: i64 = 0;
+    for (kind in types_with(![saved])) {
+        if (kind.size > most) { most = kind.size; }
+    }
+    return most;
+}
+
+const LARGEST: i64 = #largest();
+
+/// For each of them, a function that gives its name.
+#for (kind in types_with(![saved])) {
+    function ($"name_of_" + kind.text())() -> string { return kind.text(); }
+}
+
+function main() -> i32 {
+    return if (LARGEST == 8 && name_of_Player() == "Player" && name_of_Color() == "Color") { 0 } else { 1 };
+}
+```
+
+A generic type is in the list once, without arguments, and is given them where it is used:
+
+```cryo
+macro ![kept];
+
+![kept]
+type struct Cell<T> { value: T; }
+![kept]
+type struct Pair<T> { left: T; right: T; }
+
+function main() -> i32 {
+    mut sum: u64 = 0;
+    #for (kind in types_with(![kept])) { sum += sizeof($kind<i32>); }
+    return if (sum == 12) { 0 } else { 1 };
+}
+```
+
+A constant that is found is a `#constant`, and `$setting` is that very one: its value where a value stands, and for a global variable the place that `$setting = 3;` changes. Those that a type declares are in the list too, and are put there with their type before them. A constant that is private to another module is refused where it is put (`E0353`), as it is by its name; `is_private()` leaves it out:
+
+```cryo
+import std::fmt;
+
+/// A value that the program is set up with.
+macro ![setting(help: string)];
+
+![setting("the most players in a game")]
+const PLAYERS: i32 = 8;
+
+![setting("how often the world is saved, in seconds")]
+mut save_every: i64 = 60;
+
+type struct Window {
+    title: string;
+    ![setting("how wide the window is")]
+    const WIDTH: i32 = 1280;
+}
+
+function main() -> i32 {
+    #for (setting in constants_with(![setting])) {
+        fmt::println(f"{setting.name} = {$setting}: {setting.get(![setting]).help}");
+    }
+    return 0;
+}
+```
+
+This prints:
+
+```text
+PLAYERS = 8: the most players in a game
+save_every = 60: how often the world is saved, in seconds
+WIDTH = 1280: how wide the window is
+```
+
+`is_mutable()` says whether it is declared `mut`. Only such a one may be assigned to, so code that changes what it finds asks first:
+
+```cryo
+macro ![setting(help: string)];
+
+![setting("the most players in a game")]
+const PLAYERS: i32 = 8;
+
+![setting("how often the world is saved, in seconds")]
+mut save_every: i32 = 60;
+
+/// Gives every setting that may change the value `to`.
+function set_all(to: i32) -> void {
+    #for (setting in constants_with(![setting])) {
+        #if (setting.is_mutable()) { $setting = to; }
+    }
+}
+
+function main() -> i32 {
+    set_all(5);
+    return save_every + PLAYERS - 13;
+}
+```
+
+The `type` of one that is declared without a type is its value's. Where that value is worked out by the code that asks, it is not known yet, and is refused (`E0650`): write the type.
+
+**It is always the whole list.** Code that asks waits until all other code that is made while compiling is there, wherever in the program it is written: a function that a `#for`, a macro or another attribute declares is found like any other. The code that asks runs last, so it cannot add to what it asked for. A declaration that would have been in a list after code has read it is refused (`E0654`), at the declaration and with a note where the list was read:
+
+```cryo
+macro ![command];
+
+![command]
+function greet() -> i32 { return 1; }
+
+#for (each in functions_with(![command])) {
+    ![command]
+    function ($"again_" + each.name)() -> i32 { return $each(); }   // error[E0654]: `again_greet` is given the attribute `![command]` after code that ran has read which declarations have it
+}
+```
+
+Leave the attribute off what is made from the list, or give it another one. Two pieces of code may each ask for one attribute and declare something with another; where each adds to what the other one asks for, no order gives both the whole list, and that is refused too.
 
 ---
 
@@ -6195,7 +8133,7 @@ Where a C API documents an *optional* callback, a typed `null` is a valid value:
 
 ### 17.5 Compile-time layout assertions (`static_assert`)
 
-When binding a C library, a Cryo struct must match the C struct's layout exactly. `static_assert` checks a constant condition at compile time and fails the build (E0237) if it is false - so a binding can verify its own layout against the numbers the C side guarantees, rather than miscompiling silently.
+When binding a C library, a Cryo struct must match the C struct's layout exactly. `static_assert` checks a condition at compile time and fails the build (E0237) if it is false - so a binding can verify its own layout against the numbers the C side guarantees, rather than miscompiling silently.
 
 ```cryo
 type struct Color { r: u8; g: u8; b: u8; a: u8; }
@@ -6205,7 +8143,7 @@ static_assert(alignof(Color) == 1);
 static_assert(sizeof(Color) == 4, "Color must be 4 bytes to match the C ABI");
 ```
 
-`static_assert` is a module-scope declaration: `static_assert(cond)` or `static_assert(cond, "message")`. The condition is folded after layouts are computed and may use anything that is a compile-time integer in an array size ([section 2.4](#24-array-types)) - integer/boolean literals, named constants, enum variants, integer casts, and the arithmetic, comparison, logical, and bitwise operators - plus `sizeof(T)` and `alignof(T)`, which only this position can see. A condition that is false - or that is not a compile-time constant - is a compile error. (It is a general feature, not FFI-only, but layout verification is its primary use.)
+`static_assert` is a module-scope declaration: `static_assert(cond)` or `static_assert(cond, "message")`. It takes every condition that `#if` takes ([section 3.2](#32-choosing-code)). What is a compile-time integer in an array size ([section 2.4](#24-array-types)), with `sizeof(T)` and `alignof(T)` beside it, is worked out as a constant once layouts are computed; any other condition is code that runs while the program is compiled, with no `#` before it. A condition that is false is a compile error (E0237), and so is one that gives no `boolean` (E0200); a compile-time integer is taken too, and 0 is false. (It is a general feature, not FFI-only, but layout verification is its primary use.) A gate above it (`![target(linux)]`, [section 16.1](#161-recognised-attributes)) leaves it out for the other systems, with all it names; no other directive applies to it (`E0151`).
 
 ```cryo
 const CAPACITY: i64 = 512;
@@ -6213,6 +8151,15 @@ type struct Grid { cells: [u8; CAPACITY]; }
 
 static_assert(CAPACITY == 512, "the wire format fixes the capacity");
 static_assert(sizeof(Grid) == CAPACITY);
+```
+
+```cryo
+type struct Message { kind: u32; length: u32; body: u64; }
+
+function room_for(messages: i64) -> i64 { return messages * sizeof(Message) as i64; }
+
+static_assert(fields_of(Message).length() == 3, "the other end reads three fields");
+static_assert(room_for(4) == 64, "four messages fill one block");
 ```
 
 ---
@@ -6733,23 +8680,25 @@ Several standard library types implement the operator traits (§10.6):
 | **`alloc`**       | `Layout`, `Allocator` trait, `GlobalAllocator`, `Box<T>`, `Arena` (bump allocator with reset), `Pool` (fixed-slot slab), `Rc<T>` (single-threaded reference counting), `Arc<T>` (atomic reference counting for cross-thread sharing). Both dereference to the shared `T`, read-only: `*a` reads it, and `a.method()` or `a.field` that the handle itself lacks is the `T`'s.                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                      |
 | **`collections`** | `Array<T, A>` (growable contiguous; besides the lazy iterators, it builds a new collection in one call: `map` gives an array of what a function returns for each element, `filter` an array of clones of the elements a test keeps (`T: Clone`), and `join` a `String` of the elements' `Display` text with a separator between each two; `for_each`, `fold` and `enumerate`, which yields `(index, &element)`, read each element in place, as on a `Slice<T>`; each function takes the element by reference, so any element type works), `Str` (borrowed length-typed UTF-8 view; `chars()` yields each `char` it decodes and `char_indices()` each with its byte offset, as `Read::read_char` reads one `char` from a stream; `split`, `split_nonempty`, `split_whitespace` and `lines` iterate borrowed pieces, the separator `join`s an iterator of pieces - `Str::new(", ").join(words.split_whitespace())` - and `repeat`, `char_count` and `is_char_boundary` round it out; `text.parse::<T>()` reads the text as any `T` with a `TryFrom<Str>` - an integer in decimal, a float when the whole text is one decimal or scientific number, its point `.` under any numeric locale, with no blank before or after it, no hexadecimal form and no `inf`, `infinity` or `nan`, `boolean` from exactly `true` or `false`, `char` from exactly one character - and answers `Result<T, ConversionError>`), `String<A>` (owned UTF-8; `String::from(x)` holds any `Display` value's text; `a + b` with a `String` or `Str` on the left and a `Str`, `string`, `String` or (after a `String`) a `char` on the right is a new `String` of both texts, leaving both sides as they were, and `+=` replaces the left side with that sum, so a loop adding piece by piece `append`s instead; it holds a `Str` view of its text and dereferences to it, so every `Str` method reads a `String` - `s.trim()`, `s.split(...)` - and the string adds only what changes or owns text: `append` (any `Display` value's text, returning the string so calls chain), `push` (one `char`) and their kin, `insert`, `remove` and `pop` working a scalar at a time at char boundaries, `truncate`, `reserve`; once it has storage the byte after its text is always a NUL outside its length, so `as_c_string` reads it as a C string allocating nothing, and a string with no storage reads as the static `""`), `HashMap<K, V, A, H>` (separate-chaining; keys hashed by `H`, by default a `SipHasher` keyed per map, so which keys share a bucket cannot be worked out by whoever chooses them; `HashMap<K, V, GlobalAllocator, FnvHasher>` names the faster unkeyed hasher, and `with_hasher` builds a map around a given hasher; `get`, `get_reference`, `get_mutable`, `contains_key` and `remove` take the key in any form it borrows as, `Borrow<Q>`: a reference to it, `map.get(&key)`, or for a `String` key a `Str` or a bare string literal, `map.get("ada")`, so no `String` is made to ask; a `string`, a `Str` and a `String` of the same text hash alike - the length, then the bytes - which a `String`'s `Borrow<string>` relies on, and a `String` holding a NUL of its own borrows as a `string` only up to it, so it is asked by its `Str`; a form the key does not borrow as is refused (`E0306`)), `HashSet<T, A, H>` (the same hasher parameter, and `contains` and `remove` take a borrowed form as a map's lookups do), `BTreeMap<K, V, A>` and `BTreeSet<T, A>` (a B-tree kept in `Ord` order: O(log n) lookup, insert and remove, `first`/`last` and `pop_first`/`pop_last`, iterators that run in ascending order from either end, and `range`, which walks the entries whose keys a `RangeBounds` holds, `map.range(low..high)`, finding its two ends in O(log n)), `Deque<T, A>` (`for_each` and `fold` walk it front to back) and `BinaryHeap<T, A>`. All allocator-generic with `GlobalAllocator` default.                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                           |
 | **`io`**          | `Read` / `Write` traits with rich defaults (`read_byte`, `read_until`, `read_to_end`, `read_to_string`, `write_all`, `write_str`, `write_line`); `read`, `read_all` and `read_exact` fill a `mut &Slice<u8>` (`file.read(&chunk)`), as `write_some` takes a `&Slice<u8>`, and `BufferedReader` / `BufferedWriter` / `LineWriter` borrow their source by reference (`BufferedReader::new(&file)`). `Stdin`, `Stdout`, `Stderr` handles with `is_terminal()`/`as_file_descriptor()`. On a Windows console, standard output and standard error - these handles and the `fmt` print family alike - are written as UTF-16 through the console's own write call, so UTF-8 text shows as written whatever the console's code page, and a character split across two writes still shows whole; a pipe or a file gets exactly the bytes written, each line feed as one byte, since the runtime puts every program's standard streams in binary mode before `main` runs. `Stdin` reads a Windows console through its UTF-16 read, so typed text arrives as UTF-8 whatever the code page, each CR LF as one LF, and a Ctrl-Z ends the input there (a line that begins with one is the end of input); a piped or redirected standard input is read in binary mode, so its bytes arrive exactly as sent - a CR LF stays two bytes and a Ctrl-Z byte is data. `io::terminal` styles text: `Style::new().foreground(Color::Red).bold().paint(value)` prints `value` between the escape sequence for the style and a reset (a `Style` that sets nothing writes the value alone), and `Terminal::supports_color(StandardStream::Error)` says whether a stream takes colour - it is a terminal, `NO_COLOR` is unset or empty and `TERM` is not `dumb`; on Windows it also turns on the console's escape-sequence processing. `BufferedWriter<W>` / `LineWriter<W>` / `BufferedReader<R>` (each over a `mut` pointer to its source or sink; `BufferedReader.lines()` yields owned, UTF-8-checked lines without their endings). POSIX flag constants and an `IoError` / `IoErrorKind` mapping `errno` and Windows error codes; an `IoError` carries the operation that failed (`IoOperation`) and the path it named, and prints as `could not open config.toml: not found`; a kind's `label` (`not_found`) and `description` (`not found`) and an operation's `verb` (`open`) are `Str` views of static text. `IoErrorKind`, `IoOperation` and the standard library's other fieldless kind and error enums implement `Eq` and `Clone`, so `error.kind == IoErrorKind::NotFound` holds wrapped too, as an `Option<IoErrorKind>` or in a `Result`. `read_to_string` refuses bytes that are not UTF-8.                                                                                                                                                                                                                                                                                                                                                                                                                                                                     |
-| **`fmt`**         | `Display` and `Debug` traits (`x.to_string()` is the owned `String` of what `{x}` writes, for every `Display` type; a reference displays and debugs as the value it refers to, so `f"{name}"` with `name: &String` prints the string). A float displays as the shortest text that reads back as the same value at its own width - `3.5`, `0.1`, an `f32`'s `0.1` too, `1e+20` and `1e-05` with the exponent's digits at least two on every host - and a whole value keeps a point, `2.0`; a precision (`{x:.2}`) writes that many fixed decimals instead. The standard library's own types print: `Array`, `Slice`, `Deque` as `[1, 2]`, the maps and sets as `{k: v}` and `{a, b}` (the B-tree ones in key order), the ranges as written (`1..5`, `1..=5`), `Box`/`Rc`/`Arc` as the value they hold, a `Path`/`PathBuf` as its text (debugged quoted), an `encoding::value::Value` as compact JSON (debugged as its tree, `Object({"a": Number(Int(1))})`), and `{x:?}` covers `Ordering`, `IoErrorKind`, `FileType`, `Metadata`, `Instant`, `SystemTime`, `DateTime`, the address types, `Url`, `Method`, `StatusCode` (`404 Not Found`), `Headers`, `Request`, `Response` (the body by its length) and `Mutex` (`Mutex { .. }`, which never takes the lock); `Formatter` borrowing its sink as a `virtual mut &FormatWrite`, `FormatWrite`, `fmt::Arguments` (an f-string written where it goes: `sink.write(f"...")`; a literal or a `Str` converts to one), `print` / `println` / `eprint` / `eprintln`, which take `Arguments` and consume nothing (a `String` is passed as `name.as_str()` or in an f-string), `format_to_string`, `format_debug_to_string`; a `Debug` text built member by member - `f.debug_struct("Point").field("x", &this.x).field("y", &this.y).finish()` writes `Point { x: 1, y: 2 }`, `f.debug_tuple("Some").field(&value).finish()` writes `Some(1)`, and a formatter made by `Formatter::pretty` writes one member per line, indented four spaces a level; `format` / `printf` / `eprintf` for C-style `%s`/`%d` text, `format` into an owned `String`. Heap-free float writers into a caller's `mut &Slice<u8>` (`f64.to_buffer`, `to_buffer_with`, `to_buffer_roundtrip`), each returning the bytes written or `None`, writing nothing, for a slice shorter than `F64_MAX_DIGITS` (one byte more per decimal past 13). A float is read from text by `f64::try_from` (see `collections`).                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                        |
+| **`fmt`**         | `Display` and `Debug` traits (`x.to_string()` is the owned `String` of what `{x}` writes, for every `Display` type; a reference displays and debugs as the value it refers to, so `f"{name}"` with `name: &String` prints the string). A float displays as the shortest text that reads back as the same value at its own width - `3.5`, `0.1`, an `f32`'s `0.1` too, `1e+20` and `1e-05` with the exponent's digits at least two on every host - and a whole value keeps a point, `2.0`; a precision (`{x:.2}`) writes that many fixed decimals instead. The standard library's own types print: `Array`, `Slice`, `Deque` as `[1, 2]`, the maps and sets as `{k: v}` and `{a, b}` (the B-tree ones in key order), the ranges as written (`1..5`, `1..=5`), `Box`/`Rc`/`Arc` as the value they hold, a `Path`/`PathBuf` as its text (debugged quoted), an `encoding::value::Value` as compact JSON (debugged as its tree, `Object({"a": Number(Int(1))})`), and `{x:?}` covers `Ordering`, `IoErrorKind`, `FileType`, `Metadata`, `Instant`, `SystemTime`, `DateTime`, the address types, `Url`, `Method`, `StatusCode` (`404 Not Found`), `Headers`, `Request`, `Response` (the body by its length) and `Mutex` (`Mutex { .. }`, which never takes the lock); `Formatter` borrowing its sink as a `virtual mut &FormatWrite`, `FormatWrite`, `fmt::Arguments` (an f-string written where it goes: `sink.write(f"...")`; a literal or a `Str` converts to one), `print` / `println` / `eprint` / `eprintln`, which take `Arguments` and consume nothing (a `String` is passed as `name.as_str()` or in an f-string), `show!(a, b * 2)`, a macro that prints each value to standard error as its code and its `Debug` text, `a = 1`, `format_to_string`, `format_debug_to_string`; a `Debug` text built member by member - `f.debug_struct("Point").field("x", &this.x).field("y", &this.y).finish()` writes `Point { x: 1, y: 2 }`, `f.debug_tuple("Some").field(&value).finish()` writes `Some(1)`, and a formatter made by `Formatter::pretty` writes one member per line, indented four spaces a level; `format` / `printf` / `eprintf` for C-style `%s`/`%d` text, `format` into an owned `String`. Heap-free float writers into a caller's `mut &Slice<u8>` (`f64.to_buffer`, `to_buffer_with`, `to_buffer_roundtrip`), each returning the bytes written or `None`, writing nothing, for a slice shorter than `F64_MAX_DIGITS` (one byte more per decimal past 13). A float is read from text by `f64::try_from` (see `collections`).                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                         |
 | **`encoding`**    | Byte-to-text codecs. `Base64` names an RFC 4648 variant - `standard`, `standard_unpadded`, `url_safe`, `url_safe_unpadded` - with `encode(&Slice<u8>) -> String`, `encode_into(bytes, mut &String)` and `decode(Str) -> Result<Array<u8>, DecodeError>`. `PercentEncoding` (RFC 3986): `encode_component` escapes every byte but the unreserved characters, `encode_path` keeps `/` as well, and `decode` turns `%XX` back into bytes and refuses a result that is not UTF-8. A `DecodeError` names its `DecodeErrorKind` and the input byte it was found at, and prints as `invalid padding at byte 2`. `hex::encode`, and the `Utf16` codec the wide-character Windows calls take: `Utf16::encode(Str)` with a NUL after, `Utf16::encode_into(bytes, mut &Array<u16>)` for UTF-8 arriving in pieces (it answers the bytes it used, leaving a character cut short at the end for the next piece), `Utf16::decode`, which refuses a lone surrogate, and `Utf16::decode_lossy`, which reads it as U+FFFD. |
 | **`hash`**        | Message digests, apart from the encodings since a digest cannot be decoded. `Sha256` (FIPS 180-4) hashes a message arriving in pieces (`update`, then `finish`) or held whole (`Sha256::digest`), giving a `Sha256Digest` that prints as 64 lowercase hexadecimal digits; `Sha1` (RFC 3174) has the same shape and gives a `Sha1Digest` of 40 digits, for protocols that name it, such as the WebSocket handshake, and is not a security primitive. `HmacSha256` and `HmacSha1` (RFC 2104) key either into a message authentication code with the same shape - `new(key)`, `update`, `finish`, or `mac(key, data)` for a message held whole - giving the code as the function's digest; a key longer than a block is hashed first, and `verify(key, data, tag)` compares a received code in time that does not depend on where it differs, as checking one must. The `Hash` trait and a hash table's hashers are `core::hash`. |
 | **`encoding::value`** | The data model every text format reads into and writes from, a directory module inside `encoding`: `Value` (`Null`, `Bool`, `Number`, `String`, `Array`, `Object`), `Number` (`Int`, `UInt`, `Float`, as the source wrote it), `Object` (insertion-ordered), and `Extract` (`value.as::<T>()`). `ToValue` writes a value as a `Value` (`ports.to_value()`) and `FromValue` reads one back (`Array::<u16>::from_value(&value)`), for `boolean`, every integer width, `f32`, `f64`, `String`, `Array<T>`, and `HashMap<String, V>` / `BTreeMap<String, V>` (an object), and `Option<T>` (`None` as `Null`); `Str` is written only. Reading refuses a value of the wrong shape, an integer out of range or with a fraction, with a `ValueDecodeError` that says where (`at .servers[2].port: expected a u16, found a string`). Each format names the two steps together, for every type with `FromValue` or `ToValue` through an implementation for every such type, beside its own type: `json::FromJson` / `json::ToJson` (`Server::from_json(text)`, `server.to_json()`, `server.to_pretty_json()`), `yaml::FromYaml` / `yaml::ToYaml` (`from_yaml`, `to_yaml` in flow style, `to_pretty_yaml` in block style) and `toml::FromToml` / `toml::ToToml` (`from_toml`, and `to_toml`, which returns a `Result` since TOML cannot spell every value). A refused read is a `FromTextError<E>`: `Parse(E)`, the format's own error, when the text is not the format, or `Decode(ValueDecodeError)` when its value is not the type; it prints as the error it holds and is an `Error` when that error is, so `?` passes it on as a `BoxedError`. A type gets them all from `with [FromValue, ToValue]`, or from one format's pair, `with [FromJson, ToJson]` and so on, which derives the same two. |
 | **`encoding::json`** | RFC 8259 JSON text, a directory module inside `encoding`, read into and written from a `Value` through the `Json` type: `Json::parse(text) -> Result<Value, JsonError>`, `Json::to_text(&value)`, `Json::to_pretty_text(&value)`, and `Json::write_text` / `Json::write_pretty_text` appending to a caller's `String`. `Json::parse` is strict; `Json::parse_with(text, &JsonParseOptions::with_comments())` also reads `//` and `/* */` comments wherever whitespace may stand, and a refusal's position counts them. The writers never write a comment. A `Value` displays as its compact JSON text.                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                 |
 | **`fs`**          | Each operation on the type it is about, all re-exported from `std::fs`. `File`: `open` / `create` / `open_with(path, &OpenOptions)` (`Read + Write + Seek`, closed on drop, `metadata`, `set_length`, `synchronize_all`) and whole-file statics `read_text` (UTF-8 checked) / `read_bytes` / `write_text` / `write_bytes` / `append_text` / `copy` / `hard_link` / `remove` (`hard_link(from, to)` gives the file a second name, one file under both; it never replaces an existing `to`, and a link to another volume fails with `IoErrorKind::CrossesDevices`, where `copy` puts the file there instead). `Directory`: `create` / `create_all` / `remove` / `remove_all` / `entries` (a `DirectoryEntries` iterator of `DirectoryEntry`: `name`, `path`, `file_type`, `metadata`). `Path` (borrowed; a `string` or `Str` converts to one implicitly) and `PathBuf` (owned, `push` and `pop` changing it; it holds a `Path` view of its text and dereferences to it, so every `Path` method reads a `PathBuf`): lexical `parent` / `file_name` / `stem` / `extension` / `with_extension` / `join`, and what is at the path: `exists`, `is_file`, `is_directory`, `metadata` / `symlink_metadata` (typed `Metadata`), `rename_to`, `canonicalize`. `TemporaryFile` / `TemporaryDirectory`: created exclusively under `env::temporary_directory()`, removed when dropped unless `keep` is called. Every failure is an `IoError` naming its path. Windows goes through the wide-character (`*W`) calls, so any filename works. |
 | **`ffi`**         | The C ABI boundary. `libc` is the single home for every `extern "C"` the stdlib needs (POSIX I/O, sockets, math) and the named POSIX constants. A C string is a `string`; `Str::new` reads one, and `String::with_null` / `as_c_string` make one.                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                       |
-| **`env`**         | `args() -> Array<String>`, `var(name) -> Option<String>`, `set_var`, `remove_var`, `temporary_directory() -> PathBuf`. On Windows `args()` reads the vector the runtime's entry split from the wide command line before `main` (the current C runtime's quoting rules: `""` inside quotes is a literal quote), and these others, `vars`, `current_directory`, `set_current_directory` and `current_executable` go through the wide-character calls (the UTF-16 environment block for `vars`, which so reads the live environment and leaves out the `=C:` drive records), so non-ASCII arguments, variables and directories round-trip; a lone surrogate in an argument or variable reads as U+FFFD. `env::arguments` reads a command line against a declaration: `ArgumentParser::new(program)` with chained `flag(long, short, help)`, `option(long, short, value_name, help)`, `positional(name, help)` and `optional_positional(name, help)`; `parse(arguments.as_slice())` gives `ParsedArguments` - `flag(name)`, `occurrences(name)` (`-vvv` is 3), `value(name)` (the last given) and `values(name)` - or an `ArgumentError` naming the argument and its `ArgumentErrorKind`, printed as `unknown option '--colour'`. An option's value is written `--name=v`, `--name v`, `-nv` or `-n v`, short flags group (`-cv`), and `--` ends the options. `help_text()` is a usage line and an aligned list of every declaration.                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                           |
+| **`env`**         | `args() -> Array<String>`, `var(name) -> Option<String>`, `vars()`, every variable as it is now, `set_var`, `remove_var`, `temporary_directory() -> PathBuf`. On Windows `args()` reads the vector the runtime's entry split from the wide command line before `main` (the current C runtime's quoting rules: `""` inside quotes is a literal quote), and these others, `vars`, `current_directory`, `set_current_directory` and `current_executable` go through the wide-character calls (the UTF-16 environment block for `vars`, which leaves out the `=C:` drive records), so non-ASCII arguments, variables and directories round-trip; a lone surrogate in an argument or variable reads as U+FFFD. `env::arguments` reads a command line against a declaration: `ArgumentParser::new(program)` with chained `flag(long, short, help)`, `option(long, short, value_name, help)`, `positional(name, help)` and `optional_positional(name, help)`; `parse(arguments.as_slice())` gives `ParsedArguments` - `flag(name)`, `occurrences(name)` (`-vvv` is 3), `value(name)` (the last given) and `values(name)` - or an `ArgumentError` naming the argument and its `ArgumentErrorKind`, printed as `unknown option '--colour'`. An option's value is written `--name=v`, `--name v`, `-nv` or `-n v`, short flags group (`-cv`), and `--` ends the options. `help_text()` is a usage line and an aligned list of every declaration.                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                           |
 | **`math`**        | `f64` functions: `cbrt`, `power`, `power_integer`, `hypot`, `mul_add`, `exp` / `exp2` / `expm1`, `ln`, `log` / `log2` / `log10` / `log1p`, `sin` / `cos` / `tan` (plus the `a*` inverses, `atan2`, and the `*h` hyperbolics), `floor`, `ceil`, `round`, `trunc`, `fract`, `copysign`, `fmod`, `signum`, classification (`is_nan`, `is_finite`, `classify`, ...), integer `gcd` / `lcm` / `is_power_of_two`, `align_up` / `align_down`, and the mathematical constants (`PI`, `TAU`, `E`, `SQRT_2`, ...); the float types' limits are constants of the types (`f64::EPSILON`, `f64::INFINITY`, [section 12.3](#123-implement-blocks-on-primitives)). `sqrt`, `abs`, `checked_abs` and `clamp` are **methods of each numeric primitive** in `core::primitives`, not `math` functions: `(16.0).sqrt()`, `(-5 as i32).abs()`, `x.clamp(lo, hi)`. A float's `abs` clears the sign bit; there is no `fabs`.                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                           |
-| **`time`**        | `Duration` (normalized seconds + sub-second nanoseconds; `from_seconds`/`from_milliseconds`/`from_microseconds`/`from_nanoseconds`, `as_seconds`/`as_milliseconds`/`as_microseconds`/`as_nanoseconds`/`subsec_*`, which panic when the total overflows `u64`; `checked_add`/`checked_subtract`/`checked_multiply`/`checked_divide` answer `None` where `+`, `-`, `* n` and `/ n` panic, and the `saturating_*` forms clamp; `try_from_seconds_f64` refuses NaN, a negative and infinity, which `from_seconds_f64` panics on; `is_zero`, `Eq` + `Ord`). `Instant` (monotonic `CLOCK_MONOTONIC`; `now`, `elapsed`, `saturating_duration_since`, zero when the other reading is the later). `SystemTime` (wall `CLOCK_REALTIME`; `now`, `unix_epoch`, `duration_since_epoch`; `duration_since` is `None` when the clock was stepped back between the readings, `saturating_duration_since` zero). `sleep(Duration)` (EINTR-restarting). `DateTime`, a civil reading at a fixed `UtcOffset` (`utc`, `from_seconds` in whole minutes, and the system's local offset: `local_at(unix_seconds)`, daylight saving included, rounded to a whole minute, UTC where the system cannot place the instant, and `local()` for now; `DateTime::now_local` reads the current instant at it; named zones are not in the library): `parse_rfc3339` / `format_rfc3339` (`Display` writes the same text, `1996-12-19T16:39:57-08:00`; a parse error is a `DateTimeError` naming the byte; a leap second is refused), `from_parts` checking every field, `unix_seconds`, `weekday`, `to_offset`, and `add` / `subtract` / `duration_since` with a `Duration`. Every timeout the library takes is a `Duration` (`HttpServer.with_read_timeout`, `Futures::timeout`, `Child.wait_timeout`).                                                                                                                                                                                                                                                                                                                                                                               |
+| **`time`**        | `Duration` (normalized seconds + sub-second nanoseconds; `from_seconds`/`from_milliseconds`/`from_microseconds`/`from_nanoseconds`, `as_seconds`/`as_milliseconds`/`as_microseconds`/`as_nanoseconds`/`subsec_*`, which panic when the total overflows `u64`; `checked_add`/`checked_subtract`/`checked_multiply`/`checked_divide` answer `None` where `+`, `-`, `* n` and `/ n` panic, and the `saturating_*` forms clamp; `try_from_seconds_f64` refuses NaN, a negative and infinity, which `from_seconds_f64` panics on; `is_zero`, `Eq` + `Ord`). `Instant` (monotonic `CLOCK_MONOTONIC`; `now`, `elapsed`, `saturating_duration_since`, zero when the other reading is the later). `SystemTime` (wall `CLOCK_REALTIME`; `now`, `unix_epoch`, `duration_since_epoch`; `duration_since` is `None` when the clock was stepped back between the readings, `saturating_duration_since` zero). `sleep(Duration)` (EINTR-restarting). `DateTime`, a civil reading at a fixed `UtcOffset` (`utc`, `from_seconds` in whole minutes, and the system's local offset: `local_at(unix_seconds)`, daylight saving included, rounded to a whole minute, UTC where the system cannot place the instant, and `local()` for now; `DateTime::now_local` reads the current instant at it; named zones are not in the library): `parse_rfc3339` / `format_rfc3339` (`Display` writes the same text, `1996-12-19T16:39:57-08:00`; a parse error is a `DateTimeError` naming the byte; a leap second is refused), `from_parts` checking every field, `unix_seconds`, `weekday`, `to_offset`, and `add` / `subtract` / `duration_since` with a `Duration`. Every timeout the library takes is a `Duration` (`HttpServer.with_read_timeout`, `Futures::timeout`, `Child.wait_timeout`). `timed!("load", { read() })`, a macro, gives the value of the block and prints how long it took to standard error, `load: 1.39ms`, however the block is left.                                                                                                                                                                                                                 |
+| **`described`**   | What a program knows of a type while it runs. A type that lists `with [Described]` has `description()`, a `&TypeDescription` of its name, its size and its `fields` (`FieldDescription`) or `variants` (`VariantDescription`), and reads a field by its name: `text_of(name)` as text, `read::<V>(name)` as a reference; `variant()` says which variant an enum's value is ([section 10.9](#109-described-types)).                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                 |
+| **`target`**      | The machine the program is built for: `target::OS`, an `Os` (`Windows`, `Linux`, `Macos`; `is_unix()`), which an `#if` can ask ([section 3.2](#32-choosing-code)). |
 | **`log`**         | `Logger::new(area)` names an area and logs at a `LogLevel` (`Error`, `Warning`, `Information`, `Debug`, `Trace`): `log.warning(f"no route for {path}")`, `error` / `information` / `debug` / `trace`, or `log(level, message)`. The message is an f-string formatted only when a sink writes it, so a refused record costs one atomic load; the record carries the logging call's location. `Logging` holds the process-wide settings: `set_level`, `set_area_level` (an area's level covers the areas below it, `http` for `http::server`; the longest named area wins), `configure("information,http=debug")` and `configure_from_environment(variable)`, which apply nothing when an entry cannot be read (`LogSpecificationError`), and `set_sink(&sink)` for a `LogSink` of the program's own, which receives one `LogRecord` (level, area, message, location, time) at a time. Until then records at `Warning` and above go to `StandardErrorSink`: `2026-11-09T14:03:07Z warning http: ...`, the level coloured when standard error takes colour. |
 | **`random`**      | Free functions over the thread's own OS-seeded generator: `random::range(low, high)`, `float()`, `boolean()`, `value::<T>()`, `choose(&items)`, `shuffle(&items)` - see [section 19.4](#194-random-numbers). The `RandomSource` trait: `next<T>` (any integer width, `boolean`, `f32`/`f64`, `char`), unbiased `next_below(bound)` / `next_range(lo, hi)` (rejection-sampled; integers, `f32` and `f64`), `fill`, `choose`, `shuffle`. `Rng`, a fast non-cryptographic xoshiro256** source seeded via `from_seed(u64)` (reproducible: a seed's stream is the same on every version), `from_operating_system()`, or the thread's own `for_current_thread()`. `SecureRng` draws from the kernel CSPRNG (`try_fill(&view)` reports `EntropyUnavailable` where `fill` panics); use it for keys/tokens/nonces - `Rng` is not cryptographic. Distributions (`UniformI64`, `Normal`, `Bernoulli`, `WeightedIndex`, ...) sample from any source.                                                                                                                                                                                                                                                                                                                                                                                                                                                                                      |
 | **`net`**         | `IpV4Address`, `IpV6Address`, `IpAddress`, `SocketAddress` (`SocketAddress::parse` reads the text it displays, `127.0.0.1:8080` or `[::1]:8080`, refusing an IPv6 address out of brackets, a bad address or a port past 65535 with a `ConversionError` saying which), `TcpStream` (`AsyncTransport`; `peer_address()` and `local_address()` are the two ends of the connection), `TcpListener`. **Every operation that can wait is a future** driven by an `Executor` — there is no blocking socket surface. **HTTP/1.1 layer (`net::http`):** `Method`, `StatusCode`, `Headers` (an ordered list of fields: `append` keeps a repeated name such as `Set-Cookie`, `insert` replaces every value, `get` is the first, `get_all` each in order), bodies framed by `Content-Length` or the chunked transfer coding (read by the connection; both framings at once, or two different lengths, are refused with 400, another transfer coding with 501, and a response with neither runs to the end of the connection), `Request`, `Response`, `Router`, `HttpServer` with keep-alive + `Connection: close` opt-out + per-connection read timeouts + a request body limit (`with_body_limit`, 16 MiB by default; a larger body is answered 413), serving one connection at a time with `run` or each in a task of its own with `run_concurrent` (`run_on` and `run_concurrent_on` serve a listener the caller bound, such as one on port 0), and one `Client` (`net::http::client`) whose `get`/`post`/`send` take a `Url`: the scheme picks TCP or TLS, every address the host resolves to (IPv6 included) is tried in turn, HTTP/2 is offered by ALPN when it is built `with_http2()`, `with_timeout(Duration)` bounds the whole request with its redirects (`TimedOut`), and 301/302/303/307/308 are followed up to `with_redirect_limit` (20 by default), a 303 - or a 301/302 after a `POST` - as a body-less `GET`, without `Authorization`/`Cookie` when the redirect leaves the origin. `Url.join` resolves a reference such as a `Location` against a URL. **TLS** (`net::tls`, OpenSSL-backed `TlsStream`; a `TlsConnector` trusts the system's roots - OpenSSL's default verify paths on Unix; on Windows a server's chain is built and checked by Windows itself, which fetches a root the machine does not hold yet - and any root added with `add_root_certificate(pem)`, which `Client` passes through), **UDP** (`UdpSocket`, `async` `send_to`/`receive_from`, and `send`/`receive` once connected), **DNS** (`net::dns`; `Resolve` runs `getaddrinfo` on the executor's blocking pool rather than stalling a worker), **HTTP/2** (`net::http2`, HPACK + single-stream framing), and **WebSocket** (`net::ws`, RFC 6455) all ship in 1.0. A `TcpStream` connects to an IPv4 or IPv6 address. |
 | **`process`**     | Subprocess spawning: `fork + execve` on POSIX, `CreateProcessW` on Windows, with the command line, the environment block and the working directory in UTF-16, so non-ASCII arguments, variables and paths reach the child intact. `Command` builder (`argument`, `arguments` from an iterator of `Str`, `env`, `env_remove`, `env_clear`, `stdin`/`stdout`/`stderr`, `current_directory`; every setter returns the command, so `cmd.argument(a).argument(b).stdout(Stdio::Piped)` chains), `Command::shell(Str)` for a whole command line, `Stdio` (`Inherit`, `Null`, `Piped`, `Fd`), `Child`, `ExitStatus`, `ChildStdin`/`ChildStdout`/`ChildStderr`, `Signal` (and its `SignalNumber`, both `Eq`: `Signal::from_i32(2).unwrap() == Signal::interrupt()`). A program that cannot be started is `spawn`'s `IoError`, naming the program (`could not start tool: not found`; `NotExecutable` for a file that is no program) or the working directory it could not enter. A piped stream is taken out of a running child with `child.stdout.take()`. `cmd.collect()` awaits the child with both streams captured; `cmd.collect_at_most(limit)` keeps only the first `limit` bytes of each, reading the rest and throwing it away so a child that prints without end neither grows the program nor blocks on a full pipe, and `Output.stdout_truncated()` and `stderr_truncated()` say whether a stream wrote more. `cmd.group_descendants()` starts the child as the root of its own process tree (a process group on POSIX; a job object and a console process group of its own on Windows), and `child.kill_tree()` then ends it together with everything it started. `ExitStatus.peak_memory_bytes()` is the most physical memory the child held at once; `ExitStatus.shell_status()` is the status a POSIX shell gives the child - its exit code, or 128 plus the signal for a child a signal ended (137 for `SIGKILL`) - and on Windows its exit code, a crash's own status included. `Command::shell` returns that status (-1 when the shell cannot be started), and `cryo run` exits with its program's, as `cryo test` does with its unit-test program's, so a signal death reads the same as from a shell; `process::memory::SystemMemory::query()` reads the machine's installed and available memory. On Windows, `send_signal` supports `Signal::kill()`, and `Signal::interrupt()` to a grouped child, delivered as Ctrl-Break; on every platform it refuses (`InvalidInput`) a child already waited for. `process::signal_handling::Signals::listen()` receives the interrupt and terminate signals for a clean shutdown (SIGINT/SIGTERM on POSIX; on Windows Ctrl-C and Ctrl-Break as interrupt, a console close, logoff or shutdown as terminate, after which Windows still ends the process at its own time limit, 5 seconds by default): while a `Signals` lives they no longer end the process, and `wait()`, `wait_timeout(d)` and `try_wait()` hand each one over once.                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                          |
 | **`sync`**        | A generic `Atomic<T>` (`T` = an integer of 8 to 64 bits, `usize`, `isize`, `boolean`, `char`, `f32` or `f64`, dispatched at compile time via `static match`; `load` / `store` / `swap` / `compare_exchange` on every cell, a float cell's comparing bit patterns, `fetch_add` / `fetch_subtract` on an integer one and `fetch_and` / `fetch_or` / `fetch_xor` on a `Bitwise` one - an integer or `boolean`; every one taking `&this`, so a cell is updated through any shared reference to it), `MemoryOrder`, `fence`, `compiler_fence`, `Mutex<T, A>`, `ReadWriteLock<T, A>`, `ConditionVariable`, `Once`, `Barrier`. A lock is never poisoned: a thread that panics holding a guard releases it as it unwinds, and the next holder sees the value as that thread left it. `channel::Channel::unbounded` / `bounded` open a channel: its `Sender<T>` sends (`send` waits for room in a full bounded channel, `try_send` hands the value back instead) and its `Receiver<T>` receives (`receive`, `receive_timeout`, `try_receive`) and is an `Iterator<T>` that ends once every sender has dropped. RAII guards (`MutexGuard`, `ReadWriteLockReadGuard`, `ReadWriteLockWriteGuard`) are `!Send`; each reads the guarded value through `as_pointer()` (a read-only `T*`), and the two exclusive guards, held writably, write it through `as_mutable_pointer()` (a `mut T*`). `Send` / `Sync` are computed structurally with call-site enforcement - see [section 15.4](#154-the-send-and-sync-traits).                                                                                                                                                                                                                                                                                                    |
 | **`thread`**      | `ThreadLocal<T>` lazy per-thread storage via `pthread_key`. `thread::spawn` / `try_spawn` / `JoinHandle<T>` (returning the body's value on `join`), `spawn_with_attributes`, scoped threads (`thread::Scope`, whose `spawn` returns a `ScopedJoinHandle<T>`), `thread::current` / `yield_now` (a thread sleeps with `time::clock::sleep`), plus `sync::channel` channels (`Channel::unbounded` / `Channel::bounded`, each giving a `Pair` of its `Sender` and `Receiver`) all ship in 1.0, built on `pthread`. The `sync` primitives and `Arc<T>` ship alongside. `Builder` (`Builder::new().stack_size(bytes).name(str).spawn`/`try_spawn`) configures the stack size and OS thread name for a spawn.                                                                                                                                                                                                                                                                                                             |
-| **`test`**        | Built-in unit-test framework. Tests live in `<project>/tests/`, are marked `![test]`, and are discovered and run fork-per-test by `cryo test`. `expect`, `expect_equal`, `expect_not_equal`, `bail`, `bail_other`. `test::pending::PendingThenReady` is a future pending a set number of times and then ready, to drive async code's suspensions without I/O. See [section 20](#20-testing).                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                |
+| **`test`**        | Built-in unit-test framework. Tests live in `<project>/tests/`, are marked `![test]`, and are discovered and run fork-per-test by `cryo test`. `expect`, `expect_equal`, `expect_not_equal`, `bail`, `bail_other`, and `check!`, a macro that takes any condition. `test::pending::PendingThenReady` is a future pending a set number of times and then ready, to drive async code's suspensions without I/O. See [section 20](#20-testing).                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                |
 
 ### 19.3 Naming Conventions in the Standard Library
 
@@ -6856,13 +8805,43 @@ function unwrap_none_panics() -> Result<(), TestError> {
 }
 ```
 
-A test function returns `Result<(), TestError>`. `Ok(())` is success; `Err(...)` is failure with a message. The `assert` module provides:
+A test function takes no parameters and returns `Result<(), TestError>`; one of another shape is refused (`E0151`). `Ok(())` is success; `Err(...)` is failure with a message. An `async` one is driven to its end on an `Executor` of its own, as an [`async function main`](#188-async-function-main) is, and what it returns decides. The `assert` module provides:
 
 - `expect(condition, message)`: fails if the condition is false.
 - `expect_equal(a, b)`: fails if `a != b` (requires `T: Eq + Display`).
 - `expect_not_equal(a, b)`: fails if `a == b`.
+- `check!(condition)`: fails if the condition is false. The message shows the condition as it is written and, for a comparison, both of its sides.
 - `bail(message)`: unconditional failure.
 - `bail_other(message)`: non-assertion failure (treated as an error rather than a test fail).
+
+`check!` is a macro, imported by its name as the functions are. Like them it gives a `Result`, so a `?` after the call returns the failure from the test; without it the failure is not noticed, which is warned of (`W0017`):
+
+```cryo
+![config(testing)]
+namespace MyApp::Tests::Totals;
+
+import std::test::{ check, TestError };
+
+function total(count: i32) -> i32 { return count * 5; }
+
+![test]
+function totals_are_added_up() -> Result<(), TestError> {
+    check!(total(0) == 0)?;
+    check!(total(5) > 20 && total(5) < 30)?;
+    check!(total(5) == 25)?;
+    return Result::Ok(());
+}
+```
+
+Were the last of them `total(5) == 30`, the test would fail with
+
+```text
+`total(5) == 30` does not hold
+  left:  25
+  right: 30
+```
+
+Each side of a comparison is worked out once and is only looked at, so a value that is compared is still there afterwards. The sides are shown as `Debug` writes them; one whose type does not implement `Debug` is compared all the same, and its type is shown.
 
 The runner forks a child process per test, captures its output, and applies the `![should_panic]` inversion if requested. Run with:
 
@@ -6921,16 +8900,16 @@ The lexer and grammar reserve the following forms because the language plans to 
 | Raw strings `r"..."`                          | Reserved. Will treat backslashes literally (no escape processing). Today an `r` prefix lexes as a separate identifier followed by an ordinary string literal.                                                                                                                                    |
 | `yield`                                       | The parser reads a `yield` expression, and it is refused (`E0209`); no generator semantics exist. `async` / `await` are fully implemented - see [section 18](#18-asynchronous-programming).                                                                                                                                     |
 | Spread `...` in calls / literals              | The token exists for variadic parameter declarations only.                                                                                                                                                                                                                                       |
-| Macros                                        | No macro system exists. `macro` is a reserved word, kept for one, so no program names anything `macro` (a member may, as it may with every keyword - [section 1.2](#12-keywords)).                                                                                                              |
+| Macros                                        | `macro` is a reserved word, so no program names anything `macro` (a member may, as it may with every keyword - [section 1.2](#12-keywords)). Macros and code that runs while compiling are described in [section 4.7](#47-macros) and [section 3.1](#31-running-code-while-compiling), and the attributes a program declares in [section 16.4](#164-attributes-a-program-declares) to [16.8](#168-finding-everything-with-an-attribute). An attribute or a macro whose name `$` inserts, the other forms `#` begins, and a `$` that names a declaration of a body or stands alone as a pattern are read and refused where they are written (`E0120`). The syntax is in [`grammar.md`](grammar.md). |
 | `![pure]`                                     | Reserved. Will assert the function has no observable side effects (enabling aggressive folding). Parsed as an unknown directive today (warning + no semantics).                                                                                                                                  |
-| `![const]`                                    | Reserved. Will mark a function as evaluable at compile time.                                                                                                                                                                                                                                     |
+| `![const]`                                    | Reserved. No function needs it to run while compiling: `#` before a call does that ([section 3.1](#31-running-code-while-compiling)).                                                                                                                                                            |
 | `![noreturn]`                                 | Reserved. Will declare a function that never returns normally.                                                                                                                                                                                                                                   |
 | `![constructor]` / `![destructor]`            | Reserved. Will register functions that run before `main` / after `main` returns.                                                                                                                                                                                                                 |
 | `![repr(<int_type>)]` on enums                | Reserved. Use `type enum Foo : u8 { ... }` syntax for now; future versions may accept `![repr(u8)]` as an equivalent spelling.                                                                                                                                                                   |
 
 When any of these moves out of "reserved" and into "implemented," it will be added to the relevant section of this document and removed from this table.
 
-An unknown directive is a warning (E0153) that names the nearest built-in, if one is spelled close enough, as help. The rename is also offered as a machine-applicable fix only when it is certain to be accepted where it lands: the directive was written without arguments, and the built-in takes none, may be written on that declaration, and asks nothing more of it (`inline`, `noinline`, `caller_location`, `no_mangle`, `weak`, `must_use`, `thread_local`, `functions_only` and the bare OS gates).
+An unknown directive is a warning (E0153) that names the nearest one of the compiler's or the program's, if one is spelled close enough, as help. A rename to a built-in is also offered as a machine-applicable fix only when it is certain to be accepted where it lands: the directive was written without arguments, and the built-in takes none, may be written on that declaration, and asks nothing more of it (`inline`, `noinline`, `caller_location`, `no_mangle`, `weak`, `must_use`, `thread_local`, `functions_only` and the bare OS gates).
 
 ---
 
@@ -6948,6 +8927,7 @@ top_level_item  = import_decl | module_decl | var_declaration
                 | struct_declaration | union_declaration
                 | enum_declaration | trait_declaration
                 | type_alias_declaration | implementation_block
+                | macro_declaration
 ```
 
 ### 22.2 Statements
@@ -7039,8 +9019,15 @@ emit_llvm  = false                  # also write LLVM IR (.ll) beside the object
 no_std     = false                  # build without linking the standard library
 no_runtime = false                  # freestanding: no crt0 / libc; the runtime's own entry
 panic      = "unwind"               # unwind | abort (see Panic strategies below)
+compile_time_memory = 1024          # megabytes each piece of code run while compiling may take
 args       = ["emit=hir"]           # command-line options with no key of their own
 ```
+
+**`compile_time_memory`** is how much memory each piece of code that runs while
+compiling may take at one time, in megabytes, from 1 to 1048576. The interpreter
+keeps three bytes for each byte of the code's own values, so the 1024 it has
+without the key are enough for some forty million `i64` at once. Only the project
+being built is asked.
 
 **`args`** lists options of the command line that every `cryo build`, `cryo run`
 and `cryo test` of the project takes, one an entry, with or without the dashes:
@@ -7413,7 +9400,7 @@ A commit's files are extracted from the bare clone as git stores them, each blob
 
 Each `git` process the build or `cryo fetch` starts may use only the transport its URL names (`-c protocol.allow=never` plus that one), and is given every URL and path after `--`.
 
-**Nothing runs at fetch or build time but `git`, the compiler and the machine's C tools.** A package has no build script, no fetch hook and no code generator that the build runs on its behalf: fetching a package copies files, and building it compiles them, its C files (23.6) by the C compiler that links the program. A package's effect on a machine is therefore exactly the program it becomes, run when its user runs it. Cryo adds no mechanism that runs a package's code during `cryo fetch` or `cryo build`.
+**Fetching runs nothing of a package, and building runs what it runs while compiling.** `cryo fetch` copies files, with `git` and nothing else: a package has no fetch hook. It has no build script either, and its C files (23.6) are compiled by the C compiler that links the program. But a `#` call in its code, or in a macro of it the program calls, runs on the machine that builds, and may read and write files, start programs and reach the network, as the finished program may ([section 3.1](#31-running-code-while-compiling)). `cryo build`, `cryo check` and `cryo test` therefore run code of the packages a project depends on, and so does an editor its user has allowed to. Where a package is not trusted, fetch it and read it before building with it.
 
 ### 23.6 `[native.<name>]`
 
@@ -7516,6 +9503,7 @@ Two programs sit side by side in an install's `bin/`. `cryo` is the one to run: 
 | `cryo test [pattern...]` | Build and run the project's `![test]` functions, and its compile-fail files and test projects; each pattern selects what contains it. |
 | `cryo check <file>`      | Front-end + semantic analysis only; no codegen.                                                                     |
 | `cryo interpret [file\|dir] [-- args]` | Analyse the file, or the project of the directory (default `.`), as `check` does, then run its `main` step by step without generating code, `async` functions and threads included, checking memory and ownership as it goes. Threads run by turns, in the same order every time, on a clock that skips the time they all wait unless something of the system's may end it. What follows `--` is the program's arguments. What a build panics for, it panics for (exit 101); C functions are called, those of the project's `[link]` libraries included, and may call back; files, sockets and other processes are the system's; what it does not run, such as inline assembly, is reported as not covered (exit 71) (`tools/CryoSmith/INTERPRETER.md`). |
+| `cryo expand <file>`     | Print the file with each macro call filled in with the code it stands for, each `#if` with the code it chose and each `#for` with the code of every pass, as a program that does the same; every other line, comments included, is as it is written (below). |
 | `cryo fmt [file\|dir ...]` | Lay out the files named and the `.cryo` files below the directories named (default `.`); `--check` changes nothing, lists the files that would change, and exits 1 if any would. |
 | `cryo init [dir]`        | Scaffold a new project in `dir` (default `.`) without asking anything; `--library` for a library, `--name <name>` to name it. |
 | `cryo demangle <sym>`    | Decode a mangled symbol to its source form.                                                                         |
@@ -7533,7 +9521,20 @@ Running `cryo <file.cryo>` with no command compiles that file directly.
 
 **Upgrading.** `cryo upgrade` asks GitHub for the newest release, pre-releases aside, and when it is newer than this `cryo` runs that release's installer over the install: it downloads the archive, checks it against the SHA-256 published beside it, and replaces the install only once the new one is whole. When a step up to there fails, the install is as it was, and installing again completes a run that was stopped part way. The check that this machine links programs comes after, so when that fails the new version is in place. Programs of the install may be running. On Windows the files they run from stay in `<install>.old` until the next upgrade or the uninstall. An install the `.deb` or the Windows MSI made belongs to the package manager or to Windows, so the command changes nothing there and says how to upgrade it, with a failing exit status; a `cryo` built from source has no release to replace, and is refused. `cryo upgrade --check` exits 0 whether or not there is a newer release. No other command looks for a release or mentions one.
 
-**Source layout.** `cryo fmt`, and the language server's Format Document, decide where each line starts and nothing else inside a line, so columns lined up by hand stay lined up. A line that starts a statement, declaration, field, variant, match arm or list entry inside a `{ }` block - one whose `{` ends its line - is indented four spaces past the line that opened the block, and the block's `}` and an access label (`public:`) line up with that line. A `{` that ends a function's return type, `where` clause or `else` written on a line of its own belongs to the line that statement started on, and so does one that ends a wrapped parameter list or condition. Every other line continues the line above it and keeps its offset from the most recent line indented by that rule, which is how a wrapped argument list, a hand-aligned struct literal, or a block opened inside an expression (`= if (...) {`) keeps its shape while moving with its statement. A comment-only line indented past a line ending in a comment continues that comment, and comment-only lines directly above a `}` at its indentation stay with the `}`. The interior lines of a block comment move with its first line; the interior lines of a string literal, and the trailing spaces of a line a string continues past, are never changed. Trailing whitespace is removed, tabs that indent become spaces, blank lines at the start and end of the file are removed and a run of more than two becomes two, each line keeps its own terminator (`\n` or `\r\n`), and the file ends with one. A file that does not lex, or whose brackets do not balance, is left as it is and reported; before a result is written it is lexed again and must give the same tokens, comments compared without their whitespace.
+**Macros filled in.** `cryo expand <file>` prints the file with its macro calls filled in, as a program that builds in the file's place and does the same. It analyses the file as `cryo check` does, in the project whose cryoconfig is in a directory above it (on its own where there is none); a file below the project's `tests/` is analysed with the sources `cryo test` builds. The text goes to the standard output, laid out as `cryo fmt` lays a file out, and warnings and errors, with whatever code that runs while compiling prints, to the standard error; a file with errors is not printed, and neither is one that no file of the project imports.
+
+Each call is replaced by the macro's expression where it is given no value and is one expression, and otherwise by a block that names each value the call gives, in the order the call is written, and then holds the macro's code. Where such a value borrows one that nothing names, that one is named before it: `show!(&greeting())` has `const given: String = greeting();` and then `const text: &String = &given;`. Code the call gives stands where the macro pastes it, a type parameter is written as the type the call gives it, and `#return` as `return`. An `#if` is replaced by the code it chose and a `#for` by the code of each pass, one after another, in the macro and in the file; a pass that declares something keeps its braces. A name that `$` inserts is written as that name, and a type as that type. A name the text has nothing for - the item of a `#for`, a parameter that takes code, a constant that holds code - is written as what each expression that reads it gave: `$field.name` in an f-string as the letters, `field.offset` as the number. A number has a suffix, `8i64`, only where nothing else says its type; one written in the file that changes nothing is left out too. A statement that only ran while compiling and read such a name, a constant that holds code, and an `#execute` or a `#f();` among declarations that declares nothing, are left out. A macro's declaration is printed as it is written.
+
+What differs between the types a generic function is used with has no one text: an `#if`, a `#for` or an insertion that asks about them is printed as it is written, and so is a macro call whose code does. So is an attribute whose code asks about them, with those below it that give its target other contents or another body: it sees what was there before them. The same goes for code where `$` inserts a function or a method and its name alone may mean another: `value.$each()` calls the method that was found, and `value.level()` would call the type's own `level`. Where the code as written would mean something else in its new place, it is changed so that it does not:
+
+- a variable of the macro that would hide one the pasted code uses is renamed, `value` to `value_2`, and the value a macro is called on, `this` in the macro, is `receiver`;
+- a name of another module that the macro's own module can write short is written by its full path;
+- a `break` or `continue` in the caller's code that leaves a loop of the macro as well sets a variable, `stopped` or `skipped`, which each loop it leaves then asks;
+- parentheses are put around what an operator or a condition would otherwise read differently.
+
+Two things a macro call can do are not to be had by writing its code out. A macro's code may name what is private to the macro's module, which the calling file may not: the text is then printed with a note on the standard error that says which of its lines do not build, and why. And a program that asks where it is, with `intrinsics::location()` or in a panic's message, is told the lines of the printed text.
+
+**Source layout.** `cryo fmt`, and the language server's Format Document, decide where each line starts and nothing else inside a line, so columns lined up by hand stay lined up. A line that starts a statement, declaration, field, variant, match arm or list entry inside a `{ }` block - one whose `{` ends its line - is indented four spaces past the line that opened the block, and the block's `}` and an access label (`public:`) line up with that line. A `{` that ends a function's return type, `where` clause or `else` written on a line of its own belongs to the line that statement started on, and so does one that ends a wrapped parameter list or condition. What a macro is made of is laid out by the same rules: the braces of `#if`, `#for` and `#block` are a block, an `#else` starting a line lines up with its `#if`, and an `on target: #struct` on a line of its own belongs to the `macro ![name]` above it. Every other line continues the line above it and keeps its offset from the most recent line indented by that rule, which is how a wrapped argument list, a hand-aligned struct literal, or a block opened inside an expression (`= if (...) {`) keeps its shape while moving with its statement. A comment-only line indented past a line ending in a comment continues that comment, and comment-only lines directly above a `}` at its indentation stay with the `}`. The interior lines of a block comment move with its first line; the interior lines of a string literal, and the trailing spaces of a line a string continues past, are never changed. Trailing whitespace is removed, tabs that indent become spaces, blank lines at the start and end of the file are removed and a run of more than two becomes two, each line keeps its own terminator (`\n` or `\r\n`), and the file ends with one. A file that does not lex, or whose brackets do not balance, is left as it is and reported; before a result is written it is lexed again and must give the same tokens, comments compared without their whitespace.
 
 **The version string.** `cryo -v`, `cryo version` and the banner `cryo` prints with no arguments give the release number, its pre-release label numbered by the count of commits in the history of the commit the compiler was built from, and after a `+` the build: the first eight hex digits of that commit, with `-dirty` when tracked files differed from it (`cryo version 1.0.0-alpha.4073+3f9c2a1b`). Pre-releases order the way the release number reads (`1.0.0-alpha.4073` comes before `1.0.0-alpha.4074`, and both before `1.0.0`); the build part identifies a binary and does not order it. A release (no label) carries no count, and neither does a label whose last dot-separated part is a number, which names one pre-release itself (`1.0.0-rc.1`, after every `1.0.0-alpha` and before `1.0.0`). The release number and the label are `VERSION` and `PRERELEASE` in `compiler/src/compiler/utils/build_stamp.cryo`; the count is recorded by `cryo stamp`, and a binary stamped by a `cryo stamp` that does not record it prints the label unnumbered. The language server reports the same version string as its `serverInfo.version`. Every release artifact is named by the version without its build part (`cryo-1.0.0-alpha.4073-linux-x86_64.tar.gz`), and is published from `main` as a pre-release while `PRERELEASE` is set.
 
@@ -7572,8 +9573,8 @@ Accepted by `build` / `run` / `test` / `check` as noted; run `cryo help flags` o
 | `--no-link`           | `cryo build` only: compile every module to its object and stop before the link, for any target. A library's archive is still made.     |
 | `--locked`            | Verify the `cryoconfig.lock` vendor and native-library entries instead of re-recording them; error if one is missing or out of date.    |
 | `-Werror`             | Report every warning as an error and fail the build on it; a stdlib archive the build has to make is built with it too.                 |
-| `-Werror=W0017,...`   | Report the warnings named as errors and fail the build on them, in the build's own reports only (not a stdlib archive's build). A name that is not a warning code is refused. `cryo test` passes it to every test project's build; plain `-Werror` it does not, since a project may assert the warnings it reports. |
-| `--apply-fixes`       | Make every machine-applicable suggestion the build reports in the project's own files (never the stdlib's or a vendor binding's), then build again once; a suggestion overlapping one already made is left for the next build. |
+| `-Werror=W0017,...`   | Report the warnings named as errors and fail the build on them, in the build's own reports only (not a stdlib archive's build). A name that is not a warning code is refused, and the option given again adds to the names. `cryo check` takes both forms too. `cryo test` passes it to every test project's build; plain `-Werror` it does not, since a project may assert the warnings it reports. |
+| `--apply-fixes`       | Make every machine-applicable suggestion the build reports in the project's own files (never the stdlib's or a vendor binding's), then build again once. Several missing imports of a file are added together, in the order of their text and each once; any other suggestion overlapping one already made, or a second import that brings in the same name, is left for the next build. |
 | `-o`, `--output PATH` | Redirect output for single-file builds; the output kind is inferred from the extension (`.o`, `.s`, `.ll`, or an executable).           |
 
 Test-only flags: `--suite=NAME`, `--ignored`, `--list`, `--exact`, `-q` / `--quiet`.
@@ -7636,7 +9637,7 @@ The promise has these limits, each stated here so that none of them surprises:
 - **String literals.** An unannotated string literal is a `string` in 1.0
   ([section 1.4](#14-literals)). A 1.x release may infer it as `Str` instead; a
   literal whose type is written or asked for keeps that type.
-- **Reserved words.** The words reserved for future use (`macro`, `yield`,
+- **Reserved words.** The words reserved for future use (`yield`,
   `auto`, `unsigned`, `tuple`, `optional`; [section 1.2](#12-keywords) and
   [section 21](#21-reserved-syntax)) and the reserved forms of section 21 may
   gain a meaning in a 1.x release. No other word becomes a keyword before 2.0.

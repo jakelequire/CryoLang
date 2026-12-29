@@ -1,54 +1,71 @@
 /// The whole program in HIR: one owner for each declaration with a
 /// signature or a body of its own, holding every node written in it, and
 /// each module's items in the order they are written.  No node points at
-/// another, at the syntax tree, or into another owner; HIR is never written
-/// to once it is lowered.
+/// another, at the syntax tree, or into another owner.  A body may be given
+/// more nodes once it is lowered; one it has is never written to.
 
 namespace compiler::hir::program;
 
-import compiler::ast::{ Directive, LiteralKind, NodeId };
+import compiler::ast::{ Directive, LiteralKind };
 import compiler::diag::{ SourceSpan };
 import compiler::hir::{
-    HirBound, HirExpression, HirExpressionId, HirExpressionKind, HirItem, HirItemKind, HirLocal, HirLocalId, HirLoopId, HirOrigin, HirPattern, HirPatternId,
-    HirPatternKind, HirStatement, HirStatementId, HirStatementKind, HirTraitReference, HirType, HirTypeId, HirTypeKind, OwnerId,
+    HirBound, HirContents, HirExpression, HirExpressionId, HirExpressionKind, HirField, HirGivenType, HirItem, HirItemKind, HirLocal, HirLocalId, HirNodeList, HirNodes, HirOrigin, HirPattern,
+    HirPatternId, HirPatternKind, HirRun, HirRunPlace, HirStatement, HirStatementId, HirStatementKind, HirTraitReference, HirType, HirTypeId, HirTypeKind, OwnerId,
+    UnmarkedArguments, WrittenExpression, WrittenPattern,
 };
 import compiler::names::{ DefId, DefKey, ResBase, SymbolID, SymbolKey, SymbolStr };
 import std::alloc::allocator::{ GlobalAllocator };
+import std::alloc::box::{ Box };
 import std::collections::hashmap::{ HashMap };
 import std::core::hash::{ FnvHasher };
 import std::core::intrinsics;
 
-/// A call whose type arguments are written without the `::` before them,
-/// `f<T>(x)`, and its `<`.
-type struct UnmarkedArguments {
-    call:  HirExpressionId;
-    angle: SourceSpan;
-}
+/// How far the nodes of an owner go: what comes after is code pasted since.
+type struct HirExtent {
+    types:       i64;
+    expressions: i64;
+    statements:  i64;
 
-/// The expression the syntax node `node` was lowered to: more than one node
-/// may be one expression, and one the compiler wrote is no node's.
-type struct WrittenExpression {
-    node:       NodeId;
-    expression: HirExpressionId;
-}
-
-type struct WrittenPattern {
-    node:    NodeId;
-    pattern: HirPatternId;
+    /// Before the first node.
+    static nothing() -> HirExtent { return HirExtent { types: 0, expressions: 0, statements: 0 }; }
 }
 
 type struct HirOwner {
     /// Its position among the program's owners, given as it is added.
     id:          OwnerId;
+    /// The function it is a version of, the same source lowered once more for
+    /// one set of types; none for what the program writes.
+    version_of:  Option<OwnerId>;
+    /// Whether it is what a generic type, or a block of its methods, holds for one
+    /// instance of the type, or a member of that.
+    is_of_instance: boolean = false;
+    /// The position in the module graph of the module it is written in, given
+    /// with it: a file with no namespace has no name to find it by.
+    module_index: u32;
     item:        HirItem;
     origin:      HirOrigin;
-    types:       [HirType];
-    expressions: [HirExpression];
-    patterns:    [HirPattern];
-    statements:  [HirStatement];
-    locals:      [HirLocal];
+    types:       HirNodeList<HirType>;
+    expressions: HirNodeList<HirExpression>;
+    patterns:    HirNodeList<HirPattern>;
+    statements:  HirNodeList<HirStatement>;
+    locals:      HirNodeList<HirLocal>;
     loop_count:  u32;
+    /// How many lambdas it has, where it is a version; none for any other.
+    version_lambdas: Option<u32>;
     unmarked:    [UnmarkedArguments];
+    /// The expressions that run while compiling, or name what ran, each after
+    /// those it holds.
+    runs:        [HirExpressionId];
+    /// Where each of those runs is written.
+    run_places:  [HirRunPlace] = [];
+    /// Whether its body holds code that runs while compiling, or calls a macro
+    /// whose code does.
+    runs_code:   boolean;
+    /// Whether a length in it is computed, a type is one that code gives or a
+    /// variant's value is written.
+    is_computed: boolean = false;
+    /// Each type that `$` inserts at the start of a path in it.
+    given_types: [HirGivenType] = [];
     /// What was written as each expression and each pattern, for a tool that
     /// asks about the program as written.
     written_expressions: [WrittenExpression];
@@ -57,6 +74,72 @@ type struct HirOwner {
     /// for a function with no body, and for every other item, whose values
     /// are named in the item itself.
     body:        Option<HirExpressionId>;
+    /// Whether it is a function whose body is not lowered yet, for a name in it is
+    /// not declared, or a type whose contents an attribute has not given yet.
+    is_body_left: boolean = false;
+    /// Each piece of code pasted in it.
+    pasted:      [HirExpressionId];
+    /// Where the body that the function is written with is put in this one, which an
+    /// attribute gave it; none where it is not.
+    written_body: Option<SourceSpan> = Option::None;
+
+    /// The owner `item` is, holding `nodes`, before a program has it.
+    static new(item: HirItem, origin: HirOrigin, body: Option<HirExpressionId>, nodes: HirNodes) -> HirOwner {
+        mut owner: HirOwner = HirOwner {
+            id: OwnerId { index: 0 }, version_of: Option::None, module_index: 0, item: item, origin: origin, types: HirNodeList::new(), expressions: HirNodeList::new(),
+            patterns: HirNodeList::new(), statements: HirNodeList::new(), locals: HirNodeList::new(), loop_count: 0, version_lambdas: Option::None, unmarked: [], runs: [], runs_code: false,
+            written_expressions: [], written_patterns: [], body: body, pasted: [],
+        };
+        owner.append(nodes);
+        return owner;
+    }
+
+    /// Whether it is written with a body, lowered or not.
+    has_body(&this) -> boolean { return this.body.is_some() || this.is_body_left; }
+
+    /// Give it `nodes`, which are numbered from where its own end.
+    append(mut &this, nodes: HirNodes) -> void {
+        this.types.append(nodes.types);
+        this.expressions.append(nodes.expressions);
+        this.patterns.append(nodes.patterns);
+        this.statements.append(nodes.statements);
+        this.locals.append(nodes.locals);
+        this.loop_count = nodes.loop_count;
+        this.version_lambdas = nodes.version_lambdas;
+        for (unmarked in nodes.unmarked) { this.unmarked.push(unmarked); }
+        this.runs.append(&nodes.runs);
+        for (place in nodes.run_places) { this.run_places.push(place); }
+        this.runs_code = this.runs_code || nodes.runs_code;
+        this.is_computed = this.is_computed || nodes.is_computed;
+        if (this.written_body.is_none()) { this.written_body = nodes.written_body; }
+        this.given_types.append(&nodes.given_types);
+        for (written in nodes.written_expressions) { this.written_expressions.push(written); }
+        for (written in nodes.written_patterns) { this.written_patterns.push(written); }
+    }
+
+    /// Whether it is lowered for one set of types, and built where something uses
+    /// it with those.
+    is_for_types(&this) -> boolean { return this.version_of.is_some() || this.is_of_instance; }
+
+    /// Where `called`, which runs while compiling, is written; none for any other.
+    run_place(&this, called: HirExpressionId) -> Option<HirRunPlace> {
+        for (place in this.run_places.iterate_references()) { if (place.called == called) { return Option::Some(*place); } }
+        return Option::None;
+    }
+
+    /// How many nodes of each kind it has.
+    extent(&this) -> HirExtent {
+        return HirExtent { types: this.types.length(), expressions: this.expressions.length(), statements: this.statements.length() };
+    }
+
+    /// The body of a function, or the value a global starts with; none for
+    /// any other item, and where neither is written.
+    value_or_body(&this) -> Option<HirExpressionId> {
+        return match (&this.item.kind) {
+            HirItemKind::Global(declared) => { declared.initializer }
+            _                             => { this.body }
+        };
+    }
 
     type_at(&this, id: HirTypeId) -> &HirType { return &this.types[id.index as i64]; }
 
@@ -77,6 +160,14 @@ type struct HirOwner {
 
     expression(&this, id: HirExpressionId) -> &HirExpression { return &this.expressions[id.index as i64]; }
 
+    /// The run that the expression `id` is; none for any other.
+    run_at(&this, id: HirExpressionId) -> Option<&HirRun> {
+        return match (&this.expression(id).kind) {
+            HirExpressionKind::Run(run) => { Option::Some(&run) }
+            _                           => { Option::None }
+        };
+    }
+
     /// Whether `id` is the literal `null`.
     is_null(&this, id: HirExpressionId) -> boolean {
         return match (&this.expression(id).kind) {
@@ -91,10 +182,29 @@ type struct HirOwner {
 
     local(&this, id: HirLocalId) -> &HirLocal { return &this.locals[id.index as i64]; }
 
+    /// Whether `id` is what code gave while the program was compiled, or a value
+    /// it holds.
+    is_run(&this, id: HirExpressionId) -> boolean {
+        return match (&this.expression(id).kind) {
+            HirExpressionKind::Run(_) | HirExpressionKind::Captured(_) => { true }
+            _                                                          => { false }
+        };
+    }
+
+    /// Whether `id` is code that is written there.
+    is_code(&this, id: HirExpressionId) -> boolean {
+        return match (&this.expression(id).kind) {
+            HirExpressionKind::Code(_) | HirExpressionKind::Template(_) => { true }
+            _                                                           => { false }
+        };
+    }
+
+    /// Whether `id` is a block that is a statement: it gives no value, and
+    /// none is wanted of it.
     is_block(&this, id: HirExpressionId) -> boolean {
         return match (&this.expression(id).kind) {
-            HirExpressionKind::Block(_) => { true }
-            _                           => { false }
+            HirExpressionKind::Block(block) => { !block.gives_value && !block.is_value }
+            _                               => { false }
         };
     }
 
@@ -131,8 +241,10 @@ type struct HirOwner {
     /// Whether `id` is written as a statement alone, and so gives no value.
     private is_statement(&this, id: HirExpressionId) -> boolean {
         return match (&this.expression(id).kind) {
-            HirExpressionKind::Block(_) | HirExpressionKind::Loop(_) | HirExpressionKind::Break(_) | HirExpressionKind::Continue(_)
-                | HirExpressionKind::Return(_) | HirExpressionKind::Assembly(_) => { true }
+            HirExpressionKind::Loop(_) | HirExpressionKind::Break(_) | HirExpressionKind::Continue(_) | HirExpressionKind::Return(_)
+                | HirExpressionKind::Assembly(_) => { true }
+            HirExpressionKind::Block(_)       => { this.is_block(id) }
+            HirExpressionKind::Choice(choice) => { !choice.gives_value }
             HirExpressionKind::If(_, then_branch, _) => { this.is_block(then_branch) }
             _ => { false }
         };
@@ -145,76 +257,6 @@ type struct HirOwner {
             if (this.unmarked[i].call == id) { return Option::Some(this.unmarked[i].angle); }
         }
         return Option::None;
-    }
-}
-
-/// The nodes of the owner being lowered, numbered as they are added.
-type struct HirNodes {
-    types:       [HirType];
-    expressions: [HirExpression];
-    patterns:    [HirPattern];
-    statements:  [HirStatement];
-    locals:      [HirLocal];
-    loop_count:  u32;
-    unmarked:    [UnmarkedArguments];
-    written_expressions: [WrittenExpression];
-    written_patterns:    [WrittenPattern];
-
-    static new() -> HirNodes {
-        return HirNodes {
-            types: [], expressions: [], patterns: [], statements: [], locals: [], loop_count: 0, unmarked: [], written_expressions: [],
-            written_patterns: [],
-        };
-    }
-
-    /// Keep that `expression` is what the syntax node `node` was lowered to.
-    wrote_expression(mut &this, node: NodeId, expression: HirExpressionId) -> void {
-        if (node.is_valid()) { this.written_expressions.push(WrittenExpression { node: node, expression: expression }); }
-    }
-
-    wrote_pattern(mut &this, node: NodeId, pattern: HirPatternId) -> void {
-        if (node.is_valid()) { this.written_patterns.push(WrittenPattern { node: node, pattern: pattern }); }
-    }
-
-    add_type(mut &this, node: HirType) -> HirTypeId {
-        this.types.push(node);
-        return HirTypeId { index: (this.types.length() - 1) as u32 };
-    }
-
-    add_expression(mut &this, node: HirExpression) -> HirExpressionId {
-        this.expressions.push(node);
-        return HirExpressionId { index: (this.expressions.length() - 1) as u32 };
-    }
-
-    add_pattern(mut &this, node: HirPattern) -> HirPatternId {
-        this.patterns.push(node);
-        return HirPatternId { index: (this.patterns.length() - 1) as u32 };
-    }
-
-    add_statement(mut &this, node: HirStatement) -> HirStatementId {
-        this.statements.push(node);
-        return HirStatementId { index: (this.statements.length() - 1) as u32 };
-    }
-
-    add_local(mut &this, node: HirLocal) -> HirLocalId {
-        this.locals.push(node);
-        return HirLocalId { index: (this.locals.length() - 1) as u32 };
-    }
-
-    add_loop(mut &this) -> HirLoopId {
-        const id: HirLoopId = HirLoopId { index: this.loop_count };
-        this.loop_count += 1;
-        return id;
-    }
-
-    /// The owner these nodes belong to, once its item is lowered.
-    into_owner(this, item: HirItem, origin: HirOrigin, body: Option<HirExpressionId>) -> HirOwner {
-        return HirOwner {
-            id: OwnerId { index: 0 }, item: item, origin: origin, types: this.types, expressions: this.expressions,
-            patterns: this.patterns, statements: this.statements, locals: this.locals,
-            loop_count: this.loop_count, unmarked: this.unmarked, written_expressions: this.written_expressions,
-            written_patterns: this.written_patterns, body: body,
-        };
     }
 }
 
@@ -251,12 +293,34 @@ type struct HirModule {
     directives: [HirPlacedDirectives];
 }
 
+/// Items of one module, declared together.
+type struct HirItemGroup {
+    module_: &HirModule;
+    items:   &[OwnerId];
+    /// Whether the module itself is declared with them: the directives
+    /// written on none of its items.
+    opens_module: boolean;
+}
+
+/// Items to be declared together, in the order the declaration stages walk
+/// them.  What an item of one names is declared by the same list or by one
+/// before it.
+type struct HirItemList {
+    groups: [HirItemGroup];
+}
+
 type struct HirProgram {
 private:
-    owners:        [HirOwner];
+    /// In the order they were added.  Whoever reads one keeps it, so none
+    /// moves when another is added.
+    owners:        [Box<HirOwner>];
+    /// Those the program writes: every one but the versions of functions.
+    written:       [OwnerId];
     modules:       [HirModule];
     /// The owner each definition is, by the definition.
     by_definition: HashMap<DefKey, OwnerId, GlobalAllocator, FnvHasher>;
+    /// The code of each attribute that has a body, by the definition that its struct is.
+    attribute_code: HashMap<DefKey, OwnerId, GlobalAllocator, FnvHasher>;
     /// The traits each type parameter is bounded by, by the parameter; none
     /// for one bounded only as callable.
     by_parameter:  HashMap<SymbolKey, [HirParameterBound], GlobalAllocator, FnvHasher>;
@@ -266,15 +330,80 @@ private:
 public:
     static new() -> HirProgram {
         return HirProgram {
-            owners: [], modules: [], by_definition: HashMap::<DefKey, OwnerId, GlobalAllocator, FnvHasher>::new(),
+            owners: [], written: [], modules: [], by_definition: HashMap::<DefKey, OwnerId, GlobalAllocator, FnvHasher>::new(),
+            attribute_code: HashMap::<DefKey, OwnerId, GlobalAllocator, FnvHasher>::new(),
             by_parameter: HashMap::<SymbolKey, [HirParameterBound], GlobalAllocator, FnvHasher>::new(),
             holders: HashMap::<u32, OwnerId, GlobalAllocator, FnvHasher>::new(),
         };
     }
 
-    owner(&this, id: OwnerId) -> &HirOwner { return &this.owners[id.index as i64]; }
+    owner(&this, id: OwnerId) -> &HirOwner { return this.owners[id.index as i64].get_reference(); }
 
-    owner_count(&this) -> i64 { return this.owners.length(); }
+    /// The owners the program writes, in the order they were lowered.
+    written_owners(&this) -> &[OwnerId] { return &this.written; }
+
+    /// Give the body of `id` the nodes `nodes`, numbered from where its own
+    /// end: the code pasted as `root`.
+    grow(mut &this, id: OwnerId, nodes: HirNodes, root: HirExpressionId) -> void {
+        const owner: mut &HirOwner = this.owners[id.index as i64].get_mutable();
+        owner.append(nodes);
+        owner.pasted.push(root);
+    }
+
+    /// Say that the body of `id` is lowered later.
+    leave_body(mut &this, id: OwnerId) -> void { this.owners[id.index as i64].get_mutable().is_body_left = true; }
+
+    /// Give `id` the body it was left without: `root`, among `nodes`, which are
+    /// numbered from where its own end.
+    give_body(mut &this, id: OwnerId, nodes: HirNodes, root: HirExpressionId) -> void {
+        const owner: mut &HirOwner = this.owners[id.index as i64].get_mutable();
+        owner.append(nodes);
+        owner.body = Option::Some(root);
+        owner.is_body_left = false;
+    }
+
+    /// Give the type `id` the `contents` it was left without, whose nodes are `nodes`,
+    /// numbered from where its own end.
+    give_contents(mut &this, id: OwnerId, nodes: HirNodes, contents: HirContents) -> void {
+        const owner: mut &HirOwner = this.owners[id.index as i64].get_mutable();
+        owner.append(nodes);
+        owner.is_body_left = false;
+        match (contents) {
+            HirContents::Fields(fields)     => {
+                match (&owner.item.kind) {
+                    HirItemKind::Struct(declared) | HirItemKind::Union(declared) => { declared.fields = fields; }
+                    _                                                            => { panic("fields are given to what is no struct and no union", intrinsics::location()); }
+                }
+            }
+            HirContents::Variants(variants) => {
+                match (&owner.item.kind) {
+                    HirItemKind::Enum(declared) => { declared.variants = variants; }
+                    _                           => { panic("variants are given to what is no enum", intrinsics::location()); }
+                }
+            }
+        }
+    }
+
+    /// Have `item` and its members be what one instance of a generic type holds.
+    give_to_instance(mut &this, item: OwnerId) -> void {
+        const members: &Slice<OwnerId> = this.owner(item).item.members();
+        for (mut i: i64 = 0; i < members.length(); i++) { this.owners[members[i].index as i64].get_mutable().is_of_instance = true; }
+        this.owners[item.index as i64].get_mutable().is_of_instance = true;
+    }
+
+    /// Add `version`, the function `written` lowered once more.
+    add_version(mut &this, mut version: HirOwner, written: OwnerId) -> OwnerId {
+        const id: OwnerId = OwnerId { index: this.owners.length() as u32 };
+        version.id = id;
+        version.version_of = Option::Some(written);
+        version.module_index = this.owner(written).module_index;
+        match (this.holder_of(written)) {
+            Option::Some(holder) => { this.holders.insert(id.index, holder); }
+            Option::None         => { }
+        }
+        this.owners.push(Box::new(version));
+        return id;
+    }
 
     /// The owner named `name` among `owners`; none when none is.
     owner_named(&this, owners: &[OwnerId], name: SymbolStr) -> Option<OwnerId> {
@@ -292,9 +421,42 @@ public:
         return this.by_definition.get(&key);
     }
 
+    /// The code that the macro or the attribute `key` puts was lowered as.
+    code_of(&this, key: DefKey) -> Option<OwnerId> {
+        const beside: Option<OwnerId> = this.attribute_code.get(&key);
+        return if (beside.is_some()) { beside } else { this.owner_of(key) };
+    }
+
+    /// Whether the item `id`, which `key` names, is the code of an attribute.
+    is_attribute_code(&this, key: DefKey, id: OwnerId) -> boolean { return this.attribute_code.get(&key) == Option::Some(id); }
+
     /// The type, trait or implementation whose body holds `member`; none for
     /// an item of a module.
     holder_of(&this, member: OwnerId) -> Option<OwnerId> { return this.holders.get(&member.index); }
+
+    /// Whether the types in `id` may name the type parameter `symbol`, its own or that
+    /// of what holds it.
+    is_in_force(&this, id: OwnerId, symbol: SymbolID) -> boolean {
+        if (this.owner(id).item.declares_parameter(symbol)) { return true; }
+        return match (this.holder_of(id)) {
+            Option::Some(holder) => { this.owner(holder).item.declares_parameter(symbol) }
+            Option::None         => { false }
+        };
+    }
+
+    /// Whether the types in `id` may name a type parameter, of its own or of what
+    /// holds it, or `This` of a trait.
+    has_type_parameters(&this, id: OwnerId) -> boolean {
+        if (!this.owner(id).item.generics().is_empty()) { return true; }
+        const holder: &HirItem = &this.owner(match (this.holder_of(id)) {
+            Option::Some(found) => { found }
+            Option::None        => { return false; }
+        }).item;
+        return match (&holder.kind) {
+            HirItemKind::Trait(_) => { true }
+            _                     => { !holder.generics().is_empty() }
+        };
+    }
 
     /// The traits the where-clauses in its scope bound `parameter` by, in
     /// the order they are written.
@@ -325,6 +487,19 @@ public:
         return Option::None;
     }
 
+    /// Every item of the program, the modules in `order`, by their positions
+    /// in the module graph.
+    every_item(&this, order: &[u32]) -> HirItemList {
+        mut groups: [HirItemGroup] = [];
+        for (mut i: i64 = 0; i < order.length(); i++) {
+            match (this.module_at(order[i])) {
+                Option::Some(module_) => { groups.push(HirItemGroup { module_: module_, items: &module_.items, opens_module: true }); }
+                Option::None          => { }
+            }
+        }
+        return HirItemList { groups: groups };
+    }
+
     /// What a new import of `module_` is written after: its last import, else
     /// its first item; no place where it has none.
     import_place(&this, module_: &HirModule) -> SourceSpan {
@@ -337,25 +512,34 @@ public:
         return if (module_.items.is_empty()) { SourceSpan::none() } else { this.owner(module_.items[0]).item.span };
     }
 
-    /// Add `owner`, the definition `key` names where it names one.  A
-    /// second owner for one definition is lowering's defect: one
-    /// declaration lowered twice.
-    add(mut &this, mut owner: HirOwner, key: Option<DefKey>) -> OwnerId {
+    /// Add `owner`, written in the module at `module_index` of the module
+    /// graph, the definition `key` names where it names one.  A second owner
+    /// for one definition is lowering's defect, one declaration lowered twice, but
+    /// for the code of an attribute, which follows its struct.
+    add(mut &this, mut owner: HirOwner, module_index: u32, key: Option<DefKey>) -> OwnerId {
         const id: OwnerId = OwnerId { index: this.owners.length() as u32 };
         owner.id = id;
+        owner.module_index = module_index;
         match (key) {
             Option::Some(k) => {
-                if (this.by_definition.contains_key(&k)) {
+                const is_code: boolean = match (&owner.item.kind) {
+                    HirItemKind::Macro(_) => { true }
+                    _                     => { false }
+                };
+                const is_known: boolean = this.by_definition.contains_key(&k);
+                if (is_known && (!is_code || this.attribute_code.contains_key(&k))) {
                     panic("a definition was lowered to HIR twice", intrinsics::location());
                 }
-                this.by_definition.insert(k, id);
+                if (is_known) { this.attribute_code.insert(k, id); } else { this.by_definition.insert(k, id); }
             }
             Option::None => { }
         }
-        this.index_bounds(&owner, id);
+        // What a function was before an attribute has the parameters of that function.
+        if (owner.item.original_of.is_none()) { this.index_bounds(&owner, id); }
         const members: &Slice<OwnerId> = owner.item.members();
         for (mut i: i64 = 0; i < members.length(); i++) { this.holders.insert(members[i].index, id); }
-        this.owners.push(owner);
+        this.owners.push(Box::new(owner));
+        this.written.push(id);
         return id;
     }
 
@@ -380,7 +564,18 @@ public:
         }
     }
 
-    add_module(mut &this, module_: HirModule) -> void { this.modules.push(module_); }
+    /// Add the module at `index` in the module graph, with nothing in it.
+    open_module(mut &this, index: u32, definition: DefId) -> void {
+        this.modules.push(HirModule { index: index, definition: definition, items: [], directives: [] });
+    }
+
+    /// The module opened at `index` in the module graph, to be given more items.
+    opened_module(mut &this, index: u32) -> mut &HirModule {
+        for (mut i: i64 = 0; i < this.modules.length(); i++) {
+            if (this.modules[i].index == index) { return &this.modules[i]; }
+        }
+        panic("items are lowered into a module nothing opened", intrinsics::location());
+    }
 
     /// Add `item`, which no module writes, after the items of the one that
     /// writes `beside`.

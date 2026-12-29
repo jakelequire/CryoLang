@@ -87,6 +87,26 @@ type struct PatternRefusals {
         this.ctx.emit_diagnostic(diag);
     }
 
+    /// Refuse (E0113) the pattern at `span` that names the member `member` of
+    /// the type parameter `parameter`.
+    member_of_parameter(&this, parameter: string, member: string, span: SourceSpan) -> void {
+        mut diag: Diagnostic = Diagnostic::error(ErrorCode::E0113_INVALID_PATTERN,
+            f"`{parameter}::{member}` is no pattern: `{parameter}` is a type parameter, and may stand for a type with no `{member}`");
+        diag = diag.at_with_label(span, f"a member of the type parameter `{parameter}`");
+        diag = diag.help(f"take the type itself where only one is meant, or go through the variants of whichever it is, `#for (variant in variants_of({parameter})) {{ ... }}` among the arms, with `{parameter}::$variant` as the pattern");
+        this.ctx.emit_diagnostic(diag);
+    }
+
+    /// Refuse (E0113) the pattern at `span` that names the member `member` of
+    /// `This` in a trait's own declaration.
+    member_of_implementor(&this, member: string, span: SourceSpan) -> void {
+        mut diag: Diagnostic = Diagnostic::error(ErrorCode::E0113_INVALID_PATTERN,
+            f"`This::{member}` is no pattern here: `This` is whichever type implements the trait, and may have no `{member}`");
+        diag = diag.at_with_label(span, "a member of the implementing type");
+        diag = diag.help("declare a method in the trait for what is asked here, and have each type that implements it answer");
+        this.ctx.emit_diagnostic(diag);
+    }
+
     /// Refuse (E0362) the pattern at `span` of the variant `written`, which
     /// holds `held` values, where it writes `count` of them, and at least
     /// one.
@@ -99,14 +119,14 @@ type struct PatternRefusals {
     }
 
     /// Refuse (E0406) a pattern that names the variant `variant`, written at
-    /// `span`, which `matched` does not have.  Accepted, the arm would never
-    /// match, and the case it is written for would go to whatever else
-    /// covers it.
-    unknown_variant(&this, matched: EnumType*, variant: SymbolStr, span: SourceSpan) -> void {
+    /// `span`, which `matched`, the enum `value`, does not have.  Accepted, the
+    /// arm would never match, and the case it is written for would go to
+    /// whatever else covers it.
+    unknown_variant(&this, matched: EnumType*, value: TypeRef, variant: SymbolStr, span: SourceSpan) -> void {
         const written: string = this.ctx.resolve_str(variant);
         mut diag: Diagnostic = Diagnostic::error(ErrorCode::E0406_UNKNOWN_ENUM_VARIANT,
-            fmt::format("enum `%s` has no variant named `%s`", this.ctx.intern_table.shown(matched.qualified_name), written));
-        diag = diag.at_with_label(span, "not a variant of this enum");
+            f"enum `{this.shown(value)}` has no variant named `{written}`");
+        diag = this.ctx.with_left_out_member(&diag.at_with_label(span, "not a variant of this enum"), variant, value, span);
         mut candidates: [string] = [];
         for (mut i: i64 = 0; i < matched.variants.length(); i++) { candidates.push(matched.variants[i].display_name(this.ctx.intern_table)); }
         diag = diag.did_you_mean(written, candidates, "variant", span, true);
@@ -166,7 +186,7 @@ type struct PatternRefusals {
     private compares_by_value(&this, ty: TypeRef) -> boolean {
         return match (this.ctx.type_arena.kind_of(ty)) {
             TypeKind::Int | TypeKind::Char | TypeKind::Bool | TypeKind::Float | TypeKind::String => { true }
-            TypeKind::Enum => { this.ctx.type_arena.lookup(ty).as_enum().is_simple_enum() }
+            TypeKind::Enum => { !this.ctx.generic_registry.lacks_contents(ty) && this.ctx.type_arena.lookup(ty).as_enum().is_simple_enum() }
             _              => { false }
         };
     }
@@ -192,9 +212,7 @@ type struct PatternRefusals {
         if (held > arity && last_element.has_location()) {
             mut discards: string = "";
             for (mut i: i64 = arity; i < held; i++) { discards = fmt::format("%s, _", discards).into_raw(); }
-            const at: SourceSpan = SourceSpan::new(last_element.file, last_element.end_line, last_element.end_col,
-                last_element.end_line, last_element.end_col);
-            diag = diag.suggest(Suggestion::machine_applicable(at, discards,
+            diag = diag.suggest(Suggestion::machine_applicable(last_element.end_point(), discards,
                 if (held - arity == 1) { "discard the remaining element with `_`" } else { "discard the remaining elements with `_`" }));
         } else if (held < arity) {
             diag = diag.help(if (arity - held == 1) {
@@ -244,7 +262,7 @@ type struct PatternRefusals {
             fmt::format("field `%s` bound more than once in destructure", field));
         diag = diag.at_with_label(span, fmt::format("duplicate binding for `%s`", field));
         if (previous.has_location() && span.has_location()) {
-            const removal: SourceSpan = SourceSpan::new(span.file, previous.end_line, previous.end_col, span.end_line, span.end_col);
+            const removal: SourceSpan = span.part(previous.end_line, previous.end_col, span.end_line, span.end_col);
             diag = diag.suggest(Suggestion::machine_applicable(removal, "", fmt::format("remove the duplicate binding `%s`", field)));
         }
         this.ctx.emit_diagnostic(diag);
@@ -256,7 +274,7 @@ type struct PatternRefusals {
         const field: string = this.ctx.resolve_str(name);
         mut diag: Diagnostic = Diagnostic::error(ErrorCode::E0350_STRUCT_FIELD_NOT_FOUND,
             fmt::format("no field `%s` on type `%s`", field, this.shown(value)));
-        diag = diag.at_with_label(span, "unknown field");
+        diag = this.ctx.with_left_out_member(&diag.at_with_label(span, "unknown field"), name, value, span);
         diag = diag.did_you_mean(field, fields, "field", span, true);
         this.ctx.emit_diagnostic(diag);
     }
@@ -365,8 +383,8 @@ type struct PatternRefusals {
     /// Refuse (E0405) the `match` at `span` on `subject`, of type `matched`,
     /// whose arms leave the values of `missing` to none of them.  `last` is
     /// its last arm, after which one for each is suggested; no location
-    /// where it has none.
-    not_covered(&this, missing: &[string], span: SourceSpan, subject: SourceSpan, matched: TypeRef, last: SourceSpan) -> void {
+    /// where it has none.  No arm names the variants `unnamed`.
+    not_covered(&this, missing: &[string], unnamed: &[SymbolStr], span: SourceSpan, subject: SourceSpan, matched: TypeRef, last: SourceSpan) -> void {
         const count: i64 = missing.length();
         const shown: i64 = if (count < 4) { count } else { 4 };
         mut listed: string = fmt::format("`%s`", missing[0]).into_raw();
@@ -382,6 +400,7 @@ type struct PatternRefusals {
             fmt::format("non-exhaustive match: %s %s not covered", listed, if (count == 1) { "is" } else { "are" }));
         diag = diag.at(span);
         diag = diag.also_at(subject, fmt::format("no arm below matches every value of `%s`", this.ctx.type_resolver.message_display(matched)));
+        diag = this.ctx.with_added_members(&diag, unnamed, matched, "variant");
         diag = diag.with_note("add an arm for each missing pattern, or `_ => { ... }` to catch the rest");
         if (last.has_location()) {
             mut arms: string = "";

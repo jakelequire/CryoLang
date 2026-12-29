@@ -21,9 +21,9 @@
 namespace compiler::resolver::stamp_check;
 
 import compiler::ast::{
-    BinaryExpr, BindingPattern, CoalesceExpr, DeclarationNode, EnumPattern, ExpressionNode, ForInStmt, FormatStringExpr, IdentifierExpr, ImplBlock, NewExpr,
-    Node, NodeId, Pattern, PatternBinding, ProgramNode, RangeExpr, ScopeResolutionExpr, Stmt, StructExpr, ThreeWayComparisonExpr, TraitBound, TraitRef,
-    TuplePattern, TypeAnnotation, Walk,
+    BinaryExpr, BindingPattern, BlockStmt, CoalesceExpr, CodePass, CompileTimeForm, DeclarationNode, DeclStmt, DirectiveNode, EnumPattern, ExpressionNode, ForInStmt,
+    FormatStringExpr, FunctionDecl, IdentifierExpr, ImplBlock, NewExpr, Node, NodeId, Pattern, PatternBinding, RangeExpr, ScopeResolutionExpr, StaticAssertItem, Stmt, StructExpr,
+    ThreeWayComparisonExpr, TraitBound, TraitRef, TuplePattern, TypeAnnotation, Walk, WrittenName,
 };
 import compiler::resolver::{ Reading, Resolutions };
 import std::core::option::{ Option };
@@ -75,8 +75,12 @@ implement enum StampSite {
 type struct StampCheck {
     /// What the name layer recorded.
     table: Resolutions*;
+    /// The pass over the code checked that is checked now.
+    private pass: CodePass;
     /// Name-bearing slots found unanswered.
     unanswered: u64;
+    /// The body of the function being checked, where that is left; null for none.
+    private left_body: Stmt*;
     /// Where the first one was written, and what it is.
     first_site: string;
     /// Set only by the compiler's own test of this check: the label of a
@@ -87,7 +91,7 @@ type struct StampCheck {
     plant: string;
 
     static new(plant: string, table: Resolutions*) -> StampCheck {
-        return StampCheck { table: table, unanswered: 0, first_site: "", plant: plant };
+        return StampCheck { table: table, pass: CodePass::as_written(), unanswered: 0, left_body: null, first_site: "", plant: plant };
     }
 
     /// A slot no resolver answered.  `Lang` is a claimed language item,
@@ -102,7 +106,7 @@ type struct StampCheck {
     /// The name-bearing node `id`: answered when the table recorded an
     /// answer for it.
     note(mut &this, id: NodeId, what: StampSite, span: SourceSpan) -> void {
-        this.note_slot(this.table.name(id), what, span);
+        this.note_slot(this.table.name(this.pass.of(id)), what, span);
     }
 
     note_slot(mut &this, slot: ResSlot, what: StampSite, span: SourceSpan) -> void {
@@ -117,7 +121,7 @@ type struct StampCheck {
 
     /// How the node `id` is read, when the name layer recorded a reading.
     reading_of(&this, id: NodeId) -> Option<Reading> {
-        return match (this.table.reading(id)) {
+        return match (this.table.reading(this.pass.of(id))) {
             Option::Some(r) => { Option::Some(*r) }
             Option::None    => { Option::None }
         };
@@ -151,24 +155,87 @@ type struct StampCheck {
         this.unanswered = this.unanswered + 1;
     }
 
-    check_program(mut &this, program: ProgramNode*) -> void {
-        if (program == null) { return; }
-        this.walk_program(program);
+    /// Check `body`, one that was left, as it is in `pass`.
+    check_body(mut &this, body: Stmt*, pass: CodePass) -> void {
+        this.pass = pass;
+        this.walk_stmt(body);
+    }
+
+    /// Check `items`, those of a file or those chosen in it, as they are in `pass`.
+    /// Of a form among them only what decides it is resolved yet.
+    check_items(mut &this, items: &[Node], pass: CodePass) -> void {
+        this.pass = pass;
+        for (mut i: i64 = 0; i < items.length(); i++) {
+            const form: CompileTimeForm* = CompileTimeForm::in_place_of(items[i]);
+            if (form == null) {
+                match (items[i]) {
+                    Node::StaticAssertion(assertion) => { this.walk_static_assertion(assertion); }
+                    _                                => { this.walk_node(items[i]); }
+                }
+                continue;
+            }
+            match (*form) {
+                CompileTimeForm::If(choice)    => { this.walk_expr(choice.condition); }
+                CompileTimeForm::For(repeated) => { this.walk_expr(repeated.collection); }
+                CompileTimeForm::Code(given, _) => { this.walk_expr(given); }
+                _                              => { }
+            }
+        }
     }
 }
 
 implement trait Walk for struct StampCheck {
-    /// The program's items, then its `static_assert` conditions.
-    walk_program(mut &this, n: ProgramNode*) -> void {
-        ProgramNode::walk_children(n, this);
-        for (mut i: i64 = 0; i < n.static_asserts.length(); i++) {
-            this.walk_expr(n.static_asserts[i].cond);
-        }
+    pass_walked(&this) -> CodePass { return this.pass; }
+    walk_in(mut &this, pass: CodePass) -> void { this.pass = pass; }
+
+    /// A body that is left is checked once it is there.
+    walk_function(mut &this, d: DeclarationNode*, n: FunctionDecl*) -> void {
+        const around: Stmt* = this.left_body;
+        this.left_body = if (this.table.is_body_left(this.pass.of(d.id))) { n.body } else { null };
+        FunctionDecl::walk_children(n, this);
+        this.left_body = around;
+    }
+
+    /// What `$` inserts as a name that the pass knows was read where it was decided.
+    walk_name(mut &this, name: &WrittenName) -> void {
+        if (name.inserted(this.pass) != null) { WrittenName::walk_children(name, this); }
     }
 
     walk_identifier(mut &this, e: ExpressionNode*, n: IdentifierExpr*) -> void {
-        this.note(e.id, StampSite::Identifier, e.span);
+        match (this.reading_of(e.id)) {
+            // No declaration is its answer.
+            Option::Some(Reading::CodeFunction(_)) => { }
+            // It has one for each place the code around it is put.
+            Option::Some(Reading::WherePut(_))     => { }
+            // A keyword is no name.
+            _ if (n.is_this_type_keyword)          => { }
+            _                                      => { this.note(e.id, StampSite::Identifier, e.span); }
+        }
         IdentifierExpr::walk_children(n, this);
+    }
+
+    /// An attribute that nothing declares is warned about, and what it is given is
+    /// never read.
+    walk_directive_on(mut &this, d: DeclarationNode*, n: DirectiveNode*) -> void {
+        if (n.used != null && !this.table.name(this.pass.of(n.used.name.id)).is_pending()) { this.walk_directive(n); }
+    }
+
+    /// What is above a static assertion is a gate, or refused.
+    walk_static_assertion(mut &this, n: StaticAssertItem*) -> void { this.walk_expr(n.cond); }
+
+    walk_decl_stmt(mut &this, s: Stmt*, n: DeclStmt*) -> void {
+        if (n.may_be_local()) { DeclStmt::walk_children(n, this); }
+    }
+
+    walk_block(mut &this, s: Stmt*, n: BlockStmt*) -> void {
+        if (s == this.left_body) { return; }
+        // Variants are read as such where they are put, and what a block lacks is
+        // looked up again.
+        if (this.table.are_variants(n, this.pass) || this.table.is_lacking(this.pass.of(s.id))) { return; }
+        const around: CodePass = this.pass;
+        if (n.items != null) { this.pass = n.items.where_written(around); }
+        BlockStmt::walk_children(n, this);
+        this.pass = around;
     }
 
     walk_scope_resolution(mut &this, e: ExpressionNode*, n: ScopeResolutionExpr*) -> void {
@@ -270,42 +337,11 @@ implement trait Walk for struct StampCheck {
     walk_annotation(mut &this, ann: TypeAnnotation*) -> void {
         if (ann == null) { return; }
         match (*ann) {
-            TypeAnnotation::Named(n) => {
-                if (n != null) { this.note(n.id, StampSite::TypeName, n.span); }
-            }
-            TypeAnnotation::Pointer(p)   => { if (p != null) { this.walk_annotation(p.inner); } }
-            TypeAnnotation::Reference(r) => { if (r != null) { this.walk_annotation(r.inner); } }
-            TypeAnnotation::Object(o)    => { if (o != null) { this.walk_annotation(o.trait_annotation); } }
-            TypeAnnotation::Array(a) => {
-                if (a != null) {
-                    this.walk_annotation(a.element);
-                    this.walk_expr(a.size_expr);
-                }
-            }
-            TypeAnnotation::Function(f) => {
-                if (f != null) {
-                    this.walk_annotations(&f.parameters);
-                    this.walk_annotation(f.return_type);
-                }
-            }
-            TypeAnnotation::Tuple(t) => { if (t != null) { this.walk_annotations(&t.elements); } }
-            TypeAnnotation::Generic(g) => {
-                if (g != null) {
-                    this.walk_annotation(g.base);
-                    this.walk_annotations(&g.args);
-                }
-            }
-            TypeAnnotation::Optional(o) => {
-                if (o != null) {
-                    this.note(o.id, StampSite::OptionalType, o.question);
-                    this.walk_annotation(o.inner);
-                }
-            }
-            TypeAnnotation::Typeof(t) => { if (t != null) { this.walk_expr(t.operand); } }
-            TypeAnnotation::ImplTrait(it) => { if (it != null) { this.walk_annotations(&it.bounds); } }
-            TypeAnnotation::Projection(p) => { if (p != null) { this.walk_annotation(p.base); } }
-            _ => { }
+            TypeAnnotation::Named(n)    => { if (n.inserted(this.pass) == null) { this.note(n.id, StampSite::TypeName, n.span); } }
+            TypeAnnotation::Optional(o) => { this.note(o.id, StampSite::OptionalType, o.question); }
+            _                           => { }
         }
+        TypeAnnotation::walk_children(ann, this);
     }
 
     walk_bound(mut &this, b: &TraitBound) -> void {
@@ -317,8 +353,8 @@ implement trait Walk for struct StampCheck {
     walk_trait_ref(mut &this, r: &TraitRef) -> void {
         // A language item compiler-written code names, which no scope
         // answers, is answered where the item is claimed.
-        const named: ResSlot = this.table.name(r.id);
-        const answered: boolean = this.table.refused(r.id)
+        const named: ResSlot = this.table.name(this.pass.of(r.id));
+        const answered: boolean = this.table.refused(this.pass.of(r.id))
             || !StampCheck::unanswered_slot(&named);
         if (!answered && r.language_item.is_none()) {
             this.note_missing(StampSite::TraitInBound, r.span);

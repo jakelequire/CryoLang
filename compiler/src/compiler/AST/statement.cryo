@@ -6,7 +6,8 @@
 namespace compiler::ast::statement;
 
 import compiler::ast::{
-    cryo_ast_arena_alloc, DeclarationNode, DirectiveNode, ExpressionNode, MatchArmNode, Node, NodeId, NodeNumbering, StaticMatchArmNode, TypeAnnotation, Walk,
+    CompileTimeForm, cryo_ast_arena_alloc, DeclarationNode, DeclKind, DirectiveNode, ExpressionNode, ExprKind, ItemsOfCode, MatchArmNode, Node, NodeId, NodeNumbering,
+    StaticAssertItem, StaticMatchArmNode, TypeAnnotation, Walk, WrittenName,
 };
 import compiler::diag::{ SourceSpan };
 import compiler::names::{ SymbolStr };
@@ -95,6 +96,43 @@ type struct Stmt {
         return Stmt::of(StmtKind::Loop(new LoopStmt { body: body }), span);
     }
 
+    /// What this statement declares; null where it declares nothing.
+    declares(&this) -> DeclarationNode* {
+        return match (this.kind) {
+            StmtKind::Decl(held) => { held.declaration }
+            StmtKind::Form(form) => {
+                match (*form) {
+                    CompileTimeForm::Const(declared) => { declared }
+                    _                                => { null }
+                }
+            }
+            _ => { null }
+        };
+    }
+
+    /// Whether, as the last statement of a block that gives a value, it gives
+    /// that value with no word of its own about it: a `match`, a block that
+    /// gives one, or an `#if` whose entries end in one.
+    ends_as_value(&this) -> boolean {
+        return match (this.kind) {
+            StmtKind::Block(block) => { block.gives_value() }
+            StmtKind::Match(_) | StmtKind::StaticMatch(_) => { true }
+            StmtKind::Expr(held) => {
+                match (held.expression.kind) {
+                    ExprKind::Match(_) | ExprKind::StaticMatch(_) => { true }
+                    _                                             => { false }
+                }
+            }
+            StmtKind::Form(form) => {
+                match (*form) {
+                    CompileTimeForm::If(choice) => { choice.gives_value() }
+                    _                           => { false }
+                }
+            }
+            _ => { false }
+        };
+    }
+
     /// The block this statement is.  For a statement whose kind is fixed by
     /// where it stands - a function's body, the block under `unsafe` - so
     /// any other kind here is a compiler defect.
@@ -102,6 +140,13 @@ type struct Stmt {
         match (this.kind) {
             StmtKind::Block(b) => { return b; }
             _ => { unreachable(); }
+        }
+    }
+
+    as_for_in(&this) -> ForInStmt* {
+        match (this.kind) {
+            StmtKind::ForIn(repeated) => { return repeated; }
+            _                         => { unreachable(); }
         }
     }
 
@@ -130,6 +175,7 @@ type struct Stmt {
                     }
                 }
             }
+            StmtKind::StaticAssertion(a) => { out = a.outer_span(); }
             _ => {}
         }
         return out;
@@ -162,6 +208,10 @@ type enum StmtKind {
     Decl(DeclStmt*);
     Loop(LoopStmt*);
     ForIn(ForInStmt*);
+    /// `static_assert(condition);` in code that is pasted where items stand.
+    StaticAssertion(StaticAssertItem*);
+    /// What stands in place of a statement.
+    Form(CompileTimeForm*);
 }
 
 
@@ -174,9 +224,16 @@ type struct BlockStmt {
     /// emptied so codegen sees a no-op block.  Empty for blocks that are
     /// the unconditional body of a function/if/while/etc.
     attached_directives: [DirectiveNode*];
+    /// Whether the last statement is an expression written without its `;`,
+    /// which makes it the value of a body that has one.
+    ends_in_value: boolean;
+    /// The same braces as the declarations of a file, where code may be put
+    /// among those; null for any other block.  One that holds a declaration has
+    /// no statements.
+    items: ItemsOfCode* = null;
 
     static new() -> mut BlockStmt* {
-        return new BlockStmt { statements: [], attached_directives: [] };
+        return new BlockStmt { statements: [], attached_directives: [], ends_in_value: false };
     }
 
     add_statement(mut &this, stmt: Stmt*) -> void {
@@ -187,11 +244,35 @@ type struct BlockStmt {
         if (d != null) { this.attached_directives.push(d); }
     }
 
-    has_directives(&this) -> boolean { return this.attached_directives.length() > 0; }
+    /// The value the block gives, where that is all it holds; else null.
+    only_value(&this) -> ExpressionNode* {
+        if (!this.ends_in_value || this.statements.length() != 1) { return null; }
+        return match (this.statements[0].kind) {
+            StmtKind::Expr(value) => { value.expression }
+            _                    => { null }
+        };
+    }
 
-    /// Visit the statements in order.
+    /// Whether the last statement is what the block gives where it stands for
+    /// a value: an expression without its `;`, or one that `ends_as_value`.
+    gives_value(&this) -> boolean {
+        if (this.ends_in_value || this.statements.is_empty()) { return this.ends_in_value; }
+        return this.statements[this.statements.length() - 1].ends_as_value();
+    }
+
+    /// Whether it holds declarations, and so no statement.
+    declares(&this) -> boolean { return this.items != null && this.items.declares(); }
+
+    /// Whether its statements may stand in a body and among the declarations of
+    /// a file.
+    may_stand_anywhere(&this) -> boolean {
+        return this.items != null && !this.statements.is_empty() && !this.items.declares() && !this.items.statement.has_location();
+    }
+
+    /// Visit the statements in order, or the declarations.
     static walk_children<V>(n: BlockStmt*, v: mut &V) -> void where V: Walk {
         for (mut i: i64 = 0; i < n.statements.length(); i++) { v.walk_stmt(n.statements[i]); }
+        if (n.items != null) { for (item in n.items.list.entries.iter()) { v.walk_node(item); } }
     }
 }
 
@@ -459,6 +540,12 @@ type struct ExprStmt {
 type struct DeclStmt {
     declaration: DeclarationNode*;
 
+    /// Whether a body may hold it: what only a file declares is refused where
+    /// the body is lowered, and nothing asks what its names mean.
+    may_be_local(&this) -> boolean {
+        return match (this.declaration.kind) { DeclKind::Variable(_) | DeclKind::Destructure(_) => { true } _ => { false } };
+    }
+
     static walk_children<V>(n: DeclStmt*, v: mut &V) -> void where V: Walk {
         v.walk_decl(n.declaration);
     }
@@ -487,13 +574,14 @@ type struct ForInStmt {
     /// The binding of each item: the name written, or for a pattern one the
     /// source does not write, which the pattern takes apart.
     binding:      NodeId;
-    binding_name: SymbolStr;
+    binding_name: WrittenName;
     binding_span: SourceSpan;
     /// The tuple pattern written in place of a name, as a declaration with
     /// no initializer, or null.
     pattern:      DeclarationNode*;
     collection:   ExpressionNode*;
-    /// The body, always a block.
+    /// The body, always a block; null for a `#for`, whose body is no
+    /// statement.
     body:         Stmt*;
     /// The declaration of the iterator the loop holds, which the source does
     /// not write.
@@ -505,8 +593,9 @@ type struct ForInStmt {
 
     static walk_children<V>(n: ForInStmt*, v: mut &V) -> void where V: Walk {
         v.walk_expr(n.collection);
+        v.walk_name(&n.binding_name);
         if (n.pattern != null) { v.walk_decl(n.pattern); }
-        v.walk_stmt(n.body);
+        if (n.body != null) { v.walk_stmt(n.body); }
     }
 }
 

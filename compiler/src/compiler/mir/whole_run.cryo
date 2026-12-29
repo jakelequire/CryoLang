@@ -1,0 +1,182 @@
+/// Whether a function can be run: whether everything it comes to was built.
+/// What is refused in one function of a program stops those that use it and
+/// no other.
+
+namespace compiler::mir::whole_run;
+
+import compiler::hir::{ OwnerId };
+import compiler::mir::{ BodyUse, MirInstance, MirProgram, ObjectTable };
+import compiler::names::{ DefId, SymbolStr };
+import compiler::typeck::{ CodeQuestions, CompilationContext };
+import compiler::types::{ OverloadId, TypeArena, TypeLayouts, TypeRef };
+import std::collections::hashset::{ HashSet };
+import std::collections::string::{ String };
+
+/// The first thing found that a run comes to and that was not built.
+type enum MissingPart {
+    Function(OverloadId);
+    /// The value of a global.
+    Value(DefId);
+    Type(TypeRef);
+    /// The code itself, or something of no name that it uses.
+    Itself;
+}
+
+implement enum MissingPart {
+    /// What declares it in `ctx`'s program; invalid for what nothing does.
+    definition(&this, ctx: CompilationContext*) -> DefId {
+        return match (this) {
+            MissingPart::Function(entry) => { ctx.decl_index.entry_definition(entry) }
+            MissingPart::Value(global)   => { global }
+            MissingPart::Type(t)         => { ctx.decl_index.def_of(t, ctx.type_arena) }
+            MissingPart::Itself          => { DefId::invalid() }
+        };
+    }
+
+    /// The item that declares it; none for what no item does.
+    item(&this, ctx: CompilationContext*) -> Option<OwnerId> {
+        const declared: DefId = this.definition(ctx);
+        return if (declared.is_valid()) { ctx.program.owner_of(ctx.defs.table_key(declared)) } else { Option::None };
+    }
+
+    /// Whether the check of it has begun and not ended: it holds the code
+    /// that comes to it, or waits for what does.
+    is_being_checked(&this, ctx: CompilationContext*) -> boolean {
+        return match (this.item(ctx)) {
+            Option::Some(item) => {
+                ctx.checked_bodies.is_unfinished(item)
+                    || ctx.versions.versions_of(item).iterate_references().any((version: &OwnerId) -> boolean { return ctx.checked_bodies.is_unfinished(*version); })
+            }
+            Option::None       => { false }
+        };
+    }
+
+    /// How a message names it.
+    shown(&this, ctx: CompilationContext*) -> String {
+        const declared: DefId = this.definition(ctx);
+        return match (this) {
+            MissingPart::Type(t)            => { f"`{ctx.type_arena.resolve_display_name(t)}`" }
+            _ if (declared.is_valid())      => { f"`{ctx.names.shown_path(declared)}`" }
+            _                               => { String::from("something") }
+        };
+    }
+}
+
+type struct WholeRun {
+    private ctx:      mut CompilationContext*;
+    private program:  mut MirProgram*;
+    private seen:     HashSet<u64>;
+    private reached:  [MirInstance*];
+    /// The types met, by their keys.
+    private types:    HashSet<u64>;
+    /// None while nothing met so far is missing.
+    private missing:  Option<MissingPart>;
+
+    /// Whether `entry` and all it uses are among the bodies of `program`,
+    /// linked, but for what is written in no Cryo.
+    static of(ctx: mut CompilationContext*, program: mut MirProgram*, entry: OverloadId) -> boolean {
+        mut run: WholeRun = WholeRun::new(ctx, program);
+        run.function_(entry);
+        return run.first_missing().is_none();
+    }
+
+    /// What `instance`, one of those bodies, uses that is not; none where all
+    /// of it is.
+    static missing_from(ctx: mut CompilationContext*, program: mut MirProgram*, instance: MirInstance*) -> Option<MissingPart> {
+        mut run: WholeRun = WholeRun::new(ctx, program);
+        run.body(instance, true, MissingPart::Itself);
+        return run.first_missing();
+    }
+
+    /// The bodies `instance`, one of those of `program`, comes to, its own first.
+    static reached_from(ctx: mut CompilationContext*, program: mut MirProgram*, instance: MirInstance*) -> [MirInstance*] {
+        mut run: WholeRun = WholeRun::new(ctx, program);
+        run.body(instance, true, MissingPart::Itself);
+        run.first_missing();
+        return run.reached;
+    }
+
+    private static new(ctx: mut CompilationContext*, program: mut MirProgram*) -> WholeRun {
+        return WholeRun { ctx: ctx, program: program, seen: HashSet::<u64>::new(), reached: [], types: HashSet::<u64>::new(), missing: Option::None };
+    }
+
+    private first_missing(mut &this) -> Option<MissingPart> {
+        for (mut i: i64 = 0; i < this.reached.length() && this.missing.is_none(); i++) {
+            const uses: [BodyUse]* = this.program.bodies.uses_of(this.ctx, this.reached[i]);
+            for (mut k: i64 = 0; k < uses.length() && this.missing.is_none(); k++) { this.use_((*uses)[k]); }
+        }
+        return this.missing;
+    }
+
+    private miss(mut &this, part: MissingPart) -> void { if (this.missing.is_none()) { this.missing = Option::Some(part); } }
+
+    private function_(mut &this, entry: OverloadId) -> void {
+        // One used where nothing gives it was refused there.
+        if (!entry.is_valid()) { this.miss(MissingPart::Itself); return; }
+        this.body(this.program.bodies.function_body(entry), this.program.thir.has_body(entry), MissingPart::Function(entry));
+    }
+
+    /// Meet `found`, the body of `part`, null where there is none;
+    /// `is_written` where there has to be one.
+    private body(mut &this, found: MirInstance*, is_written: boolean, part: MissingPart) -> void {
+        if (found == null) {
+            if (is_written) { this.miss(part); }
+            return;
+        }
+        if (this.seen.insert(found as u64)) { this.reached.push(found); }
+    }
+
+    private use_(mut &this, used: BodyUse) -> void {
+        match (used) {
+            BodyUse::Function(entry)   => { this.function_(entry); }
+            BodyUse::Global(global)    => { this.body(this.program.bodies.global_body(global), this.program.thir.has_value(global), MissingPart::Value(global)); }
+            BodyUse::Release(released) => { this.release(released); }
+            BodyUse::Table(symbol)     => { this.table(symbol); }
+            BodyUse::Held(t)           => { this.type_(t); }
+            // Who has the code run is told what it waits for.
+            BodyUse::AllWith(name)     => { if (CodeQuestions::asked_in(this.ctx).ctx.generic_registry.contents.lacks_program(name)) { this.miss(MissingPart::Itself); } }
+        }
+    }
+
+    private release(mut &this, released: TypeRef) -> void { this.body(this.program.bodies.release_body(released), true, MissingPart::Type(released)); }
+
+    /// Meet `used` and every type it is written with or holds.  One whose
+    /// declaration was refused has not the parts it is written with.
+    private type_(mut &this, used: TypeRef) -> void {
+        const arena: mut TypeArena* = this.ctx.type_arena;
+        mut waiting: [TypeRef] = [used];
+        loop {
+            const met: TypeRef = match (waiting.pop()) {
+                Option::Some(next) => { arena.concrete(next) }
+                Option::None       => { return; }
+            };
+            if (!this.types.insert(met.key())) { continue; }
+            const template: TypeRef = arena.inst_generic_base(met);
+            if (!met.is_valid() || this.ctx.defs.is_refused(this.ctx.decl_index.registered_def(if (template.is_valid()) { template } else { met }))) {
+                this.miss(MissingPart::Type(met));
+                return;
+            }
+            if (this.ctx.generic_registry.is_waiting(met) && this.ctx.generic_registry.lacks_contents(met)) {
+                this.miss(MissingPart::Type(met));
+                return;
+            }
+            for (mut i: i64 = 0; i < arena.part_count(met); i++) { waiting.push(arena.part_at(met, i)); }
+            waiting.append(&TypeLayouts::held_by(arena.lookup(met)));
+        }
+    }
+
+    private table(mut &this, symbol: SymbolStr) -> void {
+        const position: i64 = match (this.program.instances.position_of_table(symbol)) {
+            Option::Some(found) => { found }
+            Option::None        => {
+                this.miss(MissingPart::Itself);
+                return;
+            }
+        };
+        const table: ObjectTable* = &this.program.instances.tables[position].table;
+        for (mut m: i64 = 0; m < table.methods.length(); m++) {
+            if (table.methods[m].entry.is_valid()) { this.function_(table.methods[m].entry); }
+        }
+        if (this.ctx.needs_release(table.owner)) { this.release(table.owner); }
+    }
+}

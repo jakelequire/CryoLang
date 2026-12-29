@@ -195,6 +195,7 @@ To learn the language, take the tour at [cryolang.org/learn](https://cryolang.or
 | `cryo run` | Build the project and run it. |
 | `cryo test [filter]` | Build and run the project's `![test]` functions. |
 | `cryo check <file>` | Report a file's errors and warnings without generating code. |
+| `cryo expand <file>` | Print a file with every macro call filled in. |
 | `cryo fmt [--check]` | Lay out the `.cryo` files below the current directory: indentation, trailing space and blank lines. |
 | `cryo add <name>` | Add a package of the registry to the project, and fetch it. |
 | `cryo remove <name>` | Take a dependency out of the project. |

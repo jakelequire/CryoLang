@@ -5,9 +5,11 @@
 
 namespace compiler::typeck::expressions;
 
-import compiler::diag::{ DiagnosticSnapshot };
-import compiler::hir::{ HirExpression, HirExpressionId, HirExpressionKind, HirLoop, HirLoopId, HirOrigin, UnaryOperator };
-import compiler::typeck::{ BodyChecker, DeclaredType, GivenTo, WrittenValue };
+import compiler::diag::{ DiagnosticSnapshot, SourceSpan };
+import compiler::hir::{
+    HirBlock, HirExpression, HirExpressionId, HirExpressionKind, HirLoop, HirLoopId, HirOrigin, HirStatement, HirStatementKind, UnaryOperator,
+};
+import compiler::typeck::{ BodyChecker, DeclaredType, GivenByRun, GivenTo, PastedValue, WrittenValue };
 import compiler::types::{ TypeKind, TypeRef };
 
 implement struct BodyChecker {
@@ -15,14 +17,23 @@ implement struct BodyChecker {
     /// its type.
     expression(mut &this, id: HirExpressionId, expected: TypeRef) -> TypeRef {
         const undecided: i64 = this.undecided.length();
+        const held_up: i64 = this.held_up;
+        const waiting: i64 = this.results.waiting.length();
         const before: DiagnosticSnapshot = this.ctx.diagnostics.snapshot();
-        if (this.measures) { this.measure(&this.owner.types_written_by(id)); }
+        this.measure_written(id);
         const decided: TypeRef = this.type_of(id, expected);
         // What waits, or was refused, may be what says the type of a value in
         // it.  A refused block says none of what its statements hold.
-        const is_refused: boolean = !this.owner.is_block(id) && this.ctx.diagnostics.errors_since(before) > 0;
-        if (!decided.is_valid() && (is_refused || this.waits_itself(id))) { this.leave_undecided(undecided); }
+        const errors: i64 = this.ctx.diagnostics.errors_since(before) as i64;
+        const is_refused: boolean = !this.owner.is_block(id) && errors > 0;
+        // What waits for a part that nothing but such a value holds up waits
+        // for nothing: the value is what is refused.
+        if (this.waits_itself(id) && this.results.waiting.length() == waiting + 1 && this.held_up > held_up) { this.results.waiting.truncate(waiting); }
+        if (!decided.is_valid() && (is_refused || this.waits_itself(id))) {
+            this.leave_undecided(undecided);
+        } else if (!decided.is_valid() && errors == 0 && this.results.waiting.length() == waiting && this.undecided.length() > undecided) { this.held_up += 1; }
         this.results.expressions[id.index as i64] = decided;
+        this.note_code(id, decided, errors > 0);
         match (this.owner.unmarked_angle(id)) {
             Option::Some(angle) => {
                 this.type_arguments().unmarked(angle, decided.is_valid() && this.ctx.diagnostics.errors_since(before) == 0);
@@ -38,6 +49,15 @@ implement struct BodyChecker {
         return last >= 0 && this.results.waiting[last].expression == id;
     }
 
+    /// Check `chosen`, what something known while compiling came to, where a
+    /// value of type `expected` is expected.
+    private chosen_type(mut &this, chosen: HirExpressionId, expected: TypeRef) -> TypeRef {
+        this.chosen.push(chosen);
+        const given: TypeRef = this.expression(chosen, expected);
+        this.chosen.pop();
+        return given;
+    }
+
     private type_of(mut &this, id: HirExpressionId, expected: TypeRef) -> TypeRef {
         const written: &HirExpression = this.owner.expression(id);
         const nothing: TypeRef = TypeRef::invalid();
@@ -50,7 +70,36 @@ implement struct BodyChecker {
                 if (held.is_valid()) { return held; }
                 this.wait(id, "local")
             }
+            HirExpressionKind::Block(block) if (block.gives_value) => { this.block_value(&block, expected) }
             HirExpressionKind::Block(block) => { this.block(&block) }
+            HirExpressionKind::Site(_) | HirExpressionKind::Choice(_) if (this.results.pasted.contains_key(&id.index)) => {
+                this.expression(this.results.pasted.get_reference(&id.index).unwrap().root, expected)
+            }
+            HirExpressionKind::Site(site)   => {
+                match (this.paste(id, &site)) {
+                    Option::Some(pasted) => { this.expression(pasted, expected) }
+                    Option::None         => { nothing }
+                }
+            }
+            HirExpressionKind::Choice(choice) => {
+                match (this.choose(id, choice.id)) {
+                    Option::Some(chosen) => { this.chosen_type(chosen, expected) }
+                    Option::None         => { nothing }
+                }
+            }
+            HirExpressionKind::Run(run)     => {
+                match (this.compile_time_run(id, &run, expected)) {
+                    GivenByRun::Constant(given) => { given }
+                    GivenByRun::Code(put)       => { this.chosen_type(put, expected) }
+                }
+            }
+            HirExpressionKind::Executed(body) => { this.executed_block(id, body, expected) }
+            HirExpressionKind::Count(row)   => { this.count_of(id, row) }
+            HirExpressionKind::Keep(values) => {
+                for (mut i: i64 = 0; i < values.length(); i++) { this.expression(values[i], nothing); }
+                this.ctx.type_arena.get_void()
+            }
+            HirExpressionKind::Report(report) => { this.report(&report, written.span) }
             HirExpressionKind::If(condition, then_branch, else_branch) => {
                 this.condition(condition);
                 match (else_branch) {
@@ -71,12 +120,14 @@ implement struct BodyChecker {
             HirExpressionKind::Continue(target) => {
                 match (target) {
                     Option::Some(repeated) => { this.continued[repeated.index as i64] = true; }
-                    Option::None           => { this.refusals.continue_outside_loop(written.span); }
+                    Option::None           => { this.refusals.continue_outside_loop(this.executed.is_some(), written.span); }
                 }
                 this.completed(false)
             }
             HirExpressionKind::Return(value) => {
+                if (!this.may_return()) { this.refusals.return_outside_function(written.span); }
                 match (value) {
+                    _ if (this.executed.is_some()) => { this.returned_by_executed(value, written.span); }
                     Option::Some(returned) if (this.decides_result) => {
                         this.returned = this.expression(returned, TypeRef::invalid());
                         this.decides_result = !this.returned.is_valid();
@@ -84,10 +135,15 @@ implement struct BodyChecker {
                     }
                     Option::Some(returned) => {
                         const undecided: i64 = this.undecided.length();
-                        this.value_for(returned, &DeclaredType {
-                            named: this.returned, written: this.returned_as, due_to: this.written_at(this.returned_as),
-                            given_to: GivenTo::Return,
-                        });
+                        const given: TypeRef = this.value_wanted_as(returned, this.returned);
+                        // What `#original()` gives may be returned, whatever the function gives.
+                        const is_nothing: boolean = this.lambda_depth == 0 && this.owner.item.original.is_some() && this.is_void(this.returned) && given == this.ctx.type_arena.get_unit();
+                        if (!is_nothing) {
+                            this.give(returned, given, &DeclaredType {
+                                named: this.returned, written: this.returned_as, due_to: this.written_at(this.returned_as),
+                                given_to: GivenTo::Return(this.why_hidden()),
+                            });
+                        }
                         // A result whose type is not known may be what says
                         // the value's.
                         if (!this.returned.is_valid()) { this.leave_undecided(undecided); }
@@ -121,11 +177,22 @@ implement struct BodyChecker {
             HirExpressionKind::Match(subject, arms) => { this.match_value(id, subject, &arms, expected) }
             HirExpressionKind::StaticMatch(choice) => { this.static_value(id, &choice, expected) }
             HirExpressionKind::Await(operand)    => { this.awaited(id, operand) }
+            HirExpressionKind::Original(called)  => {
+                const given: TypeRef = this.expression(called, expected);
+                if (this.is_void(given)) { this.ctx.type_arena.get_unit() } else { given }
+            }
             HirExpressionKind::Yield(_)          => {
                 this.refusals.reserved_yield(written.span);
                 TypeRef::invalid()
             }
             HirExpressionKind::SizeOf(measured) | HirExpressionKind::AlignOf(measured) => { this.layout_of(id, measured) }
+            HirExpressionKind::TypeValue(value)  => { this.type_value(id, &value) }
+            HirExpressionKind::Attribute(_)      => { this.refuse_attribute_as_value(written.span) }
+            HirExpressionKind::Code(named)       => { this.code_value(id, &named) }
+            HirExpressionKind::Template(template) => { this.template_value(id, &template) }
+            HirExpressionKind::Captured(value)   => { this.captured_value(id, value) }
+            HirExpressionKind::Pieces(kind, pieces) => { this.pieces_value(id, kind, &pieces) }
+            HirExpressionKind::Ask(question, subject) => { this.ask(id, question, subject) }
             HirExpressionKind::TypeOf(measured)  => {
                 this.expression(measured, TypeRef::invalid());
                 this.refusals.typeof_as_value(written.span);
@@ -162,6 +229,12 @@ implement struct BodyChecker {
         this.refusals.condition(given, this.written_value(id));
     }
 
+    /// Refuse the condition `id`, which gives a value of type `given` and no answer.
+    refuse_condition(&this, given: TypeRef, id: HirExpressionId) -> void {
+        const value: WrittenValue = this.written_value(id);
+        if (this.ctx.type_arena.kind_of(given) == TypeKind::Void) { this.refusals.no_value(&value); } else { this.refusals.condition(given, value); }
+    }
+
     /// What `id` is written as, for a refusal of its value.
     written_value(&this, id: HirExpressionId) -> WrittenValue {
         const written: &HirExpression = this.owner.expression(id);
@@ -176,6 +249,49 @@ implement struct BodyChecker {
                 _                                => { Option::None }
             },
             owned:    this.owned_by_assignment(id),
+            pasted:   this.pasted_value(id),
+            is_wanted: false,
+        };
+    }
+
+    /// What gives the value of `id`, where that is a macro's call whose code
+    /// was checked, or a block; none where a macro's code is empty.
+    private pasted_value(&this, id: HirExpressionId) -> Option<PastedValue> {
+        const executed: Option<PastedValue> = this.value_of_executed(id);
+        if (executed.is_some()) { return executed; }
+        const code: HirExpressionId = match (this.results.pasted.get_reference(&id.index)) {
+            Option::Some(piece) => { piece.root }
+            Option::None        => { id }
+        };
+        const block: &HirBlock = match (&this.owner.expression(code).kind) {
+            HirExpressionKind::Block(block) if (block.is_pasted || block.is_value) => { &block }
+            HirExpressionKind::If(_, then, Option::None) if (!this.owner.is_block(then)) => { return Option::Some(PastedValue::NoElse(this.owner.expression(code).span)); }
+            _                                                                      => { return Option::None; }
+        };
+        if (block.statements.is_empty()) {
+            if (block.is_value) { return Option::Some(PastedValue::Empty); }
+            return if (this.is_choice(id)) { Option::Some(PastedValue::Nothing(this.owner.expression(id).span)) } else { Option::None };
+        }
+        const last: &HirStatement = this.owner.statement(block.statements[block.statements.length() - 1]);
+        if (block.gives_value) {
+            match (&last.kind) {
+                HirStatementKind::Expression(value) if (this.is_choice(value) || this.lacks_else(value)) => { return this.pasted_value(value); }
+                _                                                                                        => { return Option::Some(PastedValue::LastLine(last.span)); }
+            }
+        }
+        const dropped: TypeRef = match (&last.kind) {
+            HirStatementKind::Expression(value) => { this.results.type_of(value) }
+            _                                   => { TypeRef::invalid() }
+        };
+        const has_value: boolean = dropped.is_valid() && this.ctx.type_arena.kind_of(dropped) != TypeKind::Void;
+        return Option::Some(if (has_value) { PastedValue::Dropped(last.span) } else { PastedValue::Statement(last.span) });
+    }
+
+    /// Whether `id` is an `if` with no `else`.
+    private lacks_else(&this, id: HirExpressionId) -> boolean {
+        return match (&this.owner.expression(id).kind) {
+            HirExpressionKind::If(_, _, otherwise) => { otherwise.is_none() }
+            _                                      => { false }
         };
     }
 
@@ -205,13 +321,22 @@ implement struct BodyChecker {
         return this.completed((repeated.is_ended && entered) || this.left[repeated.id.index as i64]);
     }
 
+    /// Whether `id` is what something known while compiling decides.
+    is_choice(&this, id: HirExpressionId) -> boolean {
+        return match (&this.owner.expression(id).kind) {
+            HirExpressionKind::Choice(_) => { true }
+            HirExpressionKind::Run(_)    => { this.results.is_code_put(id) }
+            _                            => { false }
+        };
+    }
+
     /// Check a `break`.  One the program writes leaves its loop wherever it
     /// stands; one a loop's lowering made, for the test that ends it, leaves
     /// it only where control reaches it.
     private break_type(mut &this, target: Option<HirLoopId>, written: &HirExpression) -> TypeRef {
         match (target) {
             Option::Some(id) => { if (this.reached || written.origin == HirOrigin::Written) { this.left[id.index as i64] = true; } }
-            Option::None     => { this.refusals.break_outside_loop(written.span); }
+            Option::None     => { this.refusals.break_outside_loop(this.executed.is_some(), written.span); }
         }
         return this.completed(false);
     }

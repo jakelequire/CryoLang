@@ -6,15 +6,15 @@
 
 namespace compiler::declarations::checks;
 
-import compiler::ast::{ Visibility };
-import compiler::declarations::{ DeclarationRefusals, EntryPoint, HeadSpelling, ImplementationChecks, ParameterSpelling, SignatureOwner, TypeBounds };
+import compiler::ast::{ CodeAnnotation, DeclarationNode, MacroDecl, Visibility };
+import compiler::declarations::{ DeclarationRefusals, EntryPoint, HeadSpelling, ImplementationChecks, ItemScope, ParameterSpelling, SignatureOwner, TypeBounds };
 import compiler::diag::{ DiagnosticSnapshot };
 import compiler::typeck::{ CompilationContext };
 import compiler::hir::{
-    HirBound, HirExpressionKind, HirGenericParameter, HirImplementation, HirItem, HirItemKind, HirLocalKind, HirModule, HirOwner, HirParameter, HirProgram,
-    HirSignature, HirStatementKind, HirStruct, HirTraitReference, HirTypeId, HirTypeKind, OwnerId,
+    HirBound, HirExpressionKind, HirExtent, HirGenericParameter, HirImplementation, HirItem, HirItemGroup, HirItemKind, HirItemList, HirLocalKind, HirOwner,
+    HirParameter, HirProgram, HirSignature, HirStatementKind, HirStruct, HirTraitReference, HirTypeId, HirTypeKind, OwnerId,
 };
-import compiler::names::{ DefId, LangItem, ResBase, SymbolID };
+import compiler::names::{ DefId, LangItem, ResBase, SymbolID, SymbolStr };
 import compiler::types::{ ResolutionContext, TemplateEntry, TypeRef };
 
 type struct DeclarationChecks {
@@ -25,36 +25,44 @@ type struct DeclarationChecks {
     slice:    DefId;
     bounds:   TypeBounds;
 
-    /// Check every declaration of `program`; whether none was refused.
-    static run(ctx: mut CompilationContext*, program: &HirProgram) -> boolean {
+    /// Check every declaration of `items`; whether none was refused.
+    static run(ctx: mut CompilationContext*, program: &HirProgram, items: &HirItemList) -> boolean {
         const snapshot: DiagnosticSnapshot = ctx.diagnostics.snapshot();
-        const checks: DeclarationChecks = DeclarationChecks {
-            ctx: ctx, program: program, refusals: DeclarationRefusals { ctx: ctx },
-            slice: ctx.declared.wellknown(LangItem::Slice), bounds: TypeBounds::of(ctx, program),
-        };
-        const order: &[u32] = &ctx.module_graph.topo_order;
-        for (mut i: i64 = 0; i < order.length(); i++) {
-            match (program.module_at(order[i])) {
-                Option::Some(module_) => { checks.module_items(module_); }
-                Option::None          => { }
-            }
-        }
+        const checks: DeclarationChecks = DeclarationChecks::of(ctx, program);
+        for (mut i: i64 = 0; i < items.groups.length(); i++) { checks.group_items(&items.groups[i]); }
         return ctx.diagnostics.errors_since(snapshot) == 0;
     }
 
-    private module_items(&this, module_: &HirModule) -> void {
+    /// Check the nodes the body of `owner` was given after `since` by the rules the
+    /// rest of it is held to.  Its types are judged with the others of the body.
+    static pasted(ctx: mut CompilationContext*, program: &HirProgram, owner: &HirOwner, since: &HirExtent) -> void {
+        DeclarationChecks::of(ctx, program).body_values(owner, since);
+    }
+
+    private static of(ctx: mut CompilationContext*, program: &HirProgram) -> DeclarationChecks {
+        return DeclarationChecks {
+            ctx: ctx, program: program, refusals: DeclarationRefusals { ctx: ctx },
+            slice: ctx.declared.wellknown(LangItem::Slice), bounds: TypeBounds::of(ctx, program),
+        };
+    }
+
+    private group_items(&this, group: &HirItemGroup) -> void {
         // What an `internal module` declares reaches no further than the
         // module, so every written visibility is narrowed to its module's.
-        const within: Visibility = this.ctx.names.declared_visibility(module_.definition);
-        for (mut i: i64 = 0; i < module_.items.length(); i++) {
-            const owner: &HirOwner = this.program.owner(module_.items[i]);
+        const within: Visibility = this.ctx.names.declared_visibility(group.module_.definition);
+        for (mut i: i64 = 0; i < group.items.length(); i++) {
+            const owner: &HirOwner = this.program.owner(group.items[i]);
             match (&owner.item.kind) {
                 HirItemKind::Implementation(declared) => { this.implementation_head(owner, &declared); }
                 _ => { }
             }
+            match (&owner.item.kind) {
+                HirItemKind::Macro(_) => { this.repeated_macro(owner); }
+                _                     => { }
+            }
             this.signatures(owner, within);
             this.written_values(owner);
-            this.bounds.declared(module_.items[i]);
+            this.bounds.declared(group.items[i]);
             const members: &Slice<OwnerId> = owner.item.members();
             for (mut k: i64 = 0; k < members.length(); k++) {
                 this.written_values(this.program.owner(members[k]));
@@ -63,6 +71,89 @@ type struct DeclarationChecks {
             }
             if (owner.item.definition.is_valid() && owner.item.definition == this.ctx.names.written_main) { this.entry_point(owner); }
         }
+    }
+
+    /// Refuse the macro `owner` where one declared before it under its name takes
+    /// as many arguments and values of the same types: no call could mean one
+    /// of the two.
+    private repeated_macro(&this, owner: &HirOwner) -> void {
+        const beside: [DefId] = this.ctx.resolver.macros_beside(owner.item.definition);
+        for (mut i: i64 = 0; i < beside.length() && beside[i] != owner.item.definition; i++) {
+            const before: &HirOwner = match (this.program.owner_of(this.ctx.defs.table_key(beside[i]))) {
+                Option::Some(id) => { this.program.owner(id) }
+                Option::None     => { continue; }
+            };
+            if (DeclarationChecks::takes_any_number(before) != DeclarationChecks::takes_any_number(owner)
+                || this.parameter_types(before) != this.parameter_types(owner)) { continue; }
+            // The name layer has refused two that take other code, or call it otherwise.
+            if (DeclarationChecks::code_names(before) == DeclarationChecks::code_names(owner) && this.take_like_code(before, owner)) { this.refusals.repeated_macro(&owner.item, &before.item); }
+            return;
+        }
+    }
+
+    /// Whether the last parameter of the macro `owner` takes any number of
+    /// arguments: one that takes exactly as many as a call gives goes before it.
+    private static takes_any_number(owner: &HirOwner) -> boolean {
+        return match (&owner.item.kind) {
+            HirItemKind::Macro(signature) if (!signature.parameters.is_empty()) => { signature.parameters[signature.parameters.length() - 1].is_several }
+            _                                                                   => { false }
+        };
+    }
+
+    /// Whether the macros `one` and `other`, which take code in as many
+    /// parameters, take code of the same kinds, given as many values.
+    private take_like_code(&this, one: &HirOwner, other: &HirOwner) -> boolean {
+        const here: [CodeAnnotation*] = this.code_taken(one);
+        const there: [CodeAnnotation*] = this.code_taken(other);
+        for (mut i: i64 = 0; i < here.length() && i < there.length(); i++) {
+            if (!here[i].is_like(there[i])) { return false; }
+        }
+        return true;
+    }
+
+    /// The code that each parameter of the macro `owner` takes, but for those
+    /// that take a value.
+    private code_taken(&this, owner: &HirOwner) -> [CodeAnnotation*] {
+        const declared: MacroDecl* = DeclarationNode::macro_of(this.ctx.declared.declaration_of(owner.item.definition));
+        mut taken: [CodeAnnotation*] = [];
+        for (mut i: i64 = 0; i < declared.parameters.length(); i++) {
+            const code: CodeAnnotation* = DeclarationNode::var_of(declared.parameters[i]).code_taken();
+            if (code != null) { taken.push(code); }
+        }
+        return taken;
+    }
+
+    /// The names of the parameters of the macro `owner` that take code.
+    private static code_names(owner: &HirOwner) -> [SymbolStr] {
+        mut names: [SymbolStr] = [];
+        match (&owner.item.kind) {
+            HirItemKind::Macro(signature) => {
+                for (mut i: i64 = 0; i < signature.parameters.length(); i++) {
+                    if (signature.parameters[i].parameter_type.is_none()) { names.push(owner.local(signature.parameters[i].local).name); }
+                }
+            }
+            _ => { }
+        }
+        return names;
+    }
+
+    /// The type of each parameter of the macro `owner`, an invalid one where it
+    /// takes code.
+    private parameter_types(&this, owner: &HirOwner) -> [TypeRef] {
+        const read_in: ResolutionContext = ItemScope::of(this.ctx, this.program, owner.id);
+        mut types: [TypeRef] = [];
+        match (&owner.item.kind) {
+            HirItemKind::Macro(signature) => {
+                for (mut i: i64 = 0; i < signature.parameters.length(); i++) {
+                    types.push(match (signature.parameters[i].parameter_type) {
+                        Option::Some(written) => { this.ctx.type_resolver.resolve_written(this.program, owner, written, &read_in) }
+                        Option::None          => { TypeRef::invalid() }
+                    });
+                }
+            }
+            _ => { }
+        }
+        return types;
     }
 
     /// Refuse `member`, when it is a constant, for another member of its
@@ -254,6 +345,7 @@ type struct DeclarationChecks {
     /// as both reach), whose methods take the trait's signature and are
     /// judged at the trait.
     private signatures(&this, owner: &HirOwner, within: Visibility) -> void {
+        if (owner.item.is_former_type()) { return; }
         match (&owner.item.kind) {
             HirItemKind::Function(signature) => {
                 // What a C library defines is named by the program, not
@@ -262,7 +354,7 @@ type struct DeclarationChecks {
                     this.signature(owner, &signature, Visibility::narrower(within, signature.visibility));
                 }
             }
-            HirItemKind::Intrinsic(signature) => {
+            HirItemKind::Intrinsic(signature) | HirItemKind::Macro(signature) => {
                 this.signature(owner, &signature, Visibility::narrower(within, signature.visibility));
             }
             HirItemKind::Struct(declared)     => { this.body(owner, &declared, Visibility::narrower(within, declared.visibility)); }
@@ -303,7 +395,7 @@ type struct DeclarationChecks {
                     Option::None => { this.members(&declared.methods, target); }
                 }
             }
-            HirItemKind::Import(_) | HirItemKind::StaticAssertion(_, _) | HirItemKind::Assembly(_) => { }
+            HirItemKind::Import(_) | HirItemKind::StaticAssertion(_, _) | HirItemKind::Assembly(_) | HirItemKind::Form(_) => { }
         }
     }
 
@@ -394,10 +486,11 @@ type struct DeclarationChecks {
     /// parameter, a field or a variant's payload, and not an element of an
     /// array or a tuple.
     private written_values(&this, owner: &HirOwner) -> void {
-        if (this.slice.is_valid()) { this.slices_held(owner); }
+        if (owner.item.is_former_type()) { return; }
         match (&owner.item.kind) {
-            HirItemKind::Function(signature)  => { this.parameters_taken(owner, &signature.parameters); }
-            HirItemKind::Intrinsic(signature) => { this.parameters_taken(owner, &signature.parameters); }
+            HirItemKind::Function(signature) | HirItemKind::Intrinsic(signature) | HirItemKind::Macro(signature) => {
+                this.parameters_taken(owner, &signature.parameters);
+            }
             HirItemKind::Global(declared)     => { this.value_type(owner, declared.global_type, "a variable or a parameter"); }
             HirItemKind::Struct(declared)     => { this.fields_held(owner, &declared); }
             HirItemKind::Union(declared)      => { this.fields_held(owner, &declared); }
@@ -410,19 +503,25 @@ type struct DeclarationChecks {
             }
             _ => { }
         }
-        for (mut i: i64 = 0; i < owner.expressions.length(); i++) {
+        this.body_values(owner, &HirExtent::nothing());
+    }
+
+    /// Refuse them as the types written in the nodes of `owner` after `since`.
+    private body_values(&this, owner: &HirOwner, since: &HirExtent) -> void {
+        if (this.slice.is_valid()) { this.slices_held(owner, since); }
+        for (mut i: i64 = since.expressions; i < owner.expressions.length(); i++) {
             match (&owner.expressions[i].kind) {
                 HirExpressionKind::Lambda(lambda) => { this.parameters_taken(owner, &lambda.parameters); }
                 _                                 => { }
             }
         }
-        for (mut i: i64 = 0; i < owner.statements.length(); i++) {
+        for (mut i: i64 = since.statements; i < owner.statements.length(); i++) {
             match (&owner.statements[i].kind) {
                 HirStatementKind::Let(_, written, _) => { this.value_type(owner, written, "a variable or a parameter"); }
                 _                                    => { }
             }
         }
-        for (mut i: i64 = 0; i < owner.types.length(); i++) {
+        for (mut i: i64 = since.types; i < owner.types.length(); i++) {
             match (&owner.types[i].kind) {
                 HirTypeKind::Array(element, _) => { this.value_type(owner, Option::Some(element), "an array element"); }
                 HirTypeKind::Tuple(elements) => {
@@ -443,6 +542,9 @@ type struct DeclarationChecks {
     private parameters_taken(&this, owner: &HirOwner, parameters: &[HirParameter]) -> void {
         for (mut i: i64 = 0; i < parameters.length(); i++) {
             this.value_type(owner, parameters[i].parameter_type, "a variable or a parameter");
+            for (mut k: i64 = 0; k < parameters[i].given_types.length(); k++) {
+                this.value_type(owner, Option::Some(parameters[i].given_types[k]), "a value a block is given");
+            }
         }
     }
 
@@ -473,7 +575,7 @@ type struct DeclarationChecks {
         }
     }
 
-    private slices_held(&this, owner: &HirOwner) -> void {
+    private slices_held(&this, owner: &HirOwner, since: &HirExtent) -> void {
         mut borrowed: [boolean] = [];
         for (mut i: i64 = 0; i < owner.types.length(); i++) { borrowed.push(false); }
         for (mut i: i64 = 0; i < owner.types.length(); i++) {
@@ -495,7 +597,7 @@ type struct DeclarationChecks {
                 }
             }
         }
-        for (mut i: i64 = 0; i < owner.types.length(); i++) {
+        for (mut i: i64 = since.types; i < owner.types.length(); i++) {
             const id: HirTypeId = HirTypeId { index: i as u32 };
             if (borrowed[i] || owner.named_definition(id) != this.slice) { continue; }
             this.refusals.slice_as_value(this.slice, owner.types[i].span);

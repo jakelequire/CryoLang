@@ -6,7 +6,7 @@
 
 namespace compiler::diag::sink;
 
-import compiler::diag::{ DiagConfig, Diagnostic, DiagnosticSnapshot, DiagRenderer, ErrorCode, Severity, SourceSpan };
+import compiler::diag::{ DiagConfig, Diagnostic, DiagnosticSnapshot, DiagRenderer, ErrorCode, PastedCode, PastedFrom, RepeatedCode, Severity, SourceSpan };
 import std::collections::hashset::{ HashSet };
 import std::collections::string::{ String };
 import std::collections::str::{ Str };
@@ -14,10 +14,30 @@ import compiler::utils::{ DiagSink, Log, LogArea, OrderedJobs };
 import std::ffi::libc;
 import std::fmt;
 import std::fmt::display::{ Display };
+import std::core::mem;
+import std::core::pointer;
 import std::sys;
 import std::core::hash::{ FnvHasher };
 import std::alloc::allocator::{ GlobalAllocator };
 
+
+/// Whether the check around another reports what it finds or keeps it, and how
+/// many errors it dropped.
+type struct CheckAround {
+    is_quiet:       boolean;
+    is_keeping:     boolean;
+    quiet_refusals: u32;
+}
+
+/// How things stood before something was tried whose diagnostics may be taken back.
+type struct DiagnosticMark {
+    said:          i64;
+    errors:        u32;
+    refusals:      u32;
+    warnings:      u32;
+    refused_calls: i64;
+    was_at_limit:  boolean;
+}
 
 /// Collects all diagnostics emitted during compilation.
 type struct DiagnosticSink {
@@ -32,6 +52,8 @@ type struct DiagnosticSink {
     config:            DiagConfig;
     reached_max_errors: boolean;
     seen_keys:         HashSet<String, GlobalAllocator, FnvHasher>;
+    /// Those of the diagnostics, in their order, from the first `mark` on.
+    keys_since:        [String];
 
     // Source files whose WARNINGS are not the consumer's to act on: generated
     // vendor bindings. Nobody can fix a warning about a file that says DO NOT
@@ -43,41 +65,121 @@ type struct DiagnosticSink {
     vendor_files:      [String];
     suppressed_vendor_warnings: u32;
 
-    // While code the compiler wrote is parsed, its positions are on no
-    // written line: what is emitted is reported at `generated_at`, the place
-    // that asked for the code, with `generated_note`.  No place while
-    // nothing is.
-    generated_at:      SourceSpan;
-    generated_note:    String;
+    /// The file whose text, made while compiling, is being read, and what pastes
+    /// the code in it; null while none is.
+    text_file:         string;
+    text_from:         PastedFrom*;
+    /// The code being read that the tree holds once and the program more than
+    /// once, as it is this time; null while none is.
+    reading:           RepeatedCode*;
+
+    /// The code the macros called so far are given, at each place that pastes
+    /// it: what an error on one side shows of the other.
+    pasted_code:       [PastedCode];
+    /// The macro calls whose own code reported an error with `#error`.
+    refused_calls:     [PastedFrom*];
+    /// The code of which nothing is said, for not all that it uses is known.
+    unjudged:          [SourceSpan];
+    /// Whether something was refused of which nothing is said.
+    has_unsaid_errors: boolean;
+
+    /// Whether what is emitted is of a check that refuses nothing, and is
+    /// dropped; and how many errors were since it is.
+    is_quiet:          boolean;
+    quiet_refusals:    u32;
+    /// Whether what is dropped is kept in `kept`, for the one who asked for the
+    /// check to say later.
+    is_keeping:        boolean;
+    kept:              [Diagnostic];
 
     static new() -> DiagnosticSink {
         return DiagnosticSink {
             diagnostics:       [],
             error_count:       0,
             refusal_count:     0,
+            is_quiet:          false,
+            quiet_refusals:    0,
+            is_keeping:        false,
+            kept:              [],
             warning_count:     0,
             renderer:          null,
             config:            DiagConfig::default(),
             reached_max_errors: false,
             seen_keys:         HashSet::<String, GlobalAllocator, FnvHasher>::new(),
+            keys_since:        [],
             vendor_files:      [],
             suppressed_vendor_warnings: 0,
-            generated_at:      SourceSpan::none(),
-            generated_note:    String::new(),
+            text_file:         "",
+            text_from:         null,
+            reading:           null,
+            pasted_code:       [],
+            refused_calls:     [],
+            unjudged:          [], has_unsaid_errors: false,
         };
     }
 
-    /// Report what is emitted until `end_generated` at `place`, with `note`:
-    /// the code being read was written by the compiler for `place`.
-    begin_generated(mut &this, place: SourceSpan, note: String) -> void {
-        this.generated_at = place;
-        this.generated_note = note;
+    /// Record that a macro pastes `code`.  A part of a text that the program
+    /// writes is given there.
+    note_pasted(mut &this, code: PastedCode) -> void {
+        OrderedJobs::take_turn();
+        mut pasted: PastedCode = code;
+        if (this.renderer != null) { pasted.given = this.renderer.written_at(&code.given).unwrap_or(code.given); }
+        this.pasted_code.push(pasted);
     }
 
-    /// Report what is emitted where it is again.
-    end_generated(mut &this) -> void {
-        this.generated_at = SourceSpan::none();
-        this.generated_note = String::new();
+    /// The name a macro has for the code at `given`, pasted by the same
+    /// expansion that `user` is written in; "" for code no macro pastes there.
+    inserted_as(&this, given: &SourceSpan, user: &SourceSpan) -> string {
+        if (user.placed_by() == null) { return ""; }
+        for (code in this.pasted_code.iterate_references()) {
+            if (code.at.placed_by() == user.placed_by() && code.given.is_at(given)) { return code.name; }
+        }
+        return "";
+    }
+
+    /// Record that the macro whose code is at `reported` refused what this call
+    /// gives it: what else is wrong with the code the call pastes comes of that.
+    note_refused_call(mut &this, reported: &SourceSpan) -> void {
+        OrderedJobs::take_turn();
+        if (reported.placed_by() != null) { this.refused_calls.push(reported.placed_by()); }
+    }
+
+    /// Say nothing from here on of the code at `place`: what is wrong in it is counted
+    /// alone.
+    leave_unjudged(mut &this, place: SourceSpan) -> void { this.unjudged.push(place); }
+
+    private is_unjudged(&this, span: &SourceSpan) -> boolean {
+        return this.unjudged.iterate_references().any((place: &SourceSpan) -> boolean { return span.within(place); });
+    }
+
+    /// Whether `span` is in code pasted by a call that its macro refused.
+    private is_of_refused_call(&this, span: &SourceSpan) -> boolean {
+        mut from: PastedFrom* = if (this.refused_calls.is_empty()) { null } else { span.placed_by() };
+        while (from != null) {
+            for (mut i: i64 = 0; i < this.refused_calls.length(); i++) { if (this.refused_calls[i] == from) { return true; } }
+            from = from.call.placed_by();
+        }
+        return false;
+    }
+
+    /// Say that the text of `file`, whose code `from` pastes, is being read, until
+    /// `end_text`.
+    begin_text(mut &this, file: string, from: PastedFrom*) -> void {
+        this.text_file = file;
+        this.text_from = from;
+    }
+
+    end_text(mut &this) -> void {
+        this.text_file = "";
+        this.text_from = null;
+    }
+
+    /// Say that `code` is what is read from now on, null for code that is there
+    /// once; what was read before.
+    read(mut &this, code: RepeatedCode*) -> RepeatedCode* {
+        const before: RepeatedCode* = this.reading;
+        this.reading = code;
+        return before;
     }
 
     /// Record that `path` is a generated vendor binding, so warnings pointing
@@ -109,9 +211,87 @@ type struct DiagnosticSink {
         this.config = config;
     }
 
-    /// Emit a diagnostic, applying filtering, dedup, and rendering.
-    emit(mut &this, diag: Diagnostic) -> void {
+    /// Begin a check whose diagnostics are dropped where `is_quiet` says so,
+    /// and reported otherwise, whatever check asked for it: how things stood,
+    /// for `end_check`.
+    begin_check(mut &this, is_quiet: boolean) -> CheckAround {
+        const around: CheckAround = CheckAround { is_quiet: this.is_quiet, is_keeping: this.is_keeping, quiet_refusals: this.quiet_refusals };
+        this.is_quiet = is_quiet;
+        this.is_keeping = false;
+        this.quiet_refusals = 0;
+        return around;
+    }
+
+    /// End the check begun last, whose dropped errors count for nothing after
+    /// it.
+    end_check(mut &this, around: CheckAround) -> void {
+        this.refusal_count -= this.quiet_refusals;
+        this.is_quiet = around.is_quiet;
+        this.is_keeping = around.is_keeping;
+        this.quiet_refusals = around.quiet_refusals;
+    }
+
+    /// Begin a check, inside none that is quiet, whose diagnostics
+    /// `end_keeping` gives.
+    begin_keeping(mut &this) -> CheckAround {
+        const around: CheckAround = this.begin_check(true);
+        this.is_keeping = true;
+        return around;
+    }
+
+    /// End the check that `begin_keeping` began: what it found.
+    end_keeping(mut &this, around: CheckAround) -> [Diagnostic] {
+        this.end_check(around);
+        mut found: [Diagnostic] = [];
+        mem::swap(&found, &this.kept);
+        return found;
+    }
+
+    /// Where things stand, for `take_back`; what is said since is not printed before
+    /// that.
+    mark(mut &this) -> DiagnosticMark {
+        this.keys_since.clear();
+        return DiagnosticMark {
+            said: this.diagnostics.length(), errors: this.error_count, refusals: this.refusal_count, warnings: this.warning_count,
+            refused_calls: this.refused_calls.length(), was_at_limit: this.reached_max_errors,
+        };
+    }
+
+    /// Take back all that was said since `before`, the last `mark`.
+    take_back(mut &this, before: &DiagnosticMark) -> void {
+        for (key in this.keys_since.iterate_references()) { this.seen_keys.remove(key); }
+        this.keys_since.clear();
+        this.diagnostics.truncate(before.said);
+        this.refused_calls.truncate(before.refused_calls);
+        this.error_count = before.errors;
+        this.refusal_count = before.refusals;
+        this.warning_count = before.warnings;
+        this.reached_max_errors = before.was_at_limit;
+    }
+
+    /// Count a refusal of which nothing is said: whether it is one is not known.
+    refuse_unsaid(mut &this) -> void {
         OrderedJobs::take_turn();
+        this.refusal_count += 1;
+        if (this.is_quiet) { this.quiet_refusals += 1; } else { this.has_unsaid_errors = true; }
+    }
+
+    /// Note that something the program says is not known, of which nothing is said: what
+    /// reads it is left undecided without a refusal.
+    leave_unsaid(mut &this) -> void { this.has_unsaid_errors = true; }
+
+    /// Emit a diagnostic, applying filtering, dedup, and rendering.
+    emit(mut &this, said: Diagnostic) -> void {
+        OrderedJobs::take_turn();
+        const diag: Diagnostic = if (this.reading == null) { said } else { said.read_in(this.reading) };
+        if (this.is_quiet && diag.code != ErrorCode::E0900_INTERNAL_COMPILER_ERROR) {
+            if (diag.severity.is_error()) {
+                this.refusal_count += 1;
+                this.quiet_refusals += 1;
+            }
+            if (this.is_keeping) { this.kept.push(diag); }
+            return;
+        }
         // 1. Max-errors cutoff: stop emitting after the limit
         if (this.reached_max_errors) {
             return;
@@ -132,11 +312,27 @@ type struct DiagnosticSink {
             return;
         }
 
+        if (diag.severity.is_error() && diag.code != ErrorCode::E0652_REPORTED_BY_CODE && this.is_of_refused_call(&diag.span)) {
+            this.refusal_count += 1;
+            return;
+        }
+
+        if (!this.unjudged.is_empty() && diag.code != ErrorCode::E0900_INTERNAL_COMPILER_ERROR && this.is_unjudged(&diag.span)) {
+            if (diag.severity.is_error()) {
+                this.refusal_count += 1;
+                this.has_unsaid_errors = true;
+            }
+            return;
+        }
+
         // 4. Warnings-as-errors promotion
         mut effective_diag: Diagnostic = diag;
-        if (this.generated_at.has_location()) {
-            effective_diag = effective_diag.written_for(this.generated_at, this.generated_note.as_str());
-        }
+        if (this.text_from != null) { effective_diag = effective_diag.pasted_in(this.text_file, this.text_from); }
+        if (this.renderer != null) { effective_diag = this.renderer.as_written(&effective_diag); }
+        // Two refusals of a macro's code at one call are told apart by where in
+        // that code each is.
+        const written: SourceSpan = effective_diag.span;
+        effective_diag = effective_diag.in_program(&this.pasted_code);
         if (effective_diag.severity.is_warning() && this.config.promotes(effective_diag.code)) {
             // Promote in place: `effective_diag` is already a copy of `diag`,
             // so flip its severity rather than rebuilding the struct by moving
@@ -151,13 +347,18 @@ type struct DiagnosticSink {
         // (common: many distinct conditions funnel through E0100/E0102/E0104)
         // stay distinct instead of collapsing into one with the second
         // silently dropped.
-        const dedup_key: String = f"{effective_diag.code.to_u32()}:{effective_diag.span.file}:{effective_diag.span.start_line}:{effective_diag.span.start_col}:{effective_diag.message}";
+        const dedup_key: String = DiagnosticSink::key_of(&effective_diag, &effective_diag.span, &written);
         if (effective_diag.severity.is_error()) {
             this.refusal_count += 1;
         }
-        if (!this.seen_keys.insert(dedup_key)) {
+        if (this.seen_keys.contains(&dedup_key)) {
             return;  // Duplicate; skip
         }
+        // What is wrong in the code of a macro by itself is said there, and not
+        // again where a call puts it.
+        if (written.pasted != null && this.seen_keys.contains(&DiagnosticSink::key_of(&effective_diag, &written, &written))) { return; }
+        this.keys_since.push(dedup_key.clone());
+        this.seen_keys.insert(dedup_key);
 
         // 6. Update counters
         if (effective_diag.severity.is_error()) {
@@ -179,15 +380,40 @@ type struct DiagnosticSink {
         }
     }
 
+    /// What `diag` is told apart by, headed at `head` and about the code at `written`.
+    private static key_of(diag: &Diagnostic, head: &SourceSpan, written: &SourceSpan) -> String {
+        return f"{diag.code.to_u32()}:{head.file}:{head.start_line}:{head.start_col}:{written.file}:{written.start_line}:{written.start_col}:{diag.message}";
+    }
+
+    /// Emit `said`, a warning of something the build may never get past, and
+    /// where the build `prints` what it says, print it at once: what waits for
+    /// the end of the build may never be read.
+    /// Says whether it stops the build, as one that is made an error does.
+    emit_before_long_run(mut &this, said: Diagnostic, prints: boolean) -> boolean {
+        const held: i64 = this.diagnostics.length();
+        this.emit(said);
+        if (this.diagnostics.length() == held) { return false; }
+        if (this.diagnostics[held].severity.is_error()) { return true; }
+        if (prints && this.renderer != null) {
+            this.renderer.render(&this.diagnostics[held]);
+            this.diagnostics[held].is_printed = true;
+        }
+        return false;
+    }
+
     /// The reports the collected diagnostics make: each diagnostic alone,
     /// except that diagnostics sharing a cause and a fix are one report,
-    /// headed at its earliest place.  They are in the order of where each
+    /// headed at its earliest place, and that a refusal of a macro's code is
+    /// not made again for a call that puts the code somewhere.  They are in the order of where each
     /// is headed in the source - file, line, column - whatever order the
     /// stages emitted them in; reports headed at one place, and those with
     /// no place, which come last, keep their emission order.
     reports(&this) -> [Diagnostic] {
         mut taken: [boolean] = [];
-        for (mut i: i64 = 0; i < this.diagnostics.length(); i++) { taken.push(false); }
+        // What is wrong in a macro's code wherever that is put is said of the macro alone.
+        for (diag in this.diagnostics.iterate_references()) {
+            taken.push(this.diagnostics.iterate_references().any((said: &Diagnostic) -> boolean { return diag.repeats(said); }));
+        }
         mut out: [Diagnostic] = [];
         for (mut i: i64 = 0; i < this.diagnostics.length(); i++) {
             if (taken[i]) { continue; }
@@ -238,7 +464,7 @@ type struct DiagnosticSink {
         const reports: [Diagnostic] = this.reports();
         if (this.renderer != null) {
             for (mut i: i64 = 0; i < reports.length(); i++) {
-                if (!reports[i].severity.is_error()) {
+                if (!reports[i].severity.is_error() && !reports[i].is_printed) {
                     this.renderer.render(&reports[i]);
                 }
             }

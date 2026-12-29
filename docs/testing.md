@@ -53,6 +53,34 @@ A test is a `![test]` function returning `Result<(), TestError>`:
 - return `Result::Ok(())` to pass;
 - return `Result::Err(e)` (or panic) to fail.
 
+It takes no parameters and no type parameters. The runner could not call a
+function of another shape, or could not tell whether it passed, so one is
+refused where it is written (`E0151`).
+
+A test may be `async` (with `import std::future;`). The runner waits for it to
+finish, on an `Executor` of its own with timers and I/O, and the test passes or
+fails by what it returns:
+
+```cryo
+![config(testing)]
+namespace MyApp::Tests::Waiting;
+
+import std::future;
+import std::future::timer::{ Sleep };
+import std::test::*;
+import std::time::{ Duration };
+
+async function doubled(value: i32) -> i32 {
+    await Sleep::new(Duration::from_milliseconds(1));
+    return value * 2;
+}
+
+![test]
+async function doubles_after_a_wait() -> Result<(), TestError> {
+    return expect_equal(await doubled(21), 42);
+}
+```
+
 ### Assertions (`std::test::assert`)
 
 | Helper | Checks |
@@ -61,12 +89,13 @@ A test is a `![test]` function returning `Result<(), TestError>`:
 | `expect_true(cond, msg)` / `expect_false(cond, msg)` | boolean |
 | `expect_equal(a, b)` / `expect_not_equal(a, b)` | equality |
 | `expect_close_f64(a, b, eps)` | float within tolerance |
+| `check!(condition)` | any condition; a failure shows its code and, for a comparison, both sides |
 | `expect_some(&opt, msg)` / `expect_none(&opt, msg)` | `Option` shape |
 | `expect_ok(&res, msg)` / `expect_error(&res, msg)` | `Result` shape |
 | `bail(msg)` / `bail_other(msg)` | fail immediately |
 
 Each assertion returns a `Result<(), TestError>`; propagate failures with the
-`?` operator (`expect_equal(x, y)?;`) or by matching and returning `Err`.
+`?` operator (`expect_equal(x, y)?;`, `check!(x < y)?;`) or by matching and returning `Err`.
 
 ### Annotations
 
@@ -96,7 +125,7 @@ function rejects_out_of_range() -> Result<(), TestError> {
 Some tests need a real child process: one in its own process group that
 receives an interrupt, or one whose exit status or output is the thing under
 test. Mark a function in the test file `![test_child]` instead of `![test]`.
-It has a test's shape, `() -> Result<(), TestError>`, but the runner never
+It has a test's shape, `() -> Result<(), TestError>`, `async` or not, but the runner never
 runs it as a test and `--list` does not show it. A test starts it by its
 fully-qualified name with `TestChild::command` (`std::test::test_child`),
 which returns a `Command` that runs this test binary as that test child
@@ -355,7 +384,7 @@ Results appear in the normal `cryo test` output under `compile-fail result:`.
 
 A case fails the suite - honestly, as a red test - if the file compiles
 cleanly or emits a different code.  Each check runs under the same limits
-as a project's commands (below): 300 seconds and 8192 MiB.  A check that
+as a project's commands (below): 300 seconds and 2048 MiB.  A check that
 reaches one is stopped and fails its file alone.  A check whose output lacks
 the code names how it exited, so a crash is told from a check that found
 nothing:
@@ -376,6 +405,11 @@ headline, and each needs its own `//~`. The language server names the report
 in each place's related information, `diag-<ten hex digits>`, hashed from its
 code, headline, file name and first place, so the places of one report read
 as one; the compiler's output prints no name.
+
+A `//~|` line below an annotation goes on with it: `//~| <text>` is a text the
+same diagnostic says below its headline, in a label, a note or its help, and
+`//~| ERROR[<CODE>] <message>` is one more diagnostic of the same line. An
+annotation written any other way fails the file, since it would check nothing.
 
 A warning is pinned with `//~ WARN[<CODE>]` (`WARNING` reads the same). The
 declared code must appear at the severity the compiler reports it at, and that
@@ -426,15 +460,15 @@ for any package: `[link]`, `[dependencies]`, target type), and `test.json` is
 | `"expect"` | per-outcome assertions (below) |
 | `"steps"` | commands of the compiler, and files the runner writes, before the outcome's own command (below) |
 | `"time_limit"` | the seconds each command the project runs (a step, the outcome's own command) may take; default 300 |
+| `"memory_limit"` | the MiB each of those commands may hold; default 2048, which a project that builds the compiler as a library needs more than |
 
 The runner starts each command itself, with no shell between, and watches
-it.  A command past its project's time limit, or one holding more than 8192
-MiB, is stopped with every process it started.  The project then fails,
+it.  A command past its project's time limit or its memory limit is stopped with every process it started.  The project then fails,
 whatever it expects:
 
 ```
 test (project) p ... FAILED (stopped after 30 s, its time limit)
-test (project) q ... FAILED (stopped holding more than 8192 MiB, its memory cap)
+test (project) q ... FAILED (stopped holding more than 2048 MiB, its memory limit)
 ```
 
 Without these limits, a build or program that never ends would hold the
@@ -451,6 +485,13 @@ key and the form it takes:
 
 ```
 test (project) p ... FAILED (malformed test.json: "output_contains" is a list of strings, as in "output_contains": ["text"])
+```
+
+A name that nothing reads does the same, a misspelled assertion above all, and
+its line lists the names that stand there:
+
+```
+test (project) q ... FAILED (malformed test.json: a step takes no "txt", only write, text, fails)
 ```
 
 Read as absent, such a key would drop the assertion it spells and pass the
@@ -561,6 +602,21 @@ with no second copy of the program written by hand:
 
 The roster golden records the `applied` exit code on the project's line
 (`applied=0`), so dropping the field from a `test.json` is a roster change.
+
+A project whose sources call macros proves what `cryo expand` prints of them
+with `"expanded": true`. Besides its own run, a copy of the project (outside
+the tree, without its `build/`) is made in which every file below `src/` and
+`tests/` is what `cryo expand` prints of it, and the copy is held to the same
+outcome and the same `expect`. A printed file that does not build, or that does
+something else, fails the project:
+
+```
+test (project) p ... FAILED (with its macro calls filled in: expected exit 0, got 1)
+```
+
+A project cannot say so when its macros name what is private to another
+module, when a file of it is imported by none, or when it checks the lines its
+code is on. The roster golden records it on the project's line (`expanded=1`).
 
 A project that tests what a SECOND build does - an incremental build after
 an edit, or after a change of input - says so with `rebuild`. The runner
@@ -810,6 +866,16 @@ the comparison reads:
   SOURCE moves nothing there in the default run, which builds this tree's
   stdlib with both compilers; a run against the baseline's own stdlib (below)
   shows what it moves.
+- `added-archive:<module>` in `tests/started-passing` - a module the change
+  adds to the standard library, by its full name
+  (`added-archive:std::target`).  Its objects are in the tree's archives
+  alone and are left out of the archive comparison.  The line fails when the
+  baseline's archives hold the module too, when none of the tree's does, and
+  when it names no module of the standard library; an added module that no
+  line declares fails as an object only one run has.  Only a run against the
+  baseline's own stdlib (below) judges it: in the default run both sides
+  build the module.  A module above others in `lib.cryo` can move objects of
+  those below it, which `moved-archive:` declares.
 - `moved-instances:<module>` in `tests/started-passing` - a standard-library
   module, by its full name, whose object in the unit suite's own build the
   change moves on purpose.  That object holds the generic instances of the
@@ -1015,7 +1081,8 @@ can sit.
      "includes": ["..."], "excludes": ["..."]},
     {"name": "...", "method": "diagnostics", "file": "src/main.cryo",
      "expect": [{"code": "W0001", "at": "src/main.cryo@marker",
-                 "message": "part of the text"}]},
+                 "message": "part of the text",
+                 "related": [{"at": "src/b.cryo@marker", "message": "part of the text"}]}]},
     {"name": "...", "method": "references" | "documentHighlight",
      "at": "...", "declaration": true, "expect": ["src/b.cryo@marker", ...]},
     {"name": "...", "method": "documentSymbol", "file": "src/b.cryo",
@@ -1036,6 +1103,9 @@ can sit.
      "new_name": "...", "refused": "part of the reason"},
     {"name": "...", "method": "codeAction", "at": "...", "code": "W0001",
      "old": "x", "new_text": "_x", "fix_at": "...", "fix_old": ""},
+    {"name": "...", "method": "filledCall", "at": "...",
+     "content": "the whole text shown" | "message": "part of why there is none",
+     "offered": "the title of the action offered there"},
     {"name": "...", "method": "formatting", "file": "src/main.cryo",
      "expect": "the whole laid-out text" | null}
   ]

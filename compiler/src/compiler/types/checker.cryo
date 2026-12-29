@@ -47,6 +47,8 @@ implement enum TypeCompatibility {
 type struct TypeCheckResult {
     result_type:   TypeRef;
     success:       boolean;
+    /// Empty for an operator that does not take operands of the types it
+    /// was given: whoever refuses it says that of them as they are written.
     error_message: string;
     /// A refusal's help line, or empty.
     help:          string;
@@ -425,25 +427,9 @@ type struct TypeChecker {
         // Generic base <-> instantiation compatibility:
         // When an enum variant constructor like Optional::Some("Hello") returns
         // the base enum type (Optional), but the expected type is a specialization
-        // (Optional_string), treat as compatible.  Check the ORIGINAL (pre-deref)
-        // TypeRefs: if one is an InstantiatedType whose generic_base matches the
-        // other's TypeRef, they're compatible.
-        {
-            mut orig_from: Type* = this.arena.lookup(from);
-            mut orig_to:   Type* = this.arena.lookup(to);
-            if (orig_to != null && orig_to.kind == TypeKind::InstantiatedType) {
-                const to_inst: InstantiatedType* = orig_to.as_instantiated();
-                if (to_inst.generic_base == from) {
-                    return TypeCompatibility::Compatible;
-                }
-            }
-            if (orig_from != null && orig_from.kind == TypeKind::InstantiatedType) {
-                const from_inst: InstantiatedType* = orig_from.as_instantiated();
-                if (from_inst.generic_base == to) {
-                    return TypeCompatibility::Compatible;
-                }
-            }
-        }
+        // (Optional_string), treat as compatible, whether or not the instance
+        // was given its parts yet.
+        if (this.arena.inst_generic_base(to) == from || this.arena.inst_generic_base(from) == to) { return TypeCompatibility::Compatible; }
 
         // TypeAlias: resolve and check
         if (from_type.kind == TypeKind::TypeAlias) {
@@ -934,7 +920,8 @@ type struct TypeChecker {
 
     /// The type an expression of two branches gives: the wider of their
     /// types - `second` where `first` converts to it implicitly and it does
-    /// not convert back - and otherwise `first`.  A first branch that is the
+    /// not convert back, so a pointer that only reads where one branch gives
+    /// such a one - and otherwise `first`.  A first branch that is the
     /// `null` literal converts to every pointer and so says nothing about
     /// the value; the other branch's type then does.  Typed as the `null`,
     /// the value would read as `void*` and be assigned to a pointer of any
@@ -943,7 +930,7 @@ type struct TypeChecker {
     branch_type(&this, first: TypeRef, first_is_null: boolean, second: TypeRef) -> TypeRef {
         if (!second.is_valid()) { return first; }
         if (!first.is_valid() || first_is_null || this.arena.kind_of(first) == TypeKind::Never) { return second; }
-        const widens: boolean = this.check_compatibility(first, second) == TypeCompatibility::ImplicitConvert
+        const widens: boolean = this.check_compatibility(first, second).is_assignable()
             && this.check_compatibility(second, first) == TypeCompatibility::ExplicitCast;
         return if (widens) { second } else { first };
     }
@@ -1027,8 +1014,7 @@ type struct TypeChecker {
             if ((op == TokenType::Plus || op == TokenType::Minus) && lhs_is_ptrlike && rhs_type.kind == TypeKind::Int) {
                 return TypeCheckResult::ok(lhs);
             }
-            return TypeCheckResult::fail(fmt::format("Cannot apply `%s` to %s and %s",
-                op.to_string(), lhs_type.kind.to_string(), rhs_type.kind.to_string()).into_raw());
+            return TypeCheckResult::fail("");
         }
 
         // Comparison: == != < > <= >=
@@ -1074,12 +1060,10 @@ type struct TypeChecker {
             if (lhs_type.kind == TypeKind::Pointer || rhs_type.kind == TypeKind::Pointer) {
                 const other: Type* = if (lhs_type.kind == TypeKind::Pointer) { rhs_type } else { lhs_type };
                 if (other.kind == TypeKind::Pointer || other.kind == TypeKind::Function
-                        || other.kind == TypeKind::String || other.kind == TypeKind::Reference
-                        || other.kind == TypeKind::Void) {
+                        || other.kind == TypeKind::String || other.kind == TypeKind::Reference) {
                     return TypeCheckResult::ok(this.arena.get_bool());
                 }
-                return TypeCheckResult::fail(fmt::format("Cannot compare %s and %s",
-                    lhs_type.kind.to_string(), rhs_type.kind.to_string()).into_raw());
+                return TypeCheckResult::fail("");
             }
             // A reference beside a plain value is refused, as arithmetic
             // refuses it: nothing dereferences it here, so the comparison
@@ -1088,10 +1072,8 @@ type struct TypeChecker {
             const rhs_ref: boolean = rhs_type.kind == TypeKind::Reference;
             if (lhs_ref != rhs_ref) {
                 const other: Type* = if (lhs_ref) { rhs_type } else { lhs_type };
-                if (other.kind != TypeKind::Function && other.kind != TypeKind::Void) {
-                    return TypeCheckResult::fail(fmt::format(
-                        "Cannot compare %s and %s; dereference the reference to compare the value it refers to (`*x`)",
-                        lhs_type.kind.to_string(), rhs_type.kind.to_string()).into_raw());
+                if (other.kind != TypeKind::Function) {
+                    return TypeCheckResult::fail("");
                 }
             }
             // Reference comparisons: &ref == &other
@@ -1106,22 +1088,16 @@ type struct TypeChecker {
             // emit for it.
             if (lhs_type.kind == TypeKind::Function || rhs_type.kind == TypeKind::Function) {
                 const other: Type* = if (lhs_type.kind == TypeKind::Function) { rhs_type } else { lhs_type };
-                if (other.kind == TypeKind::Function || other.kind == TypeKind::Void) {
+                if (other.kind == TypeKind::Function) {
                     return TypeCheckResult::ok(this.arena.get_bool());
                 }
-                return TypeCheckResult::fail(fmt::format("Cannot compare %s and %s",
-                    lhs_type.kind.to_string(), rhs_type.kind.to_string()).into_raw());
-            }
-            // Void on either side (null literal)
-            if (lhs_type.kind == TypeKind::Void || rhs_type.kind == TypeKind::Void) {
-                return TypeCheckResult::ok(this.arena.get_bool());
+                return TypeCheckResult::fail("");
             }
             // Enum equality
             if (lhs_type.kind == TypeKind::Enum && rhs_type.kind == TypeKind::Enum) {
                 return TypeCheckResult::ok(this.arena.get_bool());
             }
-            return TypeCheckResult::fail(fmt::format("Cannot compare %s and %s",
-                lhs_type.kind.to_string(), rhs_type.kind.to_string()).into_raw());
+            return TypeCheckResult::fail("");
         }
 
         // Logical: && ||
@@ -1129,7 +1105,7 @@ type struct TypeChecker {
             if (lhs_type.kind == TypeKind::Bool && rhs_type.kind == TypeKind::Bool) {
                 return TypeCheckResult::ok(this.arena.get_bool());
             }
-            return TypeCheckResult::fail(fmt::format("Logical `%s` requires boolean operands", op.to_string()).into_raw());
+            return TypeCheckResult::fail("");
         }
 
         // Bitwise: & | ^ << >>
@@ -1153,7 +1129,7 @@ type struct TypeChecker {
             if (lhs_intlike && rhs_intlike) {
                 return TypeCheckResult::ok(lhs);
             }
-            return TypeCheckResult::fail(fmt::format("Bitwise `%s` requires integer operands", op.to_string()).into_raw());
+            return TypeCheckResult::fail("");
         }
 
         return TypeCheckResult::fail(fmt::format("Unknown binary operator `%s`", op.to_string()).into_raw());
@@ -1187,7 +1163,7 @@ type struct TypeChecker {
             if (op_type.is_numeric()) {
                 return TypeCheckResult::ok(operand);
             }
-            return TypeCheckResult::fail("Negation requires numeric operand");
+            return TypeCheckResult::fail("");
         }
 
         // Increment / decrement: produce the operand's type unchanged.
@@ -1218,7 +1194,7 @@ type struct TypeChecker {
             if (op_type.kind == TypeKind::Bool) {
                 return TypeCheckResult::ok(operand);
             }
-            return TypeCheckResult::fail("Logical NOT requires boolean operand");
+            return TypeCheckResult::fail("");
         }
 
         // Bitwise not: ~
@@ -1226,7 +1202,7 @@ type struct TypeChecker {
             if (op_type.kind == TypeKind::Int) {
                 return TypeCheckResult::ok(operand);
             }
-            return TypeCheckResult::fail("Bitwise NOT requires integer operand");
+            return TypeCheckResult::fail("");
         }
 
         // Dereference: *
@@ -1305,8 +1281,7 @@ type struct TypeChecker {
             return this.check_index_access(rt.referent, index);
         }
 
-        return TypeCheckResult::fail(fmt::format("Cannot index into type %s",
-            base_type.kind.to_string()).into_raw());
+        return TypeCheckResult::fail(f"a value of type `{this.type_resolver.message_display(base)}` cannot be indexed".into_raw());
     }
 
 

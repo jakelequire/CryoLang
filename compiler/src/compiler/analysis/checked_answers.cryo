@@ -7,11 +7,12 @@
 namespace compiler::analysis::checked_answers;
 
 import compiler::analysis::{ Analysis, Target };
-import compiler::typeck::{ CalledFunction, CheckedProgram, MemberAnswer, PlacedExpression, PlacedLocal, StructShape, TypeckResults };
-import compiler::ast::{ DeclarationNode, DeclKind, ExpressionNode, Pattern };
+import compiler::typeck::{ CalledFunction, CheckedProgram, CompilationContext, MemberAnswer, PlacedExpression, PlacedLocal, StructShape, TypeckResults };
+import compiler::ast::{ CodePass, DeclarationNode, DeclKind, ExpressionNode, MacroDecl, Pattern, WrittenName };
 import compiler::hir::{ HirExpressionId, HirExpressionKind, HirItemKind, HirLocalId, HirMethodCall, HirOwner };
 import compiler::types::{ OverloadId, Type, TypeArena, TypeKind, TypeRef };
 import compiler::names::{ DefId, SymbolID, SymbolStr };
+import compiler::resolver::{ CalledMacro, MacroCall };
 
 /// An expression of a checked body with what was decided where it is.
 type struct DecidedExpression {
@@ -54,19 +55,23 @@ type struct CheckedAnswers {
             Option::None            => { }
         }
         return match (at.member(at.expression)) {
-            Option::Some(MemberAnswer::Variant(position)) => { Analysis::variant_target(this.analysis.name_target(e).def_id(), position) }
+            Option::Some(MemberAnswer::Variant(position)) => { Analysis::variant_target(this.analysis.name_target(e, null).def_id(), position) }
             Option::Some(MemberAnswer::Constant(constant)) => { Target::of_def(constant) }
             _                                              => { Target::Nothing }
         };
     }
 
-    /// The field a member access reads or calls, or the method `call`, the
-    /// call it is the callee of, calls.
+    /// The field a member access reads or calls, or the method or the macro
+    /// that `call`, the call it is the callee of, calls.
     accessed_member(&this, e: ExpressionNode*, call: ExpressionNode*) -> Target {
         const at: DecidedExpression = match (this.decided_member(e, call)) {
             Option::Some(found) => { found }
             Option::None        => { return Target::Nothing; }
         };
+        match (this.macro_called(call)) {
+            Option::Some(called) => { return Target::of_def(called.definition); }
+            Option::None         => { }
+        }
         const object: HirExpressionId = match (at.kind()) {
             HirExpressionKind::Member(read, _)    => { read }
             HirExpressionKind::MethodCall(called) => { called.receiver }
@@ -79,27 +84,67 @@ type struct CheckedAnswers {
         return this.method_called(&at, at.expression);
     }
 
-    /// The field the value at `index` of the struct literal `e` is given to.
-    initialized_field(&this, e: ExpressionNode*, index: i64) -> Target {
+    /// The macro whose code was pasted for the call `call`; none for any other
+    /// call, and for null.
+    macro_called(&this, call: ExpressionNode*) -> Option<&CalledMacro> {
+        if (call == null) { return Option::None; }
+        const recorded: &MacroCall = this.analysis.ctx.resolutions.macro_call(CodePass::as_written().of(call.id))?;
+        const at: DecidedExpression = this.decided(call)?;
+        return Option::Some(&recorded.macros[at.results.pasted.get_reference(&at.expression.index)?.called]);
+    }
+
+    /// The parameter that `argument` of the call `call`, of a macro, is for.
+    parameter_given(&this, argument: ExpressionNode*, call: ExpressionNode*) -> Target {
+        const called: &CalledMacro = match (this.macro_called(call)) {
+            Option::Some(found) => { found }
+            Option::None        => { return Target::Nothing; }
+        };
+        const written: &[ExpressionNode*] = &ExpressionNode::call_of(call).arguments;
+        // What the macro is called on is the first it is given.
+        const before: i64 = called.parameters.length() - written.length();
+        for (mut i: i64 = 0; i < written.length(); i++) {
+            if (written[i] == argument) {
+                const declared: MacroDecl* = DeclarationNode::macro_of(this.analysis.ctx.declared.declaration_of(called.definition));
+                return this.analysis.declared_target(declared.parameters[called.parameters[before + i]]);
+            }
+        }
+        return Target::Nothing;
+    }
+
+    /// The field `name` of the struct literal `e`, which `value` is given to.
+    initialized_field(&this, e: ExpressionNode*, name: &WrittenName, value: ExpressionNode*) -> Target {
+        const given: DecidedExpression = match (this.decided(value)) {
+            Option::Some(found) => { found }
+            Option::None        => { return this.named_field(e, name); }
+        };
         const at: DecidedExpression = match (this.decided(e)) {
             Option::Some(found) => { found }
             Option::None        => { return Target::Nothing; }
         };
-        const value: HirExpressionId = match (at.kind()) {
-            HirExpressionKind::Struct(_, values) => { values[index].value }
-            _                                    => { return Target::Nothing; }
-        };
-        return match (at.results.given_to.get(&value.index)) {
+        return match (at.results.given_to.get(&given.expression.index)) {
             Option::Some(position) => { this.analysis.field_target(at.results.type_of(at.expression), position) }
             Option::None           => { Target::Nothing }
         };
+    }
+
+    /// The field `name` of the type that the struct literal `e` names.  A literal with an
+    /// `#if` or a `#for` among its fields has none that were checked where no code runs.
+    private named_field(&this, e: ExpressionNode*, name: &WrittenName) -> Target {
+        const ctx: CompilationContext* = this.analysis.ctx;
+        const named: TypeRef = ctx.type_arena.follow_alias(ctx.decl_index.type_of_def(this.analysis.name_target(e, null).def_id()));
+        const shape: StructShape = match (StructShape::known(ctx, named)) {
+            Option::Some(found) => { found }
+            Option::None        => { return Target::Nothing; }
+        };
+        const position: i64 = shape.position(name.spelling(CodePass::as_written()));
+        return if (position < 0) { Target::Nothing } else { this.analysis.field_target(named, position) };
     }
 
     /// The variant of `owner` the enum pattern `p` matches, or the constant
     /// `owner` declares that it compares with.
     matched_variant(&this, p: Pattern*, owner: DefId) -> Target {
         if (this.checked == null) { return Target::Nothing; }
-        match (this.checked.pattern_of(p.id)) {
+        match (this.checked.pattern_of(CodePass::as_written().of(p.id))) {
             Option::Some(at) => {
                 match (this.checked.results_of(at.owner)) {
                     Option::Some(results) => {
@@ -140,7 +185,7 @@ type struct CheckedAnswers {
     declared_type(&this, d: DeclarationNode*) -> TypeRef {
         return match (d.kind) {
             DeclKind::Variable(n) if (n.is_global) => { this.analysis.ctx.decl_index.global_entry_of_def(this.analysis.declared_def(d)).type_ref }
-            DeclKind::Variable(_)                  => { this.binding_type(this.analysis.ctx.resolutions.binding(d.id)) }
+            DeclKind::Variable(_)                  => { this.binding_type(this.analysis.ctx.resolutions.binding(CodePass::as_written().of(d.id))) }
             DeclKind::Field(_)                     => { this.field_type(d) }
             _                                      => { TypeRef::invalid() }
         };
@@ -169,7 +214,7 @@ type struct CheckedAnswers {
         if (arena.kind_of(ty) == TypeKind::Array) {
             return if (this.analysis.ctx.resolve_str(name) == "length") { arena.get_i64() } else { TypeRef::invalid() };
         }
-        return match (StructShape::of(this.analysis.ctx, ty)) {
+        return match (StructShape::known(this.analysis.ctx, ty)) {
             Option::Some(shape) => {
                 const position: i64 = shape.position(name);
                 if (position < 0) { return TypeRef::invalid(); }
@@ -179,11 +224,20 @@ type struct CheckedAnswers {
         };
     }
 
+    /// The type of the field at `position` in the struct or the union `definition`.
+    type_of_field(&this, definition: DefId, position: i64) -> TypeRef {
+        return match (StructShape::known(this.analysis.ctx, this.analysis.ctx.decl_index.type_of_def(definition))) {
+            // The type has none while what gives one of its fields is not known.
+            Option::Some(shape) if (position < shape.fields.length()) => { shape.fields[position].field_type }
+            _                                                         => { TypeRef::invalid() }
+        };
+    }
+
 private:
     /// The expression `e` was lowered to, where its body was checked.
     decided(&this, e: ExpressionNode*) -> Option<DecidedExpression> {
         if (this.checked == null) { return Option::None; }
-        const at: PlacedExpression = match (this.checked.expression_of(e.id)) {
+        const at: PlacedExpression = match (this.checked.expression_of(CodePass::as_written().of(e.id))) {
             Option::Some(found) => { found }
             Option::None        => { return Option::None; }
         };
@@ -227,7 +281,7 @@ private:
         return match (at.member(at.expression)) {
             Option::Some(MemberAnswer::Field(position)) => {
                 const holder: TypeRef = this.analysis.carrier(CheckedAnswers::adjusted_type(at, call.receiver));
-                match (StructShape::of(this.analysis.ctx, holder)) {
+                match (StructShape::known(this.analysis.ctx, holder)) {
                     Option::Some(shape) => { shape.field_type(this.analysis.ctx, position) }
                     Option::None        => { TypeRef::invalid() }
                 }
@@ -248,14 +302,9 @@ private:
     /// The type the field `d` is declared with.
     field_type(&this, d: DeclarationNode*) -> TypeRef {
         if (this.checked == null) { return TypeRef::invalid(); }
-        return match (this.checked.field_of(d.id)) {
-            Option::Some(at) => {
-                match (StructShape::of(this.analysis.ctx, this.analysis.ctx.decl_index.type_of_def(at.definition))) {
-                    Option::Some(shape) => { shape.fields[at.position].field_type }
-                    Option::None        => { TypeRef::invalid() }
-                }
-            }
-            Option::None => { TypeRef::invalid() }
+        return match (this.checked.field_of(CodePass::as_written().of(d.id))) {
+            Option::Some(at) => { this.type_of_field(at.definition, at.position) }
+            Option::None     => { TypeRef::invalid() }
         };
     }
 

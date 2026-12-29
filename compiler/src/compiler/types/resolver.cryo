@@ -14,13 +14,16 @@ namespace compiler::types::resolver;
 
 import compiler::diag::{ Diagnostic, DiagnosticSink, ErrorCode, SourceSpan };
 import compiler::types::{
-    ArrayType, AssociatedType, AssocProjectionType, ConstantTable, ConstantValue, DeclarationIndex, FunctionType, GenericRegistry, InstantiatedType, MethodInfo,
+    ArrayType, AssociatedType, AssocProjectionType, ConstantTable, ConstantValue, DeclarationIndex, FunctionType, GenericRegistry, HirConstants, InstantiatedType, LacksConstant, MethodInfo,
     ObjectType, OptionalType, PointerType, ReferenceType, TemplateEntry, TupleType, Type, TypeAliasType, TypeArena, TypeKind, TypeRef, TypeSubstitution,
 };
 import compiler::ast::{ TraitDecl, TypeAnnotation };
-import compiler::names::{ DeclName, DefId, DefKind, InternTable, ResBase, SymbolID, SymbolStr };
+import compiler::names::{ DeclName, DefId, DefKind, InternTable, ResBase, SymbolID, SymbolKey, SymbolStr };
+import std::alloc::allocator::{ GlobalAllocator };
+import std::collections::hashmap::{ HashMap };
+import std::core::hash::{ FnvHasher };
 import std::fmt;
-import compiler::hir::{ HirTypeId };
+import compiler::hir::{ HirGenericParameter, HirOwner, HirPath, HirProgram, HirTypeId };
 import compiler::resolver::{ Resolver };
 
 
@@ -52,6 +55,15 @@ type struct MeasuredType {
     named:   TypeRef;
 }
 
+/// A type parameter of a macro in the code the macro pasted once: what the
+/// parameter `declared` is in the macro's head as that call gives it.
+type struct PastedParameter {
+    symbol:   SymbolID;
+    declared: SymbolID;
+    /// The position of the head among `ResolutionContext.heads`.
+    head:     i64;
+}
+
 /// What the names of a written type mean where it is written.
 type struct ResolutionContext {
     generic_bindings: [GenericBinding];
@@ -71,6 +83,11 @@ type struct ResolutionContext {
     /// What each `typeof` of the body the types are written in names.
     measured: [MeasuredType];
 
+    /// The type parameters of the macros pasted in the body, and the head of
+    /// each of those macros, its parameters bound to what its call gives them.
+    pasted: [PastedParameter];
+    heads:  [ResolutionContext];
+
     /// A written annotation carries its own answer (the name layer's stamp), so
     /// a context states no module of its own: what it carries is the generic
     /// bindings in force and `This`.
@@ -79,17 +96,17 @@ type struct ResolutionContext {
             generic_bindings: [],
             assoc_bindings:   [],
             this_type:        TypeRef::invalid(),
-            measured: [],
+            measured: [], pasted: [], heads: [],
         };
     }
 
-    /// What the `typeof` `written` of the item `owner` names; invalid for one
-    /// no body has said.
-    measured_type(&this, owner: DefId, written: HirTypeId) -> TypeRef {
+    /// What the `typeof` `written` of the item `owner`, or the type that runs
+    /// there, names; none where no body has said.
+    measured_type(&this, owner: DefId, written: HirTypeId) -> Option<TypeRef> {
         for (mut i: i64 = 0; i < this.measured.length(); i++) {
-            if (this.measured[i].owner == owner && this.measured[i].written == written) { return this.measured[i].named; }
+            if (this.measured[i].owner == owner && this.measured[i].written == written) { return Option::Some(this.measured[i].named); }
         }
-        return TypeRef::invalid();
+        return Option::None;
     }
 
     /// Bind the parameter `sym` was declared as to `bound_type`.  An invalid
@@ -107,7 +124,37 @@ type struct ResolutionContext {
                 return this.generic_bindings[i].ty;
             }
         }
-        return TypeRef::invalid();
+        return match (this.pasted_parameter(sym)) {
+            Option::Some(pasted) => { this.heads[pasted.head].lookup_binding(pasted.declared) }
+            Option::None         => { TypeRef::invalid() }
+        };
+    }
+
+    /// The type parameters in force, those of the macros pasted here among
+    /// them, and the type each is.
+    in_force(&this) -> [GenericBinding] {
+        mut found: [GenericBinding] = [];
+        found.append(&this.generic_bindings);
+        for (pasted in this.pasted.iterate_references()) { found.push(GenericBinding { sym: pasted.symbol, ty: this.heads[pasted.head].lookup_binding(pasted.declared) }); }
+        return found;
+    }
+
+    /// Say that the code a macro pasted names `symbols` for the parameters
+    /// `generics` its `head` declares and binds.
+    paste_parameters(mut &this, symbols: &[SymbolID], generics: &Slice<HirGenericParameter>, head: ResolutionContext) -> void {
+        for (mut i: i64 = 0; i < symbols.length(); i++) {
+            this.pasted.push(PastedParameter { symbol: symbols[i], declared: generics[i].symbol, head: this.heads.length() });
+        }
+        this.heads.push(head);
+    }
+
+    /// The type parameter of a macro that `symbol` is; none for one that is
+    /// declared where it is named.
+    pasted_parameter(&this, symbol: SymbolID) -> Option<PastedParameter> {
+        for (mut i: i64 = 0; i < this.pasted.length(); i++) {
+            if (this.pasted[i].symbol == symbol) { return Option::Some(this.pasted[i]); }
+        }
+        return Option::None;
     }
 
     /// Bind the `slot`-th associated type of the trait `trait_def` to
@@ -151,6 +198,8 @@ implement trait Clone for struct ResolutionContext {
             out.assoc_bindings.push(this.assoc_bindings[i]);
         }
         for (mut i: i64 = 0; i < this.measured.length(); i++) { out.measured.push(this.measured[i]); }
+        for (mut i: i64 = 0; i < this.pasted.length(); i++) { out.pasted.push(this.pasted[i]); }
+        for (mut i: i64 = 0; i < this.heads.length(); i++) { out.heads.push(this.heads[i].clone()); }
         return out;
     }
 }
@@ -165,6 +214,10 @@ type struct TypeResolver {
     /// Folded module-level integer constants, for `[T; NAME]` array sizes.
     const_table:      mut ConstantTable*;
     diagnostics:      mut DiagnosticSink*;
+    /// The type that each type parameter of code put in the program is: of a
+    /// macro's whose declarations were put in a file, and of code made from a
+    /// template.
+    made_parameters:  HashMap<SymbolKey, TypeRef, GlobalAllocator, FnvHasher>;
 
     static new(arena: mut TypeArena*, intern_table: mut InternTable*,
                generic_registry: mut GenericRegistry*,
@@ -179,7 +232,23 @@ type struct TypeResolver {
             decl_index:       decl_index,
             const_table:      const_table,
             diagnostics:      null,
+            made_parameters:  HashMap::<SymbolKey, TypeRef, GlobalAllocator, FnvHasher>::new(),
         };
+    }
+
+    /// What has the constants and the variants of the type that `path`, written in
+    /// `owner`, begins with: that type, where it is known only by a type parameter,
+    /// which `ctx` may bind.
+    base_meant(&this, program: &HirProgram, owner: &HirOwner, path: &HirPath, ctx: ResolutionContext*) -> ResBase {
+        match (path.base) {
+            ResBase::GenericParam(_) => { }
+            _                        => { return path.base; }
+        }
+        const meant: TypeRef = this.resolve_written_base(program, owner, path, ctx);
+        const primitive: SymbolStr = this.arena.primitive_key_of(meant, this.intern_table);
+        if (primitive.is_valid()) { return ResBase::PrimTy(primitive); }
+        const declared: DefId = this.decl_index.def_of(meant, this.arena);
+        return if (declared.is_valid()) { ResBase::Def(declared) } else { path.base };
     }
 
     /// Set the diagnostic sink for error reporting.
@@ -197,44 +266,47 @@ type struct TypeResolver {
     }
 
     /// The length of the array type written at `array`, whose length's
-    /// expression at `written` folds to `folded`; none where that is no
+    /// expression at `written` folds to `value`; none where that is no
     /// length an array has, refused here.  Each operand is computed in its
     /// own type, as the program computes it, so an operation that overflows
     /// its type is refused, as it is where it runs.
-    array_length(&this, folded: Option<ConstantValue>, written: SourceSpan, array: SourceSpan) -> Option<i64> {
-        match (folded) {
-            Option::Some(value) => {
-                if (value.overflow.is_some()) {
-                    match (value.overflow_within(written, "where the array size is computed, in its operands' types")) {
-                        Option::Some(refusal) => { this.diagnostics.emit(refusal); }
-                        Option::None          => { }
-                    }
-                    return Option::None;
-                }
-                if (value.value.negative) {
-                    this.diagnostics.emit(Diagnostic::error(
-                        ErrorCode::E0239_NON_CONST_ARRAY_SIZE,
-                        fmt::format("array size must not be negative (folded to %s)",
-                               value.value.to_decimal_string())).at(array));
-                    return Option::None;
-                }
-                if (value.value.bits > i64::MAX as u128) {
-                    this.diagnostics.emit(Diagnostic::error(
-                        ErrorCode::E0010_NUMBER_TOO_LARGE,
-                        fmt::format("array size %s is too large: an array's length is at most `i64::MAX`",
-                               value.value.to_decimal_string())).at(array));
-                    return Option::None;
-                }
-                return Option::Some(value.value.bits as i64);
+    array_length(&this, value: ConstantValue, written: SourceSpan, array: SourceSpan) -> Option<i64> {
+        if (value.overflow.is_some()) {
+            match (value.overflow_within(written, "where the array size is computed, in its operands' types")) {
+                Option::Some(refusal) => { this.diagnostics.emit(refusal); }
+                Option::None          => { }
             }
-            Option::None => {
-                this.diagnostics.emit(Diagnostic::error(
-                    ErrorCode::E0239_NON_CONST_ARRAY_SIZE,
-                    "array size must be a compile-time integer constant")
-                    .at(array)
-                    .help("a compile-time integer constant is an integer literal, "
-                          "a named constant, an enum variant, or arithmetic over them"));
-                return Option::None;
+            return Option::None;
+        }
+        if (value.value.negative) {
+            this.diagnostics.emit(Diagnostic::error(
+                ErrorCode::E0239_NON_CONST_ARRAY_SIZE,
+                fmt::format("array size must not be negative (folded to %s)",
+                       value.value.to_decimal_string())).at(array));
+            return Option::None;
+        }
+        if (value.value.bits > i64::MAX as u128) {
+            this.diagnostics.emit(Diagnostic::error(
+                ErrorCode::E0010_NUMBER_TOO_LARGE,
+                fmt::format("array size %s is too large: an array's length is at most `i64::MAX`",
+                       value.value.to_decimal_string())).at(array));
+            return Option::None;
+        }
+        return Option::Some(value.value.bits as i64);
+    }
+
+    /// Refuse the length of the array type written at `array`, which is no
+    /// constant because of `lacks`.
+    refuse_no_length(&this, lacks: LacksConstant, array: SourceSpan) -> void {
+        const refusal: Diagnostic = Diagnostic::error(ErrorCode::E0239_NON_CONST_ARRAY_SIZE, "array size must be a compile-time integer constant");
+        match (lacks) {
+            LacksConstant::Refused    => { }
+            LacksConstant::Call(call) => { this.diagnostics.emit(HirConstants::due_to_call(refusal, call)); }
+            LacksConstant::Size(size) => { this.diagnostics.emit(HirConstants::due_to_size(refusal, size)); }
+            LacksConstant::Unknown(unknown) => { this.diagnostics.emit(HirConstants::due_to_unknown(refusal, &unknown)); }
+            LacksConstant::Other      => {
+                this.diagnostics.emit(refusal.at(array).help("a compile-time integer constant is an integer literal, "
+                                                             "a named constant, an enum variant, or arithmetic over them"));
             }
         }
     }
@@ -266,7 +338,6 @@ type struct TypeResolver {
             own.push(if (g < args.length()) { args[g] } else { TypeRef::invalid() });
         }
         for (mut a: i64 = 0; a < decl.assoc_types.length(); a++) {
-            if (decl.assoc_types[a] == null) { continue; }
             const at: i64 = decl.generic_params.length() + a;
             if (at >= args.length() || !args[at].is_valid()) { continue; }
             out = this.arena.substitute_assoc_slot(out, trait_ty, &own, a, args[at]);

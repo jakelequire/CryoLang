@@ -3,12 +3,13 @@
 
 namespace compiler::mir::instruction;
 
-import compiler::ast::{ AsmConstraintKind, AsmDialect };
-import compiler::diag::{ SourceSpan };
+import compiler::ast::{ AsmConstraintKind, AsmDialect, CodeQuestion };
+import compiler::diag::{ PastedFrom, SourceSpan };
+import compiler::hir::{ CodeTemplate };
 import compiler::thir::{ AssemblyPiece, BinaryOperation, ExpressionId, NestedId, ThirFunctionUse, UnaryOperation };
 import compiler::typeck::{ Conversion };
 import compiler::mir::{ MirBlockId, MirLocalId, MirOrigin };
-import compiler::types::{ IntegerKind, OverloadId, TypeRef };
+import compiler::types::{ IntegerKind, OverloadId, StaticBlockId, TypeRef };
 import compiler::names::{ DefId, IntrinsicKind };
 import compiler::utils::{ BitSet };
 
@@ -70,6 +71,9 @@ type struct MirPlace {
     field(&this, index: i64) -> MirPlace { return this.then(MirProjection::Field(index)); }
 
     dereferenced(&this) -> MirPlace { return this.then(MirProjection::Dereference); }
+
+    /// Where the address lies whose last step leads to this place.
+    address(&this) -> MirPlace { return this.up_to(this.projections.length() - 1); }
 
     is_local(&this) -> boolean { return this.projections.is_empty(); }
 
@@ -264,12 +268,15 @@ type struct MirLocation {
     line:   u32;
     column: u32;
     inside: string;
+    /// What pasted the code there; null for code that stands where it is
+    /// written.
+    pasted: PastedFrom*;
 
     static of(at: SourceSpan, inside: string) -> MirLocation {
-        return MirLocation { file: at.file, line: at.start_line, column: at.start_col, inside: inside };
+        return MirLocation { file: at.file, line: at.start_line, column: at.start_col, inside: inside, pasted: at.pasted };
     }
 
-    span(&this) -> SourceSpan { return SourceSpan::new(this.file, this.line, this.column, this.line, this.column); }
+    span(&this) -> SourceSpan { return SourceSpan::new(this.file, this.line, this.column, this.line, this.column).pasted_by(this.pasted); }
 }
 
 /// A function a body names.
@@ -311,6 +318,8 @@ type enum MirConstantValue {
     Global(DefId);
     /// The address of the `Location` that says this.
     Location(MirLocation);
+    /// The address of the constant bytes the block holds.
+    Block(StaticBlockId);
 }
 
 /// How a value is made.
@@ -331,6 +340,8 @@ type enum MirRvalue {
     /// A fixed array of one value.
     Repeat(MirOperand);
     SizeOf(TypeRef);
+    /// The type as a piece of the program.
+    TypeCode(TypeRef);
     AlignOf(TypeRef);
     /// The bytes a value takes in storage of its own: its size, and one for
     /// a value that has none.
@@ -360,7 +371,7 @@ implement enum MirRvalue {
             MirRvalue::Binary(_, left, right) | MirRvalue::CheckedBinary(_, left, right) => { MirOperands::one(&left).and(&right) }
             MirRvalue::Aggregate(_, operands) | MirRvalue::Intrinsic(_, _, operands)     => { MirOperands::list(&operands) }
             MirRvalue::AddressOf(_) | MirRvalue::Discriminant(_) | MirRvalue::SizeOf(_) | MirRvalue::AlignOf(_)
-            | MirRvalue::StorageSizeOf(_) => { MirOperands::none() }
+            | MirRvalue::StorageSizeOf(_) | MirRvalue::TypeCode(_) => { MirOperands::none() }
         };
     }
 
@@ -377,7 +388,7 @@ implement enum MirRvalue {
                 for (mut i: i64 = 0; i < operands.length(); i++) { operands[i].renumber(locals); }
             }
             MirRvalue::AddressOf(place) | MirRvalue::Discriminant(place) => { place.renumber(locals); }
-            MirRvalue::SizeOf(_) | MirRvalue::AlignOf(_) | MirRvalue::StorageSizeOf(_) => { }
+            MirRvalue::SizeOf(_) | MirRvalue::AlignOf(_) | MirRvalue::StorageSizeOf(_) | MirRvalue::TypeCode(_) => { }
         }
     }
 }
@@ -792,6 +803,16 @@ type enum MirCallee {
     /// The runtime's release: given the block, its size, 0 where that is not
     /// known, and its alignment.
     Deallocate;
+    /// This, asked of the piece of the program that is the first argument, by
+    /// code that runs while compiling.
+    Question(CodeQuestion);
+    /// The compiler, which goes through the items of a `#for`: given what its
+    /// names are in one pass.
+    Keep;
+    /// The compiler, which makes a piece of code from the template: given the
+    /// type each of its type parameters is, and then a borrow of each value it
+    /// reads.
+    Make(CodeTemplate);
 }
 
 type struct MirDrop {

@@ -4,9 +4,9 @@
 
 namespace compiler::hir::item;
 
-import compiler::ast::{ Directive, KindKeyword, ReceiverForm, Visibility };
+import compiler::ast::{ DeclarationNode, Directive, ExpressionNode, ItemInPass, KindKeyword, ReceiverForm, Visibility };
 import compiler::diag::{ SourceSpan };
-import compiler::hir::{ HirAssembly, HirExpressionId, HirParameter, HirTypeId, OwnerId };
+import compiler::hir::{ HirAssembly, HirEnvironmentId, HirExpressionId, HirParameter, HirTypeId, OwnerId };
 import compiler::names::{ DefId, LangItem, SymbolID, SymbolStr };
 
 /// A trait named in a bound, a base trait list or an implementation's
@@ -64,18 +64,49 @@ type struct HirSignature {
                 Option::Some(parameter) => { written.push(parameter); }
                 Option::None            => { }
             }
+            written.append(&this.parameters[i].given_types);
         }
         return written;
     }
+}
+
+/// What `#original()` calls in the body of a function.
+type struct HirOriginal {
+    definition: DefId;
+    /// The item that holds the function; none for one that is an item itself.
+    holder:     Option<ItemInPass>;
+}
+
+/// An attribute that a program declares, on the declaration that holds this.
+type struct HirAttribute with [Clone] {
+    attribute: DefId;
+    /// The constant that holds what the attribute is given there, whose type is
+    /// the attribute.
+    value:     DefId;
+    span:      SourceSpan;
+}
+
+/// A field or a variant as it is written, and where that is.
+type struct HirMemberCode {
+    declaration: DeclarationNode*;
+    environment: HirEnvironmentId;
 }
 
 type struct HirField {
     name:          SymbolStr;
     field_type:    HirTypeId;
     default_value: Option<HirExpressionId>;
+    /// That as it is written; null where there is none.
+    default_code:  ExpressionNode*;
     visibility:    Visibility;
     directives:    [Directive];
+    attributes:    [HirAttribute];
+    /// The doc comment above it, its markers included; empty where there is
+    /// none.
+    documentation: string;
     span:          SourceSpan;
+    /// None for what an attribute takes.
+    code:          Option<HirMemberCode> = Option::None;
 }
 
 /// A struct or a union.
@@ -94,7 +125,11 @@ type struct HirVariant {
     payload:      [HirTypeId];
     discriminant: Option<HirExpressionId>;
     directives:   [Directive];
+    attributes:   [HirAttribute];
+    /// As a field's.
+    documentation: string;
     span:         SourceSpan;
+    code:         HirMemberCode;
 }
 
 type struct HirEnum {
@@ -103,6 +138,12 @@ type struct HirEnum {
     discriminant_type:  Option<HirTypeId>;
     bounds:             [HirBound];
     visibility:         Visibility;
+}
+
+/// What a type holds that an attribute may give it.
+type enum HirContents {
+    Fields([HirField]);
+    Variants([HirVariant]);
 }
 
 type struct HirAssociatedType {
@@ -178,6 +219,8 @@ type struct HirGlobal {
     mutable:     boolean;
     /// Declared here, defined by a C library.
     is_extern:   boolean;
+    /// Whether it holds what an attribute is given, and no program names it.
+    is_attribute: boolean;
     visibility:  Visibility;
 }
 
@@ -191,6 +234,9 @@ type struct HirImport {
 type enum HirItemKind {
     Function(HirSignature);
     Intrinsic(HirSignature);
+    /// A macro's head: what a call of it is held to.  A parameter that takes
+    /// code has no type.  Its body is lowered where it is pasted.
+    Macro(HirSignature);
     Struct(HirStruct);
     Union(HirStruct);
     Enum(HirEnum);
@@ -199,10 +245,14 @@ type enum HirItemKind {
     TypeAlias(HirAlias);
     Global(HirGlobal);
     Import(HirImport);
-    /// `static_assert(condition, message)` among a module's items.
+    /// `static_assert(condition, message)` among a module's items.  The condition is
+    /// the run of what is written, which runs only where that is no constant expression.
     StaticAssertion(HirExpressionId, string);
     /// An `asm` block among a module's items.
     Assembly(HirAssembly);
+    /// An `#if` among a module's items, as the choice it is: what it leaves
+    /// there is declared once it is decided.
+    Form(HirExpressionId);
 }
 
 type struct HirItem {
@@ -211,11 +261,36 @@ type struct HirItem {
     definition: DefId;
     name:       SymbolStr;
     kind:       HirItemKind;
-    /// The directives written on it, in order.
+    /// The directives written on it, in order, but for the attributes that a
+    /// program declares.
     directives: [Directive];
+    attributes: [HirAttribute];
+    /// The doc comment above it, its markers included; empty where there is
+    /// none.
+    documentation: string;
     span:       SourceSpan;
     /// The declared name alone; none for an item that declares no name.
     name_span:  SourceSpan;
+    /// The function or the type that the program declares, where this is what it was
+    /// before an attribute gave it another body, or other contents.
+    original_of: Option<DefId> = Option::None;
+    /// What it was before the last attribute that does: what `#original()` calls in the
+    /// body of a function.  None for one no attribute replaces.
+    original:    Option<HirOriginal> = Option::None;
+
+    /// The signature of a function; none for any other item.
+    signature(&this) -> Option<&HirSignature> {
+        return match (&this.kind) { HirItemKind::Function(signature) => { Option::Some(&signature) } _ => { Option::None } };
+    }
+
+    /// Whether `function_` is what this was before an attribute gave it another body.
+    was(&this, function_: DefId) -> boolean {
+        return match (this.original) { Option::Some(before) => { before.definition == function_ } Option::None => { false } };
+    }
+
+    /// Whether it is a type as it was before an attribute gave it other contents: only
+    /// the attributes on it ask for that one, and it is no type of the program.
+    is_former_type(&this) -> boolean { return this.original_of.is_some() && this.signature().is_none(); }
 
     /// Whether a directive named `name` is written on it.
     has_directive(&this, name: string) -> boolean {
@@ -240,6 +315,7 @@ type struct HirItem {
         match (&this.kind) {
             HirItemKind::Function(signature)      => { return &signature.bounds; }
             HirItemKind::Intrinsic(signature)     => { return &signature.bounds; }
+            HirItemKind::Macro(signature)         => { return &signature.bounds; }
             HirItemKind::Struct(declared)         => { return &declared.bounds; }
             HirItemKind::Union(declared)          => { return &declared.bounds; }
             HirItemKind::Enum(declared)           => { return &declared.bounds; }
@@ -248,12 +324,20 @@ type struct HirItem {
         }
     }
 
+    /// Whether `symbol` is one of its type parameters.
+    declares_parameter(&this, symbol: SymbolID) -> boolean {
+        const declared: &Slice<HirGenericParameter> = this.generics();
+        for (mut i: i64 = 0; i < declared.length(); i++) { if (declared[i].symbol == symbol) { return true; } }
+        return false;
+    }
+
     /// The type parameters the item declares; none for an item that
     /// declares none.
     generics(&this) -> &Slice<HirGenericParameter> {
         match (&this.kind) {
             HirItemKind::Function(signature)      => { return &signature.generics; }
             HirItemKind::Intrinsic(signature)     => { return &signature.generics; }
+            HirItemKind::Macro(signature)         => { return &signature.generics; }
             HirItemKind::Struct(declared)         => { return &declared.generics; }
             HirItemKind::Union(declared)          => { return &declared.generics; }
             HirItemKind::Enum(declared)           => { return &declared.generics; }
@@ -261,7 +345,7 @@ type struct HirItem {
             HirItemKind::Implementation(declared) => { return &declared.generics; }
             HirItemKind::TypeAlias(declared)      => { return &declared.generics; }
             HirItemKind::Global(_) | HirItemKind::Import(_) | HirItemKind::StaticAssertion(_, _)
-            | HirItemKind::Assembly(_) => { return Slice::from_raw(null, 0); }
+            | HirItemKind::Assembly(_) | HirItemKind::Form(_) => { return Slice::from_raw(null, 0); }
         }
     }
 }

@@ -56,7 +56,7 @@ import std::net::sys;
 import std::future::poll::{ Poll };
 import std::future::waker::{ Context };
 import std::future::traits::{ Future };
-import std::future::reactor::{ INTEREST_READ, INTEREST_WRITE, Reactor };
+import std::future::reactor::{ INTEREST_READ, INTEREST_WRITE, Parked };
 
 /// An IPv4 datagram socket. `bind` or `unbound` opens one in non-blocking
 /// mode; datagrams move through `send_to`/`receive_from`, or `send`/`receive`
@@ -340,15 +340,15 @@ internal type struct UdpReceived {
 /// and closes the socket: cancelling a send on a socket nobody else holds
 /// destroys it.
 internal type struct UdpSendTo {
+    private parked: Parked;   // declared first, so it is released before the descriptor closes
     private socket: UdpSocket;
     private buf:    Array<u8>;
     private dest:   SocketAddress;
-    private rt: mut Reactor*;   // set while parked; null once the operation is over
 
     /// Begin a send of every byte in `buf` to `dest` - socket and buffer both
     /// owned by this future until it completes.
     public static start(socket: UdpSocket, buf: Array<u8>, dest: SocketAddress) -> UdpSendTo {
-        return UdpSendTo { socket: socket, buf: buf, dest: dest, rt: null };
+        return UdpSendTo { socket: socket, buf: buf, dest: dest, parked: Parked::nowhere() };
     }
 
     /// Move the socket and the buffer out, leaving harmless placeholders, and
@@ -356,7 +356,7 @@ internal type struct UdpSendTo {
     /// this future's `Drop` from closing a descriptor and freeing a block it has
     /// just handed to the caller.
     private finish(mut &this, result: Result<i64, IoError>) -> Poll<UdpIo> {
-        this.rt = null;
+        this.parked.release();
         mut s: UdpSocket = UdpSocket::from_file_descriptor(-1);
         mem::swap::<UdpSocket>(&s, &this.socket);
         mut b: Array<u8> = Array::<u8>::new();
@@ -390,9 +390,7 @@ implement trait Future for struct UdpSendTo {
                     // Registering AFTER the failed attempt is what makes the
                     // race safe: readiness that arrived in between is still
                     // reported, because the reactor arms level-triggered.
-                    mut rt: mut Reactor* = Reactor::require();
-                    this.rt = rt;
-                    rt.register(fd, INTEREST_WRITE, cx.waker());
+                    this.parked.wait_for(fd, INTEREST_WRITE, cx);
                     return Poll::Pending;
                 }
                 _ => { return this.finish(Result::Err(e)); }
@@ -401,33 +399,21 @@ implement trait Future for struct UdpSendTo {
     }
 }
 
-/// Dropping a parked send releases its registration, so a cancelled send leaves
-/// no waker behind for a task that is gone; only the write half is cancelled, so
-/// a receive parked on the same socket keeps waiting.
-implement trait Drop for struct UdpSendTo {
-    drop(mut &this) -> void {
-        if (this.rt != null) {
-            this.rt.cancel(this.socket.raw_file_descriptor(), INTEREST_WRITE);
-            this.rt = null;
-        }
-    }
-}
-
 
 /// Send one datagram on a `connect`ed socket. Fails `NotConnected` if no default
 /// peer was pinned. Owns the socket and the buffer exactly as `UdpSendTo` does.
 internal type struct UdpSend {
+    private parked: Parked;   // declared first, so it is released before the descriptor closes
     private socket: UdpSocket;
     private buf:    Array<u8>;
-    private rt: mut Reactor*;
 
     /// Begin a send of every byte in `buf` on the socket's pinned peer.
     public static start(socket: UdpSocket, buf: Array<u8>) -> UdpSend {
-        return UdpSend { socket: socket, buf: buf, rt: null };
+        return UdpSend { socket: socket, buf: buf, parked: Parked::nowhere() };
     }
 
     private finish(mut &this, result: Result<i64, IoError>) -> Poll<UdpIo> {
-        this.rt = null;
+        this.parked.release();
         mut s: UdpSocket = UdpSocket::from_file_descriptor(-1);
         mem::swap::<UdpSocket>(&s, &this.socket);
         mut b: Array<u8> = Array::<u8>::new();
@@ -448,22 +434,11 @@ implement trait Future for struct UdpSend {
             match (e.kind) {
                 IoErrorKind::Interrupted => { }
                 IoErrorKind::WouldBlock  => {
-                    mut rt: mut Reactor* = Reactor::require();
-                    this.rt = rt;
-                    rt.register(fd, INTEREST_WRITE, cx.waker());
+                    this.parked.wait_for(fd, INTEREST_WRITE, cx);
                     return Poll::Pending;
                 }
                 _ => { return this.finish(Result::Err(e)); }
             }
-        }
-    }
-}
-
-implement trait Drop for struct UdpSend {
-    drop(mut &this) -> void {
-        if (this.rt != null) {
-            this.rt.cancel(this.socket.raw_file_descriptor(), INTEREST_WRITE);
-            this.rt = null;
         }
     }
 }
@@ -477,14 +452,14 @@ implement trait Drop for struct UdpSend {
 /// so a buffer from `with_capacity` alone has nothing to receive into: size it
 /// with `resize(n, 0)`.
 internal type struct UdpReceiveFrom {
+    private parked: Parked;   // declared first, so it is released before the descriptor closes
     private socket: UdpSocket;
     private buf:    Array<u8>;
-    private rt: mut Reactor*;
 
     /// Begin a receive on `socket`, filling `buf` - both owned by this future
     /// until it completes.
     public static start(socket: UdpSocket, buf: Array<u8>) -> UdpReceiveFrom {
-        return UdpReceiveFrom { socket: socket, buf: buf, rt: null };
+        return UdpReceiveFrom { socket: socket, buf: buf, parked: Parked::nowhere() };
     }
 
     /// `kept` is how much of the buffer holds bytes that actually arrived;
@@ -492,7 +467,7 @@ internal type struct UdpReceiveFrom {
     /// it is dropped rather than left for the caller to mistake for data.
     private finish(mut &this, kept: i64,
                    result: Result<(i64, SocketAddress), IoError>) -> Poll<UdpReceived> {
-        this.rt = null;
+        this.parked.release();
         this.buf.truncate(kept);
         mut s: UdpSocket = UdpSocket::from_file_descriptor(-1);
         mem::swap::<UdpSocket>(&s, &this.socket);
@@ -523,9 +498,7 @@ implement trait Future for struct UdpReceiveFrom {
             match (e.kind) {
                 IoErrorKind::Interrupted => { }
                 IoErrorKind::WouldBlock  => {
-                    mut rt: mut Reactor* = Reactor::require();
-                    this.rt = rt;
-                    rt.register(fd, INTEREST_READ, cx.waker());
+                    this.parked.wait_for(fd, INTEREST_READ, cx);
                     return Poll::Pending;
                 }
                 _ => { return this.finish(0, Result::Err(e)); }
@@ -534,33 +507,21 @@ implement trait Future for struct UdpReceiveFrom {
     }
 }
 
-/// Dropping a parked receive releases its registration; a send parked on the
-/// same socket keeps waiting. The socket is closed and the buffer freed unless
-/// the operation completed and handed them back.
-implement trait Drop for struct UdpReceiveFrom {
-    drop(mut &this) -> void {
-        if (this.rt != null) {
-            this.rt.cancel(this.socket.raw_file_descriptor(), INTEREST_READ);
-            this.rt = null;
-        }
-    }
-}
-
 
 /// Receive on a `connect`ed socket, dropping the peer address - it can only be
 /// the connected peer. Truncates an oversized datagram, as `UdpReceiveFrom` does.
 internal type struct UdpReceive {
+    private parked: Parked;   // declared first, so it is released before the descriptor closes
     private socket: UdpSocket;
     private buf:    Array<u8>;
-    private rt: mut Reactor*;
 
     /// Begin a receive on `socket`, filling `buf`.
     public static start(socket: UdpSocket, buf: Array<u8>) -> UdpReceive {
-        return UdpReceive { socket: socket, buf: buf, rt: null };
+        return UdpReceive { socket: socket, buf: buf, parked: Parked::nowhere() };
     }
 
     private finish(mut &this, kept: i64, result: Result<i64, IoError>) -> Poll<UdpIo> {
-        this.rt = null;
+        this.parked.release();
         this.buf.truncate(kept);
         mut s: UdpSocket = UdpSocket::from_file_descriptor(-1);
         mem::swap::<UdpSocket>(&s, &this.socket);
@@ -582,22 +543,11 @@ implement trait Future for struct UdpReceive {
             match (e.kind) {
                 IoErrorKind::Interrupted => { }
                 IoErrorKind::WouldBlock  => {
-                    mut rt: mut Reactor* = Reactor::require();
-                    this.rt = rt;
-                    rt.register(fd, INTEREST_READ, cx.waker());
+                    this.parked.wait_for(fd, INTEREST_READ, cx);
                     return Poll::Pending;
                 }
                 _ => { return this.finish(0, Result::Err(e)); }
             }
-        }
-    }
-}
-
-implement trait Drop for struct UdpReceive {
-    drop(mut &this) -> void {
-        if (this.rt != null) {
-            this.rt.cancel(this.socket.raw_file_descriptor(), INTEREST_READ);
-            this.rt = null;
         }
     }
 }

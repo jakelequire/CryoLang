@@ -78,6 +78,7 @@ type struct HostCode {
     private type_mapper: TypeMapper;
     private abi:         AbiClassifier;
     private triple:      string;
+    /// How that machine lays values out; null until code is first made.
     private data_layout: string;
     /// The module being filled, and what fills it.
     private filled:      LModule;
@@ -88,22 +89,17 @@ type struct HostCode {
     /// The address of the code for each signature, by the name it has.
     private made:        HashMap<String, u64>;
 
-    /// Code for the machine the compiler runs on, for the types of `ctx`; or
-    /// LLVM's reason that it makes none.  It stays where it is, since its
-    /// parts point at each other.
-    static make(ctx: mut CompilationContext*) -> Result<Box<HostCode>, String> {
+    /// Code for the machine the compiler runs on, for the types of `ctx`.  It
+    /// stays where it is, since its parts point at each other.
+    static make(ctx: mut CompilationContext*) -> Box<HostCode> {
         const triple: string = HostLlvm::default_triple();
-        mut machine: LTargetMachine = LTargetMachine::create_target_machine_for_triple(triple)?;
-        const data_layout: string = machine.get_data_layout_string();
-        machine.dispose();
-        llvm::LLVMLinkInMCJIT();
         mut code: Box<HostCode> = Box::new(HostCode {
             context: LContext::current(),
             arena: ctx.type_arena, type_mapper: TypeMapper::new(ctx.type_arena, ctx.intern_table, ctx.diagnostics), abi: AbiClassifier::for_triple(triple),
-            triple: triple, data_layout: data_layout, filled: LModule { raw: null }, builder: LBuilder::create(), engine: null, space: CodeSpace::new(), made: HashMap::<String, u64>::new(),
+            triple: triple, data_layout: null, filled: LModule { raw: null }, builder: LBuilder::create(), engine: null, space: CodeSpace::new(), made: HashMap::<String, u64>::new(),
         });
         code.get_mutable().wire();
-        return Result::Ok(code);
+        return code;
     }
 
     private wire(mut &this) -> void {
@@ -121,12 +117,25 @@ type struct HostCode {
 
     // ---- Modules ----
 
+    /// Have LLVM ready to make code, which few of the programs that run ask
+    /// for; or its reason that it makes none.
+    private get_ready(mut &this) -> Result<(), String> {
+        if (this.data_layout != null) { return Result::Ok(()); }
+        mut machine: LTargetMachine = LTargetMachine::create_target_machine_for_triple(this.triple)?;
+        this.data_layout = machine.get_data_layout_string();
+        machine.dispose();
+        llvm::LLVMLinkInMCJIT();
+        return Result::Ok(());
+    }
+
     /// Begin the module `name`.
-    private begin(mut &this, name: &String) -> void {
+    private begin(mut &this, name: &String) -> Result<(), String> {
+        this.get_ready()?;
         this.context.enter();
         this.filled = LModule::create(name.clone().into_raw());
         this.filled.set_target_triple(this.triple);
         this.filled.set_data_layout(this.data_layout);
+        return Result::Ok(());
     }
 
     /// Make the module's code runnable: the address of its function `name`.
@@ -220,7 +229,7 @@ implement trait NativeCode for struct HostCode {
             Option::Some(address) => { return Result::Ok(address); }
             Option::None          => { }
         }
-        this.begin(&name);
+        this.begin(&name)?;
         // Called as a function of variable arguments, each function finds
         // what it reads: such a call also says how many vector registers
         // hold arguments and, on Windows, passes each float where an
@@ -246,7 +255,9 @@ implement trait NativeCode for struct HostCode {
         this.builder.build_store(this.frame_pointer(), place);
         this.builder.build_store(this.intrinsic("llvm.stacksave.p0", word, &[], &[]), this.past(place, 16));
         this.builder.build_store(place, landing);
-        const landed: LValue = this.intrinsic("llvm.eh.sjlj.setjmp", LType::i32(), &[word], &[place]);
+        const landing_taken: [LType] = [word];
+        const landing_given: [LValue] = [place];
+        const landed: LValue = this.intrinsic("llvm.eh.sjlj.setjmp", LType::i32(), &landing_taken, &landing_given);
         const calls: LBasicBlock = LBasicBlock::append(made, "call");
         const leaves: LBasicBlock = LBasicBlock::append(made, "left");
         this.builder.build_cond_br(this.builder.build_icmp(LIntPredicate::EQ, landed, LType::const_int(LType::i32(), 0, false), "first"), calls, leaves);
@@ -280,7 +291,7 @@ implement trait NativeCode for struct HostCode {
             Option::Some(address) => { return Result::Ok(address); }
             Option::None          => { }
         }
-        this.begin(&name);
+        this.begin(&name)?;
         const plan: SignaturePlan = this.abi.classify_signature(parameters, result, false);
         if (!plan.llvm_fn_type.is_valid()) { return Result::Err(String::from("a type no C function takes or returns")); }
         const word: LType = HostCode::word();
@@ -315,7 +326,8 @@ implement trait NativeCode for struct HostCode {
         const handed: [LType] = [word, word, word];
         const answering: LType = LType::function_type(word, handed.as_pointer() as mut void*, 3, false);
         const answerer: LValue = this.builder.build_int_to_ptr(LType::const_int(LType::i64(), answers, false), word, "answers");
-        const left_to: LValue = this.call(answering, answerer, &[made.get_param(count), arguments, answer], "left");
+        const told: [LValue] = [made.get_param(count), arguments, answer];
+        const left_to: LValue = this.call(answering, answerer, &told, "left");
         const goes_on: LBasicBlock = LBasicBlock::append(made, "return");
         const leaves: LBasicBlock = LBasicBlock::append(made, "leave");
         this.builder.build_cond_br(this.builder.build_icmp(LIntPredicate::EQ, left_to, LType::const_pointer_null(word), "answered"), goes_on, leaves);

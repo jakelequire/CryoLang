@@ -10,10 +10,10 @@
 
 namespace compiler::typeck::refusals;
 
-import compiler::ast::{ LiteralKind };
-import compiler::diag::{ Applicability, Diagnostic, ErrorCode, SourceSpan, Suggestion };
+import compiler::ast::{ CodeKind, LiteralKind };
+import compiler::diag::{ Applicability, Diagnostic, ErrorCode, PastedFrom, SourceSpan, Suggestion };
 import compiler::typeck::{ CompilationContext };
-import compiler::hir::{ HirLiteral };
+import compiler::hir::{ HirLiteral, HirUndone };
 import compiler::names::{ SymbolStr };
 import compiler::types::{ InstantiatedType, OwnershipQuery, Type, TypeChecker, TypeKind, TypeRef };
 import std::collections::string::{ String };
@@ -29,16 +29,57 @@ type struct WrittenValue {
     /// For an assignment that gives no value, the type of what the place
     /// assigned to owns; invalid for any other expression.
     owned:    TypeRef;
+    /// For a macro's call or a block, what gives its value.
+    pasted:   Option<PastedValue>;
+    /// Whether a block of `#execute` returns it, and it is of the type wanted where the
+    /// block stands: the first value returned is then the one to convert.
+    is_wanted: boolean;
+}
+
+/// What a block, or the code a macro's call is, has for its value: each with
+/// the place of its last line.
+type enum PastedValue {
+    /// What the last line gives.
+    LastLine(SourceSpan);
+    /// None, since a `;` ends the last line, which has one.
+    Dropped(SourceSpan);
+    /// None, since the last line has none.
+    Statement(SourceSpan);
+    /// None, since an `#if` chose no line; with the place of the `#if`.
+    Nothing(SourceSpan);
+    /// None, since no line is written.
+    Empty;
+    /// None, since it is an `if` with no `else`; with the place of the `if`.
+    NoElse(SourceSpan);
+    /// What a block of `#execute` returns first.
+    Returned(SourceSpan);
+    /// None, since a block of `#execute` returns nothing.
+    NothingReturned;
+}
+
+/// What the last statement of a body that must return drops.
+type enum DroppedAtEnd {
+    /// What `#original()` gives.
+    Original(SourceSpan);
+    /// A piece of code of this kind, by its name alone.
+    Code(SourceSpan, CodeKind);
+    Other;
 }
 
 /// The place declared with a type that a value is given to.
 type enum GivenTo {
     /// A variable, by its name and where that is written.
     Local(string, SourceSpan);
+    /// A block, by the macro that is given it.
+    Block;
     /// A pattern that takes the value apart.
     Destructure;
-    /// The function's caller.
-    Return;
+    /// The function's caller; and where what the function is declared to return only says
+    /// what that does, why it is of the type.
+    Return(Option<string>);
+    /// What a block of `#execute` gives; and whether its first value says the type, where
+    /// otherwise what is wanted of the block does.
+    Executed(boolean);
     Assignment;
     /// An element of an array or a tuple, whose type is declared.
     Element;
@@ -47,6 +88,8 @@ type enum GivenTo {
     FirstElement;
     /// A struct literal's field, by its name.
     Field(string);
+    /// A parameter of an attribute, by its name and the attribute.
+    Attribute(string, string);
     /// A field that no value is given, by its name.
     Default(string);
 }
@@ -56,11 +99,15 @@ implement enum GivenTo {
     reason(&this) -> string {
         return match (&this) {
             GivenTo::Local(name, _) => { fmt::format("`%s` was declared with this type; the initializer must match", name).into_raw() }
+            GivenTo::Block        => { "the macro says the block is given a value of this type" }
             GivenTo::Destructure  => { "destructure pattern's declared type must match the initializer" }
-            GivenTo::Return       => { "the function's declared return type doesn't match the value returned here" }
+            GivenTo::Return(why)  => { why.unwrap_or("the function's declared return type doesn't match the value returned here") }
+            GivenTo::Executed(is_first) if (is_first) => { "each value that `#execute` returns is of one type, that of the first" }
+            GivenTo::Executed(_)  => { "each value that `#execute` returns is of the type that is wanted where it stands" }
             GivenTo::Assignment   => { "the value assigned here doesn't match the type of the assignment target" }
             GivenTo::Element | GivenTo::FirstElement => { "array elements must all have the same type" }
             GivenTo::Field(name)  => { fmt::format("field `%s` expects this type", name).into_raw() }
+            GivenTo::Attribute(name, attribute) => { f"`{name}` of the attribute `{attribute}` is declared with this type".into_raw() }
             GivenTo::Default(name) => { fmt::format("field `%s` default expects this type", name).into_raw() }
         };
     }
@@ -69,10 +116,12 @@ implement enum GivenTo {
     holder(&this) -> string {
         return match (&this) {
             GivenTo::Local(_, _) | GivenTo::Destructure      => { "a variable" }
-            GivenTo::Return                                  => { "a returned value" }
+            GivenTo::Block                                   => { "a value a block is given" }
+            GivenTo::Return(_) | GivenTo::Executed(_)        => { "a returned value" }
             GivenTo::Assignment                              => { "an assigned place" }
             GivenTo::Element | GivenTo::FirstElement         => { "an array element" }
             GivenTo::Field(_) | GivenTo::Default(_)          => { "a field" }
+            GivenTo::Attribute(_, _)                         => { "an attribute" }
         };
     }
 }
@@ -95,7 +144,16 @@ type struct BodyRefusals {
                 "a loop consumes what it loops over, and a reference gives away nothing it refers to: loop over the `%s` itself to consume it, or over an iterator that borrows its elements, such as `iterate_references()`",
                 this.ctx.type_resolver.message_display(lent)));
         }
-        this.ctx.emit_diagnostic(diag);
+        this.ctx.emit_lack(looped, diag);
+    }
+
+    /// Refuse (E0306) the `#for` over a value of type `looped`, written at
+    /// `span`, in a program with no `Iterator`.
+    not_gone_through(&this, looped: TypeRef, span: SourceSpan) -> void {
+        const shown: string = this.ctx.type_resolver.message_display(looped);
+        this.ctx.emit_diagnostic(Diagnostic::error(ErrorCode::E0306_TRAIT_BOUND_NOT_SATISFIED, f"`{shown}` cannot be looped over while compiling")
+            .at_with_label(span, "neither an array of a fixed length nor pieces of the program")
+            .help("in a program without the standard library, `#for` goes through an array of a fixed length, such as `[1, 2, 3]`, or what `fields_of` and the functions beside it give"));
     }
 
     /// Refuse (E0306) the `for` loop of a generic body over a value of type
@@ -115,15 +173,20 @@ type struct BodyRefusals {
     }
 
     /// Warn (W0017) of the statement at `span`, which drops a value of type
-    /// `dropped` that must be used: one of a type marked so, or what the
-    /// function `returned_by` names, marked so, returns.
-    discarded(&this, dropped: TypeRef, returned_by: Option<string>, span: SourceSpan) -> void {
+    /// `dropped` that must be used.  `given_by` says what gives it, where that
+    /// is more than its type; `tried` is the statement with a `?`, where one
+    /// would return early from the function around it.
+    discarded(&this, dropped: TypeRef, given_by: Option<String>, span: SourceSpan, tried: Option<String>) -> void {
         const shown: string = this.ctx.type_resolver.message_display(dropped);
-        const said: String = match (returned_by) {
-            Option::Some(name) => { fmt::format("this statement discards the value `%s` returns, which must be used", name) }
-            Option::None       => { fmt::format("this statement discards a value of type `%s`, which must be used", shown) }
+        const said: String = match (given_by) {
+            Option::Some(value) => { f"this statement discards {value}, which must be used" }
+            Option::None        => { fmt::format("this statement discards a value of type `%s`, which must be used", shown) }
         };
         mut diag: Diagnostic = Diagnostic::warning(ErrorCode::W0017_MUST_USE_DISCARDED, said).at_with_label(span, "never read");
+        match (tried) {
+            Option::Some(statement) => { diag = diag.help_with_example("add `?` to return its error from the function", statement); }
+            Option::None            => { }
+        }
         diag = diag.help(fmt::format("read the value, or bind it to `_` to discard it on purpose: `const _: %s = ...;`", shown));
         this.ctx.emit_diagnostic(diag);
     }
@@ -153,10 +216,24 @@ type struct BodyRefusals {
         if (due_to.has_location()) { diag = diag.also_at(due_to, "expected due to this"); }
         if (reason != "") { diag = diag.with_note(reason); }
         match (value) {
-            Option::Some(written) => { diag = this.explain_owning_assignment(diag, written.owned); }
+            Option::Some(written) => { diag = BodyRefusals::explain_pasted_value(this.explain_owning_assignment(diag, written.owned), &written.pasted); }
             Option::None          => { }
         }
-        if (wanted == TypeKind::Bool) { diag = diag.with_note(this.truth_test_hint(found)); }
+        match (this.ctx.type_arena.lookup(found).code_kind()) {
+            Option::Some(_) if (wanted == TypeKind::Code) => { }
+            Option::None if (wanted == TypeKind::Code)    => {
+                const kind: CodeKind = this.ctx.type_arena.lookup(expected).code_kind().unwrap_or(CodeKind::Field);
+                const meant: string = kind.meant_by_value(this.ctx.is_text(found));
+                if (meant != "") { diag = diag.help(meant); }
+            }
+            Option::Some(CodeKind::Constant)              => { diag = diag.help(CodeKind::value_of_constant(this.ctx.source_text(span))); }
+            Option::Some(kind)                            => {
+                const meant: string = kind.meant_as_value(this.ctx.source_text(span));
+                if (meant != "") { diag = diag.help(meant); }
+            }
+            Option::None if (wanted == TypeKind::Bool) => { diag = diag.with_note(this.truth_test_hint(found)); }
+            Option::None => { }
+        }
         if (wanted == TypeKind::Char && given == TypeKind::Int) {
             diag = diag.help("an integer becomes a `char` only through `as char`; a character is written in quotes, as `'A'` or `'\\0'`");
         }
@@ -197,7 +274,38 @@ type struct BodyRefusals {
     no_value(&this, value: &WrittenValue) -> void {
         mut diag: Diagnostic = Diagnostic::error(ErrorCode::E0200_TYPE_MISMATCH, "a value is used here, and this expression has none");
         diag = diag.at_with_label(value.span, "this is `void`");
-        this.ctx.emit_diagnostic(this.explain_owning_assignment(diag, value.owned));
+        this.ctx.emit_diagnostic(BodyRefusals::explain_pasted_value(this.explain_owning_assignment(diag, value.owned), &value.pasted));
+    }
+
+    /// `diag`, about a value, shown the line that gives it where the value is
+    /// that of a block or of a macro's code.
+    private static explain_pasted_value(diag: Diagnostic, value: &Option<PastedValue>) -> Diagnostic {
+        return match (value) {
+            Option::Some(PastedValue::LastLine(line))  => { diag.with_note_at(f"this line is the value of {BodyRefusals::code_at(line)}", line) }
+            Option::Some(PastedValue::Dropped(line))   => {
+                diag.with_note_at(f"{BodyRefusals::code_at(line)} gives no value, since its last line ends with `;`", line)
+                    .help("write the last line without `;` for it to be the value")
+            }
+            Option::Some(PastedValue::Statement(line)) => { diag.with_note_at(f"{BodyRefusals::code_at(line)} gives no value: this is its last line", line) }
+            Option::Some(PastedValue::Nothing(choice)) => {
+                diag.with_note_at(f"{BodyRefusals::code_at(choice)} gives no value: this `#if` leaves nothing here", choice)
+                    .help("write an `#else` that ends in a value, or `#error` for a call that must not be made")
+            }
+            Option::Some(PastedValue::Empty)           => { diag.help("the block is empty: its value is its last line, written without `;`") }
+            Option::Some(PastedValue::NoElse(choice))  => {
+                diag.with_note_at("this `if` gives no value where its condition is not met", choice)
+                    .help("write an `else` that ends in a value too")
+            }
+            Option::Some(PastedValue::Returned(value)) => { diag.with_note_at("`#execute` gives this, the first value it returns", value) }
+            Option::Some(PastedValue::NothingReturned) => { diag.help("`#execute` gives a value with `return`, and this block returns none") }
+            Option::None                               => { diag }
+        };
+    }
+
+    /// What the last line `line` is of, for a message.
+    private static code_at(line: SourceSpan) -> string {
+        const from: PastedFrom* = line.placed_by();
+        return if (from == null || from.is_made) { "the block" } else { from.titled() };
     }
 
     /// Why the second branch of an `if` expression, or of a conditional
@@ -250,6 +358,11 @@ type struct BodyRefusals {
         // truncates, a change of sign reinterprets - so whether the
         // conversion is what the author means is not settled here: it is
         // advice, not an edit.
+        if (value.is_wanted) {
+            const wanted: string = this.ctx.type_resolver.message_display(found);
+            const change: string = if (want_number && found_number) { f"convert the first value it returns with `as {wanted}`".into_raw() } else { "change the first value it returns" };
+            return diag.help(f"a value of type `{wanted}` is wanted where the block stands: {change}, not this one");
+        }
         if (value.literal.is_none() && want_number && found_number && value.span.has_location()) {
             return diag.help(fmt::format("convert it with `as %s`, if a value that may change in the conversion is what is meant",
                 expected_name).into_raw());
@@ -339,19 +452,24 @@ type struct BodyRefusals {
     }
 
     /// Refuse (E0104) the local `name`, declared at `span` with no type and
-    /// an initializer that gives no value.  `owned` is the type of what the
-    /// place that initializer assigns to owns, where it is an assignment.
-    valueless_local(&this, name: SymbolStr, owned: TypeRef, span: SourceSpan) -> void {
+    /// the initializer `value`, which gives no value.
+    valueless_local(&this, name: SymbolStr, value: &WrittenValue, span: SourceSpan) -> void {
         mut diag: Diagnostic = Diagnostic::error(ErrorCode::E0104_EXPECTED_TYPE,
             fmt::format("cannot infer the type of `%s`: its initializer produces no value (`void`); add a `: T` annotation or use a value-producing initializer",
                 this.ctx.resolve_str(name)));
         diag = diag.at_with_label(span, "binding has no inferable type");
-        this.ctx.emit_diagnostic(this.explain_owning_assignment(diag, owned));
+        this.ctx.emit_diagnostic(BodyRefusals::explain_pasted_value(this.explain_owning_assignment(diag, value.owned), &value.pasted));
     }
 
-    /// Refuse (E0400) the `break` at `span`, which no loop is around.
-    break_outside_loop(&this, span: SourceSpan) -> void {
-        this.ctx.emit_error_at(ErrorCode::E0400_INVALID_BREAK, "`break` outside of a loop", span);
+    /// Refuse (E0400) the `break` at `span`, which no loop is around; `is_executed`
+    /// where it is in the block of `#execute`.
+    break_outside_loop(&this, is_executed: boolean, span: SourceSpan) -> void {
+        this.outside_loop(ErrorCode::E0400_INVALID_BREAK, "break", is_executed, span);
+    }
+
+    private outside_loop(&this, code: ErrorCode, word: string, is_executed: boolean, span: SourceSpan) -> void {
+        const refusal: Diagnostic = Diagnostic::error(code, f"`{word}` outside of a loop");
+        this.ctx.emit_diagnostic(if (is_executed) { refusal.at_with_label(span, "`#execute` has no loop here, and runs before any loop around it") } else { refusal.at(span) });
     }
 
     /// Refuse (E0111) the `asm` block at `span`, which no directive says the
@@ -368,9 +486,15 @@ type struct BodyRefusals {
             "module-level `asm` block cannot bind `{...}` operands (naked/global asm only)", span);
     }
 
-    /// Refuse (E0401) the `continue` at `span`, which no loop is around.
-    continue_outside_loop(&this, span: SourceSpan) -> void {
-        this.ctx.emit_error_at(ErrorCode::E0401_INVALID_CONTINUE, "`continue` outside of a loop", span);
+    /// Refuse (E0401) the `continue` at `span`, which no loop is around, as
+    /// `break_outside_loop` does.
+    continue_outside_loop(&this, is_executed: boolean, span: SourceSpan) -> void {
+        this.outside_loop(ErrorCode::E0401_INVALID_CONTINUE, "continue", is_executed, span);
+    }
+
+    /// Refuse (E0111) the `return` at `span`, which is in no function.
+    return_outside_function(&this, span: SourceSpan) -> void {
+        this.ctx.emit_error_at(ErrorCode::E0111_INVALID_SYNTAX, "`return` outside of a function", span);
     }
 
     /// Refuse (E0403) the body at `body`, declared to return `returned`,
@@ -393,6 +517,49 @@ type struct BodyRefusals {
                 "add a `return` at the end of the body", Applicability::HasPlaceholders));
         }
         this.ctx.emit_diagnostic(diag);
+    }
+
+    /// Refuse (E0151) the first attribute of `undone`, which gives the function `name` a
+    /// body with the code the function was written with, put in it at `body`: what the
+    /// others did to the function is lost.
+    attribute_undone(&this, name: string, undone: &HirUndone, body: SourceSpan) -> void {
+        const attributes: &[SourceSpan] = &undone.attributes;
+        const texts: [string] = attributes.iterate_references().map((each: &SourceSpan) -> string { return f"`{this.ctx.source_text(*each)}`".into_raw(); }).collect();
+        const above: string = texts.iter().skip(1).collect::<[string]>().join(" and ").into_raw();
+        const refusal: Diagnostic = Diagnostic::error(ErrorCode::E0151_DIRECTIVE_MISPLACED, f"{texts[0]} undoes what {above} did to `{name}`")
+            .at_with_label(attributes[0], f"uses the code of `{name}` as it is written")
+            .also_at(attributes[attributes.length() - 1], "what this did is lost")
+            .also_at(body, "the code as it is written is put here");
+        this.ctx.emit_diagnostic(match (undone.rival) {
+            Option::Some(rival) => {
+                refusal.help(f"{texts[0]} and `{this.ctx.source_text(rival)}` both begin with that code, so in any order one of them is lost; let one call `#original()`, which does what the attribute above it left")
+            }
+            Option::None        => {
+                refusal.help(f"write {texts[0]} above {texts[texts.length() - 1]}, so that it changes the code first")
+                    .help(f"or call `#original()` in {texts[0]}, which does what the attribute above it left")
+            }
+        });
+    }
+
+    /// Refuse (E0403) the body at `body` that an attribute gives `name`, written at `at`
+    /// and declared to return `returned`, which can reach its end without returning.
+    /// `dropped` is what its last statement drops.
+    given_body_without_value(&this, name: string, at: SourceSpan, returned: TypeRef, body: SourceSpan, dropped: DroppedAtEnd) -> void {
+        const refusal: Diagnostic = Diagnostic::error(ErrorCode::E0403_MISSING_RETURN, f"the body that `#replace` gives `{name}` reaches its end without returning a value");
+        const is: string = f"returns `{this.ctx.type_resolver.message_display(returned)}`".into_raw();
+        this.ctx.emit_diagnostic(match (dropped) {
+            DroppedAtEnd::Original(span)   => {
+                refusal.at_with_label(span, "what this gives is dropped").also_at(at, is)
+                    .suggest(Suggestion::machine_applicable(span.start_point(), "return ", "return what the function gave: `return #original();`"))
+            }
+            DroppedAtEnd::Code(span, kind) => {
+                refusal.at_with_label(span, "the code, which does not run here").also_at(at, is).help(kind.meant_as_value(this.ctx.source_text(span)))
+            }
+            DroppedAtEnd::Other            => {
+                refusal.at_with_label(body, "control comes out at the end of this").also_at(at, is)
+                    .help("end the body with `return`, and a value of that type: `return #original();` gives what the function gave")
+            }
+        });
     }
 
     /// Whether a body declared to return `returned` must return.

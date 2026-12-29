@@ -24,12 +24,12 @@
 namespace compiler::declarations::signatures;
 
 import compiler::ast::{ Directive, ReceiverForm };
-import compiler::declarations::{ ImplementationHead, InstanceTypes, OpaqueResult };
+import compiler::declarations::{ DeclarationRefusals, DeclaredBefore, ImplementationHead, InstanceTypes, OpaqueResult };
 import compiler::diag::{ Diagnostic, DiagnosticSnapshot, ErrorCode, SourceSpan };
 import compiler::typeck::{ CompilationContext };
 import compiler::hir::{
-    HirAlias, HirBound, HirImplementation, HirItem, HirItemKind, HirLocalKind, HirModule, HirOwner, HirParameter, HirProgram, HirSignature, HirStruct, HirTrait,
-    HirTypeId, HirTypeKind, OwnerId,
+    HirAlias, HirBound, HirImplementation, HirItem, HirItemGroup, HirItemKind, HirItemList, HirLocalKind, HirModule, HirOwner, HirParameter, HirProgram,
+    HirSignature, HirStruct, HirTrait, HirTypeId, HirTypeKind, OwnerId,
 };
 import compiler::types::{
     AssociatedType, AsyncFuture, GenericRegistry, HeadTerms, MethodInfo, MethodRegistration, MethodSubject, ObjectBlocker, OverloadId, ReceiverKind,
@@ -73,34 +73,22 @@ type struct MethodOwner {
 }
 
 type struct SignatureDeclarations {
-    /// Resolve the target of every alias of `program`, in the order the
-    /// declaration stages walk its modules; whether none was refused.
-    /// `waiting` counts those left for a later stage.
-    static aliases(ctx: mut CompilationContext*, program: &HirProgram, waiting: mut i64*) -> boolean {
+    /// Resolve the target of every alias of `items`; whether none was
+    /// refused.  `waiting` counts those left for a later stage.
+    static aliases(ctx: mut CompilationContext*, program: &HirProgram, items: &HirItemList, waiting: mut i64*) -> boolean {
         const snapshot: DiagnosticSnapshot = ctx.diagnostics.snapshot();
         ctx.type_resolver.note_written_dynamic_array_shape(program);
-        const order: &[u32] = &ctx.module_graph.topo_order;
-        for (mut i: i64 = 0; i < order.length(); i++) {
-            match (program.module_at(order[i])) {
-                Option::Some(module_) => { SignatureDeclarations::alias_targets(ctx, program, module_, waiting); }
-                Option::None          => { }
-            }
-        }
-        for (mut i: i64 = 0; i < order.length(); i++) {
-            match (program.module_at(order[i])) {
-                Option::Some(module_) => { SignatureDeclarations::parameter_defaults(ctx, program, module_); }
-                Option::None          => { }
-            }
-        }
+        for (mut i: i64 = 0; i < items.groups.length(); i++) { SignatureDeclarations::alias_targets(ctx, program, &items.groups[i], waiting); }
+        for (mut i: i64 = 0; i < items.groups.length(); i++) { SignatureDeclarations::parameter_defaults(ctx, program, &items.groups[i]); }
         return ctx.diagnostics.errors_since(snapshot) == 0;
     }
 
     /// Record the defaults of the type parameters of every struct, union and
-    /// enum of `module_`.  One may name an alias, so the aliases have their
+    /// enum of `group`.  One may name an alias, so the aliases have their
     /// targets first.
-    private static parameter_defaults(ctx: mut CompilationContext*, program: &HirProgram, module_: &HirModule) -> void {
-        for (mut i: i64 = 0; i < module_.items.length(); i++) {
-            const owner: &HirOwner = program.owner(module_.items[i]);
+    private static parameter_defaults(ctx: mut CompilationContext*, program: &HirProgram, group: &HirItemGroup) -> void {
+        for (mut i: i64 = 0; i < group.items.length(); i++) {
+            const owner: &HirOwner = program.owner(group.items[i]);
             match (&owner.item.kind) {
                 HirItemKind::Struct(_) | HirItemKind::Union(_) | HirItemKind::Enum(_) => {
                     ctx.type_resolver.record_written_defaults(program, owner);
@@ -110,20 +98,13 @@ type struct SignatureDeclarations {
         }
     }
 
-    /// Resolve the function and method signatures of every module of
-    /// `program`; whether none was refused.  `waiting` counts the
-    /// signatures left for a later stage.
-    static run(ctx: mut CompilationContext*, program: &HirProgram, waiting: mut i64*) -> boolean {
+    /// Resolve the function and method signatures of `items`; whether none was
+    /// refused.  `waiting` counts the signatures left for a later stage.
+    static run(ctx: mut CompilationContext*, program: &HirProgram, items: &HirItemList, waiting: mut i64*) -> boolean {
         const snapshot: DiagnosticSnapshot = ctx.diagnostics.snapshot();
-        const order: &[u32] = &ctx.module_graph.topo_order;
-        for (mut i: i64 = 0; i < order.length(); i++) {
-            match (program.module_at(order[i])) {
-                Option::Some(module_) => {
-                    SignatureDeclarations::functions(ctx, program, module_, waiting);
-                    SignatureDeclarations::methods(ctx, program, module_, waiting);
-                }
-                Option::None => { }
-            }
+        for (mut i: i64 = 0; i < items.groups.length(); i++) {
+            SignatureDeclarations::functions(ctx, program, &items.groups[i], waiting);
+            SignatureDeclarations::methods(ctx, program, &items.groups[i], waiting);
         }
         return ctx.diagnostics.errors_since(snapshot) == 0;
     }
@@ -163,7 +144,7 @@ type struct SignatureDeclarations {
     static refuse(ctx: mut CompilationContext*, program: &HirProgram, item: OwnerId, id: OwnerId) -> void {
         const refused: &HirItem = &program.owner(id).item;
         const within: &HirOwner = program.owner(item);
-        ctx.defs.record_signature_refused(refused.definition);
+        ctx.defs.record_refused(refused.definition);
         match (&within.item.kind) {
             HirItemKind::Struct(declared) | HirItemKind::Union(declared) => {
                 ctx.decl_index.mark_method_signature_refused(SignatureDeclarations::body_owner(ctx, &within.item, &declared).owner_type, refused.name);
@@ -207,10 +188,10 @@ type struct SignatureDeclarations {
     }
 
     /// A generic alias is resolved where it is instantiated.
-    private static alias_targets(ctx: mut CompilationContext*, program: &HirProgram, module_: &HirModule,
+    private static alias_targets(ctx: mut CompilationContext*, program: &HirProgram, group: &HirItemGroup,
                                  waiting: mut i64*) -> void {
-        for (mut i: i64 = 0; i < module_.items.length(); i++) {
-            const owner: &HirOwner = program.owner(module_.items[i]);
+        for (mut i: i64 = 0; i < group.items.length(); i++) {
+            const owner: &HirOwner = program.owner(group.items[i]);
             match (&owner.item.kind) {
                 HirItemKind::TypeAlias(declared) => {
                     if (declared.generics.is_empty()) {
@@ -242,25 +223,34 @@ type struct SignatureDeclarations {
             target, name, owner.item.span);
     }
 
-    /// The module's functions, extern ones and intrinsics among them; two
+    /// The functions of `group`, extern ones and intrinsics among them; two
     /// functions of one name and one signature in the module are refused
     /// (E0206).  A function of an `extern` block is not compared.
-    private static functions(ctx: mut CompilationContext*, program: &HirProgram, module_: &HirModule,
+    private static functions(ctx: mut CompilationContext*, program: &HirProgram, group: &HirItemGroup,
                              waiting: mut i64*) -> void {
-        mut seen_names: [u32] = [];
-        mut seen_types: [u64] = [];
-        for (mut i: i64 = 0; i < module_.items.length(); i++) {
-            const owner: &HirOwner = program.owner(module_.items[i]);
+        mut seen: DeclaredBefore = DeclaredBefore::none();
+        // Those an earlier list declared count.
+        const written: &[OwnerId] = &group.module_.items;
+        for (mut i: i64 = 0; i < written.length(); i++) {
+            const item: &HirItem = &program.owner(written[i]).item;
+            match (&item.kind) {
+                HirItemKind::Function(signature) if (!signature.is_extern) => {
+                    const entry: OverloadId = ctx.decl_index.entry_of_def(item.definition);
+                    if (!entry.is_valid()) { continue; }
+                    seen.add(item, ctx.decl_index.entry_signature(entry).key());
+                }
+                _ => { }
+            }
+        }
+        for (mut i: i64 = 0; i < group.items.length(); i++) {
+            const owner: &HirOwner = program.owner(group.items[i]);
             match (&owner.item.kind) {
                 HirItemKind::Function(signature) => {
                     const entry: OverloadId = SignatureDeclarations::function(ctx, program, owner, &signature, waiting);
                     if (!entry.is_valid() || signature.is_extern) { continue; }
-                    const declared: TypeRef = ctx.decl_index.entry_signature(entry);
-                    if (SignatureDeclarations::signature_repeats(&seen_names, &seen_types, owner.item.name, declared.key())) {
-                        ctx.emit_error_at(ErrorCode::E0206_REDEFINED_FUNCTION,
-                            fmt::format("function `%s` is defined multiple times with the same signature",
-                                ctx.resolve_str(owner.item.name)),
-                            owner.item.span);
+                    match (seen.add(&owner.item, ctx.decl_index.entry_signature(entry).key())) {
+                        Option::Some(before) => { DeclarationRefusals { ctx: ctx }.repeated_function(&owner.item, before); }
+                        Option::None         => { }
                     }
                 }
                 HirItemKind::Intrinsic(signature) => {
@@ -274,17 +264,6 @@ type struct SignatureDeclarations {
         }
     }
 
-    /// Whether a free function named `name` with signature `sig` was seen
-    /// before among one module's (`names`, `types`); it is recorded when it
-    /// was not.
-    static signature_repeats(names: mut [u32]*, types: mut [u64]*, name: SymbolStr, sig: u64) -> boolean {
-        for (mut k: i64 = 0; k < (*names).length(); k++) {
-            if ((*names)[k] == name.id && (*types)[k] == sig) { return true; }
-        }
-        (*names).push(name.id);
-        (*types).push(sig);
-        return false;
-    }
 
     /// The kind the `intrinsic function` declared as `name` at `at` lowers
     /// as.  A name the compiler's table does not hold is refused there
@@ -320,7 +299,7 @@ type struct SignatureDeclarations {
             return OverloadId::invalid();
         }
         if (SignatureDeclarations::refused(ctx, program, owner, signature)) {
-            ctx.defs.record_signature_refused(item.definition);
+            ctx.defs.record_refused(item.definition);
             return OverloadId::invalid();
         }
         const scope: ResolutionContext = ResolutionContext::new();
@@ -361,10 +340,10 @@ type struct SignatureDeclarations {
 
     /// The methods of each struct, union and implementation of the module,
     /// and what each of its traits records.
-    private static methods(ctx: mut CompilationContext*, program: &HirProgram, module_: &HirModule,
+    private static methods(ctx: mut CompilationContext*, program: &HirProgram, group: &HirItemGroup,
                            waiting: mut i64*) -> void {
-        for (mut i: i64 = 0; i < module_.items.length(); i++) {
-            const owner: &HirOwner = program.owner(module_.items[i]);
+        for (mut i: i64 = 0; i < group.items.length(); i++) {
+            const owner: &HirOwner = program.owner(group.items[i]);
             match (&owner.item.kind) {
                 HirItemKind::Struct(declared) => {
                     SignatureDeclarations::body_methods(ctx, program, &owner.item, &declared, waiting);
@@ -407,7 +386,7 @@ type struct SignatureDeclarations {
                         Option::Some(types) => {
                             // The future of a default yields the same whichever
                             // type takes it.
-                            if (signature.is_async && owner.body.is_some()) {
+                            if (signature.is_async && owner.has_body()) {
                                 SignatureDeclarations::yields(ctx, program, ctx.generic_registry.futures.of(ctx.defs.table_key(owner.item.definition)), types.result);
                             }
                             const result: TypeRef = match (recorded.as_trait().future_of_method(owner.item.definition)) {
@@ -426,7 +405,7 @@ type struct SignatureDeclarations {
                             const reason: string = GenericRegistry::kept_from_objects(ctx.type_arena,
                                 signature.receiver != ReceiverForm::NotReceiver, signature.receiver == ReceiverForm::ByValue,
                                 !signature.generics.is_empty(), &types.arguments, result);
-                            if (owner.body.is_none() && reason.length() > 0 && recorded.as_trait().object_blocker.is_none()) {
+                            if (!owner.has_body() && reason.length() > 0 && recorded.as_trait().object_blocker.is_none()) {
                                 recorded.as_trait().object_blocker = Option::Some(ObjectBlocker { method: owner.item.name, declared_by: item.name, reason: reason });
                             }
                             if (reason.length() > 0) { recorded.as_trait().outside_tables.push(owner.item.name); }
@@ -449,15 +428,19 @@ type struct SignatureDeclarations {
         SignatureDeclarations::methods_of(ctx, program, &declared.members, &methods, waiting);
     }
 
+    /// Where the methods of the body of `item`, the type `declared`, are
+    /// registered.  Those that only one instance of a generic type has are its
+    /// template's, written for it, as an implementation's for one instance are.
     private static body_owner(ctx: mut CompilationContext*, item: &HirItem, declared: &HirStruct) -> MethodOwner {
-        const owner_type: TypeRef = ctx.decl_index.type_of_def(item.definition);
-        const scope: ResolutionContext = ctx.type_resolver.written_owner_scope(&declared.generics, owner_type);
+        const written_for: TypeRef = ctx.decl_index.type_of_def(item.definition);
+        const owner_type: TypeRef = ctx.decl_index.method_owner(written_for, ctx.type_arena);
+        const scope: ResolutionContext = ctx.type_resolver.written_owner_scope(&declared.generics, written_for);
         return MethodOwner {
             owner_type: owner_type,
             template:   if (ctx.generic_registry.template_of(item.definition) != null) { item.definition } else { DefId::invalid() },
             scope:      scope,
             head:       TypeSubstitution::empty(),
-            recorded:   declared.generics.is_empty(),
+            recorded:   declared.generics.is_empty() && owner_type == written_for,
             implemented:     DefId::invalid(),
             trait_arguments: [],
             is_bounded:      false,
@@ -591,7 +574,7 @@ type struct SignatureDeclarations {
     private static takes_default(ctx: mut CompilationContext*, program: &HirProgram, declared: &HirImplementation,
                                  read: &ImplementationHead, id: OwnerId) -> boolean {
         const owner: &HirOwner = program.owner(id);
-        if (!read.owner_type.is_valid() || !read.gives_every_parameter(ctx) || owner.body.is_none()
+        if (!read.owner_type.is_valid() || !read.gives_every_parameter(ctx) || !owner.has_body()
             || program.owner_named(&declared.methods, owner.item.name).is_some()) { return false; }
         return match (&owner.item.kind) {
             HirItemKind::Function(signature) => { SignatureDeclarations::member_bounds_hold(ctx, owner, &signature, read) }
@@ -644,8 +627,12 @@ type struct SignatureDeclarations {
         // Those written for one instance of a type are linked under that
         // instance: another block may write the same ones for another.
         const written_for: TypeRef = methods.scope.this_type;
+        // A template's receiver has its type parameters, which each instance
+        // is put in for; one written for an instance is that instance's.
+        mut value_receiver: TypeRef = methods.owner_type;
         if (ctx.type_arena.inst_generic_base(written_for).is_valid() && !ctx.type_arena.contains_generic_param(written_for)) {
             type_name = InstanceTypes { ctx: ctx }.linked_under(written_for);
+            value_receiver = written_for;
         }
         for (mut i: i64 = 0; i < members.length(); i++) {
             const owner: &HirOwner = program.owner(members[i]);
@@ -662,7 +649,7 @@ type struct SignatureDeclarations {
                         continue;
                     }
                     match (SignatureDeclarations::signature_types(ctx, program, owner, &signature, &methods.scope,
-                                                                  methods.owner_type)) {
+                                                                  value_receiver)) {
                         Option::Some(mut types) => {
                             if (signature.is_async) {
                                 const made: Option<&AsyncFuture> = ctx.generic_registry.futures.of(ctx.defs.table_key(item.definition));
@@ -680,7 +667,7 @@ type struct SignatureDeclarations {
                             }
                             SignatureDeclarations::method(ctx, owner, &signature, &types, methods, type_name);
                         }
-                        Option::None => { }
+                        Option::None => { ctx.decl_index.mark_method_signature_refused(methods.owner_type, item.name); }
                     }
                 }
                 _ => { }
@@ -808,7 +795,8 @@ type struct SignatureDeclarations {
 
     /// The types of `signature`, written in `owner`, read in `scope` with
     /// the signature's own type parameters standing for themselves; none
-    /// where one does not resolve, refused here (E0203).  A receiver taken
+    /// where one does not resolve, refused here (E0203) unless a part of it was.
+    /// A receiver taken
     /// by value with no written type is `value_receiver`.
     private static signature_types(ctx: mut CompilationContext*, program: &HirProgram, owner: &HirOwner,
                                    signature: &HirSignature, scope: &ResolutionContext,
@@ -822,7 +810,7 @@ type struct SignatureDeclarations {
                 const is_opaque: boolean = OpaqueResult::is_written(owner, signature);
                 result = if (is_opaque) { OpaqueResult::type_in(ctx, program, owner, &res_ctx) }
                     else { ctx.type_resolver.resolve_written(program, owner, written, &res_ctx) };
-                if (!result.is_valid() && (!is_opaque || !OpaqueResult::is_said(owner))) {
+                if (!result.is_valid() && (!is_opaque || !OpaqueResult::is_said(ctx, owner)) && !ctx.type_resolver.written_refused(program, owner, written)) {
                     ctx.emit_error_at(ErrorCode::E0203_UNDEFINED_TYPE,
                         fmt::format("cannot resolve %s for `%s`", "return type", ctx.resolve_str(item.name)), item.span);
                 }
@@ -841,9 +829,11 @@ type struct SignatureDeclarations {
                     parameter_type = ctx.type_resolver.resolve_written(program, owner, written, &res_ctx);
                     if (!parameter_type.is_valid()) {
                         resolved = false;
-                        ctx.emit_error_at(ErrorCode::E0203_UNDEFINED_TYPE,
-                            fmt::format("cannot resolve %s for `%s`", "type", ctx.resolve_str(owner.local(parameter.local).name)),
-                            owner.local(parameter.local).span);
+                        if (!ctx.type_resolver.written_refused(program, owner, written)) {
+                            ctx.emit_error_at(ErrorCode::E0203_UNDEFINED_TYPE,
+                                fmt::format("cannot resolve %s for `%s`", "type", ctx.resolve_str(owner.local(parameter.local).name)),
+                                owner.local(parameter.local).span);
+                        }
                     }
                 }
                 Option::None => {

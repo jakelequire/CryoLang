@@ -26,7 +26,7 @@ import cryogate::core::text::{ Text };
 import cryogate::selfhost::archives::{ StageArchives };
 import cryogate::selfhost::arms::{ Arm, ArmStatus };
 import cryogate::selfhost::judges::{ ArmJudge, ArmJudgement, LinkedIr };
-import cryogate::selfhost::stages::{ ArmPlan };
+import cryogate::selfhost::stages::{ ArmPlan, MacroProgram };
 import cryogate::selfhost::trees::{ ModuleTrees, TreeComparison };
 
 /// One arm's run.
@@ -113,10 +113,49 @@ public type struct ArmRun {
         const stored: ArmJudgement = ArmJudge::archives(name, &archives.compare(Path::from(plan.compilers.get_reference(0).unwrap().as_str()),
                                                                                  Path::from(plan.compilers.get_reference(1).unwrap().as_str())));
         for (line in stored.lines.iterate_references()) { fmt::println(line.as_str()); }
+        const macros: ArmJudgement = ArmRun::macros(repository, plan, logs);
         ArmRun::print_total(&started);
         if (!fixed.passed) { return Arm::new(name, ArmStatus::Failed, fixed.reason.as_str()); }
         if (!stored.passed) { return Arm::new(name, ArmStatus::Failed, stored.reason.as_str()); }
+        if (!macros.passed) { return Arm::new(name, ArmStatus::Failed, macros.reason.as_str()); }
         return Arm::new(name, ArmStatus::Verified, fixed.reason.as_str());
+    }
+
+    /// The program of macros built by the stage-2 and the stage-3 compiler for
+    /// each system, compared and printed; the first judgement that failed, or
+    /// the last.
+    private static macros(repository: Path, plan: &ArmPlan, logs: &RunLogs) -> ArmJudgement {
+        const name: Str = plan.name.as_str();
+        mut failed: Option<ArmJudgement> = Option::None;
+        mut last: ArmJudgement = ArmJudge::macros(name, Str::new("no system"), &TreeComparison::NotComparable(String::from_str(Str::new("nothing was built"))));
+        for (triple in MacroProgram::triples().iterate_references()) {
+            mut unbuilt: Option<String> = Option::None;
+            for (mut stage: i64 = 0; stage < 2; stage++) {
+                // The compiler makes only the last directory of a --build-dir.
+                const _: Result<(), IoError> = Directory::create_all(repository.join(plan.macro_directory(stage, *triple).as_str()).as_path());
+                mut job: Job = plan.macro_job(repository, stage, *triple);
+                job.log_to(logs.file(f"selfhost-{name}-stage-{stage + 2}-macros-{*triple}".as_str()).as_str());
+                const done: Completion = job.run();
+                if (!done.outcome.succeeded()) {
+                    ArmRun::print_tail(done.log.as_str());
+                    unbuilt = Option::Some(f"the stage-{stage + 2} compiler did not build it: {done.outcome.describe().as_str()}");
+                }
+            }
+            const found: TreeComparison = match (unbuilt) {
+                Option::Some(reason) => { TreeComparison::NotComparable(reason) }
+                Option::None         => {
+                    ModuleTrees::compare(repository.join(plan.macro_directory(0, *triple).as_str()).as_path(),
+                                         repository.join(plan.macro_directory(1, *triple).as_str()).as_path(), Str::new("ir"), Str::new(".ll"))
+                }
+            };
+            last = ArmJudge::macros(name, *triple, &found);
+            for (line in last.lines.iterate_references()) { fmt::println(line.as_str()); }
+            if (!last.passed && failed.is_none()) { failed = Option::Some(ArmJudge::macros(name, *triple, &found)); }
+        }
+        return match (failed) {
+            Option::Some(first) => { first }
+            Option::None        => { last }
+        };
     }
 
     /// The arm `name` failed for `reason`, printed.

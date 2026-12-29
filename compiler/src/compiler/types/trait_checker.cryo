@@ -13,7 +13,7 @@
 
 namespace compiler::types::trait_checker;
 
-import compiler::ast::{ ObjectForm, TraitDecl, Visibility };
+import compiler::ast::{ CodeKind, ObjectForm, TraitDecl, Visibility };
 import compiler::types::{
     GenericRegistry, HeadTerms, ObjectBlocker, ObjectType, OwnershipQuery, PointerType, RefMutability, TraitImplHead, Type, TypeArena, TypeKind, TypeRef,
     TypeResolver, TypeSubstitution,
@@ -229,6 +229,13 @@ type struct TraitChecker {
         return arguments.length() == 0 || this.slice_answers_at(subject, trait_def, arguments, subst);
     }
 
+    /// Whether `subject`, which names no type parameter, has `trait_def` at
+    /// `arguments`, its associated types being `associated`.
+    has_at(&this, subject: TypeRef, trait_def: DefId, arguments: &[TypeRef], associated: &[TypeRef]) -> boolean {
+        if (associated.is_empty() && this.judged_by_type(subject, trait_def, arguments, null)) { return this.type_implements_trait(subject, trait_def, 0); }
+        return this.recorded_implementation(trait_def, arguments, associated, subject, 0);
+    }
+
     /// The traits `answered_through_slice` accepts, those this program's
     /// module graph declares.
     traits_answered_through_slice(&this) -> [DefId] {
@@ -343,7 +350,7 @@ type struct TraitChecker {
                 same = TraitChecker::lists_type(&admitted, arm_types[a]);
             }
             if (!same) { continue; }
-            const shown: string = this.intern_table.resolve(this.generic_registry.declared.get_trait_decl(traits[i]).name);
+            const shown: string = this.generic_registry.declared.get_trait_decl(traits[i]).name.text(this.intern_table, this.generic_registry.declared.pass_of(traits[i]));
             return fmt::format("the arms name exactly the `%s` types: bounding the matched parameter by `%s` where it is declared refuses any other type where it is given",
                 shown, shown).into_raw();
         }
@@ -545,9 +552,20 @@ type struct TraitChecker {
     /// float, or a reference to one, is not `Ord` by design - a NaN is
     /// unordered against every value - so no implementation is advised; it
     /// is shown `total_compare`, the total order it has, in a comparator.
-    /// Any other type gets `written_help`, the site's own advice.
+    /// A struct or an enum becomes `Described` by listing it.  Any other type
+    /// gets `written_help`, the site's own advice.
     bound_failure_help(&this, ty: TypeRef, trait_def: DefId, trait_shown: string, ty_shown: string,
                        written_help: string) -> string {
+        match (this.arena.lookup(ty).code_kind()) {
+            Option::Some(CodeKind::Type) => { return "give it the type's text: `kind.text()`, where `kind` is the type"; }
+            Option::Some(CodeKind::Expression) | Option::Some(CodeKind::Block) | Option::Some(CodeKind::Loop) => {
+                return "give it how the code is written, `code.text()`, or the value it has when the program runs, `$code`, where `code` is its name";
+            }
+            Option::Some(CodeKind::Constant) => { return "give it the value of the constant, `$constant`, or its name, `constant.name`, where `constant` is what holds it"; }
+            Option::Some(_)              => { return "give it something it says of itself, such as its name: `item.name`, where `item` is what holds it"; }
+            Option::None if (this.arena.holds_code(ty)) => { return "ask each piece of it, in a `#for`: `#for (part in parts) { ... }`, where `parts` is the list"; }
+            Option::None                 => { }
+        }
         if (this.borrowing_closure_not_thread_safe(ty, trait_def)) {
             return "write `move` before the closure, so it owns what it captures";
         }
@@ -587,7 +605,10 @@ type struct TraitChecker {
             };
             if (decl != null && decl.visibility == Visibility::Internal) {
                 return fmt::format("use a type that implements `%s` in place of `%s`; `%s` is internal, so only its own package implements it",
-                    trait_shown, ty_shown, this.intern_table.resolve(decl.name)).into_raw();
+                    trait_shown, ty_shown, decl.name.text(this.intern_table, this.generic_registry.declared.pass_of(trait_def))).into_raw();
+            }
+            if (this.may_list_described(ty, trait_def)) {
+                return f"write `with [{trait_shown}]` where `{ty_shown}` is declared, after its name; every struct and enum may list it".into_raw();
             }
             return written_help;
         }
@@ -597,6 +618,19 @@ type struct TraitChecker {
         }
         return fmt::format("use a type that implements `%s` in place of `%s`; an object implements only its own trait and that trait's supertraits",
             trait_shown, ty_shown).into_raw();
+    }
+
+    /// Whether `trait_def` is `Described` and `ty` a type whose declaration may
+    /// list it.
+    private may_list_described(&this, ty: TypeRef, trait_def: DefId) -> boolean {
+        if (this.generic_registry == null || trait_def != this.generic_registry.declared.wellknown(LangItem::Described)) { return false; }
+        const generic: TypeRef = this.arena.inst_generic_base(ty);
+        const declared: Type* = this.arena.lookup(if (generic.is_valid()) { generic } else { this.arena.concrete(ty) });
+        return match (declared.kind) {
+            TypeKind::Struct => { !declared.as_struct().is_union }
+            TypeKind::Enum   => { true }
+            _                => { false }
+        };
     }
 
     /// Whether a head for the references of `reference`'s mutability

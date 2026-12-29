@@ -11,15 +11,27 @@
 
 namespace compiler::typeck::results;
 
+import compiler::ast::{ CodeQuestion };
 import compiler::diag::{ SourceSpan };
 import compiler::typeck::{ CompilationContext, Conversion };
-import compiler::hir::{ HirExpressionId, HirLocalId, HirOwner, OwnerId };
+import compiler::hir::{ HirExpressionId, HirExpressionKind, HirLocalId, HirOwner, HirPlacedEntries, OwnerId };
 import compiler::names::{ DefId, LangItem };
-import compiler::types::{ HeadBound, OverloadId, TraitChecker, TypeRef };
+import compiler::types::{ HeadBound, HirConstants, OverloadId, TraitChecker, TypeRef };
 import std::alloc::allocator::{ GlobalAllocator };
 import std::collections::hashmap::{ HashMap };
 import std::collections::hashset::{ HashSet };
 import std::core::hash::{ FnvHasher };
+
+/// A piece of the program that a body holds where it would run.
+type struct HeldPiece {
+    span: SourceSpan;
+    /// The type of what holds it.
+    held: TypeRef;
+    /// Whether it is code written as a value there.
+    is_template: boolean = false;
+    /// Whether it is in the default of a field that itself holds none.
+    is_default:  boolean = false;
+}
 
 /// Why a borrow was made.
 type enum BorrowOrigin {
@@ -145,10 +157,25 @@ type struct WaitingExpression {
     construct:  string;
 }
 
+/// The code a site of the body became.
+type struct PastedPiece {
+    /// Which macro it is the code of, by its position among those the site
+    /// may mean.
+    called: i64;
+    /// The number its first expression has: every one of it is numbered from
+    /// there to its root.
+    first: u32;
+    root:  HirExpressionId;
+    /// What each type parameter of the macro is in it, in order.
+    type_arguments: [TypeRef];
+}
+
 /// An arm of a `static match`, its body checked with the type parameter
 /// matched on one of the types the arm lists.
 type struct NarrowedArm {
     body:    HirExpressionId;
+    /// The type parameter, and the type it is there.
+    subject: TypeRef;
     listed:  TypeRef;
     /// What was decided in it, the locals before it as they are typed there.
     results: TypeckResults;
@@ -161,6 +188,12 @@ type struct TypeckResults {
     is_open:     boolean;
     /// Whether the check refused something in it.
     is_refused:  boolean;
+    /// Whether a length in it, say, is one that what runs while compiling did
+    /// not give: a build that runs nothing knows no more of the body.
+    lacks_constant: boolean;
+    /// Whether it needed what a type holds that waited for an attribute: it says nothing
+    /// of the body, which is checked again.
+    is_unready: boolean;
     /// The type a `return` of the body gives: of an `async` function, what
     /// its future yields.  Invalid where the body is no function's.
     returned:    TypeRef;
@@ -198,33 +231,53 @@ type struct TypeckResults {
     /// call's.  An operator, `[]` or `*` that calls the method of a trait
     /// has it by its own.
     functions:   HashMap<u32, CalledFunction, GlobalAllocator, FnvHasher>;
+    /// The paths among those that are a value where nothing says which overload
+    /// is meant, by their numbers: each had one.
+    only_ones:   HashSet<u32, GlobalAllocator, FnvHasher>;
     /// How each `?` returns from the function, by its number.
     early_returns: HashMap<u32, EarlyReturn, GlobalAllocator, FnvHasher>;
     /// The type each path to a method names it by, by the path's number: of a
     /// generic type, the instance.
     owners:      HashMap<u32, TypeRef, GlobalAllocator, FnvHasher>;
+    /// Where `$` inserts the name of a method that is meant by itself, and the name
+    /// alone may mean another there.
+    named_alone: [SourceSpan];
     /// The type arguments each of those that has type parameters of its own
     /// is used at, in order, by the same number: of a form of a function that
     /// takes closures, their types.
     arguments:   HashMap<u32, [TypeRef], GlobalAllocator, FnvHasher>;
+    /// What each `.`, method call or `[]` asks of a piece of the program,
+    /// by its number.
+    asked:       HashMap<u32, CodeQuestion, GlobalAllocator, FnvHasher>;
+    /// What each type parameter in force where code is written as a value is,
+    /// by that expression's number.
+    templates:   HashMap<u32, [TypeRef], GlobalAllocator, FnvHasher>;
+    /// Those asked of what is known where the program would ask, and so
+    /// answered while compiling, by their numbers.
+    answered:    HashSet<u32, GlobalAllocator, FnvHasher>;
+    /// Each expression that holds a piece of the program, outside what `#`
+    /// runs: a body with one is run only while compiling.
+    code_held:   [HeldPiece];
     /// The fields each struct literal leaves to their defaults, by its
     /// number; nothing for one that sets them all.
     defaulted:   HashMap<u32, [i64], GlobalAllocator, FnvHasher>;
     /// What each lambda that is a closure captures, in the order of the
     /// closure's fields, by the lambda's number.
     captures:    HashMap<u32, [Capture], GlobalAllocator, FnvHasher>;
+    /// What each site became, by the site's number.
+    pasted:      HashMap<u32, PastedPiece, GlobalAllocator, FnvHasher>;
+    /// The declarations that a form among a module's items leaves there; none
+    /// for anything else, and for one that is refused.
+    declares:    Option<[HirPlacedEntries]>;
     /// Each arm of a `static match` that lists types, once for each, in
     /// order.  What is in one has nothing in the other tables of the body.
     narrowed:    [NarrowedArm];
 
     /// The tables of the body of `id`, nothing in them decided.
     static new(id: OwnerId, owner: &HirOwner) -> TypeckResults {
-        mut expressions: [TypeRef] = [];
-        for (mut i: i64 = 0; i < owner.expressions.length(); i++) { expressions.push(TypeRef::invalid()); }
-        mut locals: [TypeRef] = [];
-        for (mut i: i64 = 0; i < owner.locals.length(); i++) { locals.push(TypeRef::invalid()); }
-        return TypeckResults {
-            owner: id, is_open: false, is_refused: false, returned: TypeRef::invalid(), receiver: TypeRef::invalid(), expressions: expressions, locals: locals, waiting: [], bounds: [],
+        mut results: TypeckResults = TypeckResults {
+            owner: id, is_open: false, is_refused: false, lacks_constant: false, is_unready: false, returned: TypeRef::invalid(), receiver: TypeRef::invalid(), expressions: [], locals: [],
+            waiting: [], bounds: [],
             adjustments: HashMap::<u32, [Adjustment], GlobalAllocator, FnvHasher>::new(),
             raw_borrows: HashSet::<u32, GlobalAllocator, FnvHasher>::new(),
             written: HashMap::<u32, TypeRef, GlobalAllocator, FnvHasher>::new(),
@@ -233,14 +286,36 @@ type struct TypeckResults {
             patterns: HashMap::<u32, PatternAnswer, GlobalAllocator, FnvHasher>::new(),
             functions: HashMap::<u32, CalledFunction, GlobalAllocator, FnvHasher>::new(),
             early_returns: HashMap::<u32, EarlyReturn, GlobalAllocator, FnvHasher>::new(),
-            owners: HashMap::<u32, TypeRef, GlobalAllocator, FnvHasher>::new(),
+            owners: HashMap::<u32, TypeRef, GlobalAllocator, FnvHasher>::new(), named_alone: [],
             arguments: HashMap::<u32, [TypeRef], GlobalAllocator, FnvHasher>::new(),
+            asked: HashMap::<u32, CodeQuestion, GlobalAllocator, FnvHasher>::new(),
+            templates: HashMap::<u32, [TypeRef], GlobalAllocator, FnvHasher>::new(),
+            only_ones: HashSet::<u32, GlobalAllocator, FnvHasher>::new(), answered: HashSet::<u32, GlobalAllocator, FnvHasher>::new(), code_held: [],
             defaulted: HashMap::<u32, [i64], GlobalAllocator, FnvHasher>::new(),
-            captures: HashMap::<u32, [Capture], GlobalAllocator, FnvHasher>::new(), narrowed: [],
+            captures: HashMap::<u32, [Capture], GlobalAllocator, FnvHasher>::new(),
+            pasted: HashMap::<u32, PastedPiece, GlobalAllocator, FnvHasher>::new(), declares: Option::None, narrowed: [],
         };
+        results.make_room(owner);
+        return results;
+    }
+
+    /// Have a place for each expression and local `owner` has, nothing
+    /// decided of those it had none for.
+    make_room(mut &this, owner: &HirOwner) -> void {
+        this.expressions.resize(owner.expressions.length(), TypeRef::invalid());
+        this.locals.resize(owner.locals.length(), TypeRef::invalid());
     }
 
     type_of(&this, expression: HirExpressionId) -> TypeRef { return this.expressions[expression.index as i64]; }
+
+    /// The type `expression` has where it is used: what the steps recorded for it
+    /// lead to.
+    type_used(&this, expression: HirExpressionId) -> TypeRef {
+        return match (this.adjustments.get_reference(&expression.index)) {
+            Option::Some(steps) => { steps[steps.length() - 1].gives }
+            Option::None        => { this.type_of(expression) }
+        };
+    }
 
     local_type(&this, local: HirLocalId) -> TypeRef { return this.locals[local.index as i64]; }
 
@@ -251,6 +326,45 @@ type struct TypeckResults {
             if (this.narrowed[i].body == body && this.narrowed[i].listed == listed) { return Option::Some(&this.narrowed[i]); }
         }
         return Option::None;
+    }
+
+    /// What the expression `kind`, a question, is asked of, and after it what
+    /// the question is about.
+    static asked_in(kind: &HirExpressionKind) -> [HirExpressionId] {
+        return match (kind) {
+            HirExpressionKind::Member(object, _) => { [object] }
+            HirExpressionKind::Index(row, at)    => { [row, at] }
+            HirExpressionKind::Count(row)        => { [row] }
+            HirExpressionKind::MethodCall(call)  => {
+                mut subjects: [HirExpressionId] = [call.receiver];
+                subjects.append(&call.arguments);
+                subjects
+            }
+            _                                    => { [] }
+        };
+    }
+
+    /// Whether the run `id` gave code, which stands where it does.
+    is_code_put(&this, id: HirExpressionId) -> boolean { return this.pasted.contains_key(&id.index); }
+
+    /// Whether `id` of `owner`, in code the program runs, is known while
+    /// compiling: what was worked out then, or a question asked of that.
+    is_known(&this, owner: &HirOwner, id: HirExpressionId) -> boolean {
+        return match (&owner.expression(id).kind) {
+            HirExpressionKind::Run(_) if (this.is_code_put(id)) => { false }
+            HirExpressionKind::Run(_) | HirExpressionKind::TypeValue(_) | HirExpressionKind::Code(_) | HirExpressionKind::Pieces(_, _)
+            | HirExpressionKind::Captured(_) | HirExpressionKind::Attribute(_) | HirExpressionKind::Literal(_) => { true }
+            HirExpressionKind::Local(local) => { this.is_known_local(owner, local) }
+            _                               => { this.answered.contains(&id.index) }
+        };
+    }
+
+    /// Whether what `local` of `owner` always holds is known while compiling.
+    is_known_local(&this, owner: &HirOwner, local: HirLocalId) -> boolean {
+        return match (HirConstants::initializer_of(owner, local)) {
+            Option::Some(given) => { this.is_known(owner, given.value) }
+            Option::None        => { false }
+        };
     }
 
     /// Whether some bound on `subject` gives it `asked`, by itself or as a

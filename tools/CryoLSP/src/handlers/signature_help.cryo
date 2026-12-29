@@ -18,10 +18,10 @@ import std::encoding::value;
 
 import compiler::analysis::{ Analysis };
 import compiler::typeck::{ CompilationContext };
-import compiler::ast::{ DeclarationNode, FunctionDecl, MethodDecl, VarDecl };
+import compiler::ast::{ CodePass, DeclarationNode, DeclKind, FunctionDecl, MacroDecl, VarDecl };
 import compiler::types::{ OverloadId, TypeRef };
 import compiler::resolver::{ Symbol, SymbolKind };
-import compiler::names::{ SymbolID };
+import compiler::names::{ DefId, SymbolID };
 import compiler::lex::{ Lexer };
 
 import lsp::handlers::completion::{ Completer };
@@ -75,11 +75,14 @@ type struct OpenCall {
 }
 
 
-/// One signature offered: a function's declaration and whether its first
-/// parameter is the receiver a method call does not write.
+/// One signature offered: what is called, by its name and its declaration,
+/// and its parameters, whether the first is the receiver a method call does
+/// not write.  A macro writes no result.
 type struct Offered {
-    func:     DeclarationNode*;
-    receiver: boolean;
+    name:       string;
+    called:     DeclarationNode*;
+    parameters: &[DeclarationNode*];
+    receiver:   boolean;
 }
 
 
@@ -106,19 +109,25 @@ public function handle_signature_help(docs: mut &docs::Docs, projects: mut &sess
 
 
 type struct Signatures {
-    /// The functions the callee written before byte `paren` can call.
+    /// The functions and macros the callee written before byte `paren` can
+    /// call.
     static of_callee(c: &Completer, line: str::Str, paren: i64) -> [Offered] {
         const b: u8* = line.as_pointer();
         mut e: i64 = paren;
         while (e > 0 && (b[e - 1] == ' ' as u8 || b[e - 1] == '\t' as u8)) { e = e - 1; }
+        const calls_macro: boolean = e > 0 && b[e - 1] == '!' as u8;
+        if (calls_macro) { e = e - 1; }
         mut s: i64 = e;
         while (s > 0 && Lexer::is_identifier_continue(b[s - 1] as char)) { s = s - 1; }
         if (s == e) { return []; }
         const leaf: str::Str = line.byte_substring(s, e);
+        const names_attribute: boolean = Completer::after_attribute_mark(line, Completer::path_start(line, e));
         if (s >= 1 && b[s - 1] == '.' as u8) {
             const recv: TypeRef = c.receiver_before(line, s - 1);
             if (!recv.is_valid()) { return []; }
-            return Signatures::of_entries(c.ctx, Analysis::of(c.ctx).methods_named(recv, c.intern(leaf)));
+            const methods: [OverloadId] = Analysis::of(c.ctx).methods_named(recv, c.intern(leaf));
+            if (!calls_macro && !methods.is_empty()) { return Signatures::of_entries(c.ctx, methods); }
+            return Signatures::of_macros(c.ctx, &c.ctx.names.called_on_value(c.ctx.names.macro_on_value(c.intern(leaf), c.module)), true);
         }
         if (s >= 2 && b[s - 1] == ':' as u8 && b[s - 2] == ':' as u8) {
             const start: i64 = Completer::path_start(line, s - 2);
@@ -129,12 +138,17 @@ type struct Signatures {
                         Analysis::of(c.ctx).methods_named(c.ctx.decl_index.type_of_def(d), c.intern(leaf)));
                 }
                 Place::Module(m) => {
-                    return Signatures::of_symbols(c.ctx, c.ctx.resolver.exports_named(m, c.intern(leaf)));
+                    const exported: [SymbolID] = c.ctx.resolver.exports_named(m, c.intern(leaf));
+                    return if (names_attribute) { Signatures::of_attributes(c.ctx, &exported) } else { Signatures::of_symbols(c.ctx, exported) };
                 }
                 Place::Nothing => { return []; }
             }
         }
         if (c.ctx == null || !c.scope.is_valid()) { return []; }
+        if (names_attribute) {
+            const attribute: SymbolID = c.ctx.resolver.attribute_binding(c.intern(leaf), c.scope);
+            return if (attribute.is_valid()) { Signatures::of_attributes(c.ctx, &[attribute]) } else { [] };
+        }
         const bound: SymbolID = c.ctx.resolver.value_target(
             c.ctx.resolver.lookup_value(c.intern(leaf), c.scope));
         if (!bound.is_valid()) { return []; }
@@ -146,17 +160,24 @@ type struct Signatures {
     static of_entries(ctx: CompilationContext*, entries: [OverloadId]) -> [Offered] {
         mut out: [Offered] = [];
         for (mut k: i64 = 0; k < entries.length(); k++) {
-            Signatures::add(&out, Analysis::of(ctx).declaration_of(entries[k]));
+            Signatures::add(ctx, &out, Analysis::of(ctx).declaration_of(entries[k]));
         }
         return out;
     }
 
-    /// Every overload of the functions `syms` bind: each one's family, read
-    /// off its definition, once.
+    /// Every macro and every function of the names `syms` bind: each one's
+    /// family, read off its definition, once.
     static of_symbols(ctx: CompilationContext*, syms: [SymbolID]) -> [Offered] {
+        mut out: [Offered] = [];
         mut entries: [OverloadId] = [];
+        mut macros: [DefId] = [];
         for (mut k: i64 = 0; k < syms.length(); k++) {
             const s: Symbol = ctx.resolver.get_symbol(syms[k]);
+            if (s.kind == SymbolKind::Macro && !macros.contains(&s.def)) {
+                const beside: [DefId] = ctx.resolver.macros_beside(s.def);
+                macros.append(&beside);
+                out.append(&Signatures::of_macros(ctx, &beside, false));
+            }
             if (s.kind != SymbolKind::Function || !s.def.is_valid()) { continue; }
             const family: [OverloadId] = ctx.decl_index.family_entries_of_def(s.def);
             for (mut f: i64 = 0; f < family.length(); f++) {
@@ -167,42 +188,67 @@ type struct Signatures {
                 if (!seen) { entries.push(family[f]); }
             }
         }
-        return Signatures::of_entries(ctx, entries);
+        out.append(&Signatures::of_entries(ctx, entries));
+        return out;
     }
 
-    static add(out: mut &[Offered], decl: DeclarationNode*) -> void {
-        if (decl == null) { return; }
-        if (DeclarationNode::fn_of(decl) != null) {
-            out.push(Offered { func: decl, receiver: false });
+    /// The attributes that programs declare among what `symbols` bind.
+    static of_attributes(ctx: CompilationContext*, symbols: &[SymbolID]) -> [Offered] {
+        mut declared: [DefId] = [];
+        for (bound in symbols.iter()) {
+            const symbol: Symbol = ctx.resolver.get_symbol(ctx.resolver.declaration_of(bound));
+            if (symbol.kind == SymbolKind::Attribute) { declared.push(symbol.def); }
         }
-        if (DeclarationNode::method_of(decl) != null) {
-            const m_decl: DeclarationNode* = decl;
-            const m: MethodDecl* = DeclarationNode::method_of(m_decl);
-            if (m.func != null) { out.push(Offered { func: m.func, receiver: !m.is_static }); }
+        return Signatures::of_macros(ctx, &declared, false);
+    }
+
+    /// The macros `macros`, called `on_value` or by their name alone.
+    static of_macros(ctx: CompilationContext*, macros: &[DefId], on_value: boolean) -> [Offered] {
+        mut out: [Offered] = [];
+        for (mut i: i64 = 0; i < macros.length(); i++) {
+            const decl: DeclarationNode* = ctx.declared.declaration_of(macros[i]);
+            const m: MacroDecl* = DeclarationNode::macro_of(decl);
+            out.push(Offered { name: m.name.text(ctx.intern_table, CodePass::as_written()), called: decl, parameters: &m.parameters, receiver: on_value });
+        }
+        return out;
+    }
+
+    static add(ctx: CompilationContext*, out: mut &[Offered], decl: DeclarationNode*) -> void {
+        if (decl == null) { return; }
+        match (decl.kind) {
+            DeclKind::Function(f) => {
+                out.push(Offered { name: f.name.text(ctx.intern_table, CodePass::as_written()), called: decl, parameters: &f.parameters, receiver: false });
+            }
+            DeclKind::Method(m) if (m.func != null) => {
+                const f: FunctionDecl* = DeclarationNode::fn_of(m.func);
+                out.push(Offered { name: f.name.text(ctx.intern_table, CodePass::as_written()), called: m.func, parameters: &f.parameters, receiver: !m.is_static });
+            }
+            _ => { }
         }
     }
 
     /// The `SignatureHelp` for `offered`, `active` the argument the cursor
-    /// is in; the first signature with that many parameters is active.
+    /// is in; the first signature that takes that many is active, and a
+    /// parameter that takes any number of them is marked for each.
     /// Types are written as `names` writes them.
     static reply(names: Names, offered: &[Offered], active: i64) -> value::Value {
         const ctx: CompilationContext* = names.ctx;
         const shown: Shown = Shown::new(null, names);
         mut sigs: Array<value::Value> = Array::<value::Value>::new();
         mut chosen: i64 = -1;
+        mut marked: i64 = active;
         for (mut k: i64 = 0; k < offered.length(); k++) {
-            const f_decl: DeclarationNode* = offered[k].func;
-            const f: FunctionDecl* = DeclarationNode::fn_of(f_decl);
+            const parameters: &[DeclarationNode*] = offered[k].parameters;
             const first: i64 = if (offered[k].receiver) { 1 } else { 0 };
-            mut label: String = String::from_string(ctx.intern_table.resolve(f.name));
+            mut label: String = String::from_string(offered[k].name);
             label.append(str::Str::from("("));
             mut ps: Array<value::Value> = Array::<value::Value>::new();
-            for (mut i: i64 = first; i < f.parameters.length(); i++) {
+            for (mut i: i64 = first; i < parameters.length(); i++) {
                 if (i > first) { label.append(str::Str::from(", ")); }
-                const p_decl: DeclarationNode* = f.parameters[i];
+                const p_decl: DeclarationNode* = parameters[i];
                 const p: VarDecl* = DeclarationNode::var_of(p_decl);
                 const from: i64 = label.length();
-                label.append(str::Str::from(ctx.intern_table.resolve(p.name)));
+                label.append(str::Str::from(p.name.text(ctx.intern_table, CodePass::as_written())));
                 label.append(str::Str::from(": "));
                 label.append(str::Str::from(shown.type_text_written(Analysis::of(ctx).declared_type(p_decl), p.type_annotation)));
                 mut range: Array<value::Value> = Array::<value::Value>::new();
@@ -212,9 +258,17 @@ type struct Signatures {
                 pobj.put("label", value::Value::Array(range));
                 ps.push(value::Value::Object(pobj));
             }
-            label.append(str::Str::from(") -> "));
-            label.append(str::Str::from(shown.type_text_written(Analysis::of(ctx).return_type(f_decl), f.return_type_annotation)));
-            if (chosen < 0 && f.parameters.length() - first > active) { chosen = k; }
+            label.append(str::Str::from(")"));
+            const f: FunctionDecl* = DeclarationNode::fn_of(offered[k].called);
+            if (f != null) {
+                label.append(str::Str::from(" -> "));
+                label.append(str::Str::from(shown.type_text_written(Analysis::of(ctx).return_type(offered[k].called), f.return_type_annotation)));
+            }
+            const takes_rest: boolean = !parameters.is_empty() && DeclarationNode::var_of(parameters[parameters.length() - 1]).is_several();
+            if (chosen < 0 && (takes_rest || parameters.length() - first > active)) {
+                chosen = k;
+                if (takes_rest) { marked = if (active < parameters.length() - first) { active } else { parameters.length() - first - 1 }; }
+            }
             mut sig: value::Object = value::Object::new();
             sig.put("label", value::Value::from(label.as_str()));
             sig.put("parameters", value::Value::Array(ps));
@@ -223,7 +277,7 @@ type struct Signatures {
         mut out: value::Object = value::Object::new();
         out.put("signatures", value::Value::Array(sigs));
         out.put("activeSignature", value::Value::integer_value(if (chosen < 0) { 0 } else { chosen }));
-        out.put("activeParameter", value::Value::integer_value(active));
+        out.put("activeParameter", value::Value::integer_value(marked));
         return value::Value::Object(out);
     }
 }

@@ -1,0 +1,177 @@
+/// The check of `#execute { ... }`: a block that a `return` in it leaves, and
+/// gives a value.
+///
+/// The type wanted where the block stands is that of each value it returns, where
+/// the first becomes one of it.  Where none is wanted, or the first does not become
+/// one, the first says the type and the others are held to that: what is wanted may
+/// be only what is likely, as beside an operator, and what stands around the block
+/// refuses what it cannot take.
+
+namespace compiler::typeck::executed_blocks;
+
+import compiler::ast::{ RunExpr };
+import compiler::diag::{ Diagnostic, ErrorCode, SourceSpan };
+import compiler::hir::{ HirExpressionId, HirExpressionKind, HirTypeId };
+import compiler::typeck::{ AdjustmentStep, BodyChecker, Coercion, DeclaredType, GivenTo, PastedValue };
+import compiler::types::{ TypeRef };
+
+/// The block of `#execute` that is being checked.
+type struct ExecutedBlock {
+    /// The type wanted where it stands; invalid where none is.
+    wanted:      TypeRef;
+    /// The first value it returns.
+    first:       Option<HirExpressionId>;
+    /// Whether what is wanted, not the first value, says the type of each.
+    is_told:     boolean;
+    /// The first `return` that gives none.
+    without:     Option<SourceSpan>;
+}
+
+implement trait Copy for struct ExecutedBlock { }
+
+implement struct BodyChecker {
+    /// Check `body`, the block of the `#execute` `id`, where a value of type `wanted`
+    /// is wanted; the type of what it gives.
+    executed_block(mut &this, id: HirExpressionId, body: HirExpressionId, wanted: TypeRef) -> TypeRef {
+        const returned: TypeRef = this.returned;
+        const returned_as: Option<HirTypeId> = this.returned_as;
+        const decides_result: boolean = this.decides_result;
+        const reached: boolean = this.reached;
+        const has_undecided_end: boolean = this.has_undecided_end;
+        const around: Option<ExecutedBlock> = this.executed;
+        this.returned = TypeRef::invalid();
+        this.returned_as = Option::None;
+        this.decides_result = true;
+        this.has_undecided_end = false;
+        this.executed = Option::Some(ExecutedBlock { wanted: wanted, first: Option::None, is_told: false, without: Option::None });
+        const completes: boolean = this.comes_out(body);
+        const is_undecided: boolean = this.has_undecided_end;
+        const left: ExecutedBlock = this.executed.unwrap();
+        const given: TypeRef = this.returned;
+        this.returned = returned;
+        this.returned_as = returned_as;
+        this.decides_result = decides_result;
+        this.reached = reached;
+        this.has_undecided_end = has_undecided_end;
+        this.executed = around;
+
+        const first: SourceSpan = match (left.first) {
+            Option::Some(value) => { this.owner.expression(value).span }
+            Option::None        => { return this.completed(completes || left.without.is_some()); }
+        };
+        this.executed_values.insert(id.index, first);
+        if (!this.refusals.requires_return(given)) { return given; }
+        match (left.without) {
+            Option::Some(empty)                          => { this.refuse_left_without(empty, "this `return` gives none", first); }
+            Option::None if (completes && !is_undecided) => {
+                this.refuse_left_without(this.owner.expression(body).span.end_point(), "the block may end here, with no `return`", first);
+            }
+            Option::None                                 => { }
+        }
+        return given;
+    }
+
+    /// Check the `return` at `span` of a block of `#execute`, which gives `value`.
+    returned_by_executed(mut &this, value: Option<HirExpressionId>, span: SourceSpan) -> void {
+        const wanted: TypeRef = this.executed.unwrap().wanted;
+        const returned: HirExpressionId = match (value) {
+            Option::Some(written) => { written }
+            Option::None          => {
+                mut left: ExecutedBlock = this.executed.unwrap();
+                if (left.without.is_none()) { left.without = Option::Some(span); }
+                this.executed = Option::Some(left);
+                return;
+            }
+        };
+        const given: TypeRef = this.value_wanted_as(returned, if (this.decides_result) { wanted } else { this.returned });
+        // A `return` or a `?` in the value may have said the type.
+        mut block: ExecutedBlock = this.executed.unwrap();
+        if (this.decides_result && this.becomes_wanted(returned, given)) {
+            this.returned = wanted;
+            this.decides_result = false;
+            block.is_told = true;
+        }
+        if (!this.decides_result) {
+            const due_to: SourceSpan = match (block.first) {
+                Option::Some(first) if (!block.is_told) => { this.owner.expression(first).span }
+                _                                       => { SourceSpan::none() }
+            };
+            this.give(returned, given, &DeclaredType { named: this.returned, written: Option::None, due_to: due_to, given_to: GivenTo::Executed(!block.is_told) });
+        } else {
+            // One that never comes to be says nothing of the others.
+            if (this.is_never(given)) { return; }
+            this.returned = given;
+            this.decides_result = !given.is_valid();
+            this.refuse_returned(returned, given);
+        }
+        if (block.first.is_none()) { block.first = Option::Some(returned); }
+        this.executed = Option::Some(block);
+    }
+
+    /// Whether `value`, of type `given`, the first that the block of `#execute`
+    /// returns, becomes one of the type wanted where the block stands.  Code is what
+    /// is put there and not the value, and an address of what the block holds does
+    /// not outlive it: what stands around the block takes the address.
+    private becomes_wanted(mut &this, value: HirExpressionId, given: TypeRef) -> boolean {
+        const wanted: TypeRef = this.executed.unwrap().wanted;
+        if (!given.is_valid() || !this.checker.arg_type_names_one_type(wanted) || this.is_never(given) || this.ctx.type_arena.holds_code(given)) { return false; }
+        const made: Coercion = this.coercion(value, given, &DeclaredType { named: wanted, written: Option::None, due_to: SourceSpan::none(), given_to: GivenTo::Executed(false) });
+        return match (made) {
+            Coercion::Made(steps) => {
+                steps.is_empty() || match (steps[0].step) { AdjustmentStep::Borrow(_) => { false } _ => { true } }
+            }
+            _                     => { false }
+        };
+    }
+
+    /// Whether a value of type `given` is what is wanted where the block of `#execute`
+    /// that is being checked stands.
+    is_wanted_of_executed(&this, given: TypeRef) -> boolean {
+        return match (this.executed) {
+            Option::Some(block) => { block.wanted.is_valid() && this.checker.is_same_type(block.wanted, given) }
+            Option::None        => { false }
+        };
+    }
+
+    /// Whether what a `?` here returns has a type to be: that of a function, or for
+    /// a block of `#execute` that has returned nothing yet, what is wanted of it.
+    decides_executed(mut &this) -> boolean {
+        if (this.executed.is_none() || !this.decides_result) { return true; }
+        mut block: ExecutedBlock = this.executed.unwrap();
+        if (!block.wanted.is_valid()) { return false; }
+        this.returned = block.wanted;
+        this.decides_result = false;
+        block.is_told = true;
+        this.executed = Option::Some(block);
+        return true;
+    }
+
+    /// Refuse (E0403) a block of `#execute` that may be left at `at` with no value,
+    /// as `how` says, where it returns `first` elsewhere.
+    private refuse_left_without(&this, at: SourceSpan, how: string, first: SourceSpan) -> void {
+        const refusal: Diagnostic = Diagnostic::error(ErrorCode::E0403_MISSING_RETURN, f"`#{RunExpr::EXECUTE}` gives a value on some paths and none on others");
+        this.ctx.emit_diagnostic(refusal.at_with_label(at, how).also_at(first, "gives a value here").help("return a value on every path, or panic on one that must not be taken"));
+    }
+
+    /// What says the value of `id`, where that is a run of `#execute`; none for
+    /// anything else.
+    value_of_executed(&this, id: HirExpressionId) -> Option<PastedValue> {
+        const called: HirExpressionId = this.owner.run_at(id)?.called;
+        if (!this.is_executed(called)) { return Option::None; }
+        return Option::Some(match (this.executed_values.get(&called.index)) {
+            Option::Some(first) => { PastedValue::Returned(first) }
+            Option::None        => { PastedValue::NothingReturned }
+        });
+    }
+
+    /// Whether `called`, which runs while compiling, is the block of `#execute`.
+    is_executed(&this, called: HirExpressionId) -> boolean {
+        return match (&this.owner.expression(called).kind) { HirExpressionKind::Executed(_) => { true } _ => { false } };
+    }
+
+    /// `called`, which runs while compiling, for a message: as it is written, or the
+    /// `#execute` alone, whose block may be long.
+    shown_run(&this, called: HirExpressionId) -> string {
+        return if (this.is_executed(called)) { f"#{RunExpr::EXECUTE} {{ ... }}".into_raw() } else { this.ctx.source_text(this.owner.expression(called).span) };
+    }
+}

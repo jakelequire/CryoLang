@@ -12,11 +12,10 @@
 
 namespace compiler::typeck::closure_forms;
 
-import compiler::declarations::{ ItemScope };
 import compiler::typeck::{ BodyChecker, CalledFunction, CompilationContext, NamedFunction, TypeckResults };
-import compiler::hir::{ HirExpressionId, HirItemKind, HirOwner, HirProgram, HirSignature, OwnerId };
-import compiler::names::{ DefId, LangItem };
-import compiler::types::{ FunctionType, GenericParamType, HeadBound, OverloadId, TypeChecker, TypeKind, TypeRef };
+import compiler::hir::{ HirExpressionId, HirItem, HirItemKind, HirOwner, HirSignature, OwnerId };
+import compiler::names::{ DefId, LangItem, QualifiedName, SymbolStr };
+import compiler::types::{ FunctionType, GenericParamType, HeadBound, MangledName, OverloadId, TypeKind, TypeRef };
 import compiler::diag::{ SourceSpan };
 import std::collections::string::{ String };
 
@@ -36,9 +35,9 @@ type struct ClosureForm {
     /// The type parameter each parameter given a closure is of; invalid for
     /// any other parameter.
     parameters: [TypeRef];
-    /// The check of its body; none for one that is not checked, its function
-    /// being refused as it is written.
-    results:    Option<TypeckResults>;
+    /// The check of its body; none for one not checked yet, or whose function
+    /// is refused as it is written.
+    results:    Option<Box<TypeckResults>>;
 }
 
 type struct ClosureForms {
@@ -66,8 +65,17 @@ public:
         return this.count() - 1;
     }
 
+    /// What the check of the body of `form` decided; none before it is made.
+    /// It stays where it is when another form is added.
+    results_of(&this, form: u32) -> Option<&TypeckResults> {
+        return match (&this.at(form).results) {
+            Option::Some(decided) => { Option::Some(decided.get_reference()) }
+            Option::None          => { Option::None }
+        };
+    }
+
     /// Keep `results`, the check of the body of `form`.
-    decide(mut &this, form: u32, results: TypeckResults) -> void { this.forms[form as i64].results = Option::Some(results); }
+    decide(mut &this, form: u32, results: TypeckResults) -> void { this.forms[form as i64].results = Option::Some(Box::new(results)); }
 }
 
 /// What a call calls, by the closures among its arguments.
@@ -76,6 +84,24 @@ type enum FormCalled {
     /// function, or what is given is refused.
     AsDeclared;
     Form(u32);
+}
+
+implement struct CompilationContext {
+    /// The form of the function `declared` that takes what `taken` says, its
+    /// parameters declared with the types `wanted`.
+    closure_form(mut &this, declared: &HirOwner, signature: &HirSignature, wanted: &[TypeRef], taken: [ParameterTaken]) -> u32 {
+        match (this.closure_forms.find(declared.id, &taken)) {
+            Option::Some(known) => { return known; }
+            Option::None        => { }
+        }
+        mut parameters: [TypeRef] = [];
+        for (mut i: i64 = 0; i < taken.length(); i++) {
+            if (taken[i] == ParameterTaken::AsDeclared) { parameters.push(TypeRef::invalid()); continue; }
+            const name: string = this.resolve_str(declared.local(signature.parameters[i].local).name);
+            parameters.push(this.type_arena.closure_parameter(this.resolver.alloc_synthetic_binding(), this.intern(f"closure given as {name}".into_raw()), wanted[i]));
+        }
+        return this.closure_forms.add(ClosureForm { function: declared.id, taken: taken, parameters: parameters, results: Option::None });
+    }
 }
 
 implement struct BodyChecker {
@@ -103,7 +129,7 @@ implement struct BodyChecker {
         if (!takes_any) { return FormCalled::AsDeclared; }
         const definition: DefId = this.ctx.decl_index.entry_definition(named.entries[position]);
         match (this.heads().owner_defining(definition)) {
-            Option::Some(declared) if (declared.body.is_some() && this.ctx.names.declaring_module(definition) == this.ctx.source.unit_module) => {
+            Option::Some(declared) if (declared.has_body() && this.ctx.names.declaring_module(definition) == this.ctx.source.unit_module) => {
                 match (&declared.item.kind) {
                     HirItemKind::Function(signature) => {
                         if (signature.is_async) {
@@ -114,7 +140,7 @@ implement struct BodyChecker {
                             }
                             return FormCalled::AsDeclared;
                         }
-                        return FormCalled::Form(this.form_of(declared, &signature, wanted, taken));
+                        return FormCalled::Form(this.ctx.closure_form(declared, &signature, wanted, taken));
                     }
                     _ => { }
                 }
@@ -123,23 +149,6 @@ implement struct BodyChecker {
         }
         this.refuse_passed(arguments, given, wanted, f"`{name}` (declared in another module)".into_raw());
         return FormCalled::AsDeclared;
-    }
-
-    /// The form of the function `declared` that takes what `taken` says, its
-    /// parameters declared with the types `wanted`.
-    private form_of(&this, declared: &HirOwner, signature: &HirSignature, wanted: &[TypeRef], taken: [ParameterTaken]) -> u32 {
-        const forms: mut &ClosureForms = &this.ctx.closure_forms;
-        match (forms.find(declared.id, &taken)) {
-            Option::Some(known) => { return known; }
-            Option::None        => { }
-        }
-        mut parameters: [TypeRef] = [];
-        for (mut i: i64 = 0; i < taken.length(); i++) {
-            if (taken[i] == ParameterTaken::AsDeclared) { parameters.push(TypeRef::invalid()); continue; }
-            const name: string = this.ctx.resolve_str(declared.local(signature.parameters[i].local).name);
-            parameters.push(this.ctx.type_arena.closure_parameter(this.ctx.resolver.alloc_synthetic_binding(), this.ctx.intern(f"closure given as {name}".into_raw()), wanted[i]));
-        }
-        return forms.add(ClosureForm { function: declared.id, taken: taken, parameters: parameters, results: Option::None });
     }
 
     /// What each parameter of what `called` calls takes, those of the
@@ -178,10 +187,24 @@ implement struct BodyChecker {
 
     // ---- The body of a form ----
 
-    /// What the name of a closure made in the body being checked says of the
-    /// form of its function that is: nothing for the function as it is
-    /// written, and else what each parameter takes.
-    form_name(&this) -> String {
+    /// What the name of a closure made in the body being checked says of which
+    /// body of its function that is: nothing for the function as it is
+    /// written; what the types of a version are, and where its function is
+    /// written, among whose lambdas the closure is numbered; and else what each
+    /// parameter of the form takes.
+    made_in_name(&this) -> String {
+        match (this.version) {
+            Option::Some(version) => {
+                const written: &HirItem = &this.program.owner(version.written).item;
+                const name: SymbolStr = MangledName::specialized_identifier(this.ctx.intern_table, this.ctx.type_arena,
+                    QualifiedName::from_symbol(written.name), &version.bindings.replacements);
+                return f"_{written.span.start_line}_{written.span.start_col}_{this.ctx.resolve_str(name)}";
+            }
+            Option::None          => { return this.form_name(); }
+        }
+    }
+
+    private form_name(&this) -> String {
         mut name: String = String::new();
         if (this.form.is_none()) { return name; }
         name.append("_");
@@ -196,34 +219,6 @@ implement struct BodyChecker {
         return name;
     }
 
-    /// Check the body of each form asked for, and of those these ask for.
-    /// One of a function `checked` refuses would be refused for the same.
-    static forms(ctx: mut CompilationContext*, program: &HirProgram, checker: &TypeChecker, checked: &[TypeckResults]) -> void {
-        for (mut form: u32 = 0; form < ctx.closure_forms.count(); form++) {
-            if (!BodyChecker::is_refused(checked, ctx.closure_forms.at(form).function)) { BodyChecker::form(ctx, program, checker, form); }
-        }
-    }
-
-    /// Check the body of `form`.
-    static form(ctx: mut CompilationContext*, program: &HirProgram, checker: &TypeChecker, form: u32) -> void {
-        const id: OwnerId = ctx.closure_forms.at(form).function;
-        const owner: &HirOwner = program.owner(id);
-        match (&owner.item.kind) {
-            HirItemKind::Function(signature) => {
-                ctx.names.switch_to_module(ctx.module_graph.find_module_index(ctx.names.declaring_module(owner.item.definition)));
-                const results: TypeckResults = BodyChecker::of_function(ctx, program, checker, id, &ItemScope::within(ctx, program, id), &signature,
-                    owner.body.unwrap(), Option::Some(form));
-                ctx.closure_forms.decide(form, results);
-            }
-            _ => { }
-        }
-    }
-
-    private static is_refused(checked: &[TypeckResults], id: OwnerId) -> boolean {
-        for (mut i: i64 = 0; i < checked.length(); i++) { if (checked[i].owner == id) { return checked[i].is_refused; } }
-        return false;
-    }
-
     /// Let the types of the body name the type parameters of `form`, and give
     /// each parameter of `signature` that is given a closure the one it is of.
     take_closures(mut &this, signature: &HirSignature, form: u32) -> void {
@@ -231,8 +226,9 @@ implement struct BodyChecker {
         for (mut i: i64 = 0; i < parameters.length(); i++) {
             if (!parameters[i].is_valid()) { continue; }
             const parameter: GenericParamType* = this.ctx.type_arena.generic_param_or_null(parameters[i]);
-            this.scope.add_binding(parameter.param_sym, parameters[i]);
-            this.results.locals[signature.parameters[i].local.index as i64] = parameters[i];
+            const taken: TypeRef = this.in_version(parameters[i]);
+            this.scope.add_binding(parameter.param_sym, taken);
+            this.results.locals[signature.parameters[i].local.index as i64] = taken;
         }
     }
 

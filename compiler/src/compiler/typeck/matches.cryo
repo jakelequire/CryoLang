@@ -16,10 +16,10 @@ import compiler::hir::{
     HirArm, HirExpressionId, HirExpressionKind, HirFieldPattern, HirLiteral, HirLocal, HirOrigin, HirPath, HirPattern, HirPatternId, HirPatternKind,
 };
 import compiler::lex::{ TokenType };
-import compiler::names::{ DefId, ResBase };
-import compiler::types::{ EnumType, OverloadId, TupleType, TypeKind, TypeRef };
+import compiler::names::{ DefId, ResBase, SymbolStr };
+import compiler::types::{ EnumType, OverloadId, TupleType, TypeArena, TypeKind, TypeRef };
 import compiler::typeck::{
-    Alternative, BodyChecker, BoundName, ConvertedText, MemberAnswer, OperatorTraitMap, PatternAnswer, PatternRefusals, PlaceAccess, RangeEnd, StructShape,
+    Alternative, BodyChecker, BoundName, ConvertedText, InstanceParts, MemberAnswer, OperatorTraitMap, PatternAnswer, PatternRefusals, PlaceAccess, RangeEnd, StructShape,
     TestedPattern, TraitAnswer, WrittenConstant, WrittenValue,
 };
 import std::fmt;
@@ -55,8 +55,12 @@ implement struct BodyChecker {
                 this.results.locals[local.index as i64] = value;
                 this.written_through[local.index as i64] = writable;
             }
-            HirPatternKind::Constant(path)          => { answer.named = this.constant_pattern(at, &path, written.span, value); }
+            HirPatternKind::Constant(path)          => {
+                this.know_given(&path, path.name_span);
+                answer.named = this.constant_pattern(at, &path, written.span, value);
+            }
             HirPatternKind::Variant(path, elements) => {
+                this.know_given(&path, path.name_span);
                 answer.named = this.variant_pattern(at, &path, path.span, &elements, value, writable);
             }
             HirPatternKind::Tuple(elements)         => { this.tuple_pattern(at, written.span, &elements, value, writable); }
@@ -98,7 +102,8 @@ implement struct BodyChecker {
             this.compared_with(at, path, named, this.global_type(named, span), value, span);
             return Option::None;
         }
-        const constant: DefId = BodyChecker::type_constant(this.ctx, path);
+        if (this.refuse_piece_in_path(path)) { return Option::None; }
+        const constant: DefId = this.constant_named(path);
         if (constant.is_valid()) {
             this.compared_with(at, path, constant, this.constant_type(path, constant, span), value, span);
             return Option::Some(MemberAnswer::Constant(constant));
@@ -107,18 +112,37 @@ implement struct BodyChecker {
             ResBase::PrimTy(_) => { this.ctx.type_resolver.resolve_written_base(this.program, this.owner, path, &this.scope) }
             _                  => { this.declared_by(path) }
         };
+        if (this.refuse_member_of_parameter(path)) { return Option::None; }
         if (path.relative.length() != 1 || !named.is_valid()) {
             this.wait(at, "pattern");
             return Option::None;
         }
         if (this.enum_named(path) != null) { return this.variant_pattern(at, path, path.name_span, &[], value, false); }
-        const written: string = fmt::format("%s::%s", this.ctx.resolve_str(path.name), this.ctx.resolve_str(path.relative[0].name)).into_raw();
+        const written: string = this.path_text(path);
         if (this.ctx.decl_index.has_method_named(named, path.relative[0].name)) {
             this.patterns().not_a_constant(written, span);
         } else {
             this.members().no_value(written, span);
         }
         return Option::None;
+    }
+
+    /// Refuse the pattern `path` where it names a member of a type parameter,
+    /// which may stand for any type; whether it was refused.
+    private refuse_member_of_parameter(&this, path: &HirPath) -> boolean {
+        const is_parameter: boolean = match (path.base) {
+            ResBase::GenericParam(_) | ResBase::TraitThis(_) => { !this.declared_by(path).is_valid() }
+            _                                                => { false }
+        };
+        // A type that `$` inserts is unknown only where it was refused.
+        if (is_parameter && !path.relative.is_empty() && this.owner.type_given(path).is_none()) {
+            const member: string = this.ctx.resolve_str(path.relative[0].name);
+            match (path.base) {
+                ResBase::TraitThis(_) => { this.patterns().member_of_implementor(member, path.span); }
+                _                     => { this.patterns().member_of_parameter(this.head_text(path), member, path.span); }
+            }
+        }
+        return is_parameter;
     }
 
     /// Hold the constant `definition`, which `path` names, of type
@@ -143,11 +167,24 @@ implement struct BodyChecker {
     /// for any other type.
     private enum_named(&this, path: &HirPath) -> EnumType* { return this.enum_matched(this.declared_by(path)); }
 
-    /// The enum a value of type `value` is of, the template of a generic
-    /// one; null for a value of any other type.
+    /// The enum a value of type `value` is of: the template of a generic one, or
+    /// the instance itself where that has variants of its own; null for a value of
+    /// any other type.
     enum_matched(&this, value: TypeRef) -> EnumType* {
+        const arena: TypeArena* = this.ctx.type_arena;
+        InstanceParts::read(this.ctx, value);
+        this.ctx.generic_registry.lacks_contents(value);
+        if (InstanceParts::has_own(this.ctx, value) && arena.kind_of(arena.concrete(value)) == TypeKind::Enum) {
+            return arena.lookup(arena.concrete(value)).as_enum();
+        }
         const declared: TypeRef = this.template_or_own(value);
-        return if (this.ctx.type_arena.kind_of(declared) == TypeKind::Enum) { this.ctx.type_arena.lookup(declared).as_enum() } else { null };
+        return if (arena.kind_of(declared) == TypeKind::Enum) { arena.lookup(declared).as_enum() } else { null };
+    }
+
+    /// Whether what says which variants `value`, an instance of an enum, has was
+    /// refused.
+    lacks_variants(&this, value: TypeRef) -> boolean {
+        return InstanceParts::are_refused(this.ctx, InstanceParts::declaring(this.ctx, value));
     }
 
     /// The template `value` is an instance of, or `value` itself.
@@ -160,7 +197,7 @@ implement struct BodyChecker {
     /// `enum_span`, and takes what it holds apart by `elements`; the variant.
     private variant_pattern(mut &this, at: HirExpressionId, path: &HirPath, enum_span: SourceSpan, elements: &[HirPatternId],
                             value: TypeRef, writable: boolean) -> Option<MemberAnswer> {
-        if (!value.is_valid()) {
+        if (!value.is_valid() || this.refuse_piece_in_path(path) || this.refuse_member_of_parameter(path)) {
             this.unmatched(at, elements);
             return Option::None;
         }
@@ -168,16 +205,17 @@ implement struct BodyChecker {
         const matched: EnumType* = this.enum_matched(held);
         const named: EnumType* = this.enum_named(path);
         const position: i64 = if (matched == null) { -1 } else { matched.variant_index(path.relative[0].name) };
-        const written: string = fmt::format("%s::%s", this.ctx.resolve_str(path.name), this.ctx.resolve_str(path.relative[0].name)).into_raw();
-        if (matched == null || named == null || matched != named || position < 0) {
+        const written: string = this.path_text(path);
+        const is_same: boolean = this.template_or_own(held) == this.template_or_own(this.declared_by(path));
+        if (matched == null || named == null || !is_same || position < 0) {
             if (named == null) {
                 this.patterns().not_a_variant(written, path.span);
             } else if (matched == null) {
                 this.patterns().no_enum(named, value, enum_span);
-            } else if (matched != named) {
+            } else if (!is_same) {
                 this.patterns().other_enum(named, matched, enum_span);
-            } else {
-                this.patterns().unknown_variant(matched, path.relative[0].name, path.relative[0].span);
+            } else if (!this.lacks_variants(held)) {
+                this.patterns().unknown_variant(matched, value, path.relative[0].name, path.relative[0].span);
             }
             this.unmatched(at, elements);
             return Option::None;
@@ -185,7 +223,7 @@ implement struct BodyChecker {
         const payload: [TypeRef] = this.payload_of(this.template_or_own(held), position, held);
         // One written with no values at all only asks which variant it is.
         if (!elements.is_empty() && elements.length() != payload.length()) {
-            this.patterns().variant_arity(written, elements.length(), payload.length(), path.span);
+            if (!this.lacks_payload(held, position, &payload)) { this.patterns().variant_arity(written, elements.length(), payload.length(), path.span); }
             this.unmatched(at, elements);
             return Option::None;
         }
@@ -240,7 +278,7 @@ implement struct BodyChecker {
             }
             const position: i64 = shape.position(field.field);
             if (position < 0) {
-                this.patterns().no_field(field.field, value, this.field_names(&shape), bound_at);
+                if (!this.waits_for_field(&shape, field.field)) { this.patterns().no_field(field.field, value, this.field_names(&shape), bound_at); }
                 continue;
             }
             positions.push(position);
@@ -250,7 +288,7 @@ implement struct BodyChecker {
                 value: shape.field_type(this.ctx, position), named: Option::Some(MemberAnswer::Field(position)), text: Option::None,
             });
         }
-        if (fields.length() >= shape.fields.length()) { return; }
+        if (fields.length() >= shape.fields.length() || InstanceParts::are_refused(this.ctx, shape.definition)) { return; }
         mut missing: [string] = [];
         for (mut i: i64 = 0; i < shape.fields.length(); i++) {
             if (!positions.contains(&i)) { missing.push(this.ctx.resolve_str(shape.fields[i].decl_name().spelling())); }
@@ -465,6 +503,24 @@ implement struct BodyChecker {
         return false;
     }
 
+    /// The variants of `matched` that no pattern of `arms` names.
+    private unnamed_variants(&this, matched: EnumType*, arms: &[HirArm]) -> [SymbolStr] {
+        mut unnamed: [SymbolStr] = [];
+        for (variant in matched.variants.iterate_references()) {
+            const is_named: boolean = arms.iterate_references().any((arm: &HirArm) -> boolean {
+                return arm.patterns.iterate_references().any((pattern: &HirPatternId) -> boolean {
+                    return match (&this.owner.pattern(*pattern).kind) {
+                        HirPatternKind::Variant(path, _) => { !path.relative.is_empty() && path.relative[0].name == variant.decl_name().spelling() }
+                        HirPatternKind::Constant(path)   => { !path.relative.is_empty() && path.relative[0].name == variant.decl_name().spelling() }
+                        _                                => { false }
+                    };
+                });
+            });
+            if (!is_named) { unnamed.push(variant.decl_name().spelling()); }
+        }
+        return unnamed;
+    }
+
     /// Whether `arms`, of the `match` `id`, take every value of type `tested`
     /// that `subject` gives, as far as their patterns are decided.  A `match`
     /// the program writes on an enum is refused where they do not; one an
@@ -472,11 +528,11 @@ implement struct BodyChecker {
     private covers(&this, id: HirExpressionId, subject: HirExpressionId, arms: &[HirArm], tested: TypeRef) -> boolean {
         if (!tested.is_valid() || this.results.waits_for(id).is_some() || this.any_refused(arms)) { return true; }
         const missing: [string] = this.missing_patterns(arms);
-        if (missing.is_empty()) { return true; }
+        if (missing.is_empty() || this.lacks_variants(this.checker.behind_indirections(tested))) { return true; }
         const matched: EnumType* = this.enum_matched(this.checker.behind_indirections(tested));
         if (matched != null && !matched.variants.is_empty() && this.owner.expression(id).origin == HirOrigin::Written) {
             const last: SourceSpan = if (arms.is_empty()) { SourceSpan::none() } else { arms[arms.length() - 1].span };
-            this.patterns().not_covered(&missing, this.owner.expression(id).span, this.owner.expression(subject).span, tested, last);
+            this.patterns().not_covered(&missing, &this.unnamed_variants(matched, arms), this.owner.expression(id).span, this.owner.expression(subject).span, tested, last);
         }
         return false;
     }

@@ -12,31 +12,30 @@ namespace compiler::driver::instance;
 
 import compiler::link::{ Linker, ModuleOutput, ObjectOutput, ToolCommand };
 import compiler::command_line::{ ArgumentParser, ParsedArgs };
-import compiler::codegen::{
-    dispose_codegen_context, llvm_types, ProgramCode, ProgramContents, set_codegen_context_new,
-};
+import compiler::codegen::{ dispose_codegen_context, llvm_types, ProgramCode, ProgramContents, set_codegen_context_new };
 import compiler::mir::{ GlobalValues, MirBuilding, MirProgram };
-import compiler::typeck::{ BodyChecker, CheckedProgram, CompilationContext, TypeckResults, TypesPrinter };
+import compiler::typeck::{ BodyChecker, CheckedItems, CheckedProgram, CompilationContext, TypesPrinter };
 import compiler::{ codegen };
 import compiler::project::{
-    BinTarget, build_manifest, ContentHasher, LibTarget, Manifest, ModuleEntry, ModuleObjectCache, PackageDeclaration, PanicStrategy, PrebuiltRuntime,
+    BinTarget, build_manifest, BuildInput, ContentHasher, InputKind, LibTarget, Manifest, ModuleEntry, ModuleObjectCache, PackageDeclaration, PanicStrategy, PrebuiltRuntime,
     PrebuiltStdlib, ProjectConfig, TargetType,
 };
 import compiler::host_llvm::{ HostLlvm };
 import compiler::types::{ ExternDeclaration, mangled_name, set_lsp_safe };
 import compiler::names::res;
 import compiler::resolver::{ NameResolutionPass, StampCheck };
-import compiler::hir::{ HirLowering, HirModule, HirPrinter, HirProgram };
+import compiler::expansion::{ Pasting };
+import compiler::hir::{ HirItemList, HirModule, HirPrinter, HirProgram };
 import compiler::deps::{ DepResolver, LockedVendor, Lockfile, NativeCopy, NativeLibraries, NativeRequest, ResolveMode, ResolveOutcome };
 import compiler::vendor::{ VendorRegistry };
-import compiler::diag::{ Diagnostic, ErrorCode, FixApplier, PassResult, ProgramFileNames, SourceSpan };
+import compiler::diag::{ ByteEdit, Diagnostic, ErrorCode, FixApplier, PassResult, ProgramFileNames, Severity, SourceSpan, SourceText };
 import compiler::declarations::{
     CoherenceChecks, ContentDeclarations, DeclarationChecks, DeclarationPrinter, DerivationChecks, DirectiveDeclarations, FutureDeclarations, HeadDeclarations,
-    LayoutDeclarations, LinkNames, RecordedHead, SignatureDeclarations, TemplateDeclarations, TraitDeclarations, TypeBounds, TypeDeclarations,
+    LayoutDeclarations, LinkNames, RecordedHead, SignatureDeclarations, TemplateDeclarations, TraitDeclarations, TypeDeclarations,
 };
 import compiler::lints::{ UncalledFunctions };
-import compiler::names::{ DefId, InternTable, LangModule };
-import compiler::thir::{ ItemBody, ThirBuilding, ThirProgram };
+import compiler::names::{ InternTable, LangModule };
+import compiler::thir::{ ThirBuilding, ThirProgram };
 import compiler::utils::{ Keyword, Log, LogArea, LogLevel, TimeTrace };
 import std::fmt;
 import std::fs::path::{ Path, PathBuf };
@@ -48,12 +47,12 @@ import std::collections::str::{ Str };
 import std::core::cmp::{ Ordering };
 import std::core::mem;
 import std::ffi::libc;
-import compiler::ast::{ ASTDumper, DeclarationNode, ImportDecl, NodeNumbering, ProgramNode };
+import compiler::ast::{ ASTDumper, CodePass, DeclarationNode, ImportDecl, NodeNumbering, ProgramNode };
 import compiler::options::{
-    BuildOptions, CompileMode, EmittedForm, HeapBackend, MirPass, MirPhase, OutputKind, OutputOverride, PanicMode, Runtime, SourceOverride, YieldHook,
+    BuildOptions, CompileMode, EmittedForm, HeapBackend, MirPass, MirPhase, OutputKind, OutputOverride, PanicMode, RunSources, Runtime, SourceOverride, YieldHook,
 };
 import compiler::modules::{ ModuleInfo, ModuleLoader, ModuleOrigin, ModulePackage, ModulePath, PackageLibrary, PackageRoots, PathLine };
-import compiler::driver::{ PassID, PassRegistry, Provision, ProvisionSet };
+import compiler::driver::{ CompileTimeRuns, HostProgram, HostReader, PassID, PassRegistry, ProgramModules, Provision, ProvisionSet, Rounds, RunWatch };
 
 type struct CompilerConfig {
     show_ast:           boolean;
@@ -347,23 +346,7 @@ type struct CompilerConfig {
         if (args.has_flag("locked")) {
             this.locked = true;
         }
-        if (args.has_flag("Werror")) {
-            this.warnings_as_errors = true;
-        }
-        if (args.has_arg("Werror")) {
-            const comma: Str = Str::new(",");
-            const written: string = args.get_value("Werror");
-            for (piece in Str::new(written).split(comma)) {
-                const name: Str = piece.trim();
-                match (ErrorCode::warning_named(name)) {
-                    Option::Some(code) => { this.promoted_warnings.push(code.to_u32()); }
-                    Option::None => {
-                        fmt::eprintln(f"Error: -Werror={written}: `{name}` names no warning; write a warning code such as W0017.");
-                        return false;
-                    }
-                }
-            }
-        }
+        if (!this.read_warning_options(args)) { return false; }
         if (args.has_flag("apply-fixes")) {
             this.apply_fixes = true;
         }
@@ -375,6 +358,29 @@ type struct CompilerConfig {
             this.release_static = true;
             if (this.profile_override == "") {
                 this.profile_override = "release";
+            }
+        }
+        return true;
+    }
+
+    /// Take `-Werror` and `-Werror=NAMES` from the command line.  False, with the
+    /// reason on stderr, when one of the names is no warning.
+    read_warning_options(mut &this, args: &ParsedArgs) -> boolean {
+        if (args.has_flag("Werror")) {
+            this.warnings_as_errors = true;
+        }
+        if (args.has_arg("Werror")) {
+            const comma: Str = Str::new(",");
+            const written: string = args.get_value("Werror");
+            for (piece in Str::new(written).split(comma)) {
+                const name: Str = piece.trim();
+                match (ErrorCode::warning_named(name)) {
+                    Option::Some(code) => { this.promoted_warnings.push(code.to_u32()); }
+                    Option::None => {
+                        fmt::eprintln(f"Error: -Werror={name}: `{name}` names no warning; write a warning code such as W0017.");
+                        return false;
+                    }
+                }
             }
         }
         return true;
@@ -436,6 +442,21 @@ type struct CompilationResult {
     }
 }
 
+/// The project a file is analysed in, and whether the file is one of its
+/// `tests/`.
+type struct FileView {
+    config:   ProjectConfig;
+    in_tests: boolean;
+}
+
+/// What `cryo expand` prints of a file, read as the file is.
+type struct RereadText {
+    /// The text, without the suffix of a number that has the same type without it.
+    text:     String;
+    /// What the compiler refuses in it.
+    refusals: [Diagnostic];
+}
+
 /// A compile's result and the context it ran in, which the caller owns with
 /// the program built in it; `ctx` is null when the build failed before a
 /// context was made, and `program` when it failed before one was built.
@@ -443,9 +464,12 @@ type struct ProjectBuild {
     result:  CompilationResult;
     ctx:     mut CompilationContext*;
     program: mut MirProgram*;
+    /// The program read again for this machine, where code ran in a build for
+    /// another; null in any other.  What the build reports may name its text.
+    host:    mut HostProgram*;
 
     /// A build refused before a context was made.
-    static refused() -> ProjectBuild { return ProjectBuild { result: CompilationResult::failed(1, 0), ctx: null, program: null }; }
+    static refused() -> ProjectBuild { return ProjectBuild { result: CompilationResult::failed(1, 0), ctx: null, program: null, host: null }; }
 }
 
 
@@ -486,11 +510,15 @@ type struct CompilerInstance {
     /// Handed to every compilation's `BuildOptions` (see there); null
     /// unless the language server sets it.
     yield_hook:   virtual YieldHook*;
+    /// Told of the code that runs while compiling; null unless something
+    /// watches it.
+    run_watch:    virtual RunWatch*;
 
     static new(config: CompilerConfig) -> CompilerInstance {
         return CompilerInstance {
             config:       config,
             yield_hook:   null,
+            run_watch:    null,
         };
     }
 
@@ -625,7 +653,10 @@ type struct CompilerInstance {
     /// Loading the whole module graph the way a build does makes `check`
     /// agree with `build`.
     compile_for_check(&this, source_text: string) -> CompilationResult {
-        return this.analyse_file(source_text, CompileMode::Check).result;
+        const build: ProjectBuild = this.analyse_file(source_text, CompileMode::Check);
+        mut result: CompilationResult = build.result;
+        if (result.success) { result.warning_count = build.ctx.diagnostics.warning_count; }
+        return result;
     }
 
     /// Compile for `cryo interpret`: the `cryo check` front end in
@@ -712,17 +743,75 @@ type struct CompilerInstance {
     /// The resulting `CompilationContext` has the same populated AST,
     /// resolver, type arena, and decl index that a real build would.
     /// Codegen is gated off via `CompileMode::Lsp`, so everything stops
-    /// cleanly after the checks.
+    /// cleanly after the checks.  The code that runs while compiling is
+    /// checked, and run only where `runs_code`.
     compile_for_lsp_project(&this, config_path_text: string,
                             focus_path_text: string,
-                            overlays: [SourceOverride]) -> ProjectBuild {
-        const focus_path: string = focus_path_text;
+                            overlays: [SourceOverride], runs_code: boolean) -> ProjectBuild {
         mangled_name::set_lsp_safe(true);
-        if (config_path_text.length() == 0) {
-            return this.compile_project_to_context(this.single_file_config(focus_path),
-                                                   CompileMode::Lsp, overlays);
+        const mode: CompileMode = if (runs_code) { CompileMode::LspRuns } else { CompileMode::Lsp };
+        return this.compile_project_to_context(this.view_reaching(config_path_text, focus_path_text), mode, overlays);
+    }
+
+    /// Analyse `file` as `cryo check` does, in the project it is a file of,
+    /// or on its own where no directory above it has a cryoconfig.  A file of
+    /// the project's `tests/` is analysed with the sources of its test build,
+    /// the one build that has it.
+    compile_for_expand(&this, file: string) -> ProjectBuild {
+        const view: FileView = this.view_of(file);
+        return this.compile_project_to_context(view.config, if (view.in_tests) { CompileMode::CheckTests } else { CompileMode::Check }, []);
+    }
+
+    /// Read the program `compile_for_expand` analyses for `file` again, once `file`,
+    /// which the program names `named`, has `text`.
+    read_again(&this, file: string, named: string, text: string) -> RereadText {
+        const view: FileView = this.view_of(file);
+        const sources: RunSources = if (view.in_tests) { RunSources::Tests } else { RunSources::Program };
+        const build: ProjectBuild = this.compile_project_to_context(view.config, CompileMode::Reread(sources), [SourceOverride { path: named, content: text }]);
+        mut refusals: [Diagnostic] = [];
+        mut suffixes: FixApplier = FixApplier::new("");
+        if (build.ctx == null) { return RereadText { text: String::from_str(text), refusals: refusals }; }
+        // Only a build knows where a number needs no suffix to say its type.  Code that
+        // is pasted may need it where it is pasted next.
+        for (found in build.ctx.diagnostics.diagnostics.iterate_references()) {
+            if (found.code != ErrorCode::W0014_REDUNDANT_NUMERIC_SUFFIX || found.span.file != named || found.span.pasted != null) { continue; }
+            for (suggested in found.suggestions.iterate_references()) { suffixes.suggestions.push(suggested.clone()); }
         }
+        const reports: [Diagnostic] = build.ctx.diagnostics.reports();
+        for (report in reports.iterate_references()) {
+            if (report.code == ErrorCode::W0014_REDUNDANT_NUMERIC_SUFFIX) { continue; }
+            match (report.severity) {
+                Severity::Error => { refusals.push(report.clone()); }
+                _               => { }
+            }
+        }
+        const source: SourceText = SourceText::of(String::from_str(text));
+        const (edits, _): ([ByteEdit], i64) = suffixes.edits_in(&source, named);
+        return RereadText { text: source.edited(0, source.length(), &edits), refusals: refusals };
+    }
+
+    /// The project `file` is a file of, or the file on its own where no
+    /// directory above it has a cryoconfig.
+    private view_of(&this, file: string) -> FileView {
+        // A project whose directory is this one writes its files from `.`.
+        const given: Path = Path::from(file);
+        const from_here: boolean = !given.is_absolute() && !given.starts_with(Path::from(".")) && !given.starts_with(Path::from(".."));
+        const written: string = if (from_here) { Path::from(".").join(file).into_raw() } else { file };
+        const directory: Path = Path::from(written).parent().unwrap_or(Path::from("."));
+        const config_path: string = ProjectConfig::find_cryoconfig(String::from_str(directory.as_str()).into_raw());
+        const config: ProjectConfig = this.view_reaching(config_path, written);
+        const in_tests: boolean = config_path.length() > 0 && Path::from(written).starts_with(Path::from(config.project_root).join("tests").as_path());
+        return FileView { config: config, in_tests: in_tests };
+    }
+
+    /// The project of the cryoconfig at `config_path_text`, as its target that
+    /// reaches the file `focus_path`; with no cryoconfig, that file as its own
+    /// entry point.
+    private view_reaching(&this, config_path_text: string, focus_path: string) -> ProjectConfig {
+        if (config_path_text.length() == 0) { return this.single_file_config(focus_path); }
         mut config: ProjectConfig = ProjectConfig::parse(config_path_text);
+        config.no_std = config.no_std || this.config.no_std;
+        config.no_runtime = config.no_runtime || this.config.no_runtime;
         if (this.config.output_dir_override != ""
                 && this.config.output_dir_override.length() > 0) {
             config.output_dir = this.config.output_dir_override;
@@ -771,26 +860,7 @@ type struct CompilerInstance {
                 config = CompilerInstance::make_lib_member_view(config, sel);
             }
         }
-        return this.compile_project_to_context(config, CompileMode::Lsp, overlays);
-    }
-
-    /// Switch to a module AND load its AST from the local buffers.
-    /// Also restores the saved resolver scope if available.
-    static load_module(ctx: mut CompilationContext*, intern: InternTable*,
-                       ast_buf: void*, mod_idx: u32, mod_count: u32) -> void {
-        // Between two modules nothing of the last one is half done, so the
-        // language server may run here.
-        ctx.options.yield_between_modules();
-        // Set source file, namespace, resolver module
-        ctx.names.switch_to_module(mod_idx as i64);
-        // Load AST from local buffer
-        if (ast_buf != null && mod_idx < mod_count) {
-            const slot: void** = (ast_buf as void**) + mod_idx;
-            const ast: ProgramNode* = *slot as ProgramNode*;
-            if (ast != null) {
-                ctx.source.tree = ast;
-            }
-        }
+        return config;
     }
 
     /// The project of the cryoconfig at `config_path_text`, with what the
@@ -1003,6 +1073,7 @@ type struct CompilerInstance {
             result.fixes_applied = FixApplier::apply(build.ctx.diagnostics, build.ctx.options.stdlib_root);
         }
         if (build.program != null) { delete build.program; }
+        if (build.host != null) { delete build.host; }
         if (build.ctx != null) {
             mem::drop(Box::<CompilationContext>::from_raw(build.ctx));
         }
@@ -1022,7 +1093,7 @@ type struct CompilerInstance {
         // The tallies count one compilation's defects; a process that
         // compiles again (each target of a build, every analysis of the
         // language server) must not report the last one's.
-        res::reset_compile_tallies();
+        if (!mode.is_within_build()) { res::reset_compile_tallies(); }
 
         // Precedence: CLI `--release`/`--dev`/`--profile=NAME` > cryoconfig
         // `[profile] default` > built-in `debug`.  Set before the clone
@@ -1081,19 +1152,23 @@ type struct CompilerInstance {
         options.emit_llvm = this.config.emit_llvm || config.emit_llvm;
         options.mir_phase = this.config.mir_phase;
         options.skipped_mir_passes = this.config.skipped_mir_passes.clone();
-        options.emitted_form = this.config.emitted_form;
+        if (!mode.is_within_build()) { options.emitted_form = this.config.emitted_form; }
         options.trace_releases = this.config.trace_releases;
         options.warnings_as_errors = this.config.warnings_as_errors;
         options.promoted_warnings = this.config.promoted_warnings.clone();
         options.source_overrides = overlays;
         options.threads = this.thread_count(&config);
+        match (config.compile_time_memory) {
+            Option::Some(megabytes) => { options.compile_time_memory = megabytes * BuildOptions::MEGABYTE; }
+            Option::None            => { }
+        }
         options.yield_hook = this.yield_hook;
 
         // An independent clone, so the local `config` stays usable below.
         const _box_config: Box<ProjectConfig> = Box::<ProjectConfig>::new(config.clone());
         const _box_ctx: Box<CompilationContext> = Box::<CompilationContext>::new(
             CompilationContext::new(options, config.discovery_root_path(), _box_config.into_raw()));
-        mut build: ProjectBuild = ProjectBuild { result: CompilationResult::failed(1, 0), ctx: _box_ctx.into_raw(), program: null };
+        mut build: ProjectBuild = ProjectBuild { result: CompilationResult::failed(1, 0), ctx: _box_ctx.into_raw(), program: null, host: null };
         build.result = this.run_project(&build, config);
         return build;
     }
@@ -1117,11 +1192,11 @@ type struct CompilerInstance {
         // would free that session-owned ctx mid-compile, and deactivating here
         // would push discovery/frontend allocations back to libc (the very leak
         // this arrangement fixes).  So both are gated to the non-LSP build path.
-        const lsp_owns_arena: boolean = match (ctx.options.mode) {
-            CompileMode::Lsp => { true }
-            _                => { false }
-        };
-        if (!lsp_owns_arena) {
+        //
+        // A program read again within a build lies in that build's arena, and
+        // the build's LLVM context stays too.
+        const is_within_build: boolean = ctx.options.mode.is_within_build();
+        if (!ctx.options.mode.lies_in_servers_arena() && !is_within_build) {
             compiler::ast::node_arena::cryo_ast_arena_reset();
             // Defensive: guarantee this target STARTS with arena routing OFF, so
             // its survivor construction (below, pre-activation) always lands in
@@ -1132,7 +1207,7 @@ type struct CompilerInstance {
         // Same defensive reset for the LLVM context: dispose any leftover from
         // a prior target so this target starts on the global-context fallback
         // until its own context is published at Frontend.
-        compiler::codegen::llvm_types::dispose_codegen_context();
+        if (!is_within_build) { compiler::codegen::llvm_types::dispose_codegen_context(); }
 
         // Phase timings.  All marks are captured regardless; the report only
         // prints (success path) when the `time` area logs at info, so the
@@ -1189,7 +1264,7 @@ type struct CompilerInstance {
             triple: Str::new(ctx.options.target_triple), links: generates && ctx.options.link, look_again: false,
         });
         if (natives.failed) { return CompilationResult::failed(1, 0); }
-        if ((generates || this.config.locked) && !natives.record(lock_path.as_path(), this.config.locked)) {
+        if ((generates || (this.config.locked && !is_within_build)) && !natives.record(lock_path.as_path(), this.config.locked)) {
             return CompilationResult::failed(1, 0);
         }
         TimeTrace::span("stage", Str::new("resolve dependencies"), Str::new(config.project_name), stage_start);
@@ -1296,14 +1371,17 @@ type struct CompilerInstance {
         mut overlays: [SourceOverride] = [];
         for (mut oi: i64 = 0; oi < ctx.options.source_overrides.length(); oi++) {
             overlays.push(ctx.options.source_overrides[oi]);
+            ctx.source.diag_renderer.hold_source(ctx.options.source_overrides[oi].path, ctx.options.source_overrides[oi].content);
         }
         loader.set_lsp_overrides(overlays);
         loader.set_options(&*ctx.options);
         // The language server analyses its open buffers, which no index
-        // cache may stand in for; it keeps none.
-        if (ctx.options.mode != CompileMode::Lsp) {
-            loader.set_namespace_index_directory(
-                config.namespace_index_dir(ctx.options.mode != CompileMode::Check));
+        // cache may stand in for; it keeps none.  Nor does a program read
+        // again, which writes nothing.
+        match (ctx.options.mode) {
+            CompileMode::Lsp | CompileMode::LspRuns | CompileMode::ForRuns(_) | CompileMode::Reread(_) => { }
+            CompileMode::Check | CompileMode::CheckTests => { loader.set_namespace_index_directory(config.namespace_index_dir(false)); }
+            _                                            => { loader.set_namespace_index_directory(config.namespace_index_dir(true)); }
         }
 
         stage_start = TimeTrace::now();
@@ -1323,11 +1401,7 @@ type struct CompilerInstance {
             // LSP mode owns stdout for JSON-RPC, so we skip rendering
             // there and let the LSP's diagnostic-publish path surface
             // the same diagnostics through `textDocument/publishDiagnostics`.
-            const skip_flush_disc: boolean = match (ctx.options.mode) {
-                CompileMode::Lsp => { true }
-                _                => { false }
-            };
-            if (!skip_flush_disc) {
+            if (ctx.options.mode.prints_diagnostics()) {
                 ctx.diagnostics.flush();
                 if (ctx.source.diag_renderer != null) {
                     ctx.source.diag_renderer.print_summary(
@@ -1339,6 +1413,7 @@ type struct CompilerInstance {
             // flushed above (gated on non-LSP mode).  This trailing marker
             // goes to stderr (never stdout) to avoid corrupting the
             // LSP JSON-RPC stream when the daemon embeds the compiler.
+            if (is_within_build) { return CompilationResult::failed(ctx.diagnostics.error_count, ctx.diagnostics.warning_count); }
             fmt::eprintf("error: module discovery failed\n");
             // Deactivate the arena in case LSP mode activated it early (above);
             // no-op on the build path, which activates it only once the frontend has run.  Keeps the
@@ -1348,11 +1423,26 @@ type struct CompilerInstance {
         }
         ctx.modules_discovered = true;
 
-        // Merge the native link metadata of every vendor library this build
-        // imported into the project config `run_linking` consumes, so the
-        // binary links against them with no hand-written `[link]` flags.
+        const gives_library: boolean = !config.no_std && stdlib_root.length() > 0;
+        // Vendor reproducibility lock: record (or, under `--locked`, verify) the
+        // content hash of every vendored binding this build resolved against, in
+        // the `cryoconfig.lock` vendor section.  A normal build pins/updates it;
+        // `--locked` instead FAILS when a binding drifts from the lock (e.g. a
+        // system header or libclang upgrade silently changed the bound API).
+        // A run that generates no code (`cryo check`, the language server)
+        // only reads: it verifies under `--locked` and writes nothing.
+        const keeps_vendor_lock: boolean = ctx.options.mode.codegen_enabled() || (this.config.locked && !is_within_build);
+        mut modules: ProgramModules = ProgramModules {
+            ctx: ctx, loader: loader, has_library: gives_library && ctx.options.mode.auto_imports_enabled(),
+            vendor_lock: if (keeps_vendor_lock) { Option::Some(lock_path) } else { Option::None }, is_locked: this.config.locked,
+        };
+
+        // Each native library this build imports brings the flags that link it
+        // into the project config `run_linking` consumes, so the binary links
+        // against them with no hand-written `[link]` flags.  On a lock that no
+        // longer holds, the reason was already printed.
+        if (!modules.link_vendors()) { return CompilationResult::failed(1, 0); }
         if (ctx.project_config != null) {
-            loader.merge_vendor_links(ctx.project_config);
             natives.add_links(ctx.project_config);
             // Each library the program builds from brings its own `[link]`,
             // its relative paths read from its own directory.
@@ -1363,38 +1453,11 @@ type struct CompilerInstance {
             }
         }
 
-        // Vendor reproducibility lock: record (or, under `--locked`, verify) the
-        // content hash of every vendored binding this build resolved against, in
-        // the `cryoconfig.lock` vendor section.  A normal build pins/updates it;
-        // `--locked` instead FAILS when a binding drifts from the lock (e.g. a
-        // system header or libclang upgrade silently changed the bound API).
-        // A run that generates no code (`cryo check`, the language server)
-        // only reads: it verifies under `--locked` and writes nothing.
-        const used_locks: [LockedVendor] = loader.collect_vendor_locks();
-        if (used_locks.length() > 0 && (ctx.options.mode.codegen_enabled() || this.config.locked)) {
-            if (!CompilerInstance::sync_vendor_lock(lock_path.as_path(), &used_locks, this.config.locked)) {
-                // Only `--locked` returns false (a drift/missing-entry gate
-                // failure); the diagnostic was already printed.
-                return CompilationResult::failed(1, 0);
-            }
-        }
-
         // Discover the prelude and its submodules (primitives, etc.) when
         // auto-imports are enabled.  Module discovery runs before AutoImport
         // injects the synthetic `import std::prelude`, so prelude submodules
         // wouldn't otherwise be discovered.
-        // The prelude is found as an import of `std::prelude` finds it, so
-        // which file of the standard library declares it is the library's
-        // own choice.
-        if (ctx.options.mode.auto_imports_enabled() && !config.no_std && stdlib_root.length() > 0) {
-            const prelude_path: string = loader.resolve_import_path(ctx.intern_table,
-                ctx.intern_table.intern(LangModule::Prelude.path()), "", PathLine::Names);
-            if (prelude_path.length() > 0) {
-                loader.discover_module(
-                    ctx.intern_table, ctx.module_graph, ctx.diagnostics,
-                    prelude_path);
-            }
-        }
+        if (modules.has_library) { modules.find_library_module(LangModule::Prelude); }
 
         // `cryo test`: discover every `.cryo` file under `<project_root>/tests/`
         // as a top-level module.  Test files are leaves in the import graph
@@ -1405,67 +1468,46 @@ type struct CompilerInstance {
         // DI; the synthesized test main names them by their index entry,
         // which does not exist otherwise.
         if (ctx.options.mode.skip_user_main()) {
-            const tests_dir: string = String::from_str(loader.tests_root.as_path().as_str()).into_raw();
+            const tests_dir: string = String::from_str(modules.loader.tests_root.as_path().as_str()).into_raw();
             if (Path::from(tests_dir).exists()) {
-                loader.scan_all_project_files(ctx.intern_table, tests_dir);
-                loader.report_module_lines(ctx.intern_table, ctx.diagnostics);
-                loader.discover_tests_directory(
+                modules.loader.scan_all_project_files(ctx.intern_table, tests_dir);
+                modules.loader.report_module_lines(ctx.intern_table, ctx.diagnostics);
+                modules.loader.discover_tests_directory(
                     ctx.intern_table, ctx.module_graph, ctx.diagnostics,
                     tests_dir);
                 Log::debug(LogArea::Loader, f"discovered tests from {tests_dir}");
             } else {
                 Log::debug(LogArea::Loader, f"no tests directory at {tests_dir}; running with no tests");
             }
-            if (!config.no_std && stdlib_root.length() > 0) {
+            if (gives_library) {
                 const env_path: string = Path::from(stdlib_root).join("env/_module.cryo").into_raw();
                 if (Path::from(env_path).exists()) {
-                    loader.discover_module(
+                    modules.loader.discover_module(
                         ctx.intern_table, ctx.module_graph, ctx.diagnostics,
                         env_path);
                 }
                 const runner_path: string = Path::from(stdlib_root).join("test/runner.cryo").into_raw();
                 if (Path::from(runner_path).exists()) {
-                    loader.discover_module(
+                    modules.loader.discover_module(
                         ctx.intern_table, ctx.module_graph, ctx.diagnostics,
                         runner_path);
                 }
             }
         }
 
-        // Force-discover the f-string runtime (`LangModule::Interp`), but ONLY
-        // when some discovered module (entry graph, prelude, OR a test file)
-        // actually uses an f-string.  Done after ALL discovery so the
-        // `uses_fstring` flag reflects test files too.  It is deliberately
-        // NOT in the prelude: its transitive deps (ffi::libc etc.) would
-        // otherwise be pulled into every program and their globally-visible
-        // C shims (`strstr`/`realpath`, which return `u8*`) would collide
-        // with code using the `core::intrinsics` shims (which return `i8*`) - 
-        // exactly what broke the compiler's own self-build.  No module
-        // imports it: an f-string's builder calls name their language items,
-        // so this is what puts the module, and the declarations that claim
-        // those items, in the graph.
-        if (ctx.options.mode.auto_imports_enabled() && !config.no_std
-                && stdlib_root.length() > 0
-                && ctx.module_graph.uses_fstring) {
-            const interp_path: string = loader.resolve_import_path(ctx.intern_table,
-                ctx.intern_table.intern(LangModule::Interp.path()), "", PathLine::Names);
-            if (interp_path.length() > 0) {
-                loader.discover_module(
-                    ctx.intern_table, ctx.module_graph, ctx.diagnostics,
-                    interp_path);
-            }
+        stage_start = TimeTrace::now();
+        modules.end_search();
+        // Only the language server asks which modules exist unloaded.
+        match (ctx.options.mode) {
+            CompileMode::Lsp => { ctx.module_graph.indexed = modules.loader.indexed_modules(ctx.intern_table); }
+            _                => { }
+        }
+        modules.hand_over_packages();
+        if (ctx.module_graph.module_count() == 0) {
+            fmt::eprintf("error: no modules discovered\n");
+            return CompilationResult::failed(1, 0);
         }
 
-        loader.forget_unloaded_files();
-        Log::debug(LogArea::Loader, f"discovered {ctx.module_graph.module_count()} modules");
-        stage_start = TimeTrace::now();
-        ctx.module_graph.resolve_edges();
-
-        // Classify each discovered module's origin from its file_path so
-        // codegen and the build manifest route object/IR output into the
-        // matching per-package subtree (`std/`, `local/`, `<depname>/`).
-        // Done after ALL discovery so late-discovered stdlib modules
-        // (prelude, test runner, fmt::interpolation) are tagged Stdlib too.
         ctx.module_graph.builds_standard_library = config.target_type == TargetType::Stdlib;
         // The stdlib's own build is rooted at the stdlib; any other build
         // finds it at the root it resolved.
@@ -1475,177 +1517,22 @@ type struct CompilerInstance {
             } else {
                 if (config.no_std) { "" } else { stdlib_root }
             });
-        for (mut mci: u32 = 0; mci < ctx.module_graph.module_count(); mci++) {
-            const mci_info: mut ModuleInfo* = &ctx.module_graph.modules[mci];
-            const package: ModulePackage = loader.package_roots.package_of(Path::from(mci_info.file_path));
-            mci_info.origin = package.origin;
-            mci_info.origin_name = package.origin_name.clone();
-            // Warnings pointing into a generated binding are not the
-            // consuming author's to act on; the sink drops them from here on.
-            if (package.origin == ModuleOrigin::Vendor) { ctx.diagnostics.mark_vendor_file(mci_info.file_path); }
-        }
-        // Only the language server asks which modules exist unloaded.
-        if (ctx.options.mode == CompileMode::Lsp) {
-            ctx.module_graph.indexed = loader.indexed_modules(ctx.intern_table);
-        }
-        // Discovery is done with the packages; the graph answers by them now.
-        mem::swap(&ctx.module_graph.package_roots, &loader.package_roots);
-
-        // Give each module the list of modules it can see through its imports,
-        // which answers whether a use site's module reaches another
-        // (`ModuleGraph::imports`).  Done once here, after discovery, where
-        // every module's namespace and dependency edges are known and before
-        // any pass calls the resolver.
-        // Prelude re-export set, DERIVED from `std::prelude`'s
-        // `module` declarations rather than transcribed into a constant.
-        // The loader records each declaration's resolved namespace on the
-        // declaring module (`ModuleInfo.submodules`), so the prelude's own
-        // entry in the graph already carries exactly the set the source spells.
-        //
-        // Under `--no-std`, where no prelude is loaded, the set is empty.
-        ctx.declared.register_prelude_namespaces(ctx.module_graph.prelude_set(ctx.intern_table));
-        // A module given the prelude uses its modules as it uses the ones it
-        // imports - a method whose body decides its return is typed by its
-        // own module's pass, and an instance is owned by the module that
-        // depends on the others - so it depends on them as on an import.
-        for (mut pmi: u32 = 0; pmi < ctx.module_graph.module_count(); pmi++) {
-            const pmi_namespace: Str = Str::new(ctx.intern_table.shown(ctx.module_graph.modules[pmi].namespace_path().decl_name()));
-            if (ctx.options.gives_prelude(pmi_namespace)) {
-                ctx.module_graph.modules[pmi].implicit_dependencies = ctx.module_graph.prelude_set(ctx.intern_table);
-            }
-        }
-        // Modules carrying at least one `export`.  Collected once so the
-        // closure below scans only re-exporters instead of the whole graph per
-        // visible namespace; on a program that writes no `export` this list is
-        // empty and the closure costs nothing.
-        mut reexporters: [u32] = [];
-        for (mut rxi: u32 = 0; rxi < ctx.module_graph.module_count(); rxi++) {
-            if (ctx.module_graph.modules[rxi].reexports.length() > 0) {
-                reexporters.push(rxi);
-            }
-        }
-        for (mut imi: u32 = 0; imi < ctx.module_graph.module_count(); imi++) {
-            const imi_info: ModuleInfo* = &ctx.module_graph.modules[imi];
-            // What a module can SEE is its dependency edges PLUS the brace-list
-            // items, which are deliberately not dependencies (they would create
-            // false cycles in `compute_order`); with only `dependencies`, a
-            // module would not reach what its brace items name.
-            mut imi_visible: [ModulePath] = [];
-            for (mut di: i64 = 0; di < imi_info.dependencies.length(); di++) {
-                imi_visible.push(imi_info.dependencies[di]);
-            }
-            for (mut vi: i64 = 0; vi < imi_info.imported_namespaces.length(); vi++) {
-                imi_visible.push(imi_info.imported_namespaces[vi]);
-            }
-            // Re-export closure: importing a module grants what that module
-            // re-exports, and what THAT one re-exports, without limit.
-            //
-            // `imi_visible` is both the worklist and the visited set - a
-            // namespace already present is never appended again - which is what
-            // terminates the walk.  It cannot terminate on the graph being
-            // acyclic, because mutual re-export is legal by design.
-            //
-            // Every file sharing a namespace is consulted, not the first match:
-            // a namespace can span files, and "whichever the graph enumerated
-            // first" is the directory-order defect this spec exists to remove.
-            mut wi: i64 = 0;
-            while (wi < imi_visible.length()) {
-                const via: ModulePath = imi_visible[wi];
-                wi = wi + 1;
-                for (mut ri: i64 = 0; ri < reexporters.length(); ri++) {
-                    const src: ModuleInfo* =
-                        &ctx.module_graph.modules[reexporters[ri]];
-                    if (src.path() != via) { continue; }
-                    for (mut si: i64 = 0; si < src.reexports.length(); si++) {
-                        const re_ns: ModulePath = src.reexports[si];
-                        if (re_ns == imi_info.path()) { continue; }
-                        mut re_seen: boolean = false;
-                        for (mut qi: i64 = 0; qi < imi_visible.length(); qi++) {
-                            if (imi_visible[qi] == re_ns) { re_seen = true; }
-                        }
-                        if (!re_seen) { imi_visible.push(re_ns); }
-                    }
-                }
-            }
-            ctx.module_graph.set_visible_modules(imi as i64, imi_visible);
-        }
+        const is_placed: boolean = modules.place();
         TimeTrace::span("stage", Str::new("module graph"), Str::new(config.project_name), stage_start);
-
-        // Experimental gate: consuming a C++ vendor library (binding_source
-        // "cxx-headers" / language "c++") requires opting in via
-        // `[experimental] cxx_ffi = true`, because the Strategy-A C++ bindgen
-        // (mangled-symbol binding, no shim) is still experimental.  Checked
-        // here - after origin classification - so each vendored library's name
-        // (ModuleOrigin::Vendor + origin_name) and its registry entry are both
-        // in hand; emitting E0505 through ctx gives a clean, actionable error
-        // rather than the misleading "module not found" a loader-level gate
-        // (no diagnostic sink) would surface.  `cryo vendor` registration is
-        // intentionally not gated - it runs without a project cryoconfig.
-        if (ctx.project_config != null && !ctx.project_config.cxx_ffi) {
-            mut cxx_gated: boolean = false;
-            for (mut gi: u32 = 0; gi < ctx.module_graph.module_count(); gi++) {
-                const ginfo: ModuleInfo* = &ctx.module_graph.modules[gi];
-                const is_vendor: boolean = match (ginfo.origin) {
-                    ModuleOrigin::Vendor => { true }
-                    _ => { false }
-                };
-                if (!is_vendor) { continue; }
-                const vidx: i64 =
-                    loader.vendor_registry.find_index(ginfo.origin_name.as_str());
-                if (vidx < 0) { continue; }
-                if (!loader.vendor_registry.entries[vidx].is_cxx()) { continue; }
-                ctx.emit_error(ErrorCode::E0505_EXPERIMENTAL_FEATURE,
-                    f"`import vendor::{ginfo.origin_name}` uses the experimental C++ binding generator");
-                cxx_gated = true;
-            }
-            if (cxx_gated) {
-                ctx.emit_help(
-                    "C++ FFI (Strategy-A mangled-symbol binding) is experimental; enable it by adding `[experimental]` with `cxx_ffi = true` to this project's cryoconfig");
-                // Render the deferred diagnostics: this early return is between
-                // the discovery and end-of-compile flush points, so without
-                // this the buffered E0505 would never reach the terminal.
-                ctx.diagnostics.flush();
-                return CompilationResult::failed(ctx.diagnostics.error_count, 0);
-            }
-        }
-
-        if (ctx.module_graph.module_count() == 0) {
-            fmt::eprintf("error: no modules discovered\n");
-            return CompilationResult::failed(1, 0);
-        }
-
-        // Compute topological order
-        if (!ctx.module_graph.compute_order()) {
-            // Name the modules that could not be placed.  Without this the
-            // user saw only "Project compilation failed (1 errors, ...)" with
-            // no diagnostic at all: the cycle listing went to the debug
-            // channel, and the E0501 below was buffered but never flushed.
-            mut cyc_msg: String = String::from_str(Str::new(
-                "circular module dependency detected; cannot determine compilation order"));
-            const unplaced: &[u32] = &ctx.module_graph.topo_unplaced;
-            for (mut ui: i64 = 0; ui < unplaced.length(); ui++) {
-                const uinfo: ModuleInfo* =
-                    &ctx.module_graph.modules[unplaced[ui]];
-                const uname: string = ctx.intern_table.shown(uinfo.path().decl_name());
-                cyc_msg.append(if (ui == 0) { Str::new(". Modules in the cycle: ") } else { Str::new(", ") });
-                cyc_msg.append(uname);
-            }
-            ctx.emit_error(ErrorCode::E0501_CIRCULAR_IMPORT, cyc_msg);
-            // Diagnostics are buffered until flush(); an early return that
-            // skips it silently discards the error (same defect the E0505
-            // path above documents).
-            ctx.diagnostics.flush();
+        if (!is_placed) {
+            // Diagnostics are held until they are flushed, and this return is
+            // before the one that ends a build.
+            if (ctx.options.mode.prints_diagnostics()) { ctx.diagnostics.flush(); }
             return CompilationResult::failed(ctx.diagnostics.error_count, 0);
         }
 
-        const order: &[u32] = &ctx.module_graph.topo_order;
-        const n: u32 = order.length() as u32;
+        const found_modules: i64 = ctx.module_graph.module_count() as i64;
         tm_discovery_end = Instant::now().as_nanoseconds();
 
         if (Log::enabled(LogArea::Loader, LogLevel::Trace)) {
-            for (mut i: u32 = 0; i < n; i++) {
-                const info: ModuleInfo* = &ctx.module_graph.modules[order[i]];
-                Log::trace(LogArea::Loader, f"compilation order {i}: {ctx.intern_table.shown(info.path().decl_name())} ({info.file_path})");
+            for (index in ctx.module_graph.topo_order.iter()) {
+                const info: ModuleInfo* = &ctx.module_graph.modules[index];
+                Log::trace(LogArea::Loader, f"compilation order {ctx.module_graph.order_position(index as i64)}: {ctx.intern_table.shown(info.path().decl_name())} ({info.file_path})");
             }
         }
 
@@ -1662,7 +1549,7 @@ type struct CompilerInstance {
             && !ctx.options.freestanding() && !ctx.options.native_heap();
         stage_start = TimeTrace::now();
         if (links_prebuilt_stdlib) {
-            match (PrebuiltStdlib::ensure(&*ctx.options, &loader.sources)) {
+            match (PrebuiltStdlib::ensure(&*ctx.options, &modules.loader.sources)) {
                 Result::Ok(found) => {
                     ctx.prebuilt_stdlib = Box::<PrebuiltStdlib>::new(found).into_raw();
                     Log::debug(LogArea::Driver, f"linking the stdlib archive {ctx.prebuilt_stdlib.archive()}");
@@ -1723,15 +1610,7 @@ type struct CompilerInstance {
         mut module_cache: build_manifest::ModuleObjectCache = compiler::project::build_manifest::ModuleObjectCache::inactive();
         stage_start = TimeTrace::now();
         if (do_incremental) {
-            for (mut i: u32 = 0; i < n; i++) {
-                const minfo: ModuleInfo* = &ctx.module_graph.modules[order[i]];
-                mod_entries.push(build_manifest::ModuleEntry {
-                    namespace_name: ctx.intern_table.shown(minfo.path().decl_name()),
-                    source_path:    minfo.file_path,
-                    origin_subdir:  ModuleInfo::origin_subdir(minfo.origin, minfo.origin_name.as_str()),
-                    origin_kind:    ModuleInfo::origin_kind_label(minfo.origin),
-                });
-            }
+            mod_entries = CompilerInstance::module_entries(ctx, 0);
             // A build that links no archive compiles the stdlib modules it
             // reaches, so their sources are its stdlib inputs.
             if (ctx.prebuilt_stdlib != null) {
@@ -1758,29 +1637,16 @@ type struct CompilerInstance {
             } else {
                 manifest_artifacts.push(ctx.project_config.lib_archive_path(config.archive_name().as_str()));
             }
-            // Every module's text in a form the build was asked for is an
-            // output of it.
-            mut written_forms: [string] = [];
-            if (ctx.options.emit_llvm) { written_forms.push("ll"); }
-            match (ctx.options.emitted_form.extension()) {
-                Option::Some(extension) => { written_forms.push(extension); }
-                Option::None => { }
-            }
-            for (mut e: i64 = 0; e < mod_entries.length(); e++) {
-                for (mut form: i64 = 0; form < written_forms.length(); form++) {
-                    manifest_artifacts.push(ctx.module_text_path(
-                        mod_entries[e].origin_subdir.as_str(), mod_entries[e].namespace_name, written_forms[form]));
-                }
-            }
+            for (path in CompilerInstance::text_paths(ctx, &mod_entries)) { manifest_artifacts.push(path); }
             mut shape_hasher: ContentHasher = ContentHasher::new();
             ctx.options.fold_build_shape(&shape_hasher);
             build_shape = shape_hasher.finish128();
             const manifest: build_manifest::Manifest = compiler::project::build_manifest::Manifest::new(
                 ctx.project_config, build_shape, ctx.options.opt_level, ctx.options.debug_info,
                 ctx.options.target_triple, manifest_stdlib_archive, manifest_stdlib_archive_key);
-            const recorded_headers: [String] = manifest.recorded_headers();
+            const recorded_inputs: [BuildInput] = manifest.recorded_inputs();
             const runtime_archives: [PathBuf] = Linker::runtime_archives(ctx);
-            const build_fp: u128 = manifest.compute_fingerprint(&mod_entries, &recorded_headers,
+            const build_fp: u128 = manifest.compute_fingerprint(&mod_entries, &recorded_inputs,
                                                                 &runtime_archives);
             build_fp_hex = compiler::project::build_manifest::Manifest::hex128(build_fp);
 
@@ -1822,7 +1688,9 @@ type struct CompilerInstance {
         // clone and ctx.options.stdlib_root, both above).  Deactivated before result
         // construction below (success) and in `project_failure_release` (every
         // pass-failure path), so the active flag never leaks past a target.
-        compiler::ast::node_arena::cryo_alloc_arena_set_active(true);
+        // A program read again within a build lives as long as that build
+        // reports, which may be past its arena.
+        if (!is_within_build) { compiler::ast::node_arena::cryo_alloc_arena_set_active(true); }
 
         // -- Per-target LLVM context: CREATE -----------------------------
         // Publish a fresh LLVMContextRef for this target's codegen.  All leaf
@@ -1839,56 +1707,72 @@ type struct CompilerInstance {
         // context is logically freed each compile.  Skipping the create avoids
         // that entirely; the null disposes downstream are no-ops.
         match (ctx.options.mode) {
-            CompileMode::Lsp => { }
-            _ => { compiler::codegen::llvm_types::set_codegen_context_new(); }
+            CompileMode::Lsp | CompileMode::LspRuns | CompileMode::ForRuns(_) => { }
+            _                                                                 => { compiler::codegen::llvm_types::set_codegen_context_new(); }
         }
-
-        // Allocate local buffers for per-module ASTs and scopes.
-        // Using local variables avoids deep nested struct field assignment
-        // (ctx.module_graph.field = x) which the codegen may not persist.
-        const buf_size: u64 = n as u64 * 8;
-        const ast_buf: mut void* = libc::malloc(buf_size);
-        mem::zero::<u8>(ast_buf, buf_size);
-
-        mut pipeline: PassRegistry = PassRegistry::new();
 
         // Run each stage across ALL modules before advancing to the next; see
         // the stage-driver block below for why the ordering is load-bearing.
         stage_start = TimeTrace::now();
-        if (!this.run_frontend(ctx, &pipeline, ast_buf)) {
-            return this.project_failure_release(ctx, ast_buf);
-        }
+        if (!modules.read()) { return this.project_failure_release(ctx); }
         ctx.frontend_complete = true;
         TimeTrace::span("stage", Str::new("parse"), Str::new(config.project_name), stage_start);
         stage_start = TimeTrace::now();
-        if (!this.run_module_resolution(ctx, &pipeline, ast_buf, &ctx.program)) {
-            return this.project_failure_release(ctx, ast_buf);
+        if (!modules.declare()) { return this.project_failure_release(ctx); }
+        TimeTrace::span("stage", Str::new("declare names"), Str::new(config.project_name), stage_start);
+        ctx.pasting = new Pasting::of(ctx.names, &ctx.program);
+        const program: mut MirProgram* = new MirProgram::new(ctx);
+        mut runs: CompileTimeRuns = CompileTimeRuns {
+            ctx: ctx, program: program, is_held_back: true, host: Option::Some(HostReader { instance: &this, config: &config, build: build, program: program }),
+            watch: this.run_watch,
+        };
+        mut items: CheckedItems = CheckedItems { ctx: ctx, program: &ctx.program };
+        const is_declared: boolean = this.declare_program(ctx, &modules, &runs, &items);
+        // What these runs had built is of a program not all declared.
+        runs.let_go();
+        if (!is_declared) {
+            delete program;
+            return this.project_failure_release(ctx);
         }
-        TimeTrace::span("stage", Str::new("resolve names"), Str::new(config.project_name), stage_start);
-        if (!CompilerInstance::declare_from_hir(ctx, &ctx.program, &ctx.heads)) { return this.project_failure_release(ctx, ast_buf); }
-        mut bodies: [ItemBody] = [];
-        const checked: [TypeckResults] = CompilerInstance::check_from_hir(ctx, &ctx.program, &bodies);
+        // What the code that runs uses is checked and built when it is asked
+        // for.
+        if (is_within_build) {
+            build.program = program;
+            this.end_target(ctx);
+            return CompilationResult::ok(PathBuf::new());
+        }
+        runs.is_held_back = ctx.diagnostics.has_errors();
+        ctx.runner = Option::Some(&runs);
+        ctx.const_table.items = Option::Some(&items);
+        CompilerInstance::check_from_hir(ctx, &ctx.program, program.thir);
+        // The program itself is built next, or not at all.
+        runs.keeps_built = false;
+        runs.let_go();
         if (ctx.diagnostics.has_errors()) {
+            ctx.runner = Option::None;
+            ctx.const_table.items = Option::None;
+            delete program;
             match (ctx.options.mode) {
-                CompileMode::Lsp => { ctx.checked_program = new CheckedProgram::new(ctx, checked); }
+                CompileMode::Lsp => { ctx.checked_program = new CheckedProgram::new(ctx); }
                 _                => { }
             }
-            return this.project_failure_release(ctx, ast_buf);
+            return this.project_failure_release(ctx);
         }
-        const started: [DefId] = GlobalValues::started(ctx, &ctx.program, &checked);
-        const program: mut MirProgram* = new MirProgram::new(ctx, new ThirProgram::new(ctx, bodies, &checked, started));
+        program.thir.started = GlobalValues::started(ctx, &ctx.program);
         build.program = program;
         match (ctx.options.mode) {
             // The language server asks about the checked program, and
             // needs of its MIR what is refused as that is built.  No
             // other program calls into what it analyses.
-            CompileMode::Lsp => {
-                CompilerInstance::build_from_hir(ctx, program, &checked, true);
+            CompileMode::Lsp | CompileMode::LspRuns => {
+                CompilerInstance::build_from_hir(ctx, program, true);
+                ctx.runner = Option::None;
+                ctx.const_table.items = Option::None;
                 delete program;
                 build.program = null;
-                ctx.checked_program = new CheckedProgram::new(ctx, checked);
-                if (ctx.diagnostics.has_errors()) { return this.project_failure_release(ctx, ast_buf); }
-                CompilerInstance::end_target(ast_buf);
+                ctx.checked_program = new CheckedProgram::new(ctx);
+                if (ctx.diagnostics.has_errors()) { return this.project_failure_release(ctx); }
+                this.end_target(ctx);
                 return CompilationResult::ok(PathBuf::new());
             }
             _ => { }
@@ -1913,28 +1797,23 @@ type struct CompilerInstance {
         }
 
         stage_start = TimeTrace::now();
-        CompilerInstance::build_from_hir(ctx, program, &checked, CompilerInstance::has_every_caller(ctx, &config));
+        CompilerInstance::build_from_hir(ctx, program, CompilerInstance::has_every_caller(ctx, &config));
         TimeTrace::span("stage", Str::new("build MIR from HIR"), Str::new(config.project_name), stage_start);
+        // The last function made for the types it is used with is.
+        ctx.runner = Option::None;
+        ctx.const_table.items = Option::None;
         mut phase6_failed: boolean = ctx.diagnostics.has_errors();
         mut code: ProgramCode = ProgramCode::new(program);
         if (!phase6_failed && ctx.options.keeps_mir()) {
-            if (ctx.options.mode.codegen_enabled()) { ProgramContents::fill(ctx, &code, &checked); }
+            if (ctx.options.mode.codegen_enabled()) { ProgramContents::fill(ctx, &code); }
         }
         tm_mir_end = Instant::now().as_nanoseconds();
 
         // Dump ASTs if requested (even on errors, for debugging)
         if (this.config.show_ast) {
-            for (mut i: u32 = 0; i < n; i++) {
-                const mi: u32 = order[i];
-                if (mi < n && ast_buf != null) {
-                    const dump_slot: void** = (ast_buf as void**) + mi;
-                    const dump_ast: ProgramNode* = *dump_slot as ProgramNode*;
-                    if (dump_ast != null) {
-                        const mod_info: ModuleInfo* = &ctx.module_graph.modules[mi];
-                        fmt::println(f"\n=== AST: {mod_info.file_path} ===");
-                        ASTDumper::dump(dump_ast, ctx.intern_table);
-                    }
-                }
+            for (index in ctx.module_graph.topo_order.iter()) {
+                fmt::println(f"\n=== AST: {ctx.module_graph.modules[index].file_path} ===");
+                ASTDumper::dump(ctx.module_graph.get_module_ast(index), ctx.intern_table);
             }
         }
 
@@ -1989,6 +1868,8 @@ type struct CompilerInstance {
         // resolved through SymbolResolver.
         Log::debug(LogArea::Driver, f"codegen gate: analysis failed {phase6_failed}, codegen enabled {ctx.options.mode.codegen_enabled()}, {ctx.diagnostics.error_count} errors");
         if (!phase6_failed && ctx.options.mode.codegen_enabled()) {
+            const order: &[u32] = &ctx.module_graph.topo_order;
+            const n: u32 = order.length() as u32;
             Log::debug(LogArea::Driver, f"generating code for {n} modules");
 
             // Concise per-package build summary.  Codegen only runs on a real
@@ -2122,11 +2003,7 @@ type struct CompilerInstance {
         // as a green build until the linker fails with `undefined reference`.
         // The language server reads `ctx.diagnostics.diagnostics` directly
         // and has no stream for the renderer, so it skips the flush.
-        const skip_flush: boolean = match (ctx.options.mode) {
-            CompileMode::Lsp => { true }
-            _                => { false }
-        };
-        if (!skip_flush) { CompilerInstance::print_diagnostics(ctx); }
+        if (ctx.options.mode.prints_diagnostics()) { CompilerInstance::print_diagnostics(ctx); }
 
         // -- Per-target arena: DEACTIVATE (success path) -----------------
         // Frontend -> codegen -> linking are done.  Turn routing off so the
@@ -2168,17 +2045,26 @@ type struct CompilerInstance {
         // Build succeeded: record the fingerprint sidecar (consulted by the
         // next build's short-circuit) and the human/tooling-facing manifest.
         // Gated on `do_incremental`. Side files only; no effect on the IR.
-        // The fingerprint recorded is over the headers THIS build's C imports
-        // read, which only the frontend could know.
+        // The fingerprint recorded is over what THIS build read besides its
+        // modules, which only the frontend could know.
         if (do_incremental && ctx.project_config != null) {
             const manifest: build_manifest::Manifest = compiler::project::build_manifest::Manifest::new(
                 ctx.project_config, build_shape, ctx.options.opt_level, ctx.options.debug_info,
                 ctx.options.target_triple, manifest_stdlib_archive, manifest_stdlib_archive_key);
             const runtime_archives: [PathBuf] = Linker::runtime_archives(ctx);
+            mut inputs: [BuildInput] = ctx.source.build_inputs();
+            // The next build has not found the modules that code brought in when it
+            // asks whether anything changed: their files are among what was read,
+            // and what was written of them is looked for in the same way.
+            const brought_in: [PathBuf] = CompilerInstance::text_paths(ctx, &CompilerInstance::module_entries(ctx, found_modules));
+            for (path in brought_in) {
+                inputs.push(BuildInput::now(InputKind::Presence, path.as_str()));
+                manifest_artifacts.push(path);
+            }
             const built_fp_hex: string = compiler::project::build_manifest::Manifest::hex128(
-                manifest.compute_fingerprint(&mod_entries, &ctx.source.imported_headers, &runtime_archives));
-            manifest.write_fingerprint(built_fp_hex, &ctx.source.imported_headers, ctx.diagnostics.has_warnings());
-            manifest.write_manifest(&mod_entries, built_fp_hex, &manifest_artifacts);
+                manifest.compute_fingerprint(&mod_entries, &inputs, &runtime_archives));
+            manifest.write_fingerprint(built_fp_hex, &inputs, ctx.diagnostics.has_warnings() || ctx.source.outside_reads.unrecorded.is_some());
+            manifest.write_manifest(&CompilerInstance::module_entries(ctx, 0), built_fp_hex, &manifest_artifacts);
             // Per-module cache keys for the NEXT build to consult: every
             // module with an object, emitted or reused, under the key of the
             // bitcode that object was emitted from.
@@ -2218,7 +2104,6 @@ type struct CompilerInstance {
 
         mut ok_result: CompilationResult = CompilationResult::ok(exe_path);
         ok_result.stdlib_root = ctx.options.stdlib_root;
-        libc::free(ast_buf);
         return ok_result;
     }
 
@@ -2234,135 +2119,9 @@ type struct CompilerInstance {
     // the caller performs the buffer-releasing failure return.
     // ========================================================================
 
-    /// Frontend: Lexing, Parsing, then the expansion that completes the tree
-    /// as written - ConfigGating, the C header import and the automatic
-    /// imports, with ASTValidation between them - over every module in
-    /// topological order.  Each module's nodes are numbered from the start of
-    /// its parse to the end of its expansion, and nothing adds to the tree or
-    /// removes from it after.  Records each module's tree into `ast_buf` and
-    /// the module_graph AST table (for out-of-band LSP consumers).
-    run_frontend(&this, ctx: mut CompilationContext*, pipeline: mut PassRegistry*,
-                 ast_buf: void*) -> boolean {
-        const order: &[u32] = &ctx.module_graph.topo_order;
-        const n: u32 = order.length() as u32;
-        Log::debug(LogArea::Driver, f"frontend over {n} modules");
-        pipeline.set_passes([PassID::Lexing, PassID::Parsing,
-                             PassID::ConfigGating,
-                             PassID::ASTValidation, PassID::CHeaderImport,
-                             PassID::AutoImport]);
-        pipeline.validate(ProvisionSet::empty());
-
-        NodeNumbering::begin();
-        for (mut i: u32 = 0; i < n; i++) {
-            const mod_idx: u32 = order[i];
-            ctx.options.yield_between_modules();
-            ctx.names.switch_to_module(mod_idx as i64);
-            NodeNumbering::open();
-            const written: boolean = pipeline.run_all(ctx);
-            const numbered: u64 = NodeNumbering::close();
-            ctx.resolutions.reserve_nodes(numbered);
-            Log::debug(LogArea::Driver, f"{numbered} nodes written up to {ctx.module_graph.modules[mod_idx].file_path}");
-            if (!written) {
-                Log::error(LogArea::Driver, f"the frontend failed for module {ctx.module_graph.modules[mod_idx].file_path}");
-                return false;
-            }
-            // Save the parsed AST using local buffer
-            const ast_slot: mut (mut void*)* = (ast_buf as mut (mut void*)*) + mod_idx;
-            *ast_slot = ctx.source.tree as mut void*;
-            // Mirror into the module_graph's per-module AST table so
-            // out-of-band consumers (the LSP for hover/definition) can
-            // retrieve a module's AST after the orchestrator returns;
-            // the local `ast_buf` goes out of scope at end of function.
-            ctx.module_graph.set_module_ast(mod_idx, ctx.source.tree);
-        }
-        return true;
-    }
-
-    /// Module resolution, in three sweeps over every module: ImportResolution +
-    /// NameDeclaration, then every module's `export` lines, then
-    /// NameResolution.
-    ///
-    /// The sweeps are separate because an import is answered from the declaring
-    /// module's EXPORTS, which exist only once that module has been declared,
-    /// and has bound the `export` lines that pass names on.
-    /// Declaring and walking a module together makes that a property of the
-    /// topological order, and inside an import cycle no order can put every
-    /// declarer first: the module walked first processes its import against a
-    /// partner that has exported nothing, declares no symbol for it, and the
-    /// name stays absent from its scope for the whole compilation.  Declaring
-    /// every module first makes the invariant true by construction.
-    ///
-    /// The program is lowered to HIR into `program` once its names are
-    /// answered.
-    run_module_resolution(&this, ctx: mut CompilationContext*, pipeline: mut PassRegistry*,
-                          ast_buf: void*, program: mut HirProgram*) -> boolean {
-        const order: &[u32] = &ctx.module_graph.topo_order;
-        const n: u32 = order.length() as u32;
-
-        pipeline.set_passes([PassID::ImportResolution, PassID::NameDeclaration]);
-        {
-            mut initial3: ProvisionSet = ProvisionSet::empty();
-            initial3.mark(Provision::ASTValidated);
-            initial3.mark(Provision::ImportsDiscovered);
-            pipeline.validate(initial3);
-        }
-
-        mut declared: boolean = true;
-        for (mut i: u32 = 0; i < n && declared; i++) {
-            CompilerInstance::load_module(ctx, ctx.intern_table, ast_buf, order[i], n);
-            declared = pipeline.run_all(ctx);
-        }
-        if (!declared) {
-            return false;
-        }
-
-        // The tree as written, now that expansion has completed it.
-        match (ctx.options.emitted_form) {
-            EmittedForm::Syntax => {
-                for (mut i: u32 = 0; i < n; i++) {
-                    const written: ProgramNode* = ctx.module_graph.get_module_ast(order[i]);
-                    if (written != null) {
-                        const text: String = ASTDumper::text(written, ctx.intern_table, false);
-                        ctx.write_module_text(order[i] as i64, "syntax", &text);
-                    }
-                }
-            }
-            _ => { }
-        }
-
-        // Every module's `export` lines, before any module's names are walked.
-        const exporters: [u32] = NameResolutionPass::export_order(ctx.names);
-        for (mut i: i64 = 0; i < exporters.length(); i++) {
-            CompilerInstance::load_module(ctx, ctx.intern_table, ast_buf, exporters[i], n);
-            if (!NameResolutionPass::bind_exports(ctx.names).success) {
-                return false;
-            }
-        }
-
-        pipeline.set_passes([PassID::NameResolution]);
-        {
-            mut initial3b: ProvisionSet = ProvisionSet::empty();
-            initial3b.mark(Provision::ASTValidated);
-            initial3b.mark(Provision::NamesDeclared);
-            pipeline.validate(initial3b);
-        }
-
-        for (mut i: u32 = 0; i < n; i++) {
-            CompilerInstance::load_module(ctx, ctx.intern_table, ast_buf,
-                                                     order[i], n);
-            if (!pipeline.run_all(ctx)) {
-                return false;
-            }
-        }
-        NameResolutionPass::settle_alias_paths(ctx.names);
-        mut stamps: StampCheck = StampCheck::new(this.config.plant_unanswered_name, ctx.resolutions);
-        if (!ctx.diagnostics.has_errors()) {
-            const programs: [ProgramNode*] = ctx.module_graph.module_asts();
-            for (mut i: i64 = 0; i < programs.length(); i++) { stamps.check_program(programs[i]); }
-        }
-        const hir_start: i64 = TimeTrace::now();
-        *program = HirLowering::lower(ctx.names);
-        TimeTrace::span("stage", Str::new("lower to HIR"), Str::new(""), hir_start);
+    /// The program as it was lowered from what is written, when the build was
+    /// asked for it.
+    static write_hir(ctx: mut CompilationContext*, program: &HirProgram) -> void {
         match (ctx.options.emitted_form) {
             EmittedForm::Hir => {
                 const modules: &[HirModule] = program.modules();
@@ -2373,20 +2132,6 @@ type struct CompilerInstance {
             }
             _ => { }
         }
-        // Every written name leaves the name layer answered (stamped, or
-        // refused where it is written).  One left unanswered is the name
-        // layer's defect, and a later stage that met it would either stop
-        // with an error that blames the program or look the spelling up
-        // again; it is reported here, where it happened.  Checked only
-        // while the build is clean: a module that already failed may have
-        // stopped before stamping.
-        if (!ctx.diagnostics.has_errors() && stamps.unanswered > 0) {
-            ctx.emit_error(ErrorCode::E0900_INTERNAL_COMPILER_ERROR,
-                fmt::format("%llu written name(s) left name resolution with no answer; first: %s",
-                    stamps.unanswered, stamps.first_site));
-            return false;
-        }
-        return true;
     }
 
     /// What the declaration stages recorded, before any body is checked,
@@ -2403,93 +2148,119 @@ type struct CompilerInstance {
         }
     }
 
-    /// The declaration stages that read HIR, then the declarations written
-    /// if asked; whether the declarations say enough for the bodies to be
-    /// checked against them.  `heads` takes where the head of each
-    /// implementation of a trait is recorded.
-    static declare_from_hir(ctx: mut CompilationContext*, program: &HirProgram, heads: mut &[RecordedHead]) -> boolean {
+    /// Declare what a signature may name of `items`: their types, templates,
+    /// aliases, traits and futures, and the heads of their implementations;
+    /// whether none was refused.  `waiting` counts the written types left for a later stage,
+    /// and `heads` takes where the head of each implementation of a trait is
+    /// recorded.
+    private static declare_names(ctx: mut CompilationContext*, program: &HirProgram, items: &HirItemList, waiting: mut i64*,
+                                 heads: mut &[RecordedHead]) -> boolean {
         mut stage_start: i64 = TimeTrace::now();
-        const declared: boolean = TypeDeclarations::run(ctx, program);
+        const declared: boolean = TypeDeclarations::run(ctx, program, items);
         TimeTrace::span("stage", Str::new("declare types from HIR"), Str::new(""), stage_start);
         if (!declared) { return false; }
         stage_start = TimeTrace::now();
-        const registered: boolean = TemplateDeclarations::run(ctx, program);
+        const registered: boolean = TemplateDeclarations::run(ctx, program, items);
         TimeTrace::span("stage", Str::new("register templates from HIR"), Str::new(""), stage_start);
         if (!registered) { return false; }
         stage_start = TimeTrace::now();
-        mut waiting: i64 = 0;
-        const named: boolean = SignatureDeclarations::aliases(ctx, program, &waiting) && TraitDeclarations::run(ctx, program);
+        const named: boolean = SignatureDeclarations::aliases(ctx, program, items, waiting) && TraitDeclarations::run(ctx, program, items);
         TimeTrace::span("stage", Str::new("resolve aliases and traits from HIR"), Str::new(""), stage_start);
         if (!named) { return false; }
         stage_start = TimeTrace::now();
-        const given: boolean = FutureDeclarations::run(ctx, program);
+        const given: boolean = FutureDeclarations::run(ctx, program, items);
         TimeTrace::span("stage", Str::new("declare futures from HIR"), Str::new(""), stage_start);
         if (!given) { return false; }
         stage_start = TimeTrace::now();
-        const headed: boolean = HeadDeclarations::run(ctx, program, &waiting, heads);
+        const headed: boolean = HeadDeclarations::run(ctx, program, items, waiting, heads);
         TimeTrace::span("stage", Str::new("record implementation heads from HIR"), Str::new(""), stage_start);
-        if (!headed) { return false; }
-        stage_start = TimeTrace::now();
-        const signed: boolean = SignatureDeclarations::run(ctx, program, &waiting);
+        return headed;
+    }
+
+    /// Resolve and declare every item of the program, then judge it together;
+    /// whether the declarations say enough for the bodies to be checked against
+    /// them.  `runs` runs the code that decides which items there are, and
+    /// `checked` checks what that code reads.
+    private declare_program(&this, ctx: mut CompilationContext*, modules: mut ProgramModules*, runs: mut CompileTimeRuns*, checked: mut CheckedItems*) -> boolean {
+        mut stamps: StampCheck = StampCheck::new(this.config.plant_unanswered_name, ctx.resolutions);
+        mut rounds: Rounds = Rounds::of(ctx, modules, &ctx.program, runs, checked, &stamps);
+        const is_sound: boolean = rounds.run();
+        ctx.names.has_undecided = rounds.has_undecided;
+        if (!is_sound) { return false; }
+        // What a form that was refused would have declared is missing wherever it
+        // is used, and only the form is wrong.
+        const is_refused: boolean = rounds.has_undecided && ctx.options.mode.decides_declarations();
+        return CompilerInstance::judge_declarations(ctx, &ctx.program, &ctx.program.every_item(&ctx.module_graph.topo_order), &ctx.heads) && !is_refused;
+    }
+
+    /// Record all that `items` declare, which name each other and what was
+    /// declared before them; whether none was refused.
+    static declare_items(ctx: mut CompilationContext*, program: &HirProgram, items: &HirItemList, heads: mut &[RecordedHead]) -> boolean {
+        ctx.declared_times += 1;
+        mut waiting: i64 = 0;
+        if (!CompilerInstance::declare_names(ctx, program, items, &waiting, heads)) { return false; }
+        mut stage_start: i64 = TimeTrace::now();
+        const signed: boolean = SignatureDeclarations::run(ctx, program, items, &waiting);
         TimeTrace::span("stage", Str::new("resolve signatures from HIR"), Str::new(""), stage_start);
-        const granted: boolean = CompilerInstance::check_export_grants(ctx);
-        if (!signed || !granted) { return false; }
-        CompilerInstance::check_extern_signature_clashes(ctx);
+        if (!signed) { return false; }
         stage_start = TimeTrace::now();
         // A length or a discriminant refused still leaves its type with
         // contents, and what else is wrong with the program is said too.
-        ContentDeclarations::run(ctx, program, &waiting);
+        ContentDeclarations::run(ctx, program, items, &waiting);
         TimeTrace::span("stage", Str::new("record types' contents from HIR"), Str::new(""), stage_start);
         stage_start = TimeTrace::now();
-        const written: boolean = DeclarationChecks::run(ctx, program);
-        const agreed: boolean = CoherenceChecks::run(ctx, program, heads) && written;
-        TimeTrace::span("stage", Str::new("check declarations from HIR"), Str::new(""), stage_start);
-        if (!agreed) { return false; }
-        stage_start = TimeTrace::now();
-        const directed: boolean = DirectiveDeclarations::run(ctx, program) && DerivationChecks::run(ctx, program)
-            && LinkNames::settle_written(ctx, program);
+        const directed: boolean = DirectiveDeclarations::run(ctx, program, items);
         TimeTrace::span("stage", Str::new("apply directives from HIR"), Str::new(""), stage_start);
-        if (!directed) { return false; }
-        CoherenceChecks::requirements(ctx, program, heads);
-        CompilerInstance::write_declarations(ctx);
         Log::debug(LogArea::Driver, f"declarations from HIR: {waiting} written types left for a later stage");
-        return true;
+        return directed;
     }
 
-    /// The check of bodies on HIR, then the types it decided written if
-    /// asked, and the THIR of each body, which `bodies` takes; what was
-    /// decided.
-    static check_from_hir(ctx: mut CompilationContext*, program: &HirProgram, bodies: mut &[ItemBody]) -> [TypeckResults] {
+    /// Judge what the program declares together, once every item is declared,
+    /// and write the declarations if asked; whether none was refused.
+    private static judge_declarations(ctx: mut CompilationContext*, program: &HirProgram, items: &HirItemList, heads: &[RecordedHead]) -> boolean {
+        const stage_start: i64 = TimeTrace::now();
+        const granted: boolean = CompilerInstance::check_export_grants(ctx);
+        CompilerInstance::check_extern_signature_clashes(ctx);
+        const written: boolean = DeclarationChecks::run(ctx, program, items);
+        const agreed: boolean = CoherenceChecks::run(ctx, program, items, heads) && written && granted
+            && DerivationChecks::run(ctx, program, items) && LinkNames::settle_written(ctx, program);
+        if (agreed) { CoherenceChecks::requirements(ctx, program, heads); }
+        TimeTrace::span("stage", Str::new("check declarations from HIR"), Str::new(""), stage_start);
+        if (agreed) { CompilerInstance::write_declarations(ctx); }
+        return agreed;
+    }
+
+    /// The check of every body on HIR, then the types it decided written if
+    /// asked, and the THIR of each body, which `thir` takes.
+    static check_from_hir(ctx: mut CompilationContext*, program: &HirProgram, thir: mut ThirProgram*) -> void {
         mut stage_start: i64 = TimeTrace::now();
-        TypeBounds::of(ctx, program).bodies();
-        const checked: [TypeckResults] = BodyChecker::run(ctx, program);
+        BodyChecker::run(ctx, program);
         if (Log::enabled(LogArea::Types, LogLevel::Debug)) {
-            Log::debug(LogArea::Types, f"checked {checked.length()} bodies ({ctx.type_arena.type_count()} types in the arena)");
+            Log::debug(LogArea::Types, f"checked {ctx.checked_bodies.count()} bodies ({ctx.type_arena.type_count()} types in the arena)");
         }
         TimeTrace::span("stage", Str::new("check bodies on HIR"), Str::new(""), stage_start);
         match (ctx.options.emitted_form) {
-            EmittedForm::Types => { TypesPrinter::write_results(ctx, program, &checked); }
+            EmittedForm::Types => { TypesPrinter::write(ctx, program); }
             _ => { }
         }
-        if (ctx.diagnostics.has_errors()) { return checked; }
+        if (ctx.diagnostics.has_errors()) { return; }
         stage_start = TimeTrace::now();
-        ThirBuilding::run(ctx, program, &checked, bodies);
+        ThirBuilding::run(ctx, program, thir);
         TimeTrace::span("stage", Str::new("build THIR from HIR"), Str::new(""), stage_start);
         stage_start = TimeTrace::now();
         LayoutDeclarations::run(ctx, program);
-        GlobalValues::check(ctx, program, &checked);
+        GlobalValues::check(ctx, program);
         TimeTrace::span("stage", Str::new("lay out types from HIR"), Str::new(""), stage_start);
-        return checked;
     }
 
-    /// Build the MIR of `program`, whose bodies' check is `checked`, and lint
-    /// it: the last thing refused is what a body
-    /// does with what it owns, and only a program nothing refuses is linted.
-    private static build_from_hir(ctx: mut CompilationContext*, program: mut MirProgram*, checked: &[TypeckResults], has_every_caller: boolean) -> void {
+    /// Build the MIR of `program`, whose bodies are checked, and lint it: the
+    /// last thing refused is what a body does with what it owns, and only a
+    /// program nothing refuses is linted.
+    private static build_from_hir(ctx: mut CompilationContext*, program: mut MirProgram*, has_every_caller: boolean) -> void {
         MirBuilding::run(ctx, program, has_every_caller);
         if (ctx.diagnostics.has_errors()) { return; }
         const start: i64 = TimeTrace::now();
-        UncalledFunctions::run(ctx, &ctx.program, checked);
+        UncalledFunctions::run(ctx, &ctx.program);
         TimeTrace::span("stage", Str::new("lint bodies on HIR"), Str::new(""), start);
     }
 
@@ -2548,14 +2319,10 @@ type struct CompilerInstance {
         const intern: InternTable* = ctx.intern_table;
         mut ok: boolean = true;
         for (mut mi: u32 = 0; mi < ctx.module_graph.module_count(); mi++) {
-            const root: ProgramNode* = ctx.module_graph.get_module_ast(mi);
-            if (root == null) { continue; }
-            for (mut si: i64 = 0; si < root.statements.length(); si++) {
-                const stmt: DeclarationNode* = root.statements[si].as_decl();
-                if (stmt == null) { continue; }
-                const exp: ImportDecl* = DeclarationNode::import_of(stmt);
-                if (exp == null || !exp.is_export) { continue; }
-                const refused: Option<&[i64]> = ctx.resolutions.refused_grants(stmt.id);
+            for (exported in NameResolutionPass::export_lines(ctx.names, mi).iterate_references()) {
+                const exp: ImportDecl* = ImportDecl::read_in(DeclarationNode::import_of(exported.line), exported.pass, ctx.intern_table);
+                const at: SourceSpan = exported.pass.at(exported.line.span);
+                const refused: Option<&[i64]> = ctx.resolutions.refused_grants(exported.pass.of(exported.line.id));
                 if (refused.is_none()) { continue; }
                 for (entry in refused.unwrap().iter()) {
                     const item_str: string = intern.resolve(exp.specific_imports[entry]);
@@ -2563,8 +2330,8 @@ type struct CompilerInstance {
                         ErrorCode::E0241_EXPORT_NOT_GRANTABLE,
                         fmt::format("`%s` is private in `%s` and cannot be re-exported",
                                item_str, intern.resolve(exp.module_path)));
-                    if (stmt.span.has_location()) {
-                        pdiag = pdiag.at_with_label(stmt.span,
+                    if (at.has_location()) {
+                        pdiag = pdiag.at_with_label(at,
                             "an export cannot widen visibility");
                     }
                     pdiag = pdiag.with_note(fmt::format(
@@ -2584,10 +2351,8 @@ type struct CompilerInstance {
     /// LSP daemon (which calls back into `run_project`
     /// once per project change) does not leak ~16 bytes per module
     /// per recompile.
-    project_failure_release(&this, ctx: mut CompilationContext*,
-                            ast_buf: mut void*)
-            -> CompilationResult {
-        CompilerInstance::end_target(ast_buf);
+    project_failure_release(&this, ctx: mut CompilationContext*) -> CompilationResult {
+        this.end_target(ctx);
         return this.project_failure(ctx);
     }
 
@@ -2601,13 +2366,14 @@ type struct CompilerInstance {
     }
 
     /// Let go of what `run_project` holds for the target it stops early on.
-    static end_target(ast_buf: mut void*) -> void {
-        // The arena's active flag never leaks past a target into the next
-        // one's survivor construction.
-        compiler::ast::node_arena::cryo_alloc_arena_set_active(false);
-        // Nor does its LLVM context, with any modules or types built in it.
-        compiler::codegen::llvm_types::dispose_codegen_context();
-        libc::free(ast_buf);
+    private end_target(&this, ctx: CompilationContext*) -> void {
+        if (!ctx.options.mode.is_within_build()) {
+            // The arena's active flag never leaks past a target into the next
+            // one's survivor construction.
+            compiler::ast::node_arena::cryo_alloc_arena_set_active(false);
+            // Nor does its LLVM context, with any modules or types built in it.
+            compiler::codegen::llvm_types::dispose_codegen_context();
+        }
     }
 
     /// Helper: build a failure result from context diagnostics.
@@ -2636,11 +2402,7 @@ type struct CompilerInstance {
         // as a library inside another process.  The diagnostic array stays
         // populated for the LSP to read and emit as JSON.
         CompilerInstance::report_unstamped_decls(ctx);
-        const skip_flush: boolean = match (ctx.options.mode) {
-            CompileMode::Lsp => { true }
-            _                => { false }
-        };
-        if (!skip_flush) {
+        if (ctx.options.mode.prints_diagnostics()) {
             ctx.diagnostics.flush();
             if (ctx.source.diag_renderer != null) {
                 ctx.source.diag_renderer.print_summary(
@@ -2652,6 +2414,39 @@ type struct CompilerInstance {
             ctx.diagnostics.error_count, ctx.diagnostics.warning_count);
     }
 
+
+    /// What a manifest says of each module, from the one at `from` in the graph on, in
+    /// the order they are compiled in.
+    private static module_entries(ctx: CompilationContext*, from: i64) -> [build_manifest::ModuleEntry] {
+        mut entries: [build_manifest::ModuleEntry] = [];
+        for (index in ctx.module_graph.topo_order.iter()) {
+            if ((index as i64) < from) { continue; }
+            const info: ModuleInfo* = &ctx.module_graph.modules[index];
+            entries.push(build_manifest::ModuleEntry {
+                namespace_name: ctx.intern_table.shown(info.path().decl_name()),
+                source_path:    info.file_path,
+                origin_subdir:  ModuleInfo::origin_subdir(info.origin, info.origin_name.as_str()),
+                origin_kind:    ModuleInfo::origin_kind_label(info.origin),
+            });
+        }
+        return entries;
+    }
+
+    /// Where the text of each of `modules` is written, in each form that the build
+    /// was asked for: each is an output of it.
+    private static text_paths(ctx: CompilationContext*, modules: &[build_manifest::ModuleEntry]) -> [PathBuf] {
+        mut forms: [string] = [];
+        if (ctx.options.emit_llvm) { forms.push("ll"); }
+        match (ctx.options.emitted_form.extension()) {
+            Option::Some(extension) => { forms.push(extension); }
+            Option::None            => { }
+        }
+        mut paths: [PathBuf] = [];
+        for (entry in modules.iterate_references()) {
+            for (form in forms.iter()) { paths.push(ctx.module_text_path(entry.origin_subdir.as_str(), entry.namespace_name, form)); }
+        }
+        return paths;
+    }
 
     /// Open the runtime archive this build's link names, building it first
     /// when it does not exist, and record it on `ctx`.  Answers the failure,

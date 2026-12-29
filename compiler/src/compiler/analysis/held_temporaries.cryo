@@ -1,0 +1,155 @@
+///! The temporaries that a value given to a macro borrows.  They live until the
+///! macro's code ends, and a variable of ordinary code keeps none: where the
+///! value is written out as a variable's, each of them is one before it.
+
+namespace compiler::analysis::held_temporaries;
+
+import compiler::diag::{ SourceSpan };
+import compiler::hir::{ BinaryOperator, HirArray, HirExpression, HirExpressionId, HirExpressionKind, HirOrigin, HirOwner };
+import compiler::typeck::{ Adjustment, AdjustmentStep, CompilationContext, TypeckResults };
+import compiler::types::{ Type, TypeKind, TypeRef };
+
+/// A value that is worked out before the one it is a part of.
+type struct HeldTemporary {
+    value:      HirExpressionId;
+    span:       SourceSpan;
+    held:       TypeRef;
+    /// Whether it is borrowed to be changed.
+    is_changed: boolean;
+}
+
+type struct HeldTemporaries {
+    ctx:     CompilationContext*;
+    owner:   &HirOwner;
+    results: &TypeckResults;
+    /// In the order they are worked out.
+    found:   [HeldTemporary];
+
+    /// The temporaries that `value`, in the body of `owner`, borrows, and what is
+    /// worked out before one of them beside it, in the order that happens.  What
+    /// runs on some paths only, or has temporaries of its own, holds none.
+    static of(ctx: CompilationContext*, owner: &HirOwner, results: &TypeckResults, value: HirExpressionId) -> [HeldTemporary] {
+        mut held: HeldTemporaries = HeldTemporaries { ctx: ctx, owner: owner, results: results, found: [] };
+        held.visit(value, false, false);
+        return held.found;
+    }
+
+    /// Add those of `id`, and `id` where it is one: a value `is_borrowed`, to be
+    /// changed where `is_changed`, that has something to release.
+    private visit(mut &this, id: HirExpressionId, is_borrowed: boolean, is_changed: boolean) -> void {
+        const written: &HirExpression = this.owner.expression(id);
+        if (written.origin == HirOrigin::Written || written.origin == HirOrigin::Pipe) { this.parts(written); }
+        const lent: Option<TypeRef> = this.lent_as(id);
+        if (!is_borrowed && lent.is_none()) { return; }
+        if (HeldTemporaries::is_place(written) || !this.ctx.needs_release(this.results.type_of(id))) { return; }
+        const is_lent_to_change: boolean = match (lent) {
+            Option::Some(given) => { this.is_writable(given) }
+            Option::None        => { is_changed }
+        };
+        this.found.push(this.held(id, is_lent_to_change));
+    }
+
+    private parts(mut &this, written: &HirExpression) -> void {
+        match (&written.kind) {
+            HirExpressionKind::Borrow(lent)               => { this.visit(lent, true, false); }
+            HirExpressionKind::Member(owner, _)           => { this.visit(owner, true, false); }
+            HirExpressionKind::Dereference(address)       => { this.visit(address, false, false); }
+            HirExpressionKind::Cast(value, _)             => { this.visit(value, false, false); }
+            HirExpressionKind::Try(value)                 => { this.visit(value, false, false); }
+            HirExpressionKind::Unary(_, value)            => { this.visit(value, false, false); }
+            HirExpressionKind::Await(value) | HirExpressionKind::Original(value) => { this.visit(value, false, false); }
+            HirExpressionKind::Index(array, index)        => { this.beside(&[array, index]); }
+            // The right side runs on some paths only.
+            HirExpressionKind::Binary(operator, left, _) if (operator == BinaryOperator::And || operator == BinaryOperator::Or) => { this.visit(left, false, false); }
+            HirExpressionKind::Binary(_, left, right)     => { this.beside(&[left, right]); }
+            HirExpressionKind::Call(callee, arguments)    => {
+                mut values: [HirExpressionId] = [callee];
+                values.append(&arguments);
+                this.beside(&values);
+            }
+            HirExpressionKind::MethodCall(call)           => {
+                mut values: [HirExpressionId] = [call.receiver];
+                values.append(&call.arguments);
+                this.beside(&values);
+            }
+            HirExpressionKind::Struct(_, fields)          => {
+                mut values: [HirExpressionId] = [];
+                for (field in fields.iterate_references()) { values.push(field.value); }
+                this.beside(&values);
+            }
+            HirExpressionKind::Tuple(values)              => { this.beside(&values); }
+            HirExpressionKind::Array(HirArray::Elements(values)) => { this.beside(&values); }
+            _                                             => { }
+        }
+    }
+
+    /// Add those of `values`, which are worked out one after the other: where one
+    /// holds a temporary, what those before it do is done before it.
+    private beside(mut &this, values: &[HirExpressionId]) -> void {
+        // How many were found once each value was gone through.
+        mut ends: [i64] = [];
+        for (mut i: i64 = 0; i < values.length(); i++) {
+            const before: i64 = this.found.length();
+            this.visit(values[i], false, false);
+            if (this.found.length() > before) {
+                for (mut j: i64 = i - 1; j >= 0; j--) {
+                    if (this.is_settled(values[j])) { continue; }
+                    this.found.insert(ends[j], this.held(values[j], false));
+                    for (mut k: i64 = j; k < i; k++) { ends[k] += 1; }
+                }
+            }
+            ends.push(this.found.length());
+        }
+    }
+
+    private held(&this, id: HirExpressionId, is_changed: boolean) -> HeldTemporary {
+        return HeldTemporary { value: id, span: this.owner.expression(id).span, held: this.results.type_of(id), is_changed: is_changed };
+    }
+
+    /// Whether `id` does nothing and gives the same whenever it is worked out.
+    private is_settled(&this, id: HirExpressionId) -> boolean {
+        for (held in this.found.iterate_references()) { if (held.value == id) { return true; } }
+        return match (&this.owner.expression(id).kind) {
+            HirExpressionKind::Literal(_) | HirExpressionKind::Path(_) | HirExpressionKind::QualifiedPath(_, _) | HirExpressionKind::Lambda(_) => { true }
+            HirExpressionKind::Local(local)     => { !this.owner.local(local).mutable || this.lent_as(id).is_some() }
+            HirExpressionKind::Borrow(lent)     => { this.is_fixed_place(lent) }
+            HirExpressionKind::Member(owner, _) => { this.is_settled(owner) }
+            HirExpressionKind::Cast(value, _)   => { this.is_settled(value) }
+            _                                   => { false }
+        };
+    }
+
+    /// Whether the place `id` is the same one whenever it is asked for.
+    private is_fixed_place(&this, id: HirExpressionId) -> boolean {
+        return match (&this.owner.expression(id).kind) {
+            HirExpressionKind::Local(_)         => { true }
+            HirExpressionKind::Member(owner, _) => { this.is_fixed_place(owner) }
+            _                                   => { this.is_settled(id) }
+        };
+    }
+
+    /// What `id` is borrowed as where it is used without a `&`; none where it is
+    /// not.
+    private lent_as(&this, id: HirExpressionId) -> Option<TypeRef> {
+        const steps: &[Adjustment] = this.results.adjustments.get_reference(&id.index)?;
+        return match (&steps[0].step) {
+            AdjustmentStep::Borrow(_) => { Option::Some(steps[0].gives) }
+            _                         => { Option::None }
+        };
+    }
+
+    private is_writable(&this, lent: TypeRef) -> boolean {
+        const borrow: Type* = this.ctx.type_arena.lookup(lent);
+        return borrow.kind == TypeKind::Reference && borrow.as_reference().is_mutable();
+    }
+
+    /// Whether `written` names what lies somewhere, or is worked out while the
+    /// program is compiled and lies in it.
+    private static is_place(written: &HirExpression) -> boolean {
+        return match (&written.kind) {
+            HirExpressionKind::Local(_) | HirExpressionKind::Path(_) | HirExpressionKind::QualifiedPath(_, _) | HirExpressionKind::Member(_, _)
+                | HirExpressionKind::Index(_, _) | HirExpressionKind::Dereference(_) | HirExpressionKind::Run(_) => { true }
+            _                                                                                                    => { false }
+        };
+    }
+}

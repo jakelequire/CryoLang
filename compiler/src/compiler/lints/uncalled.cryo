@@ -5,36 +5,110 @@
 /// one nothing calls is never warned of: it is there for others.  Nor is one
 /// with type parameters of its own, a static method, a method of a trait's
 /// implementation, or one a directive makes the linker or the test runner
-/// find.
+/// find.  Nor is a method whose name a macro's code writes, or that of a
+/// function made once for each set of types: whose method that is depends on
+/// the types where it is used, which may be in another package.
 
 namespace compiler::lints::uncalled;
 
-import compiler::ast::{ Visibility };
-import compiler::typeck::{ CompilationContext, TypeckResults };
-import compiler::hir::{ HirItemKind, HirModule, HirOrigin, HirOwner, HirProgram, OwnerId };
+import compiler::ast::{ CodePass, DeclarationNode, ExpressionNode, MemberAccessExpr, ScopeResolutionExpr, Visibility, Walk, WrittenName };
+import compiler::typeck::{ BodyChecker, CompilationContext, InstanceParts, TypeckResults };
+import compiler::hir::{ HirItemKind, HirLowering, HirOrigin, HirOwner, HirProgram, OwnerId };
 import compiler::lints::{ LintWarnings, WrittenBodies };
 import compiler::modules::{ ModuleOrigin };
-import compiler::names::{ DefId, DefKey };
+import compiler::names::{ DefId, DefKey, SymbolStr };
 import std::alloc::allocator::{ GlobalAllocator };
 import std::collections::hashset::{ HashSet };
 import std::core::hash::{ FnvHasher };
 
+/// The members that code of a package names whose types where it is used say
+/// what they are: its macros', and that of its functions made once for each set
+/// of types.
+type struct MembersInMacros {
+    names: [SymbolStr];
+    /// The pass over the code read that it is read in.
+    pass:  CodePass = CodePass::as_written();
+
+    private add(mut &this, member: &WrittenName) -> void {
+        match (member.known(this.pass)) {
+            Option::Some(name) => { this.names.push(name); }
+            Option::None       => { }
+        }
+    }
+}
+
+implement trait Walk for struct MembersInMacros {
+    pass_walked(&this) -> CodePass { return this.pass; }
+    walk_in(mut &this, pass: CodePass) -> void { this.pass = pass; }
+
+    walk_member_access(mut &this, e: ExpressionNode*, n: MemberAccessExpr*) -> void {
+        this.add(&n.member);
+        MemberAccessExpr::walk_children(n, this);
+    }
+
+    walk_scope_resolution(mut &this, e: ExpressionNode*, n: ScopeResolutionExpr*) -> void {
+        this.add(&n.member_name);
+        ScopeResolutionExpr::walk_children(n, this);
+    }
+}
+
 type struct UncalledFunctions {
     ctx:     mut CompilationContext*;
     program: &HirProgram;
-    /// Every function something `checked` holds calls, by its definition.
+    /// Every function a checked body calls, by its definition.
     called:  HashSet<DefKey, GlobalAllocator, FnvHasher>;
+    pasted:  MembersInMacros;
 
-    /// Warn of what the modules of the package hold; `checked` is the check
-    /// of every body.  The bodies of another package are warned of by its own
+    /// Warn of what the modules of the package hold, once every body is
+    /// checked.  The bodies of another package are warned of by its own
     /// build.
-    static run(ctx: mut CompilationContext*, program: &HirProgram, checked: &[TypeckResults]) -> void {
-        mut lint: UncalledFunctions = UncalledFunctions { ctx: ctx, program: program, called: HashSet::<DefKey, GlobalAllocator, FnvHasher>::new() };
-        for (mut i: i64 = 0; i < checked.length(); i++) { lint.collect(&checked[i]); }
-        const modules: &[HirModule] = program.modules();
-        for (mut i: i64 = 0; i < modules.length(); i++) {
-            if (ctx.module_graph.get_module(modules[i].index as i64).origin != ModuleOrigin::Local) { continue; }
-            for (mut k: i64 = 0; k < modules[i].items.length(); k++) { lint.item(modules[i].items[k]); }
+    static run(ctx: mut CompilationContext*, program: &HirProgram) -> void {
+        mut lint: UncalledFunctions = UncalledFunctions {
+            ctx: ctx, program: program, called: HashSet::<DefKey, GlobalAllocator, FnvHasher>::new(), pasted: MembersInMacros { names: [] },
+        };
+        for (mut i: i64 = 0; i < ctx.checked_bodies.count(); i++) { lint.collect(ctx.checked_bodies.at(i)); }
+        mut items: [OwnerId] = [];
+        for (module_ in program.modules().iterate_references()) {
+            if (ctx.module_graph.get_module(module_.index as i64).origin == ModuleOrigin::Local) { items.append(&module_.items); }
+        }
+        for (id in items.iterate_references()) {
+            lint.collect_pasted(program.owner(*id));
+            const members: &Slice<OwnerId> = program.owner(*id).item.members();
+            for (mut i: i64 = 0; i < members.length(); i++) { lint.collect_pasted(program.owner(members[i])); }
+        }
+        lint.collect_varying();
+        for (id in items.iterate_references()) { lint.item(*id); }
+        // What an instance of a type has of its own is checked where it is used.
+        for (id in program.written_owners().iter()) {
+            const owner: &HirOwner = program.owner(id);
+            if (owner.is_of_instance && ctx.checked_bodies.of(id).is_some() && ctx.module_graph.get_module(owner.module_index as i64).origin == ModuleOrigin::Local) {
+                WrittenBodies::check(ctx, owner);
+            }
+        }
+    }
+
+    /// The members named in what only some instances of a type have: which those
+    /// are, the types it is given say, and they may be given in another package.
+    private collect_varying(mut &this) -> void {
+        if (!InstanceParts::are_in(this.ctx)) { return; }
+        const lowering: mut &HirLowering = &this.ctx.pasting.lowering;
+        this.pasted.pass = CodePass::as_written();
+        for (kept in lowering.varying.values_mutable()) { this.pasted.walk_decl(kept.form); }
+        for (blocks in lowering.varying_blocks.values_mutable()) {
+            for (block in blocks.iterate_references()) { this.pasted.walk_decl(block.written.form); }
+        }
+    }
+
+    private collect_pasted(mut &this, owner: &HirOwner) -> void {
+        this.pasted.pass = this.ctx.declared.pass_of(owner.item.definition);
+        match (&owner.item.kind) {
+            HirItemKind::Macro(_) => {
+                this.pasted.walk_stmt(DeclarationNode::macro_of(this.ctx.declared.declaration_of(owner.item.definition)).body);
+            }
+            HirItemKind::Function(_) if (owner.body.is_some() && BodyChecker::has_versions(this.ctx, this.program, owner, Option::None)) => {
+                this.pasted.walk_decl(this.ctx.declared.declaration_of(owner.item.definition));
+            }
+            _ => { }
         }
     }
 
@@ -45,9 +119,10 @@ type struct UncalledFunctions {
 
     private item(&this, id: OwnerId) -> void {
         const owner: &HirOwner = this.program.owner(id);
-        WrittenBodies::check(this.ctx, owner);
+        if (owner.item.is_former_type()) { return; }
+        this.written(owner);
         const members: &Slice<OwnerId> = owner.item.members();
-        for (mut i: i64 = 0; i < members.length(); i++) { WrittenBodies::check(this.ctx, this.program.owner(members[i])); }
+        for (mut i: i64 = 0; i < members.length(); i++) { this.written(this.program.owner(members[i])); }
         match (&owner.item.kind) {
             HirItemKind::Function(_) => { this.function(owner, false); }
             HirItemKind::Struct(_) | HirItemKind::Union(_) => { this.methods(members); }
@@ -56,11 +131,27 @@ type struct UncalledFunctions {
         }
     }
 
+    /// Warn of what is written in the body of `owner`.  Which code a function
+    /// made once for each set of types holds, only those made say; of one
+    /// nothing uses nothing is said.
+    private written(&this, owner: &HirOwner) -> void {
+        if (!BodyChecker::has_versions(this.ctx, this.program, owner, Option::None)) {
+            WrittenBodies::check(this.ctx, owner);
+            return;
+        }
+        const versions: [OwnerId] = this.ctx.versions.versions_of(owner.id);
+        if (versions.is_empty()) { return; }
+        WrittenBodies::check(this.ctx, owner);
+        for (mut i: i64 = 0; i < versions.length(); i++) { WrittenBodies::check(this.ctx, this.program.owner(versions[i])); }
+    }
+
     private methods(&this, members: &Slice<OwnerId>) -> void {
         for (mut i: i64 = 0; i < members.length(); i++) { this.function(this.program.owner(members[i]), true); }
     }
 
     private function(&this, owner: &HirOwner, is_method: boolean) -> void {
+        // An attribute decides whether what a function was is called.
+        if (owner.item.original_of.is_some()) { return; }
         match (&owner.item.kind) {
             HirItemKind::Function(signature) => {
                 if (signature.visibility != Visibility::Private || !signature.generics.is_empty() || (is_method && signature.is_static)) { return; }
@@ -68,9 +159,9 @@ type struct UncalledFunctions {
             _ => { return; }
         }
         const definition: DefId = owner.item.definition;
-        if (owner.body.is_none() || owner.origin == HirOrigin::Generated || owner.origin == HirOrigin::AsyncMain || !owner.item.span.has_location() || definition == this.ctx.names.written_main) { return; }
+        if (owner.body.is_none() || owner.origin == HirOrigin::Generated || owner.origin == HirOrigin::AsyncStart || !owner.item.span.has_location() || definition == this.ctx.names.written_main) { return; }
         // A name says which function it is, and which method only by a type.
-        const is_named: boolean = if (is_method) { this.called.contains(&this.ctx.defs.table_key(definition)) }
+        const is_named: boolean = if (is_method) { this.called.contains(&this.ctx.defs.table_key(definition)) || this.pasted.names.contains(&owner.item.name) }
             else { this.ctx.resolver.definition_used(definition) };
         if (is_named) { return; }
         const found: [string] = ["symbol", "no_mangle", "entry", "test", "ignore", "should_panic", "test_child"];

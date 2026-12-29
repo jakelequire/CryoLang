@@ -9,9 +9,9 @@ namespace compiler::hir::printer;
 import compiler::ast::{ AsmConstraintKind, AsmOpDir, Directive, LiteralKind, Visibility };
 import compiler::resolver::{ NameContext, Resolver };
 import compiler::hir::{
-    HirArm, HirArray, HirArrayLength, HirAssembly, HirBlock, HirBound, HirDirectivePlace, HirExpression, HirExpressionId, HirExpressionKind, HirFieldValue,
-    HirGenericParameter, HirItemKind, HirLiteral, HirLocal, HirLocalId, HirLocalKind, HirLoopId, HirModule, HirNewContent, HirOrigin, HirOwner, HirParameter,
-    HirPath, HirPattern, HirPatternId, HirPatternKind, HirProgram, HirSegment, HirSignature, HirStatement, HirStatementId, HirStatementKind, HirStruct,
+    HirArm, HirArray, HirAttribute, HirArrayLength, HirAssembly, HirBlock, HirBound, HirDirectivePlace, HirExpression, HirExpressionId, HirExpressionKind, HirFieldValue,
+    HirGenericParameter, HirItemKind, HirLiteral, HirLocal, HirLocalId, HirLocalKind, HirLoopId, HirModule, HirNamedAttribute, HirNewContent, HirOrigin, HirOwner, HirParameter,
+    HirPath, HirPattern, HirPatternId, HirPatternKind, HirProgram, HirSegment, HirSignature, HirSite, HirStatement, HirStatementId, HirStatementKind, HirStruct,
     HirTraitReference, HirType, HirTypeId, HirTypeKind, OwnerId,
 };
 import compiler::lex::{ Lexer };
@@ -88,11 +88,13 @@ type struct HirPrinter {
         this.owner = this.program.owner(id);
         const owner: HirOwner* = this.owner;
         this.directives(&owner.item.directives);
+        this.attributes(&owner.item.attributes);
         const before: HirOrigin = this.enter(owner.origin);
         const named: string = this.defined(owner.item.definition);
         match (&owner.item.kind) {
             HirItemKind::Function(signature)  => { this.function(named, &signature, "function"); }
             HirItemKind::Intrinsic(signature) => { this.function(named, &signature, "intrinsic"); }
+            HirItemKind::Macro(signature)     => { this.function(named, &signature, "macro"); }
             HirItemKind::Struct(declared)     => { this.structure("struct", named, &declared); }
             HirItemKind::Union(declared)      => { this.structure("union", named, &declared); }
             HirItemKind::Enum(declared) => {
@@ -112,6 +114,7 @@ type struct HirPrinter {
                 for (mut i: i64 = 0; i < declared.variants.length(); i++) {
                     this.line();
                     this.directives(&declared.variants[i].directives);
+                    this.attributes(&declared.variants[i].attributes);
                     this.out.append(this.intern.resolve(declared.variants[i].name));
                     if (declared.variants[i].payload.length() > 0) {
                         this.out.append("(");
@@ -234,11 +237,15 @@ type struct HirPrinter {
             }
             HirItemKind::StaticAssertion(condition, message) => {
                 this.out.append("static_assert(");
-                this.expression(condition);
+                this.expression(this.owner.run_at(condition).unwrap().called);
                 this.out.append(f", {Lexer::quoted(message, message.length())});");
             }
             HirItemKind::Assembly(assembly) => {
                 this.assembly(&assembly);
+                this.out.append(";");
+            }
+            HirItemKind::Form(choice) => {
+                this.expression(choice);
                 this.out.append(";");
             }
         }
@@ -250,6 +257,15 @@ type struct HirPrinter {
     private directives(mut &this, written: &[Directive]) -> void {
         for (mut i: i64 = 0; i < written.length(); i++) {
             this.out.append(f"![{written[i].spelled()}]");
+            this.line();
+        }
+    }
+
+    /// Each attribute that a program declares, as the constant that holds what it is
+    /// given.
+    private attributes(mut &this, written: &[HirAttribute]) -> void {
+        for (each in written.iterate_references()) {
+            this.out.append(f"{this.defined(each.attribute)} = {this.defined(each.value)}");
             this.line();
         }
     }
@@ -272,6 +288,7 @@ type struct HirPrinter {
         for (mut i: i64 = 0; i < declared.fields.length(); i++) {
             this.line();
             this.directives(&declared.fields[i].directives);
+            this.attributes(&declared.fields[i].attributes);
             this.visibility(declared.fields[i].visibility);
             this.out.append(f"{this.intern.resolve(declared.fields[i].name)}: ");
             this.written_type(declared.fields[i].field_type);
@@ -328,6 +345,11 @@ type struct HirPrinter {
             }
             Option::None => { }
         }
+        for (mut i: i64 = 0; i < parameter.given_types.length(); i++) {
+            this.out.append(if (i == 0) { " given " } else { ", " });
+            this.written_type(parameter.given_types[i]);
+        }
+        if (parameter.is_several) { this.out.append("..."); }
     }
 
     private visibility(mut &this, visibility: Visibility) -> void {
@@ -426,7 +448,7 @@ type struct HirPrinter {
     private path_base(mut &this, path: &HirPath) -> void {
         match (path.base) {
             ResBase::Def(d)            => { this.out.append(this.defined(d)); }
-            ResBase::GenericParam(s)   => { this.out.append(this.intern.resolve(this.resolver.get_symbol(s).name)); }
+            ResBase::GenericParam(_)   => { this.out.append(this.intern.resolve(path.name)); }
             ResBase::PrimTy(p)         => { this.out.append(this.intern.resolve(p)); }
             ResBase::TraitThis(t)      => { this.out.append(f"This of {this.defined(t)}"); }
         }
@@ -522,7 +544,13 @@ type struct HirPrinter {
                 this.expression(value);
                 this.out.append(")");
             }
+            HirTypeKind::Given(value) => {
+                this.out.append("given(");
+                this.expression(value);
+                this.out.append(")");
+            }
             HirTypeKind::ThisType => { this.out.append("This"); }
+            HirTypeKind::Code(kind) => { this.out.append(f"#{kind.word()}"); }
             HirTypeKind::Inferred => { this.out.append("_"); }
             HirTypeKind::Error(parts) => {
                 this.out.append("error(");
@@ -764,6 +792,7 @@ type struct HirPrinter {
                 this.expression(lambda.body);
             }
             HirExpressionKind::Block(block) => { this.block(&block); }
+            HirExpressionKind::Executed(body) => { this.prefixed("execute ", body); }
             HirExpressionKind::If(condition, then, otherwise) => {
                 this.out.append("if (");
                 this.expression(condition);
@@ -832,11 +861,38 @@ type struct HirPrinter {
                 }
             }
             HirExpressionKind::Await(value) => { this.prefixed("await ", value); }
+            HirExpressionKind::Original(value) => { this.prefixed("#original ", value); }
             HirExpressionKind::Yield(value) => {
                 match (value) {
                     Option::Some(given) => { this.prefixed("yield ", given); }
                     Option::None        => { this.out.append("yield"); }
                 }
+            }
+            HirExpressionKind::TypeValue(value) => {
+                this.out.append("#type ");
+                this.written_type(value.written);
+            }
+            HirExpressionKind::Attribute(HirNamedAttribute::Declared(attribute)) => { this.out.append(f"![{this.defined(attribute)}]"); }
+            HirExpressionKind::Attribute(HirNamedAttribute::BuiltIn(place))      => { this.out.append(f"![{Directive::built_in()[place]}]"); }
+            HirExpressionKind::Code(named) => { this.out.append(f"code {named.code.index}"); }
+            HirExpressionKind::Template(template) => {
+                this.out.append(f"template {template.id.index}(");
+                this.list(&template.captured);
+                this.out.append(")");
+            }
+            HirExpressionKind::Captured(value) => { this.out.append(f"captured {value.index}"); }
+            HirExpressionKind::Pieces(kind, pieces) => {
+                this.out.append(f"#{kind.word()}[");
+                for (mut i: i64 = 0; i < pieces.length(); i++) {
+                    if (i > 0) { this.out.append(", "); }
+                    this.expression(pieces[i]);
+                }
+                this.out.append("]");
+            }
+            HirExpressionKind::Ask(question, subject) => {
+                this.out.append(f"{question.name()}(");
+                this.expression(subject);
+                this.out.append(")");
             }
             HirExpressionKind::SizeOf(measured) => {
                 this.out.append("sizeof(");
@@ -850,6 +906,27 @@ type struct HirPrinter {
             }
             HirExpressionKind::TypeOf(value) => { this.prefixed("typeof ", value); }
             HirExpressionKind::Assembly(assembly) => { this.assembly(&assembly); }
+            HirExpressionKind::Site(site) => { this.site(&site); }
+            HirExpressionKind::Choice(choice) => { this.out.append(f"choice {choice.id.index}"); }
+            HirExpressionKind::Run(run)    => {
+                match (run.pass) {
+                    Option::Some(pass) => { this.out.append(f"#kept {run.called.index} in pass {pass}"); }
+                    Option::None       => { this.prefixed("#", run.called); }
+                }
+            }
+            HirExpressionKind::Count(row)  => { this.prefixed("count of ", row); }
+            HirExpressionKind::Keep(values) => {
+                this.out.append("keep(");
+                this.list(&values);
+                this.out.append(")");
+            }
+            HirExpressionKind::Report(report) => {
+                mut before: string = f"{report.reported.word()} ".into_raw();
+                for (run in report.runs()) {
+                    this.prefixed(before, run.called);
+                    before = ", ";
+                }
+            }
             HirExpressionKind::Error(parts) => {
                 this.out.append("error(");
                 this.list(&parts);
@@ -857,6 +934,19 @@ type struct HirPrinter {
             }
         }
         this.origin = before;
+    }
+
+    private site(mut &this, site: &HirSite) -> void {
+        this.out.append(f"site {site.id.index} of ");
+        if (site.macros.is_empty()) { this.out.append("none"); }
+        for (mut i: i64 = 0; i < site.macros.length(); i++) {
+            if (i > 0) { this.out.append(" or "); }
+            this.out.append(this.defined(site.macros[i].definition));
+        }
+        this.arguments(&site.type_arguments);
+        this.out.append("(");
+        this.list(&site.values);
+        this.out.append(")");
     }
 
     private literal(mut &this, literal: &HirLiteral) -> void {

@@ -12,8 +12,14 @@ Where the code breaks one, the code is the defect.
    onto the HIR node it makes, and from there it travels with the node. No
    later pass looks a name up again from its text. A consumer
    that finds an unanswered node treats it as a hard error, never as a cue to
-   try another lookup.  A stage that writes a name-bearing node of
-   its own - a derived implementation, a C import - knows what it refers
+   try another lookup.  A name put together with `$` is resolved once too,
+   when it is put together, in the scope the `$` is written in.
+   Code made from text while compiling arrives later as a whole new piece,
+   which is frozen as soon as it is made; no node that was there before
+   changes.  Code made from text is written where it is placed: its names
+   are resolved once, in the scope of that place, when the piece arrives. A name an
+   earlier answer covers is never looked up again.  A stage that writes a
+   name-bearing node of its own - a derived implementation, a C import - knows what it refers
    to, so it creates the node already answered.
 2. **Stores are keyed by identity.** Every write into a declaration store
    takes its key from a definition, type or module identity, or from a door.
@@ -91,7 +97,8 @@ or reads the store by identity.  Locked so far:
 <!-- doors -->
 | door | function | file | kind |
 |---|---|---|---|
-| `scope-value` | `Resolver::lookup_value` | `compiler/src/compiler/resolver/resolver.cryo` | bare identifier to its binding, value namespace |
+| `scope-value` | `Resolver::lookup_value` | `compiler/src/compiler/resolver/resolver.cryo` | bare identifier to its binding, value namespace, which holds macros beside functions |
+| `scope-attribute` | `Resolver::attribute_binding` | `compiler/src/compiler/resolver/resolver.cryo` | the name between `![` and `]` to its binding, attribute namespace, which holds the attributes that programs declare and nothing else |
 | `scope-type` | `Resolver::type_binding` | `compiler/src/compiler/resolver/resolver.cryo` | written type name, or a type path's first segment, to its binding in the writer's ribs; the name layer's `NameResolver::type_spelling_res` asks it and reads the binding's kind, as do the name layer's other type questions (a generic parameter's shadowing, a path head's alias, an impl's target, a `new`, a struct literal's and an enum pattern's type, a value name that binds a type) |
 | `scope-type` | `Resolver::type_res_in_scope` | `compiler/src/compiler/resolver/resolver.cryo` | written type name's leaf, type namespace, walking outward from an explicit scope: a module's own scope |
 | `member-function` | `DeclarationIndex::lookup_family_entries` | `compiler/src/compiler/types/decl_index.cryo` | member: a function or method family, by owner and leaf; a generic type's own methods under the template itself (`FamilyOwner::Template`) |

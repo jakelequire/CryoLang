@@ -12,34 +12,26 @@
 
 namespace compiler::declarations::templates;
 
-import compiler::diag::{ DiagnosticSnapshot, SourceSpan };
+import compiler::diag::{ DiagnosticSnapshot };
 import compiler::typeck::{ CompilationContext };
-import compiler::hir::{ HirGenericParameter, HirItem, HirItemKind, HirModule, HirOwner, HirProgram, OwnerId };
-import compiler::modules::{ ModulePath };
+import compiler::hir::{ HirGenericParameter, HirItem, HirItemGroup, HirItemKind, HirItemList, HirOwner, HirProgram, OwnerId };
 import compiler::names::{ SymbolID, SymbolStr };
 import compiler::types::{ TemplateEntry, TemplateKind, TypeRef };
 
 type struct TemplateDeclarations {
-    /// Register the templates of every module of `program`, in the order
-    /// the declaration stages walk the modules; whether none was refused.
-    static run(ctx: mut CompilationContext*, program: &HirProgram) -> boolean {
+    /// Register the templates of `items`; whether none was refused.
+    static run(ctx: mut CompilationContext*, program: &HirProgram, items: &HirItemList) -> boolean {
         const snapshot: DiagnosticSnapshot = ctx.diagnostics.snapshot();
-        const order: &[u32] = &ctx.module_graph.topo_order;
-        for (mut i: i64 = 0; i < order.length(); i++) {
-            match (program.module_at(order[i])) {
-                Option::Some(module_) => { TemplateDeclarations::register_module(ctx, program, module_); }
-                Option::None          => { }
-            }
-        }
+        for (mut i: i64 = 0; i < items.groups.length(); i++) { TemplateDeclarations::register_group(ctx, program, &items.groups[i]); }
         return ctx.diagnostics.errors_since(snapshot) == 0;
     }
 
-    /// The module's items in the order they are written: an implementation
+    /// The items in the order they are written: an implementation
     /// of a template declared later in the same module is taken as one of
     /// a type that is not generic.
-    private static register_module(ctx: mut CompilationContext*, program: &HirProgram, module_: &HirModule) -> void {
-        for (mut i: i64 = 0; i < module_.items.length(); i++) {
-            const owner: &HirOwner = program.owner(module_.items[i]);
+    private static register_group(ctx: mut CompilationContext*, program: &HirProgram, group: &HirItemGroup) -> void {
+        for (mut i: i64 = 0; i < group.items.length(); i++) {
+            const owner: &HirOwner = program.owner(group.items[i]);
             const item: &HirItem = &owner.item;
             match (&item.kind) {
                 HirItemKind::Function(signature) => {
@@ -50,13 +42,13 @@ type struct TemplateDeclarations {
                 }
                 HirItemKind::Struct(declared) => {
                     if (declared.generics.is_empty()) {
-                        TemplateDeclarations::register_static_methods(ctx, program, &declared.members, item.span);
+                        TemplateDeclarations::register_static_methods(ctx, program, &declared.members);
                     }
                     TemplateDeclarations::register(ctx, item, &declared.generics, TemplateKind::Struct);
                 }
                 HirItemKind::Union(declared) => {
                     if (declared.generics.is_empty()) {
-                        TemplateDeclarations::register_static_methods(ctx, program, &declared.members, item.span);
+                        TemplateDeclarations::register_static_methods(ctx, program, &declared.members);
                     }
                     TemplateDeclarations::register(ctx, item, &declared.generics, TemplateKind::Union);
                 }
@@ -74,25 +66,22 @@ type struct TemplateDeclarations {
                     // specialized with the template's instance.
                     if (declared.implemented.is_some()) { continue; }
                     if (ctx.generic_registry.template_of(owner.named_definition(declared.target)) != null) { continue; }
-                    TemplateDeclarations::register_static_methods(ctx, program, &declared.methods, item.span);
+                    TemplateDeclarations::register_static_methods(ctx, program, &declared.methods);
                 }
-                HirItemKind::Global(_) | HirItemKind::Import(_)
-                | HirItemKind::StaticAssertion(_, _) | HirItemKind::Assembly(_) => { }
+                HirItemKind::Macro(_) | HirItemKind::Global(_) | HirItemKind::Import(_)
+                | HirItemKind::StaticAssertion(_, _) | HirItemKind::Assembly(_) | HirItemKind::Form(_) => { }
             }
         }
     }
 
-    /// The generic static methods among `members`, each a function
-    /// template written in the module of `written`.
-    private static register_static_methods(ctx: mut CompilationContext*, program: &HirProgram,
-                                           members: &[OwnerId], written: SourceSpan) -> void {
+    /// The generic static methods among `members`, each a function template.
+    private static register_static_methods(ctx: mut CompilationContext*, program: &HirProgram, members: &[OwnerId]) -> void {
         for (mut i: i64 = 0; i < members.length(); i++) {
             const method: &HirItem = &program.owner(members[i]).item;
             match (&method.kind) {
                 HirItemKind::Function(signature) => {
                     if (signature.is_static) {
-                        TemplateDeclarations::register_written_in(ctx, method, &signature.generics,
-                            TemplateKind::Function, ctx.names.module_of_file(written.file));
+                        TemplateDeclarations::register(ctx, method, &signature.generics, TemplateKind::Function);
                     }
                 }
                 _ => { }
@@ -100,17 +89,10 @@ type struct TemplateDeclarations {
         }
     }
 
-    private static register(ctx: mut CompilationContext*, item: &HirItem, generics: &[HirGenericParameter],
-                            kind: TemplateKind) -> void {
-        TemplateDeclarations::register_written_in(ctx, item, generics, kind, ctx.names.module_of_file(item.span.file));
-    }
-
-    /// `item` as a template when it has parameters, its body resolving in
-    /// `written_in`.  A type's base type is the one the type declaration
-    /// stage made; a function's is a placeholder the registry tracks its
-    /// instances by.
-    private static register_written_in(ctx: mut CompilationContext*, item: &HirItem, generics: &[HirGenericParameter],
-                                       kind: TemplateKind, written_in: ModulePath) -> void {
+    /// `item` as a template of the module it is declared in, when it has
+    /// parameters.  A type's base type is the one the type declaration stage
+    /// made; a function's is a placeholder the registry tracks its instances by.
+    private static register(ctx: mut CompilationContext*, item: &HirItem, generics: &[HirGenericParameter], kind: TemplateKind) -> void {
         if (generics.is_empty() || !item.definition.is_valid()) { return; }
         const key: SymbolStr = ctx.defs.path_of(item.definition).spelling();
         mut names: [SymbolStr] = [];
@@ -127,6 +109,6 @@ type struct TemplateDeclarations {
             ctx.decl_index.type_of_def(item.definition)
         };
         ctx.generic_registry.register_template(TemplateEntry::new(
-            item.name, key, item.definition, written_in, names, symbols, types, kind, base_type));
+            item.name, key, item.definition, ctx.names.declaring_module(item.definition), names, symbols, types, kind, base_type));
     }
 }

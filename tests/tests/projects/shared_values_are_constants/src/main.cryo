@@ -1,0 +1,144 @@
+namespace Main;
+
+import std::alloc::arc;
+import std::alloc::arc::{ Arc };
+import std::alloc::rc;
+import std::alloc::rc::{ Rc };
+import std::collections::string::{ String };
+import std::core::constant::{ Constant };
+import std::fmt;
+import std::thread;
+
+/// How many values of `Named` were released.
+mut RELEASED: i64 = 0;
+
+type struct Named {
+    name: String;
+}
+
+implement trait Drop for struct Named {
+    drop(mut &this) -> void { RELEASED += 1; }
+}
+
+implement trait Constant for struct Named {
+    prepare_constant(mut &this) -> void { }
+}
+
+/// Two handles to one value, and one to another.
+type struct Shared with [Clone] {
+    left:  Rc<Named>;
+    right: Rc<Named>;
+    other: Rc<Named>;
+}
+
+function shared() -> Shared {
+    const both: Rc<Named> = Rc::new(Named { name: f"both {1}" });
+    return Shared { left: both.clone(), right: both.clone(), other: Rc::new(Named { name: f"other {2}" }) };
+}
+
+/// A node of a tree whose parts lead back to it.
+type struct Node {
+    name:   String;
+    parent: rc::Weak<Node>;
+    parts:  [Rc<Node>];
+}
+
+function tree() -> Rc<Node> {
+    mut root: Rc<Node> = Rc::new(Node { name: f"root {0}", parent: rc::Weak::<Node>::new(), parts: [] });
+    const back: rc::Weak<Node> = root.downgrade();
+    // The one handle there is, so nobody reads the node meanwhile.
+    const node: mut Node* = root.as_pointer() as mut Node*;
+    for (mut i: i64 = 1; i < 4; i++) { node.parts.push(Rc::new(Node { name: f"part {i}", parent: back.clone(), parts: [] })); }
+    return root;
+}
+
+function words() -> Arc<[String]> {
+    const made: [String] = [f"one {1}", f"two {2}"];
+    return Arc::new(made);
+}
+
+type struct Watched {
+    held:    Arc<i64>;
+    watcher: arc::Weak<i64>;
+    /// What this one watched is gone.
+    late:    arc::Weak<i64>;
+}
+
+function watched() -> Watched {
+    const held: Arc<i64> = Arc::new(7);
+    const gone: Arc<i64> = Arc::new(8);
+    return Watched { watcher: held.downgrade(), late: gone.downgrade(), held: held };
+}
+
+/// Only a `Weak` that does not own it leads to the value once this returns, and
+/// what it owned was released.
+function late() -> rc::Weak<Named> {
+    const gone: Rc<Named> = Rc::new(Named { name: f"gone {1}" });
+    return gone.downgrade();
+}
+
+const SHARED: Shared = #shared();
+const TREE: Rc<Node> = #tree();
+const WORDS: Arc<[String]> = #words();
+const WATCHED: Watched = #watched();
+const LATE: rc::Weak<Named> = #late();
+
+function show_shared() -> void {
+    fmt::println(f"{SHARED.left.name} {SHARED.right.name} {SHARED.other.name}");
+    fmt::println(f"one value {SHARED.left.as_pointer() == SHARED.right.as_pointer()} {SHARED.left.as_pointer() == SHARED.other.as_pointer()}");
+    for (mut i: i64 = 0; i < 1000; i++) {
+        const copied: Shared = SHARED.clone();
+        const again: Rc<Named> = copied.right.clone();
+        if (again.as_pointer() != SHARED.left.as_pointer()) { fmt::println("copied the value"); }
+    }
+    mut own: Shared = #shared();
+    fmt::println(f"alone {own.other.get_mutable().is_some()} {SHARED.other.strong_count() == own.left.strong_count()} {SHARED.other.weak_count()}");
+    own.other = Rc::new(Named { name: f"mine {3}" });
+    fmt::println(f"mine {own.other.name} {own.other.strong_count()} {own.other.get_mutable().is_some()}");
+    fmt::println(f"same {own.left.as_pointer() == own.right.as_pointer()} released {RELEASED}");
+}
+
+function show_tree() -> void {
+    fmt::print(f"{TREE.name}:");
+    for (mut i: i64 = 0; i < TREE.parts.length(); i++) {
+        const part: &Rc<Node> = &TREE.parts[i];
+        const parent: Rc<Node> = part.parent.upgrade().unwrap();
+        fmt::print(f" {part.name} of {parent.name} {parent.as_pointer() == TREE.as_pointer()},");
+    }
+    const watcher: rc::Weak<Node> = TREE.downgrade();
+    const another: rc::Weak<Node> = watcher.clone();
+    fmt::println(f" {another.upgrade().is_some()} {TREE.parent.upgrade().is_none()} {TREE.weak_count()}");
+}
+
+function show_watched() -> void {
+    const again: arc::Weak<i64> = WATCHED.watcher.clone();
+    fmt::println(f"watched {*WATCHED.held} {*again.upgrade().unwrap()} {WATCHED.late.upgrade().is_none()} {LATE.upgrade().is_none()} {WATCHED.held.weak_count()}");
+}
+
+/// Four threads copy and release handles to the same constant.
+function count_in_threads() -> i64 {
+    mut started: [thread::JoinHandle<i64>] = [];
+    for (mut i: i64 = 0; i < 4; i++) {
+        const words: Arc<[String]> = WORDS.clone();
+        started.push(thread::spawn(move () -> i64 {
+            mut total: i64 = 0;
+            for (mut n: i64 = 0; n < 1000; n++) {
+                const mine: Arc<[String]> = words.clone();
+                total += mine.length();
+            }
+            return total;
+        }));
+    }
+    mut total: i64 = 0;
+    for (one in started) { total += one.join().unwrap(); }
+    return total;
+}
+
+function main() -> i32 {
+    show_shared();
+    show_tree();
+    show_watched();
+    fmt::println(f"threads {count_in_threads()} {(*WORDS)[1]} {WORDS.strong_count() == SHARED.left.strong_count()}");
+    fmt::println(f"released {RELEASED}");
+    return 0;
+}

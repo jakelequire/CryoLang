@@ -1,0 +1,92 @@
+/// Which of the blocks that calls among declarations are given some code puts
+/// where.
+///
+/// Such a block may name what the code of the macro declares around it where that
+/// puts it among declarations, and sees no more than what is around the call where
+/// it is put in a body.  So what is wrong in it is said once it is known where it
+/// goes, and a function with such a block in its body waits for the names in it.
+
+namespace compiler::hir::given_blocks;
+
+import compiler::ast::{ AssociatedTypeBinding, AssocTypeDeclNode, BlockStmt, CodePass, CompileTimeForm, DeclarationNode, ExpressionNode, Listed, Node, NodeInPass, PieceOfCode, Walk };
+import compiler::hir::{ HirEnvironmentId, HirGivenCode, HirLowering };
+
+/// A walk of code written in an environment for the blocks that `$` inserts in it.
+type struct BlocksInserted {
+    lowering:    HirLowering*;
+    environment: Option<HirEnvironmentId>;
+    found:       [NodeInPass];
+
+    /// Add the blocks of `given`, and those inserted in them.
+    private add(mut &this, given: &HirGivenCode) -> void {
+        const outside: Option<HirEnvironmentId> = this.environment;
+        for (piece in given.pieces()) {
+            this.environment = Option::Some(piece.place.environment);
+            match (piece.piece) {
+                PieceOfCode::Block(block)      => {
+                    this.found.push(this.lowering.environments.pass_over(piece.place.environment).of(block.id));
+                    this.walk_stmt(block);
+                }
+                PieceOfCode::Expression(value) => { this.walk_expr(value); }
+                PieceOfCode::Type(_)           => { }
+            }
+        }
+        this.environment = outside;
+    }
+}
+
+implement trait Walk for struct BlocksInserted {
+    visits(mut &this, e: ExpressionNode*) -> boolean {
+        match (this.environment) {
+            Option::Some(environment) => {
+                match (this.lowering.code_inserted_at(e, environment)) {
+                    Option::Some(given) => { this.add(&given); }
+                    Option::None        => { }
+                }
+            }
+            Option::None              => { }
+        }
+        return true;
+    }
+
+    /// A member that a form left in its item is written in an environment of its
+    /// own.
+    walk_listed(mut &this, member: &Listed<DeclarationNode>) -> void {
+        const (declared, pass): (DeclarationNode*, CodePass) = member.at(this.lowering.environments.pass_within(this.environment));
+        const outside: Option<HirEnvironmentId> = this.environment;
+        const own: Option<HirEnvironmentId> = this.lowering.environment_of_member(pass.of(declared.id));
+        if (own.is_some()) { this.environment = own; }
+        this.walk_decl(declared);
+        this.environment = outside;
+    }
+    // A type holds no block.
+    walk_listed_type(mut &this, member: &Listed<AssocTypeDeclNode>) -> void { }
+    walk_listed_binding(mut &this, member: &Listed<AssociatedTypeBinding>) -> void { }
+}
+
+implement struct HirLowering {
+    /// The blocks that `$` inserts anywhere in `item`, written in `environment`.
+    blocks_inserted_in(&this, item: Node, environment: Option<HirEnvironmentId>) -> [NodeInPass] {
+        mut walk: BlocksInserted = BlocksInserted { lowering: &this, environment: environment, found: [] };
+        walk.walk_node(item);
+        return walk.found;
+    }
+
+    /// Note that `code`, written in `environment`, may put a block among
+    /// declarations wherever it has it in an `#if` or a `#for`, whether or not
+    /// that one is chosen: what is wrong with it is not wrong everywhere.
+    note_blocks_of_forms(&this, code: BlockStmt*, environment: HirEnvironmentId) -> void {
+        mut written: [Node] = [];
+        for (statement in code.statements.iter()) { written.push(Node::Stmt(statement)); }
+        for (entry in code.items.list.entries.iter()) { written.push(entry); }
+        for (each in written.iter()) {
+            const form: CompileTimeForm* = CompileTimeForm::in_place_of(each);
+            if (form == null) { continue; }
+            for (list in form.lists().iter()) {
+                for (entry in list.entries.iter()) {
+                    for (block in this.blocks_inserted_in(entry, Option::Some(environment)).iter()) { this.ctx.resolutions.put_among_items(block); }
+                }
+            }
+        }
+    }
+}

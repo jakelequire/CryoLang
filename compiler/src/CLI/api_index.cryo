@@ -3,8 +3,8 @@
 ///! and parser - the file a person greps before writing a helper.
 ///!
 ///! Each namespace is a block headed by its name and its first file; in it
-///! the types, the implementations, the constants, the free functions and
-///! the methods, each group sorted by its text.  A declaration is written as
+///! the types, the implementations, the constants, the free functions, the
+///! macros and the methods, each group sorted by its text.  A declaration is written as
 ///! its source writes it, from its name through its signature (a function's
 ///! `where` clause included), each run of whitespace one space, and an
 ///! `async` function with `async` before it.  A type that derefs to another
@@ -31,8 +31,8 @@ import compiler::modules::{ SourceContext };
 import compiler::diag::{ SourceSpan };
 import compiler::parser::{ SourceTree };
 import compiler::ast::{
-    annotation_span, DeclarationNode, DeclKind, DirectiveArgKind, DirectiveNode, EnumDecl, ExternBlock, FunctionDecl, ImplBlock, MethodDecl, ProgramNode,
-    StructDecl, TraitDecl, TypeAliasDecl, TypeAnnotation, UnionDecl, VarDecl, Visibility,
+    annotation_span, CodePass, DeclarationNode, DeclKind, DirectiveArgKind, DirectiveNode, EnumDecl, ExternBlock, FunctionDecl, ImplBlock, Listed, MacroDecl, MethodDecl,
+    ProgramNode, StructDecl, TraitDecl, TypeAliasDecl, TypeAnnotation, UnionDecl, VarDecl, Visibility,
 };
 import compiler::names::{ LangItem };
 import compiler::utils::{ Keyword };
@@ -43,6 +43,7 @@ type enum ApiEntryKind with [Eq, Clone] {
     Implementation;
     Constant;
     Function;
+    Macro;
     Method;
 }
 
@@ -54,7 +55,8 @@ implement enum ApiEntryKind {
             ApiEntryKind::Implementation => { 1 }
             ApiEntryKind::Constant       => { 2 }
             ApiEntryKind::Function       => { 3 }
-            ApiEntryKind::Method         => { 4 }
+            ApiEntryKind::Macro          => { 4 }
+            ApiEntryKind::Method         => { 5 }
         };
     }
 }
@@ -127,7 +129,7 @@ type struct ApiIndex {
 
     /// Whether `declaration` carries `![language("<item>")]` naming `item`.
     declares_language_item(&this, declaration: DeclarationNode*, item: LangItem) -> boolean {
-        const directive: DirectiveNode* = declaration.find_directive(Keyword::new("language"));
+        const directive: DirectiveNode* = declaration.find_directive(Keyword::new("language"), CodePass::as_written());
         if (directive == null || directive.args.length() != 1) { return false; }
         if (directive.args[0].kind != DirectiveArgKind::StringLit) { return false; }
         const named: Option<LangItem> = LangItem::named(directive.args[0].str_value);
@@ -194,14 +196,18 @@ type struct ApiIndex {
                          Visibility::Public, false);
                 return;
             }
+            DeclKind::Macro(declared) => {
+                this.add(namespace_name, ApiEntryKind::Macro, this.macro_head(declaration, declared), declared.visibility, false);
+                return;
+            }
             _ => { }
         }
         const external: ExternBlock* = DeclarationNode::extern_of(declaration);
         if (external != null) {
             for (mut i: i64 = 0; i < external.functions.length(); i++) {
-                const prototype: FunctionDecl* = DeclarationNode::fn_of(external.functions[i]);
+                const prototype: FunctionDecl* = DeclarationNode::fn_of(external.functions[i].as_written());
                 if (prototype == null) { continue; }
-                this.add(namespace_name, ApiEntryKind::Function, this.signature(external.functions[i], prototype), prototype.visibility, prototype.is_async);
+                this.add(namespace_name, ApiEntryKind::Function, this.signature(external.functions[i].as_written(), prototype), prototype.visibility, prototype.is_async);
             }
             return;
         }
@@ -230,11 +236,11 @@ type struct ApiIndex {
             // A trait's methods are as reachable as the trait, and the parser
             // holds each as the function itself.
             for (mut i: i64 = 0; i < trait_type.methods.length(); i++) {
-                const method_function: FunctionDecl* = DeclarationNode::fn_of(trait_type.methods[i]);
+                const method_function: FunctionDecl* = DeclarationNode::fn_of(trait_type.methods[i].as_written());
                 if (method_function == null) { continue; }
                 const separator: Str = if (method_function.is_static) { Str::new("::") } else { Str::new(".") };
                 this.add(namespace_name, ApiEntryKind::Method,
-                         f"{owner}{separator}{this.signature(trait_type.methods[i], method_function)}", trait_type.visibility,
+                         f"{owner}{separator}{this.signature(trait_type.methods[i].as_written(), method_function)}", trait_type.visibility,
                          method_function.is_async);
             }
             return;
@@ -270,11 +276,11 @@ type struct ApiIndex {
             this.walk_methods(namespace_name, this.written(block.target_type_span), &block.methods);
             return;
         }
-        if (block.derived_for != null) {
+        if (block.asked_by != null) {
             // Generated from a `with [...]` entry: the target is the type the
             // clause belongs to, the trait the entry as written.
             this.add(namespace_name, ApiEntryKind::Implementation,
-                     f"{this.type_head(block.derived_for)}: implements {this.written(declaration.span)}", Visibility::Public, false);
+                     f"{this.type_head(block.asked_by.declared)}: implements {this.written(declaration.span)}", Visibility::Public, false);
             return;
         }
         const owner: String = this.written(block.target_type_span);
@@ -291,10 +297,10 @@ type struct ApiIndex {
             target = if (block.target_reference_mutable) { f"mut &{target}" } else { f"&{target}" };
         }
         const trait_text: String = this.annotation_text(block.trait_annotation);
-        if (!block.target_reference && block.assoc_binding_annotations.length() == 1) {
+        if (!block.target_reference && block.assoc_bindings.length() == 1) {
             this.dereferences.push(ApiDereference {
                 namespace: namespace_name.clone(), owner: owner, head: target.clone(), trait_text: trait_text.clone(),
-                target: this.annotation_text(block.assoc_binding_annotations[0]),
+                target: this.annotation_text(block.assoc_bindings[0].as_written().annotation),
             });
         }
         this.add(namespace_name, ApiEntryKind::Implementation, f"{target}: implements {trait_text}", Visibility::Public, false);
@@ -302,9 +308,9 @@ type struct ApiIndex {
 
     /// The methods and statics of `owner`, `Owner.method` and
     /// `Owner::static`.
-    walk_methods(mut &this, namespace_name: &String, owner: String, methods: &[DeclarationNode*]) -> void {
+    walk_methods(mut &this, namespace_name: &String, owner: String, methods: &[Listed<DeclarationNode>]) -> void {
         for (mut i: i64 = 0; i < methods.length(); i++) {
-            const method: MethodDecl* = DeclarationNode::method_of(methods[i]);
+            const method: MethodDecl* = DeclarationNode::method_of(methods[i].as_written());
             if (method == null || method.func == null) { continue; }
             const method_function: FunctionDecl* = DeclarationNode::fn_of(method.func);
             if (method_function == null) { continue; }
@@ -320,6 +326,19 @@ type struct ApiIndex {
         const start: SourceSpan = declaration.name_span;
         const end: SourceSpan = declared.bounds_anchor;
         return this.written(SourceSpan::new(start.file, start.start_line, start.start_col, end.end_line, end.end_col));
+    }
+
+    /// A macro or an attribute as written, up to its code, or to the `;` of a tag,
+    /// which has none.
+    macro_head(&this, declaration: DeclarationNode*, declared: MacroDecl*) -> String {
+        const start: SourceSpan = declaration.name_span;
+        const end: SourceSpan = if (declared.is_tag()) { declaration.span.end_point() } else { declared.body.span };
+        const head: String = this.written(SourceSpan::new(start.file, start.start_line, start.start_col, end.start_line, end.start_col));
+        if (!declared.is_attribute) { return f"macro {head}"; }
+        return match (head.strip_suffix(";")) {
+            Option::Some(held) => { f"macro ![{held.trim_end()}" }
+            Option::None       => { f"macro ![{head}" }
+        };
     }
 
     /// A type's name and its generic parameters as written.
@@ -448,6 +467,10 @@ const HEADER: string = "# Cryo standard library -- API index
 #   Type.name(...)    instance method
 #   name(...)         free function
 #   async name(...)   async function: a call gives a future to await
+#   macro name(...)   macro: a call, `name!(...)`, is the code it writes; one
+#                     whose first parameter is `this` is also called on a value
+#   macro ![name]     attribute: `![name]` above a declaration is what a program
+#                     may ask it for or, after `on`, code for such a declaration
 #   [private]         not reachable from another module
 #   [internal]        reachable only from the standard library
 #   T: derefs to U    T derefs to U, and U's public methods are listed

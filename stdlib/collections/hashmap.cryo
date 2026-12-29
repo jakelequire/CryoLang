@@ -25,6 +25,7 @@ import std::core::hash::{ Hash, Hasher, SipHasher };
 import std::core::borrow::{ Borrow };
 import std::core::drop::{ Drop };
 import std::core::clone::{ Clone };
+import std::core::constant::{ Constant };
 import std::core::default::{ Default };
 import std::core::iter::{ FromIterator, Iterable, Iterator };
 import std::core::mem;
@@ -40,6 +41,8 @@ import std::math;
 
 private const INITIAL_BUCKETS: u64 = 8;
 private const FIRST_BLOCK_ENTRIES: i64 = 4;
+/// The capacity of the pool of a constant, which no entry is taken from.
+private const SEPARATE: i64 = -1;
 
 // Per-process seed generator for the keys of default `SipHasher`s.
 //
@@ -100,7 +103,8 @@ private type struct EntryPool<K, V> {
     released: mut Entry<K, V>*;
     fresh: mut Entry<K, V>*;
     unused: i64;
-    /// How many entries the blocks hold in all.
+    /// How many entries the blocks hold in all; `SEPARATE` where each entry
+    /// was moved to storage of its own.
     capacity: i64;
 
     static new() -> EntryPool<K, V> {
@@ -634,6 +638,47 @@ public type struct HashMap<K, V, A = GlobalAllocator, H = SipHasher> where A: Al
         this.length = 0;
     }
 
+    // Constants.
+
+    /// Move each entry to storage of its own, and give back the blocks and the
+    /// buckets there are too many of.
+    private separate_entries(mut &this) -> void {
+        const needed: u64 = math::next_power_of_two(this.length as u64);
+        if (this.length > 0 && needed < this.bucket_count) {
+            match (this.resize_buckets(needed)) {
+                Result::Ok(_) => { }
+                Result::Err(_) => { panic("HashMap: allocation failed", intrinsics::location()); }
+            }
+        }
+        for (mut index: u64 = 0; index < this.bucket_count; index++) {
+            mut node: mut Entry<K, V>* = this.buckets[index];
+            mut last: mut Entry<K, V>* = null;
+            while (node != null) {
+                const next: mut Entry<K, V>* = node.next;
+                const own: mut Entry<K, V>* = match (this.alloc.allocate(Layout::of::<Entry<K, V>>())) {
+                    Result::Ok(raw) => { raw.as_pointer() as mut Entry<K, V>* }
+                    Result::Err(_) => { panic("HashMap: allocation failed", intrinsics::location()); }
+                };
+                mem::copy::<Entry<K, V>>(own, node, 1);
+                if (last == null) { this.buckets[index] = own; } else { last.next = own; }
+                last = own;
+                node = next;
+            }
+        }
+        this.pool.release_blocks(&this.alloc);
+        this.pool.capacity = SEPARATE;
+    }
+
+    /// The hasher of a copy of this map: this one's, or, where this map is a
+    /// constant whose key can be read in the program, one under a new key.
+    internal hasher_of_copy(&this) -> H where H: Copy {
+        if (this.pool.capacity != SEPARATE) { return this.hasher; }
+        return static match (H) {
+            SipHasher => { SipHasher::default() }
+            _         => { this.hasher }
+        };
+    }
+
     // Rehash / grow.
 
     private resize_buckets(mut &this, new_count: u64) -> Result<(), AllocationError> {
@@ -964,14 +1009,28 @@ where A: Allocator {
     }
 }
 
+/// A map made while the program is compiled may be a constant. The key it
+/// hashes under then lies in the program for anyone to read, which does no
+/// harm in a map that takes no more keys; a copy that hashes with `SipHasher`
+/// draws a key of its own.
+implement<K, V, A, H> trait Constant for struct HashMap<K, V, A, H>
+where A: Allocator {
+    prepare_constant(mut &this) -> void { this.separate_entries(); }
+}
+
+/// An entry leads to the next of its bucket only.
+implement<K, V> trait Constant for struct Entry<K, V> {
+    prepare_constant(mut &this) -> void { }
+}
+
 /// Deep copy: build a fresh map and clone every key and value into it, so
 /// the two maps own independent storage and independent entries; the copy
-/// hashes with the original's hasher. Requires `K: Hash + Eq + Clone` and
+/// hashes with the original's hasher, unless that is a constant's. Requires `K: Hash + Eq + Clone` and
 /// `V: Clone`.
 implement<K, V, H> trait Clone for struct HashMap<K, V, GlobalAllocator, H>
 where K: Hash + Eq + Clone, V: Clone, H: Hasher + Copy {
     clone(&this) -> HashMap<K, V, GlobalAllocator, H> {
-        mut out: HashMap<K, V, GlobalAllocator, H> = HashMap::<K, V, GlobalAllocator, H>::with_hasher(this.hasher);
+        mut out: HashMap<K, V, GlobalAllocator, H> = HashMap::<K, V, GlobalAllocator, H>::with_hasher(this.hasher_of_copy());
         mut b: u64 = 0;
         while (b < this.bucket_count) {
             mut node: Entry<K, V>* = this.buckets[b];

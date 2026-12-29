@@ -1,0 +1,198 @@
+/// What one run comes to among the bodies of a program that keeps those of
+/// several: the functions its calls find, the tables its objects have and the
+/// names it takes from C are those of a program built for it alone, whatever
+/// ran before it.
+
+namespace compiler::mir::run_reach;
+
+import compiler::mir::{ MirBody, MirFunction, MirInstance, MirLocalId, MirProgram, NotedUses, ObjectTable, UnnamedUse, UsedCallee };
+import compiler::names::{ DefId, LangItem, SymbolStr };
+import compiler::thir::{ ThirProgram };
+import compiler::typeck::{ CompilationContext };
+import compiler::types::{ OverloadId, TypeRef };
+import std::alloc::box::{ Box };
+import std::collections::hashset::{ HashSet };
+
+/// One thing a body uses.
+type enum BodyUse {
+    /// Invalid where nothing gives the function, which was refused there.
+    Function(OverloadId);
+    Global(DefId);
+    /// The release of a value of the type, which owns something.
+    Release(TypeRef);
+    /// The table of a trait object, by its symbol.
+    Table(SymbolStr);
+    /// A type it holds values of, leads to or measures.
+    Held(TypeRef);
+    /// All of the program that has the attribute on it that is written so.
+    AllWith(string);
+}
+
+implement enum BodyUse {
+    /// Those of `instance`, whose callees are found, and of the lambdas written
+    /// in it.
+    static of(ctx: mut CompilationContext*, thir: ThirProgram*, instance: MirInstance*) -> [BodyUse] {
+        mut found: [BodyUse] = [];
+        BodyUse::add_named(ctx, thir, instance, &NotedUses::of(instance), &found);
+        for (used in UnnamedUse::of(instance)) {
+            match (used) {
+                UnnamedUse::Release(released)    => { if (ctx.needs_release(released)) { found.push(BodyUse::Release(released)); } }
+                UnnamedUse::Table(value, object) => { found.push(BodyUse::Table(ctx.object_table_symbol(object, value))); }
+            }
+        }
+        mut met: HashSet<u64> = HashSet::<u64>::new();
+        BodyUse::add_held(instance, &met, &found);
+        return found;
+    }
+
+    private static add_named(ctx: mut CompilationContext*, thir: ThirProgram*, instance: MirInstance*, noted: &NotedUses, found: mut &[BodyUse]) -> void {
+        for (mut i: i64 = 0; i < noted.functions.length(); i++) {
+            if (!noted.functions[i]) { continue; }
+            match (instance.callee_found(MirFunction::At(i as u32))) {
+                Option::Some(UsedCallee::Entry(entry)) => { found.push(BodyUse::Function(entry)); }
+                _                                      => { }
+            }
+        }
+        for (mut i: i64 = 0; i < noted.declared.length(); i++) { found.push(BodyUse::Function(noted.declared[i])); }
+        for (mut i: i64 = 0; i < noted.made.length(); i++) {
+            if (thir.closure_body(noted.made[i]) != null) { found.push(BodyUse::Function(ctx.closure_call(ctx.type_arena.concrete(noted.made[i])))); }
+        }
+        for (mut i: i64 = 0; i < noted.globals.length(); i++) { found.push(BodyUse::Global(noted.globals[i])); }
+        for (mut i: i64 = 0; i < noted.asks_about.length(); i++) { found.push(BodyUse::AllWith(noted.asks_about[i])); }
+        for (mut i: i64 = 0; i < noted.lambdas.length(); i++) { BodyUse::add_named(ctx, thir, instance.lambda(i), &noted.lambdas[i], found); }
+    }
+
+    private static add_held(instance: MirInstance*, met: mut &HashSet<u64>, found: mut &[BodyUse]) -> void {
+        const body: MirBody* = instance.body;
+        mut held: [TypeRef] = [];
+        for (mut i: i64 = 0; i < body.locals.length(); i++) { held.push(instance.local_type(MirLocalId { index: i as u32 })); }
+        held.append(&instance.measured());
+        for (t in held) { if (met.insert(t.key())) { found.push(BodyUse::Held(t)); } }
+        for (mut i: i64 = 0; i < instance.lambda_count(); i++) { BodyUse::add_held(instance.lambda(i), met, found); }
+    }
+}
+
+/// What the run at hand comes to.
+type struct RunReach {
+    /// The code that runs, which no other run has a use for.
+    own:    Option<Box<MirInstance>>;
+    /// The bodies kept that it comes to, by their positions, in the order they
+    /// are kept.
+    bodies: [i64];
+    /// The tables, by theirs.
+    tables: [i64];
+    private met_bodies: HashSet<i64>;
+    private met_tables: HashSet<i64>;
+
+    static nothing() -> RunReach {
+        return RunReach { own: Option::None, bodies: [], tables: [], met_bodies: HashSet::<i64>::new(), met_tables: HashSet::<i64>::new() };
+    }
+
+    meet_body(mut &this, position: Option<i64>) -> void {
+        match (position) {
+            Option::Some(found) if (this.met_bodies.insert(found)) => { this.bodies.push(found); }
+            _                                                      => { }
+        }
+    }
+
+    /// Whether the table at `position` is met for the first time.
+    meet_table(mut &this, position: i64) -> boolean {
+        if (!this.met_tables.insert(position)) { return false; }
+        this.tables.push(position);
+        return true;
+    }
+}
+
+implement struct MirProgram {
+    /// Have this program, one of what it is asked for, be of a new run, which
+    /// comes to nothing yet.
+    begin_run(mut &this) -> void {
+        match (&this.reach.own) {
+            Option::Some(before) => { this.bodies.forget_uses(before.as_pointer()); }
+            Option::None         => { }
+        }
+        this.reach = RunReach::nothing();
+    }
+
+    /// Keep `instance` as the code that runs, until the next run begins.
+    keep_own(mut &this, instance: MirInstance) -> MirInstance* {
+        const own: Box<MirInstance> = Box::new(instance);
+        const kept: MirInstance* = own.as_pointer();
+        this.reach.own = Option::Some(own);
+        return kept;
+    }
+
+    /// Have the run come to the function `called`, where that is valid, to all
+    /// its own code uses and to all of what these use, every body of which is
+    /// built; and find each function by the symbol it is linked under among
+    /// those alone.
+    come_to(mut &this, ctx: mut CompilationContext*, called: OverloadId) -> void {
+        mut next: i64 = this.reach.bodies.length();
+        // What the code around `main` calls is called for any run.
+        for (item in [LangItem::SetArgs, LangItem::SetEnv]) {
+            const named: DefId = ctx.declared.wellknown(item);
+            if (named.is_valid()) { this.meet_function(ctx.decl_index.entry_of_def(named)); }
+        }
+        this.meet_function(called);
+        const own: MirInstance* = match (&this.reach.own) {
+            Option::Some(code) => { code.as_pointer() }
+            Option::None       => { null }
+        };
+        if (own != null) { this.meet_used(ctx, own); }
+        for (; next < this.reach.bodies.length(); next++) { this.meet_used(ctx, this.bodies.at(this.reach.bodies[next])); }
+        this.reach.bodies.sort();
+        this.reach.tables.sort();
+        this.bodies.link_only(&this.reach.bodies);
+    }
+
+    private meet_function(mut &this, entry: OverloadId) -> void {
+        if (entry.is_valid()) { this.reach.meet_body(this.bodies.position_of(entry)); }
+    }
+
+    private meet_used(mut &this, ctx: mut CompilationContext*, instance: MirInstance*) -> void {
+        const uses: [BodyUse]* = this.bodies.uses_of(ctx, instance);
+        for (mut i: i64 = 0; i < uses.length(); i++) {
+            match ((*uses)[i]) {
+                BodyUse::Function(entry)   => { this.meet_function(entry); }
+                BodyUse::Global(global)    => { this.reach.meet_body(this.bodies.position_of_global(global)); }
+                BodyUse::Release(released) => { this.reach.meet_body(this.bodies.position_of_release(released)); }
+                BodyUse::Table(symbol)     => { this.meet_table(ctx, symbol); }
+                BodyUse::Held(_) | BodyUse::AllWith(_) => { }
+            }
+        }
+    }
+
+    private meet_table(mut &this, ctx: mut CompilationContext*, symbol: SymbolStr) -> void {
+        const position: i64 = match (this.instances.position_of_table(symbol)) {
+            Option::Some(found) => { found }
+            Option::None        => { return; }
+        };
+        if (!this.reach.meet_table(position)) { return; }
+        const table: ObjectTable* = &this.instances.tables[position].table;
+        for (mut m: i64 = 0; m < table.methods.length(); m++) { this.meet_function(table.methods[m].entry); }
+        if (ctx.needs_release(table.owner)) { this.reach.meet_body(this.bodies.position_of_release(table.owner)); }
+    }
+
+    /// The bodies that run: those the run at hand comes to, its own code among
+    /// them, or every one of a program that is whole.
+    running(&this) -> [MirInstance*] {
+        mut found: [MirInstance*] = [];
+        if (!this.is_asked) {
+            for (mut i: i64 = 0; i < this.bodies.count_kept(); i++) { found.push(this.bodies.at(i)); }
+            return found;
+        }
+        for (position in this.reach.bodies.iter()) { found.push(this.bodies.at(position)); }
+        match (&this.reach.own) {
+            Option::Some(code) => { found.push(code.as_pointer()); }
+            Option::None       => { }
+        }
+        return found;
+    }
+
+    /// The types the run at hand makes trait objects of.
+    types_behind_objects(&this) -> [TypeRef] {
+        mut found: [TypeRef] = [];
+        for (position in this.reach.tables.iter()) { found.push(this.instances.tables[position].table.owner); }
+        return found;
+    }
+}

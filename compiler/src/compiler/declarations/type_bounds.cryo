@@ -45,7 +45,7 @@ type struct TypeBounds {
         const owner: &HirOwner = this.program.owner(id);
         match (&owner.item.kind) {
             HirItemKind::Global(_) => { }
-            HirItemKind::Function(signature) | HirItemKind::Intrinsic(signature) => { this.signature(owner, &signature); }
+            HirItemKind::Function(signature) | HirItemKind::Intrinsic(signature) | HirItemKind::Macro(signature) => { this.signature(owner, &signature); }
             _ => { this.every_type(owner, &ItemScope::of(this.ctx, this.program, id)); }
         }
     }
@@ -60,21 +60,24 @@ type struct TypeBounds {
         }
     }
 
-    /// Judge each type written in a function whose body is checked, or in a
-    /// global or a constant.
-    bodies(&this) -> void {
-        for (mut i: i64 = 0; i < this.program.owner_count(); i++) {
-            const id: OwnerId = OwnerId { index: i as u32 };
-            const owner: &HirOwner = this.program.owner(id);
-            const is_judged: boolean = match (&owner.item.kind) {
-                HirItemKind::Global(_)   => { true }
-                HirItemKind::Function(_) => { owner.body.is_some() && !this.ctx.leaves_unchecked(owner) }
-                _                        => { false }
-            };
-            if (is_judged) { this.every_type(owner, &ItemScope::of(this.ctx, this.program, id)); }
+    /// Judge each type written in `id`, a function whose body was checked, a
+    /// global or a constant, what code put there among them; those of any other item are judged where it is
+    /// declared.  What the item is a member of gives its types `within`.
+    body(&this, id: OwnerId, within: &ResolutionContext) -> void {
+        const owner: &HirOwner = this.program.owner(id);
+        match (&owner.item.kind) {
+            HirItemKind::Global(_)   => { this.every_type(owner, within); }
+            HirItemKind::Function(_) => {
+                // A version of one is given what they are with the rest.
+                mut scope: ResolutionContext = within.clone();
+                if (owner.version_of.is_none()) { this.ctx.type_resolver.bind_written_generics(owner.item.generics(), &scope); }
+                this.every_type(owner, &scope);
+            }
+            _                        => { }
         }
     }
 
+    /// Judge each type of `owner`, read in `scope`.
     private every_type(&this, owner: &HirOwner, scope: &ResolutionContext) -> void {
         for (mut i: i64 = 0; i < owner.types.length(); i++) { this.judge(owner, HirTypeId { index: i as u32 }, scope); }
     }
@@ -93,7 +96,10 @@ type struct TypeBounds {
     /// One that holds a refused type is not refused again for it.
     private judge(&this, owner: &HirOwner, id: HirTypeId, scope: &ResolutionContext) -> void {
         match (this.refusal(owner, id, scope)) {
-            Option::Some(found) => { if (!this.holds_refused(owner, id, scope)) { this.ctx.emit_diagnostic(found); } }
+            Option::Some(found) => {
+                const is_known: boolean = !this.ctx.may_be_given_later(this.ctx.type_resolver.resolve_written(this.program, owner, id, scope));
+                if (is_known && !this.holds_refused(owner, id, scope)) { this.ctx.emit_diagnostic(found); }
+            }
             Option::None        => { }
         }
     }
@@ -113,12 +119,11 @@ type struct TypeBounds {
             HirTypeKind::Path(written) => { &written }
             _                          => { return Option::None; }
         };
-        const named: DefId = match (path.base) {
-            ResBase::Def(definition) => { definition }
-            _                        => { return Option::None; }
-        };
         if (path.arguments.is_empty()) { return Option::None; }
-        const template: const TemplateEntry* = this.ctx.generic_registry.template_of(named);
+        const template: const TemplateEntry* = match (path.base) {
+            ResBase::Def(definition) => { this.ctx.generic_registry.template_of(definition) }
+            _                        => { this.ctx.generic_registry.template_of_type(this.ctx.type_resolver.generic_given(this.program, owner, path, scope)) }
+        };
         if (template == null) { return Option::None; }
         mut given: [TypeRef] = [];
         for (mut i: i64 = 0; i < path.arguments.length(); i++) {

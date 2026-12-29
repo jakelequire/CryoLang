@@ -2,7 +2,8 @@
 ///! (`smith/difference.cryo`), as corpus-check and smith-diff both do it.
 ///!
 ///! A formatted configuration's copy of each program is laid out by its
-///! `cryo fmt` first (`format_programs`).  Every build then runs `jobs` at
+///! `cryo fmt` first (`format_programs`), and an expanded configuration's is
+///! printed by its `cryo expand` (`expand_programs`).  Every build then runs `jobs` at
 ///! once, each in a build directory of its own,
 ///! then every run of what was built and every interpretation; completions
 ///! come back in the order the jobs were added, so what is returned is in
@@ -24,7 +25,7 @@ import std::io::error::{ IoError };
 import std::time::clock;
 import std::time::duration::{ Duration };
 
-import cryogate::core::child::{ Completion, Job };
+import cryogate::core::child::{ Completion, Job, Outcome };
 import cryogate::core::log::{ RunLogs };
 import cryogate::core::schedule::{ Cost, Scheduler };
 import cryogate::core::wsl::{ Wsl, WslMapping };
@@ -109,8 +110,31 @@ public type struct SmithRun {
 
     /// Have the CryoSmith at `smith` write the programs of `count` seeds
     /// from `first_seed` into the work directory, from the generation
-    /// options `generation`; why it could not.
+    /// options `generation`, and again with each switch a configuration's
+    /// program is written with; why it could not.
     public write_programs(&this, smith: Str, first_seed: u64, count: u64, generation: &Array<String>, logs: &RunLogs) -> Result<(), String> {
+        this.write_batch(smith, first_seed, count, generation, this.work.as_path(), Str::new("generate"), logs)?;
+        mut written: Array<String> = Array::<String>::new();
+        for (configuration in this.configurations.iterate_references()) {
+            match (configuration.form.switch_name()) {
+                Option::Some(switch_name) => {
+                    const name: String = String::from_str(switch_name);
+                    if (written.contains(&name)) { continue; }
+                    written.push(name);
+                    mut options: Array<String> = generation.clone();
+                    options.push(f"--{switch_name}");
+                    this.write_batch(smith, first_seed, count, &options, this.layout.switched_programs(switch_name).as_path(), f"generate-{switch_name}".as_str(), logs)?;
+                }
+                Option::None => { }
+            }
+        }
+        return Result::Ok(());
+    }
+
+    /// One `cryosmith batch` into `directory`, its log's name ending with
+    /// `log`.
+    private write_batch(&this, smith: Str, first_seed: u64, count: u64, generation: &Array<String>, directory: Path, log: Str,
+                        logs: &RunLogs) -> Result<(), String> {
         mut batch: Job = Job::new(smith);
         batch.argument(Str::new("batch"));
         batch.argument(Str::new("--first-seed"));
@@ -118,9 +142,9 @@ public type struct SmithRun {
         batch.argument(Str::new("--count"));
         batch.argument(f"{count}".as_str());
         batch.argument(Str::new("--out-dir"));
-        batch.argument(this.work.as_path().as_str());
+        batch.argument(directory.as_str());
         for (option in generation.iterate_references()) { batch.argument(option.as_str()); }
-        batch.log_to(logs.file(f"{this.log_prefix.as_str()}-generate".as_str()).as_str());
+        batch.log_to(logs.file(f"{this.log_prefix.as_str()}-{log}".as_str()).as_str());
         const generated: Completion = batch.run();
         if (!generated.outcome.succeeded()) {
             return Result::Err(f"cryosmith could not write the programs: {generated.outcome.describe().as_str()}; {generated.log.as_str()}");
@@ -142,9 +166,10 @@ public type struct SmithRun {
     /// `first_seed`: one array per seed, in seed order, holding one attempt
     /// per configuration, in the configurations' order.
     public attempts(&this, first_seed: u64, count: u64, logs: &RunLogs) -> Array<Array<Attempt>> {
-        // Each formatted configuration's program laid out first; one the
-        // formatter failed on is not built (`UNFORMATTED`).
-        mut unformatted: Array<Option<Attempt>> = this.format_programs(first_seed, count, logs);
+        // Each formatted configuration's program laid out first, and each
+        // expanded one's printed; one that failed is not built (`UNPREPARED`).
+        mut unprepared: Array<Option<Attempt>> = this.format_programs(first_seed, count, logs);
+        this.expand_programs(first_seed, count, &unprepared, logs);
         mut builds: Scheduler = Scheduler::new();
         builds.set_slots(this.jobs);
         builds.fit_free_commit(this.job_megabytes());
@@ -153,8 +178,8 @@ public type struct SmithRun {
         while (offset < count) {
             const seed: u64 = first_seed.wrapping_add(offset);
             for (configuration in this.configurations.iterate_references()) {
-                if (unformatted[built_at.length()].is_some()) {
-                    built_at.push(SmithRun::UNFORMATTED);
+                if (unprepared[built_at.length()].is_some()) {
+                    built_at.push(SmithRun::UNPREPARED);
                     continue;
                 }
                 match (&configuration.level) {
@@ -178,7 +203,7 @@ public type struct SmithRun {
             const seed: u64 = first_seed.wrapping_add(offset);
             for (configuration in this.configurations.iterate_references()) {
                 const index: i64 = built_at[at];
-                if (index == SmithRun::UNFORMATTED) {
+                if (index == SmithRun::UNPREPARED) {
                     leftovers.push(Option::None);
                     ran_at.push(-1);
                 } else if (index == SmithRun::INTERPRETED) {
@@ -204,8 +229,8 @@ public type struct SmithRun {
             mut attempts: Array<Attempt> = Array::<Attempt>::new();
             for (configuration in this.configurations.iterate_references()) {
                 const index: i64 = built_at[at];
-                if (index == SmithRun::UNFORMATTED) {
-                    attempts.push(unformatted[at].take().unwrap());
+                if (index == SmithRun::UNPREPARED) {
+                    attempts.push(unprepared[at].take().unwrap());
                 } else if (index == SmithRun::INTERPRETED) {
                     attempts.push(this.interpretation(seed, configuration, &ran[ran_at[at]], logs));
                 } else if (ran_at[at] >= 0) {
@@ -235,9 +260,17 @@ public type struct SmithRun {
         return SmithRun::read(this.log(seed, configuration, Str::new("-run-errors"), logs).as_str());
     }
 
-    /// The releases the run of `seed` in `configuration` wrote.
+    /// The releases the run of `seed` in `configuration` wrote, without
+    /// places where macros moved the program's code.
     public releases(&this, seed: u64, configuration: &Configuration, logs: &RunLogs) -> ReleaseTrace {
-        return ReleaseTrace::of(configuration.name.as_str(), this.run_errors(seed, configuration, logs).as_str());
+        return SmithRun::trace(configuration, this.run_errors(seed, configuration, logs).as_str());
+    }
+
+    /// The releases in `errors`, the error stream of a run in
+    /// `configuration`.
+    private static trace(configuration: &Configuration, errors: Str) -> ReleaseTrace {
+        const written: ReleaseTrace = ReleaseTrace::of(configuration.name.as_str(), errors);
+        return if (configuration.form.has_macros()) { written.unplaced() } else { written };
     }
 
     /// The releases another run of what `configuration` built of `seed`
@@ -248,7 +281,7 @@ public type struct SmithRun {
         job.log_to(this.log(seed, configuration, Str::new("-run-again"), logs).as_str());
         job.errors_to(errors.as_str());
         job.run();
-        return ReleaseTrace::of(configuration.name.as_str(), SmithRun::read(errors.as_str()).as_str());
+        return SmithRun::trace(configuration, SmithRun::read(errors.as_str()).as_str());
     }
 
     /// Remove the executables every compiled configuration built of
@@ -271,13 +304,18 @@ public type struct SmithRun {
     /// in `--build-dir` (an older one) then still shares it with no other
     /// build.  A directory or a copy that cannot be made leaves the build
     /// with no program to read, which its attempt reports.  A formatted
-    /// configuration builds the copy `format_programs` laid out there.
+    /// configuration builds the copy `format_programs` laid out there, and an
+    /// expanded one what `expand_programs` printed there.
     private build(&this, seed: u64, configuration: &Configuration, level: Str, logs: &RunLogs) -> Job {
         const directory: PathBuf = this.layout.build_directory(seed, configuration.key.as_str());
         const program: PathBuf = this.layout.build_source(seed, configuration.key.as_str());
-        if (!configuration.formatted && Directory::create_all(directory.as_path()).is_ok()) {
+        if (!configuration.form.is_formatted() && !configuration.form.is_expanded() && Directory::create_all(directory.as_path()).is_ok()) {
             // A copy that fails is reported by the build finding no program.
-            const _: Result<i64, IoError> = File::copy(this.layout.source(seed).as_path(), program.as_path());
+            const written: PathBuf = match (configuration.form.switch_name()) {
+                Option::Some(switch_name) => { this.layout.switched_source(seed, switch_name) }
+                Option::None              => { this.layout.source(seed) }
+            };
+            const _: Result<i64, IoError> = File::copy(written.as_path(), program.as_path());
         }
         mut job: Job = this.started(configuration, configuration.compiler.as_str(), this.build_limit);
         job.argument(Str::new("build"));
@@ -320,7 +358,7 @@ public type struct SmithRun {
             const seed: u64 = first_seed.wrapping_add(offset);
             for (configuration in this.configurations.iterate_references()) {
                 failed.push(Option::None);
-                if (!configuration.formatted) { first_at.push(-1); continue; }
+                if (!configuration.form.is_formatted()) { first_at.push(-1); continue; }
                 match (this.disturb(seed, configuration)) {
                     Result::Ok(_) => { first_at.push(first.add(this.format(seed, configuration, false, logs), Cost::Light)); }
                     Result::Err(problem) => {
@@ -370,6 +408,60 @@ public type struct SmithRun {
             at++;
         }
         return failed;
+    }
+
+    /// Have each expanded configuration's `cryo expand` print each of `count`
+    /// programs from `first_seed` where its build reads it, `jobs` at once.
+    /// One that failed is put in `failed`, in `attempts`' order, as a build
+    /// that failed so.
+    private expand_programs(&this, first_seed: u64, count: u64, failed: mut &Array<Option<Attempt>>, logs: &RunLogs) -> void {
+        mut expansions: Scheduler = Scheduler::new();
+        expansions.set_slots(this.jobs);
+        expansions.fit_free_commit(this.job_megabytes());
+        mut places: Array<i64> = Array::<i64>::new();
+        mut at: i64 = 0;
+        for (offset in 0u64..count) {
+            for (configuration in this.configurations.iterate_references()) {
+                if (configuration.form.is_expanded()) {
+                    places.push(at);
+                    expansions.add(this.expand(first_seed.wrapping_add(offset), configuration, logs), Cost::Compile);
+                }
+                at++;
+            }
+        }
+        const printed: Array<Completion> = expansions.run();
+        for (index in 0..printed.length()) {
+            const done: &Completion = &printed[index];
+            const seed: u64 = first_seed.wrapping_add((places[index] / this.configurations.length()) as u64);
+            const configuration: &Configuration = &this.configurations[places[index] % this.configurations.length()];
+            const errors: String = this.log(seed, configuration, Str::new("-expand-errors"), logs);
+            match (Observation::of_build(&done.outcome, SmithRun::read(errors.as_str()).as_str())) {
+                Option::Some(observation) => {
+                    failed[places[index]] = Option::Some(Attempt {
+                        observation: observation, stage: Stage::Build,
+                        reason: f"cryo expand failed: {done.outcome.describe().as_str()}; see {errors}", leftover: Option::None,
+                    });
+                }
+                Option::None => { }
+            }
+        }
+    }
+
+    /// `configuration`'s `cryo expand` of `seed`'s program written with
+    /// macros, printed where its build reads it, under the build limit and the
+    /// memory cap.
+    private expand(&this, seed: u64, configuration: &Configuration, logs: &RunLogs) -> Job {
+        // A directory that cannot be made leaves the build with no program to
+        // read, which its attempt reports.
+        const _: Result<(), IoError> = Directory::create_all(this.layout.build_directory(seed, configuration.key.as_str()).as_path());
+        mut job: Job = this.started(configuration, configuration.compiler.as_str(), this.build_limit);
+        job.argument(Str::new("expand"));
+        job.argument(this.layout.switched_source(seed, configuration.form.switch_name().unwrap()).as_path().as_str());
+        this.give_stdlib(&job);
+        job.directory(this.work.as_path().as_str());
+        job.log_to(this.layout.build_source(seed, configuration.key.as_str()).as_path().as_str());
+        job.errors_to(this.log(seed, configuration, Str::new("-expand-errors"), logs).as_str());
+        return job;
     }
 
     /// Write `seed`'s program with its layout disturbed to where
@@ -453,10 +545,10 @@ public type struct SmithRun {
     }
 
     /// `built_at`'s marks for a configuration nothing was built for: the
-    /// interpreter, which runs the program itself, and a formatted
-    /// configuration whose formatter failed.
+    /// interpreter, which runs the program itself, and a configuration whose
+    /// program `cryo fmt` or `cryo expand` failed on.
     const INTERPRETED: i64 = -1;
-    const UNFORMATTED: i64 = -2;
+    const UNPREPARED: i64 = -2;
 
     /// The run of `seed`'s build in `configuration`.
     private execute(&this, seed: u64, configuration: &Configuration, logs: &RunLogs) -> Job {
@@ -653,8 +745,14 @@ public type struct SmithRun {
         const level: String = SmithRun::level(configuration);
         const quoted: String = CorpusJudge::first_lines(errors.as_str(), output.as_str());
         const both: String = f"{errors.as_str()}\n{output.as_str()}";
+        const outcome: Outcome = configuration.outcome_of(&done.outcome);
+        const observed: Option<Observation> = if (configuration.form.is_compile_time()) {
+            Observation::of_compile_time_build(&outcome, both.as_str())
+        } else {
+            Observation::of_build(&outcome, both.as_str())
+        };
         return Attempt {
-            observation: Observation::of_build(&configuration.outcome_of(&done.outcome), both.as_str()).unwrap(),
+            observation: observed.unwrap(),
             stage:       Stage::Build,
             reason:      f"--opt-level={level} build failed ({done.outcome.describe().as_str()}): {quoted.as_str()}",
             leftover:    Option::None,

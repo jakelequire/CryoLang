@@ -7,7 +7,7 @@
 namespace compiler::typeck::writes;
 
 import compiler::ast::{ AsmOpDir, ReceiverForm };
-import compiler::diag::{ SourceSpan };
+import compiler::diag::{ DiagnosticSnapshot, SourceSpan };
 import compiler::hir::{ BinaryOperator, HirAssemblyOperand, HirExpression, HirExpressionId, HirExpressionKind, HirLocal, HirLocalId, HirLocalKind, HirOrigin };
 import compiler::lex::{ TokenType };
 import compiler::names::{ DefId, LangItem, ResBase };
@@ -15,7 +15,7 @@ import compiler::typeck::{
     BodyChecker, ConstantReading, DecidingBinding, DecidingExpression, DeclaredType, GivenTo, MemberAnswer, OperatorAnswer, OperatorTraitMap, PlaceAccess,
     PlaceRefusals, ReadOnlyCause,
 };
-import compiler::types::{ GlobalEntry, RefMutability, Type, TypeCheckResult, TypeKind, TypeRef };
+import compiler::types::{ GlobalEntry, HirConstants, RefMutability, Type, TypeCheckResult, TypeKind, TypeRef };
 import std::fmt;
 
 implement struct BodyChecker {
@@ -36,7 +36,7 @@ implement struct BodyChecker {
         const given: TypeRef = this.expression(place, inner);
         if (!given.is_valid()) { return given; }
         if (written.origin == HirOrigin::Written) {
-            match (&this.owner.expression(place).kind) {
+            match (&this.owner.expression(this.standing(place)).kind) {
                 HirExpressionKind::Literal(_) => {
                     this.places().address_of_literal(written.span);
                     return TypeRef::invalid();
@@ -109,6 +109,7 @@ implement struct BodyChecker {
         if (!held.is_valid()) { return held; }
         const span: SourceSpan = this.owner.expression(id).span;
         const op: TokenType = operator.token();
+        const before: DiagnosticSnapshot = this.ctx.diagnostics.snapshot();
         const given: TypeRef = match (this.constant_of(value)) {
             Option::Some(constant) => {
                 const reading: ConstantReading = this.literals.stored_back(&constant, held);
@@ -119,7 +120,7 @@ implement struct BodyChecker {
         if (this.refuse_negative(op, true, place, held, value, false, span)) { return this.assignment_type(id, held); }
         this.check_written_place(place, "");
         this.write_through(place);
-        if (!given.is_valid()) { return this.assignment_type(id, held); }
+        if (!given.is_valid() || (this.ctx.diagnostics.errors_since(before) == 0 && this.refuse_no_value(value, given))) { return this.assignment_type(id, held); }
         if (this.is_open_operation(held, given)) {
             this.open_operator(id, op, place, held, value, given, TypeRef::invalid());
             return this.assignment_type(id, held);
@@ -136,7 +137,7 @@ implement struct BodyChecker {
                 if (result.success) {
                     this.refuse_shift(operator, held, value);
                 } else if (!this.operators().missing_implementation(held, &OperatorTraitMap::for_binary(op), op, span)) {
-                    this.operators().binary(&result, span);
+                    this.operators().assignment(&result, op, &this.written_operand(place, held), &this.written_operand(value, given), span);
                 }
             }
         }
@@ -156,9 +157,10 @@ implement struct BodyChecker {
 
     // ---- Places ----
 
-    /// Check that `id`, which an assignment, `++` or `--` (`op`, empty for
+    /// Check that `place`, which an assignment, `++` or `--` (`op`, empty for
     /// an assignment) stores into, is a place, and one that may be written.
-    check_written_place(&this, id: HirExpressionId, op: string) -> void {
+    check_written_place(&this, place: HirExpressionId, op: string) -> void {
+        const id: HirExpressionId = this.standing(place);
         if (this.is_place(id)) {
             this.check_writable(id);
             return;
@@ -166,26 +168,45 @@ implement struct BodyChecker {
         // One with no type that waits for none was refused where it failed
         // to type.
         if (!this.results.type_of(id).is_valid() && this.results.waits_for(id).is_none()) { return; }
+        this.places().not_a_place(this.what_it_is(id), op, this.owner.expression(id).span);
+    }
+
+    /// Whether `id` is held by storage the program can change: a place, or what
+    /// an indirection leads to.
+    is_held(&this, id: HirExpressionId) -> boolean { return this.indirection(id).is_some() || this.is_place(id); }
+
+    /// `id`, a value and no place, for a message.
+    what_it_is(&this, id: HirExpressionId) -> string {
         const written: &HirExpression = this.owner.expression(id);
-        const what: string = match (&written.kind) {
+        return match (&written.kind) {
             HirExpressionKind::Literal(_)   => { "a literal" }
+            HirExpressionKind::Code(_)      => { "the code a macro is given" }
+            HirExpressionKind::Template(_)  => { "code written as a value" }
             HirExpressionKind::Call(_, _)   => { "the result of a call" }
+            HirExpressionKind::Site(_)      => { "the result of a macro" }
+            HirExpressionKind::Run(run) if (run.pass.is_some()) => { "an item of a `#for`, known while compiling" }
+            HirExpressionKind::Run(_)       => { "what a call gave while compiling" }
             HirExpressionKind::Path(path)   => { fmt::format("`%s`, which names no variable", this.path_text(&path)).into_raw() }
             HirExpressionKind::Cast(_, _)   => { "the result of a cast" }
             HirExpressionKind::Struct(_, _) => { "a struct literal" }
             HirExpressionKind::Tuple(_)     => { "a tuple" }
             HirExpressionKind::Array(_)     => { "an array literal" }
+            HirExpressionKind::Captured(_) if (written.span.is_named_by_pass(this.ctx.source_text(written.span))) => { "an item of a `#for`, known while compiling" }
+            HirExpressionKind::Captured(_)  => { f"`{this.ctx.source_text(written.span)}`, whose value this code keeps as it was where the code is written".into_raw() }
+            _ if (this.results.asked.contains_key(&id.index)) => { "what the program says of itself" }
             HirExpressionKind::Member(_, _) => { "a field of a value no variable holds" }
             HirExpressionKind::Index(_, _)  => { "an element of a value no variable holds" }
             _                               => { "a computed value" }
         };
-        this.places().not_a_place(what, op, written.span);
     }
 
-    /// Whether `id` names storage the program can store into: a variable, a
+    /// Whether `place` names storage the program can store into: a variable, a
     /// dereference, or a field or an element that is reached through an
     /// indirection or is part of such a place.
-    private is_place(&this, id: HirExpressionId) -> boolean {
+    private is_place(&this, place: HirExpressionId) -> boolean {
+        const id: HirExpressionId = this.standing(place);
+        // What a piece of the program says lies nowhere.
+        if (this.results.asked.contains_key(&id.index)) { return false; }
         return match (&this.owner.expression(id).kind) {
             HirExpressionKind::Local(_) | HirExpressionKind::Dereference(_) => { true }
             HirExpressionKind::Path(path) => {
@@ -199,9 +220,10 @@ implement struct BodyChecker {
         };
     }
 
-    /// Refuse a write to the place `id` where its binding is `const`, or
+    /// Refuse a write to `place` where its binding is `const`, or
     /// where the indirection it is reached through only reads.
-    private check_writable(&this, id: HirExpressionId) -> void {
+    private check_writable(&this, place: HirExpressionId) -> void {
+        const id: HirExpressionId = this.standing(place);
         const written: &HirExpression = this.owner.expression(id);
         match (&written.kind) {
             HirExpressionKind::Local(local) => {
@@ -211,7 +233,9 @@ implement struct BodyChecker {
                     return;
                 }
                 if (this.is_writable_local(local) || binding.kind == HirLocalKind::Receiver) { return; }
-                this.places().immutable_binding(this.ctx.resolve_str(binding.name), this.writable_keyword(local), written.span);
+                const name: string = this.ctx.resolve_str(binding.name);
+                if (this.is_macro_parameter(local)) { this.places().macro_parameter(name, this.writable_keyword(local), written.span); return; }
+                this.places().immutable_binding(name, this.writable_keyword(local), written.span);
             }
             HirExpressionKind::Dereference(_)    => {
                 match (this.read_out_of(id)) {
@@ -222,10 +246,23 @@ implement struct BodyChecker {
             HirExpressionKind::Member(object, _) => { this.check_part_writable(object, this.indirection(object), written.span); }
             HirExpressionKind::Index(array, _)   => { this.check_part_writable(array, this.element_access(array), written.span); }
             HirExpressionKind::Path(path) if (!this.place_access(id).is_writable()) => {
-                this.places().immutable_binding(this.path_text(&path), SourceSpan::none(), written.span);
+                const found: Option<string> = match (path.inserted) {
+                    Option::Some(run) => { this.constant_given(run) }
+                    Option::None      => { Option::None }
+                };
+                match (found) {
+                    Option::Some(each) => { this.places().found_constant(this.path_text(&path), each, written.span); }
+                    Option::None       => { this.places().immutable_binding(this.path_text(&path), SourceSpan::none(), written.span); }
+                }
             }
             _ => { }
         }
+    }
+
+    /// Whether `local` is a parameter of a macro, which a call gives its value
+    /// where the code is pasted.
+    private is_macro_parameter(&this, local: HirLocalId) -> boolean {
+        return this.owner.local(local).kind == HirLocalKind::Parameter && HirConstants::initializer_of(this.owner, local).is_some();
     }
 
     /// Refuse a write at `span` to a part of `holder` that `through`, the
@@ -304,11 +341,12 @@ implement struct BodyChecker {
         return if (this.is_captured(local)) { SourceSpan::none() } else { this.owner.local(local).keyword };
     }
 
-    /// What stops `id` being written: for a local how it is declared, for a
+    /// What stops `place` being written: for a local how it is declared, for a
     /// global whether it is a constant, for a place behind a pointer or a
     /// reference what that gives, and for a part of a place what stops that.
     /// A value nothing holds is the program's own.
-    place_access(&this, id: HirExpressionId) -> PlaceAccess<HirExpressionId> {
+    place_access(&this, place: HirExpressionId) -> PlaceAccess<HirExpressionId> {
+        const id: HirExpressionId = this.standing(place);
         match (&this.owner.expression(id).kind) {
             HirExpressionKind::Local(local) => {
                 const binding: &HirLocal = this.owner.local(local);

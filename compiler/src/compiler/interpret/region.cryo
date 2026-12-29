@@ -7,17 +7,42 @@ namespace compiler::interpret::region;
 import compiler::interpret::{ ByteRun };
 import std::core::drop::{ Drop };
 import std::ffi::libc;
+import std::sync::atomic::{ Atomic, MemoryOrder };
 import std::sys::syscall;
+
+/// The range of a run that has ended, for the next one to take; 0 where there
+/// is none.  The host takes longer to give a range of this size back, or its
+/// memory, than most code that runs while compiling takes to run.  The bits
+/// below a page's size say how many of its first pages still have memory.
+private const g_left: Atomic<u64> = Atomic::<u64>::new(0);
+
+/// The space of registers of a thread that has ended, with memory for one page,
+/// for the next thread to take; 0 where there is none.
+private const g_left_registers: Atomic<u64> = Atomic::<u64>::new(0);
 
 type struct Region {
     /// The range's first address; 0 when the host had no such range.
     start: u64;
+    /// How many of its bytes, from the first on, have been given memory.
+    private given: u64;
+    /// How many had memory when the range was taken: they are marked as
+    /// holding nothing, and what an earlier run put there is still there.
+    private kept: u64;
+    /// How many bytes of storage have memory for the program now.
+    held: u64;
+    /// Whether all that was given memory still has it.
+    private is_whole: boolean;
+    /// Whether anything but the interpreter may read or write what is there.
+    private is_open: boolean;
 
     /// How much storage a program can have at once.
     const SPAN: u64 = 1 << 40;
 
     /// The bytes of a page: storage is given memory in whole pages.
     const PAGE: u64 = 1 << 16;
+
+    /// The most memory that is left for the next run.
+    private const MOST_KEPT: u64 = 16 * Region::PAGE;
 
     /// Where the range is asked for: the same addresses in every run, and
     /// far from where either system puts anything else.  A host that has
@@ -27,23 +52,75 @@ type struct Region {
     /// The marks and the origins stand after the bytes they are about.
     private const TAKEN: u64 = 3 * Region::SPAN;
 
-    static reserve() -> Region { return Region { start: reserve_addresses(Region::ASKED_FOR, Region::TAKEN) }; }
+    /// How many bytes of memory each byte of storage takes: its own, its mark
+    /// and its origin.
+    const FOR_EACH: u64 = 3;
+
+    static reserve() -> Region {
+        const left: u64 = g_left.swap(0, MemoryOrder::AcqRel);
+        const pages: u64 = left % Region::PAGE;
+        const start: u64 = if (left != 0) { left - pages } else { reserve_addresses(Region::ASKED_FOR, Region::TAKEN) };
+        return Region { start: start, given: 0, held: 0, kept: pages * Region::PAGE, is_whole: true, is_open: false };
+    }
+
+    /// Whether the `count` bytes from `at` had memory from the start.
+    private is_kept(&this, at: u64, count: u64) -> boolean { return at + count - this.start <= this.kept; }
 
     /// Give memory to `count` bytes from `at`, both of whole pages: whether
     /// the host had it.  None of the bytes holds anything.
-    commit(&this, at: u64, count: u64) -> boolean {
-        return this.start != 0 && give_memory(at, count) && give_memory(at + Region::SPAN, count) && give_memory(at + 2 * Region::SPAN, count);
+    commit(mut &this, at: u64, count: u64) -> boolean {
+        if (this.start == 0) { return false; }
+        if (at + count - this.start > this.given) { this.given = at + count - this.start; }
+        const is_given: boolean = this.is_kept(at, count) || give_memory(at, count) && give_memory(at + Region::SPAN, count) && give_memory(at + 2 * Region::SPAN, count);
+        if (is_given) { this.held += count; }
+        return is_given;
     }
 
-    /// Give the memory of `count` bytes from `at` back to the host.
-    withdraw(&this, at: u64, count: u64) -> void {
+    /// End the use of `count` bytes from `at`, which hold nothing then: their
+    /// memory goes back to the host, but for what is kept anyway.
+    withdraw(mut &this, at: u64, count: u64) -> void {
+        this.held -= count;
+        if (this.is_kept(at, count)) {
+            this.mark_empty(at, count);
+            return;
+        }
+        this.is_whole = false;
+        if (at - this.start < this.kept) {
+            if (this.kept > this.given) { this.given = this.kept; }
+            this.kept = at - this.start;
+        }
+        this.give_back(at, count);
+    }
+
+    private mark_empty(&this, at: u64, count: u64) -> void { libc::memset((at + Region::SPAN) as mut u8*, 0, count); }
+
+    private give_back(&this, at: u64, count: u64) -> void {
         take_memory(at, count);
         take_memory(at + Region::SPAN, count);
         take_memory(at + 2 * Region::SPAN, count);
     }
 
     /// Let the host run the `count` bytes from `at` as code.
-    let_run(&this, at: u64, count: u64) -> void { let_run(at, count); }
+    let_run(mut &this, at: u64, count: u64) -> void {
+        this.open();
+        let_run(at, count);
+    }
+
+    /// Let C and the machine's own code at what is there, which they read
+    /// marked or not: where this run has nothing yet are zeros from now on, as
+    /// in memory the host gives, and not what an earlier run left.
+    open(mut &this) -> void {
+        if (this.is_open) { return; }
+        this.is_open = true;
+        for (mut at: u64 = this.start; at < this.start + this.kept; at += 8) {
+            const marks: u64 = *((at + Region::SPAN) as u64*);
+            if (marks == 0) {
+                *(at as mut u64*) = 0;
+            } else {
+                for (byte in at..at + 8) { if (*((byte + Region::SPAN) as u8*) == 0) { *(byte as mut u8*) = 0; } }
+            }
+        }
+    }
 
     /// Whether `at` is in the range, given memory or not.
     spans(&this, at: u64) -> boolean { return at >= this.start && at - this.start < Region::TAKEN; }
@@ -57,9 +134,16 @@ type struct Region {
         };
     }
 
-    /// Give the whole range back.
+    /// End the use of the range: it is left for the next run, or given back
+    /// where one is left already.  Its memory is left with it where that is
+    /// little and only the interpreter wrote it.
     release(mut &this) -> void {
-        if (this.start != 0) { release_addresses(this.start, Region::TAKEN); }
+        if (this.start == 0) { return; }
+        const held: u64 = if (this.given > this.kept) { this.given } else { this.kept };
+        const is_left: boolean = this.is_whole && !this.is_open && held <= Region::MOST_KEPT;
+        if (is_left) { this.mark_empty(this.start, this.given); } else if (held > 0) { this.give_back(this.start, held); }
+        const pages: u64 = if (is_left) { held / Region::PAGE } else { 0 };
+        if (g_left.compare_exchange(0, this.start + pages, MemoryOrder::AcqRel, MemoryOrder::Relaxed).is_err()) { release_addresses(this.start, Region::TAKEN); }
         this.start = 0;
     }
 }
@@ -82,6 +166,19 @@ type struct GrowingSpace {
         this.given = this.start;
     }
 
+    /// Take the range that `leave` left, or reserve one.
+    take_left(mut &this) -> void {
+        this.start = g_left_registers.swap(0, MemoryOrder::AcqRel);
+        if (this.start == 0) { this.take(); } else { this.given = this.start + Region::PAGE; }
+    }
+
+    /// End the use of the range: it is left for the next thread, unless it has
+    /// more memory than most use, or one is left already.  What is in it stays.
+    leave(mut &this) -> void {
+        if (this.start == 0 || this.given != this.start + Region::PAGE) { return; }
+        if (g_left_registers.compare_exchange(0, this.start, MemoryOrder::AcqRel, MemoryOrder::Relaxed).is_ok()) { this.start = 0; }
+    }
+
     /// Have memory up to `end`: whether the range and the host had it.
     reaches(mut &this, end: u64) -> boolean {
         if (end <= this.given) { return true; }
@@ -94,8 +191,7 @@ type struct GrowingSpace {
     /// Let the host run what lies between `from` and `end`, which it has
     /// memory for.
     let_run(&this, from: u64, end: u64) -> void {
-        // Pages count from the range's start, which may be on none of theirs.
-        const first: u64 = this.start + (from - this.start) / Region::PAGE * Region::PAGE;
+        const first: u64 = from / Region::PAGE * Region::PAGE;
         let_run(first, (end - first + Region::PAGE - 1) / Region::PAGE * Region::PAGE);
     }
 }
@@ -107,6 +203,8 @@ implement trait Drop for struct GrowingSpace {
     }
 }
 
+/// Reserve `count` bytes that begin a page of the program's, at `wanted` where
+/// that is free: where they are, or 0.
 ![target(windows)]
 private function reserve_addresses(wanted: u64, count: u64) -> u64 {
     const there: u64 = syscall::VirtualAlloc(wanted as u8*, count, syscall::MEM_RESERVE, syscall::PAGE_READWRITE) as u64;
@@ -133,9 +231,16 @@ private function release_addresses(at: u64, count: u64) -> void { syscall::Virtu
 
 ![target(unix)]
 private function reserve_addresses(wanted: u64, count: u64) -> u64 {
+    // The host's own pages are smaller: what is before the first of the
+    // program's, and after the bytes, is given back.
     const flags: i32 = libc::MAP_PRIVATE | libc::MAP_ANONYMOUS | libc::MAP_NORESERVE;
-    const there: i64 = libc::mmap(wanted as u8*, count, libc::PROT_NONE, flags, -1, 0) as i64;
-    return if (there == libc::MAP_FAILED_VALUE) { 0 } else { there as u64 };
+    const there: i64 = libc::mmap(wanted as u8*, count + Region::PAGE, libc::PROT_NONE, flags, -1, 0) as i64;
+    if (there == libc::MAP_FAILED_VALUE) { return 0; }
+    const start: u64 = (there as u64 + Region::PAGE - 1) / Region::PAGE * Region::PAGE;
+    const before: u64 = start - there as u64;
+    if (before > 0) { release_addresses(there as u64, before); }
+    release_addresses(start + count, Region::PAGE - before);
+    return start;
 }
 
 ![target(unix)]

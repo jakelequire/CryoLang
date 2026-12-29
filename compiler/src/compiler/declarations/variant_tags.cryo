@@ -1,6 +1,6 @@
 /// The tags an enum's variants take, judged one variant after another as
-/// their discriminants are folded.  Refused here: a discriminant that is not
-/// a compile-time integer (E0065), an operation in one that overflows its
+/// their discriminants are folded.  Refused here: a base that is no integer
+/// type (E0066), a discriminant that is not a compile-time integer (E0065), an operation in one that overflows its
 /// type (E0465), a tag no 64-bit pattern holds or the enum's declared
 /// integer base does not (E0010), and a tag two variants share (E0064) - an
 /// explicit one or one a variant takes after its predecessor's.
@@ -9,7 +9,7 @@ namespace compiler::declarations::variant_tags;
 
 import compiler::diag::{ Diagnostic, ErrorCode, SourceSpan };
 import compiler::typeck::{ CompilationContext };
-import compiler::types::{ ConstantValue, FoldedInteger, IntegerKind, Type, TypeKind, TypeRef };
+import compiler::types::{ ConstantValue, FoldedInteger, HirConstants, IntegerKind, LacksConstant, Type, TypeKind, TypeRef };
 import compiler::names::{ SymbolStr };
 import std::fmt;
 
@@ -42,46 +42,73 @@ public:
         };
     }
 
+    /// Whether tags can be stored in `base`: an integer type.
+    static holds_tags(ctx: mut CompilationContext*, base: TypeRef) -> boolean {
+        const recorded: Type* = ctx.type_arena.lookup(base);
+        return recorded != null && recorded.kind == TypeKind::Int;
+    }
+
+    /// Refuse `base`, written at `at`, for the tags of the enum `name`.
+    static refuse_base(ctx: mut CompilationContext*, name: SymbolStr, base: TypeRef, at: SourceSpan) -> void {
+        const shown: string = ctx.type_resolver.message_display(base);
+        ctx.emit_diagnostic(Diagnostic::error(ErrorCode::E0066_ENUM_BASE_NOT_AN_INTEGER,
+            f"the discriminants of `{ctx.intern_table.resolve(name)}` cannot be `{shown}`, which is no integer type")
+            .at_with_label(at, "not an integer type")
+            .help(f"write an integer type, as in `type enum {ctx.intern_table.resolve(name)} : u8`, or leave it out for `i32`"));
+    }
+
     /// The next variant takes no tag.
     skip(mut &this) -> void { this.tags.push(0); }
 
-    /// Whether `written`, what the next variant's discriminant at `at` folds
+    /// Whether `value`, what the next variant's discriminant at `at` folds
     /// to, is a value a tag can have; where it is not it is refused, and the
-    /// variant takes no tag.  `misread` is the variant of this enum the
-    /// discriminant is the bare name of, where it is one's and names
-    /// nothing: a variant is named through its enum.
-    admits(mut &this, variant: SymbolStr, at: SourceSpan, written: Option<ConstantValue>, misread: Option<SymbolStr>) -> boolean {
-        match (written) {
-            Option::None => {
-                const help: string = match (misread) {
-                    Option::Some(named) => {
-                        const leaf: string = this.ctx.intern_table.resolve(named);
-                        fmt::format("`%s` is a variant of `%s`, and a variant is named through its enum: write `%s::%s`",
-                            leaf, this.name, this.name, leaf).into_raw()
-                    }
-                    Option::None => {
-                        fmt::format("a compile-time integer is an integer literal, a named constant, a variant written `%s::Variant`, a cast between integer types, or arithmetic over them",
-                            this.name).into_raw()
-                    }
-                };
-                this.ctx.emit_diagnostic(Diagnostic::error(
-                    ErrorCode::E0065_NON_CONST_ENUM_DISCRIMINANT,
-                    fmt::format("the discriminant of `%s` is not a compile-time integer", this.ctx.intern_table.resolve(variant)))
-                    .at_with_label(at, "not a compile-time integer")
-                    .help(help));
-                this.skip();
-                return false;
-            }
-            Option::Some(value) => {
-                if (value.overflow.is_none()) { return true; }
-                match (value.overflow_within(at, "where the discriminant is computed, in its operands' types")) {
-                    Option::Some(refusal) => { this.ctx.emit_diagnostic(refusal); }
-                    Option::None          => { }
-                }
-                this.skip();
-                return false;
-            }
+    /// variant takes no tag.
+    admits(mut &this, at: SourceSpan, value: &ConstantValue) -> boolean {
+        if (value.overflow.is_none()) { return true; }
+        match (value.overflow_within(at, "where the discriminant is computed, in its operands' types")) {
+            Option::Some(refusal) => { this.ctx.emit_diagnostic(refusal); }
+            Option::None          => { }
         }
+        this.skip();
+        return false;
+    }
+
+    /// Refuse the discriminant at `at` of the next variant, `variant`, which is
+    /// no constant because of `lacks`; the variant takes no tag.  `misread` is the
+    /// variant of this enum the discriminant is the bare name of, where it is
+    /// one's and names nothing: a variant is named through its enum.
+    refuse(mut &this, variant: SymbolStr, at: SourceSpan, misread: Option<SymbolStr>, lacks: LacksConstant) -> void {
+        this.skip();
+        const refusal: Diagnostic = Diagnostic::error(ErrorCode::E0065_NON_CONST_ENUM_DISCRIMINANT,
+            fmt::format("the discriminant of `%s` is not a compile-time integer", this.ctx.intern_table.resolve(variant)));
+        const help: string = match (misread) {
+            Option::Some(named) => {
+                const leaf: string = this.ctx.intern_table.resolve(named);
+                fmt::format("`%s` is a variant of `%s`, and a variant is named through its enum: write `%s::%s`",
+                    leaf, this.name, this.name, leaf).into_raw()
+            }
+            Option::None        => {
+                match (lacks) {
+                    LacksConstant::Refused    => { return; }
+                    LacksConstant::Call(call) => {
+                        this.ctx.emit_diagnostic(HirConstants::due_to_call(refusal, call));
+                        return;
+                    }
+                    LacksConstant::Size(size) => {
+                        this.ctx.emit_diagnostic(HirConstants::due_to_size(refusal, size));
+                        return;
+                    }
+                    LacksConstant::Unknown(unknown) => {
+                        this.ctx.emit_diagnostic(HirConstants::due_to_unknown(refusal, &unknown));
+                        return;
+                    }
+                    LacksConstant::Other      => { }
+                }
+                fmt::format("a compile-time integer is an integer literal, a named constant, a variant written `%s::Variant`, a cast between integer types, or arithmetic over them",
+                    this.name).into_raw()
+            }
+        };
+        this.ctx.emit_diagnostic(refusal.at_with_label(at, "not a compile-time integer").help(help));
     }
 
     /// Give `tag` to the next variant, `variant`, written at `span` with its

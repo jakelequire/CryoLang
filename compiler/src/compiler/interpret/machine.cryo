@@ -13,10 +13,12 @@
 namespace compiler::interpret::machine;
 
 import compiler::diag::{ SourceSpan };
-import compiler::typeck::{ CompilationContext };
+import compiler::ast::{ CodeQuestion };
+import compiler::hir::{ CodeTemplate };
+import compiler::typeck::{ CodeAnswer, CodeQuestions, CompilationContext, GivenText, TextPart };
 import compiler::thir::{ IntegerKind, IntegerOperation, ReleaseTrace, TrueValue };
-import compiler::interpret::{ AccessFault, Address, Allocation, AllocationKind, Awaited, FloatValue, Foreign, Layout, Meaning, Memory, Scalar, ScalarForm, Signals, Stop, SystemObject, Threads };
-import compiler::types::{ DeclarationIndex, FloatKind, GlobalEntry, OverloadId, Type, TypeArena, TypeKind, TypeLayouts, TypeRef };
+import compiler::interpret::{ AccessFault, Address, Allocation, AllocationKind, Awaited, FloatValue, Foreign, HostProcess, KeptTypes, Layout, Meaning, Memory, Scalar, ScalarForm, Signals, Stop, SystemObject, Threads };
+import compiler::types::{ DeclarationIndex, FloatKind, GlobalEntry, OverloadId, StaticData, Type, TypeArena, TypeKind, TypeLayouts, TypeRef };
 import compiler::names::{ DefId, DefKey, IntrinsicKind, LangItem };
 import compiler::mir::{ MirInstance };
 import std::collections::hashmap::{ HashMap };
@@ -32,13 +34,14 @@ type struct Located {
     held:    TypeRef;
 }
 
-/// A place in the source and the function it is in, by where the compiler
-/// keeps their texts.
+/// A place in the source, the function it is in and what pasted it there, by
+/// where the compiler keeps each.
 type struct LocationKey with [Eq, Hash] {
     file:   u64;
     line:   u32;
     column: u32;
     inside: u64;
+    pasted: u64;
 }
 
 /// A machine rule's argument: its value and its type as given at the call.
@@ -71,6 +74,27 @@ type enum AtomicUpdate {
     Swap;
 }
 
+/// Told now and then that the program is still running.
+type trait RunWatcher {
+    /// A thread of the program has run for its share of steps.
+    runs_on(mut &this) -> void;
+}
+
+/// Takes what code that runs while compiling gives the compiler as it goes.
+type trait RunReceiver {
+    /// The types whose values are made ready before they are given.
+    made_ready(&this) -> KeptTypes*;
+
+    /// The number of the piece of code that `template` makes: `values` are the
+    /// type each of its type parameters is, and then a borrow of each value it
+    /// reads, which are read at once.
+    make(mut &this, machine: &Machine, template: &CodeTemplate, values: &[MachineArgument], span: SourceSpan) -> Result<u64, Stop>;
+
+    /// The names of the `#for` are `values` in the next pass.  They are read at
+    /// once: the program may release what they lead to.
+    keep(mut &this, machine: &Machine, values: &[MachineArgument], span: SourceSpan) -> Result<(), Stop>;
+}
+
 type struct Machine {
     ctx:    mut CompilationContext*;
     trace:  ReleaseTrace;
@@ -83,6 +107,9 @@ type struct Machine {
     /// The count of steps at which the running thread's share is used up or
     /// the limit passed.
     pause_at:     u64;
+    watcher:      Option<virtual mut &RunWatcher>;
+    /// None for a program that does not run while another is compiled.
+    receiver:     Option<virtual mut &RunReceiver>;
     threads:      Threads;
     /// What the program's handles and descriptors name, by number.
     objects:      [SystemObject];
@@ -98,6 +125,9 @@ type struct Machine {
     /// The read-only bytes made for each text of the program, by where the
     /// compiler keeps the text.
     literals:     HashMap<u64, Address>;
+    /// The text that the storage of each literal, and of each constant that is a
+    /// copy of one, is, by its number.
+    kept_texts:   HashMap<i64, string>;
     /// The `Location` made for each place of the program.
     locations:    HashMap<LocationKey, Address>;
     /// The storage of each module-level variable reached so far that the
@@ -115,6 +145,10 @@ type struct Machine {
     /// How C is called, and calls back.
     c:            Foreign;
     signals:      Signals;
+    /// What the program did to the process it runs in.
+    process:      HostProcess;
+    /// Whether the run may do nothing but work out what it gives (`shut_off`).
+    is_shut_off:  boolean;
 
     /// A machine for the program analysed in `ctx`, stopping after
     /// `step_limit` steps.
@@ -124,13 +158,29 @@ type struct Machine {
         mut made: Machine = Machine {
             ctx: ctx, layout: Layout::new(ctx.type_arena), memory: Memory::new(),
             trace: ReleaseTrace { ctx: ctx }, error_stream: Address::null(),
-            steps: 0, step_limit: step_limit, pause_at: 0, threads: Threads::new(), objects: [], storage_keys: 0, random_state: 0, fixed_random: false, arguments: [],
-            literals: HashMap::<u64, Address>::new(), locations: HashMap::<LocationKey, Address>::new(), globals: HashMap::<DefKey, Address>::new(), unmade: [],
+            steps: 0, step_limit: step_limit, pause_at: 0, watcher: Option::None, receiver: Option::None, threads: Threads::new(), objects: [], storage_keys: 0, random_state: 0, fixed_random: false, arguments: [],
+            literals: HashMap::<u64, Address>::new(), kept_texts: HashMap::<i64, string>::new(), locations: HashMap::<LocationKey, Address>::new(), globals: HashMap::<DefKey, Address>::new(), unmade: [],
             functions: HashMap::<OverloadId, Address>::new(), lambdas: HashMap::<u64, Address>::new(), tables: HashMap::<u64, Address>::new(),
-            lists: [], c: Foreign::none(), signals: Signals::new(),
+            lists: [], c: Foreign::none(), signals: Signals::new(), process: HostProcess::new(), is_shut_off: false,
         };
         made.begin_share();
         return made;
+    }
+
+    /// Let the run do nothing but work out what it gives, in no more than `bytes` of
+    /// memory: it is refused as soon as it would write, wait, or ask the system.
+    shut_off(mut &this, bytes: i64) -> void {
+        this.is_shut_off = true;
+        this.memory.allow(bytes);
+    }
+
+    /// Whether the foreign function `symbol` does nothing outside the program's memory.
+    static is_of_memory(symbol: string) -> boolean {
+        return match (symbol) {
+            "malloc" | "aligned_alloc" | "_aligned_malloc" | "free" | "_aligned_free" | "realloc" | "memcpy" | "memmove" | "memset" | "memcmp"
+            | "memchr" | "strlen" | "__cryo_out_of_memory" => { true }
+            _ => { false }
+        };
     }
 
     /// The limit of a run that is stopped after no count of steps.
@@ -148,21 +198,46 @@ type struct Machine {
     /// Refuse to go on where the host had no memory for the program's own
     /// storage.
     has_storage(&this, span: SourceSpan) -> Result<(), Stop> {
+        if (this.memory.is_over) { return Result::Err(Stop::memory_limit(this.memory.limit, span)); }
         if (this.memory.exhausted) { return Result::Err(Machine::not_covered("storage the host has no memory for", span)); }
         return Result::Ok(());
     }
 
-    /// How a run whose `main` gave `code` ended: one that leaves a heap
-    /// block allocated that no module-level variable leads to has leaked,
-    /// which is a violation, unless a thread still runs that may yet have
-    /// freed it.
-    finish(&this, code: i32, span: SourceSpan) -> Result<i32, Stop> {
-        if (this.threads.are_several()) { return Result::Ok(code); }
+    /// Give `values` to who goes through the items of a `#for`.
+    keep(mut &this, values: &[MachineArgument], span: SourceSpan) -> Result<(), Stop> {
+        return match (&this.receiver) {
+            Option::Some(receiver) => {
+                receiver.keep(&this, values, span)?;
+                this.memory.stays_within(0);
+                this.has_storage(span)
+            }
+            Option::None           => { Result::Err(Machine::violation("items that nothing goes through", span)) }
+        };
+    }
+
+    /// The piece of code that `template` makes of `values`.
+    make(mut &this, template: &CodeTemplate, values: &[MachineArgument], span: SourceSpan) -> Result<Scalar, Stop> {
+        return match (&this.receiver) {
+            Option::Some(receiver) => {
+                const made: Scalar = Machine::code(receiver.make(&this, template, values, span)?);
+                this.memory.stays_within(0);
+                this.has_storage(span)?;
+                Result::Ok(made)
+            }
+            Option::None           => { Result::Err(Machine::violation("code written as a value in a program that is not being compiled", span)) }
+        };
+    }
+
+    /// Refuse the end of a program that leaves a heap block allocated that no
+    /// module-level variable leads to: it has leaked, unless a thread still
+    /// runs that may yet have freed it.
+    has_freed(&this, span: SourceSpan) -> Result<(), Stop> {
+        if (this.threads.are_several()) { return Result::Ok(()); }
         const leaked: i64 = this.memory.leaked();
         if (leaked > 0) {
             return Result::Err(Stop::violation(f"{leaked} heap block(s) still allocated at exit: a leak", span));
         }
-        return Result::Ok(code);
+        return Result::Ok(());
     }
 
     // ---- Reports ----
@@ -185,6 +260,98 @@ type struct Machine {
     }
 
     // ---- Memory through the reports ----
+
+    // ---- Pieces of the program ----
+
+    /// The number of a piece of the program as the scalar that holds it.
+    static code(number: u64) -> Scalar { return Scalar::Integer(number as u128, IntegerKind::new(64, false)); }
+
+    private questions(&this) -> CodeQuestions { return CodeQuestions::asked_in(this.ctx); }
+
+    /// The type `held`, which the code that runs names, as a piece of the
+    /// program it asks about.
+    type_code(mut &this, held: TypeRef, span: SourceSpan) -> Result<Scalar, Stop> {
+        return this.answered(CodeQuestions::type_asked(this.ctx, held), TypeRef::invalid(), span);
+    }
+
+    /// What `question` comes to of the piece the first of `values` holds.
+    /// One that changes the piece finds it at the address that is the first, stores
+    /// what it became there, and gives nothing.
+    answer(mut &this, question: CodeQuestion, values: &[MachineArgument], result: TypeRef, span: SourceSpan) -> Result<Option<Scalar>, Stop> {
+        if (question == CodeQuestion::Together) {
+            mut pieces: [u64] = [];
+            for (mut i: i64 = 0; i < values.length(); i++) { pieces.push(this.count_argument(values, i, span)? as u64); }
+            return Result::Ok(Option::Some(this.answered(CodeAnswer::Several(pieces), result, span)?));
+        }
+        match (question) {
+            CodeQuestion::Parse(kind) => {
+                const text: GivenText = this.text_given(values, span)?;
+                return Result::Ok(Option::Some(this.answered(this.questions().parsed(kind, text, span), result, span)?));
+            }
+            _                         => { }
+        }
+        if (question.changes_what_is_asked()) {
+            const place: Address = this.address_argument(values, 0, span)?;
+            const held: u64 = this.load_integer(place, IntegerKind::new(64, false), span)? as u64;
+            const first: u64 = this.count_argument(values, 1, span)? as u64;
+            const made: CodeAnswer = if (question == CodeQuestion::Add) {
+                this.questions().added(held, first)
+            } else { this.questions().replaced(held, first, this.count_argument(values, 2, span)? as u64) };
+            const changed: Scalar = this.answered(made, TypeRef::invalid(), span)?;
+            this.store(place, changed, span)?;
+            return Result::Ok(Option::None);
+        }
+        const about: u64 = if (values.length() > 1) { this.count_argument(values, 1, span)? as u64 } else { 0 };
+        const subject: u64 = this.count_argument(values, 0, span)? as u64;
+        return Result::Ok(Option::Some(this.answered(this.questions().answer(question, subject, about, span), result, span)?));
+    }
+
+    /// The address of what the attribute holds that the second of `values` names
+    /// and that is on the piece the first holds.
+    attribute_held(mut &this, values: &[MachineArgument], span: SourceSpan) -> Result<StaticData, Stop> {
+        const subject: u64 = this.count_argument(values, 0, span)? as u64;
+        const about: u64 = this.count_argument(values, 1, span)? as u64;
+        return match (this.questions().attribute_held(subject, about)) {
+            Result::Ok(held)      => {
+                match (this.ctx.attribute_here(&held, span)) {
+                    Option::Some(here) => { Result::Ok(here) }
+                    Option::None       => { Result::Err(Stop::refused(span)) }
+                }
+            }
+            Result::Err(unasked)  => {
+                this.answered(unasked, TypeRef::invalid(), span)?;
+                Result::Err(Stop::refused(span))
+            }
+        };
+    }
+
+    /// The value of type `result` that the answer `given` is.
+    private answered(mut &this, given: CodeAnswer, result: TypeRef, span: SourceSpan) -> Result<Scalar, Stop> {
+        const is_piece: boolean = this.ctx.type_arena.kind_of(result) == TypeKind::Code;
+        return Result::Ok(match (given) {
+            CodeAnswer::Text(text)          => { Scalar::Pointer(this.literal(text, Str::new(text).length())) }
+            CodeAnswer::Truth(holds)        => { Scalar::Boolean(holds) }
+            CodeAnswer::Number(number)      => { Scalar::Integer(IntegerKind::new(64, true).reduce(number as u128), IntegerKind::new(64, true)) }
+            CodeAnswer::One(number)         => { Machine::code(number) }
+            // A program with no slice holds a row as the one piece it is.
+            CodeAnswer::Several(numbers) if (is_piece) => { Machine::code(this.questions().row(numbers)) }
+            CodeAnswer::Several(numbers)    => { Scalar::Pointer(this.row(&numbers, result, span)?) }
+            CodeAnswer::None(message, help) => { return Result::Err(Stop::unanswered(message, help, span)); }
+            CodeAnswer::Refused             => { return Result::Err(Stop::refused(span)); }
+        });
+    }
+
+    /// Where a slice of the pieces `numbers`, of type `result`, lies.
+    private row(mut &this, numbers: &[u64], result: TypeRef, span: SourceSpan) -> Result<Address, Stop> {
+        const elements: Address = this.memory.allocate(numbers.length() * 8, 8, AllocationKind::Stack);
+        this.has_storage(span)?;
+        for (mut i: i64 = 0; i < numbers.length(); i++) { this.store(elements.advanced(i * 8), Machine::code(numbers[i]), span)?; }
+        const made: Address = this.allocate(result, AllocationKind::Stack);
+        this.has_storage(span)?;
+        this.store(made.advanced(this.layout.field_offset(result, 0)), Scalar::Pointer(elements), span)?;
+        this.store(made.advanced(this.layout.field_offset(result, 1)), Scalar::Integer(numbers.length() as u128, IntegerKind::new(64, true)), span)?;
+        return Result::Ok(made);
+    }
 
     /// New storage for a value of type `t`, uninitialised.
     allocate(mut &this, t: TypeRef, kind: AllocationKind) -> Address {
@@ -273,9 +440,8 @@ type struct Machine {
     // ---- Module-level variables ----
 
     /// What the program's entry passes on: the count of the program's
-    /// arguments, their vector, and its environment.  The first argument is
-    /// the program's own name, and the environment is the interpreter's, or
-    /// an empty one where C cannot be asked for it.
+    /// arguments and their vector.  The first argument is the program's own
+    /// name.
     entry_arguments(mut &this, span: SourceSpan) -> Result<[MachineArgument], Stop> {
         const arena: mut TypeArena* = this.ctx.type_arena;
         const text: TypeRef = arena.get_pointer_to(arena.get_u8());
@@ -283,16 +449,30 @@ type struct Machine {
         const count: i64 = this.arguments.length() + 1;
         const names: Address = this.memory.allocate((count + 1) * 8, 8, AllocationKind::Stack);
         this.has_storage(span)?;
-        const none: Address = names.advanced(count * 8);
         this.store(names, Scalar::Pointer(this.literal(span.file, Str::new(span.file).length())), span)?;
         for (mut i: i64 = 1; i < count; i++) { this.store(names.advanced(i * 8), Scalar::Pointer(this.text(Str::new(this.arguments[i - 1]))), span)?; }
         this.has_storage(span)?;
-        this.store(none, Scalar::Pointer(Address::null()), span)?;
+        this.store(names.advanced(count * 8), Scalar::Pointer(Address::null()), span)?;
         return Result::Ok([
             MachineArgument { value: Scalar::Integer(count as u128, IntegerKind::new(32, true)), argument_type: arena.get_i32() },
             MachineArgument { value: Scalar::Pointer(names), argument_type: texts },
-            MachineArgument { value: Scalar::Pointer(this.host_environment().unwrap_or(none)), argument_type: texts },
         ]);
+    }
+
+    /// The environment the program's entry passes on: the interpreter's, or
+    /// an empty one where C cannot be asked for it.
+    entry_environment(mut &this, span: SourceSpan) -> Result<MachineArgument, Stop> {
+        const texts: TypeRef = this.ctx.type_arena.get_pointer_to(this.ctx.type_arena.get_pointer_to(this.ctx.type_arena.get_u8()));
+        const given: Address = match (this.host_environment()) {
+            Option::Some(held) => { held }
+            Option::None       => {
+                const empty: Address = this.memory.allocate(8, 8, AllocationKind::Stack);
+                this.has_storage(span)?;
+                this.store(empty, Scalar::Pointer(Address::null()), span)?;
+                empty
+            }
+        };
+        return Result::Ok(MachineArgument { value: Scalar::Pointer(given), argument_type: texts });
     }
 
     /// The storage the running thread has for the module-level variable
@@ -312,7 +492,8 @@ type struct Machine {
     /// Storage for the module-level variable `variable`, uninitialised: the
     /// running thread's own for a `![thread_local]` one.
     add_global(mut &this, definition: DefId, variable: &GlobalEntry) -> Address {
-        const place: Address = this.allocate(variable.type_ref, AllocationKind::Global);
+        const place: Address = this.memory.allocate(this.layout.bytes(variable.type_ref), this.ctx.global_alignment(definition) as i64, AllocationKind::Global);
+        this.memory.name_global(place, definition);
         const key: DefKey = this.ctx.defs.table_key(definition);
         if (variable.thread_local) { this.threads.current.globals.insert(key, place); }
         else { this.globals.insert(key, place); }
@@ -417,6 +598,17 @@ type struct Machine {
             _ => { }
         }
         return Result::Ok(found);
+    }
+
+    /// How many values of type `held` there is room for from `start` to the end
+    /// of the storage it is in; none where it is in none.
+    room_behind(&this, start: Address, held: TypeRef) -> i64 {
+        const each: i64 = this.layout.bytes(held);
+        if (each == 0 || start.is_null()) { return 0; }
+        return match (this.memory.allocation_at(start)) {
+            Option::Some(storage) => { (storage.bytes - (start.at - storage.start) as i64) / each }
+            Option::None          => { 0 }
+        };
     }
 
     // ---- Declarations with no body ----
@@ -574,15 +766,15 @@ type struct Machine {
     /// here, the operating system's in `system.cryo`.
     foreign(mut &this, symbol: string, values: &[MachineArgument], result: TypeRef, span: SourceSpan) -> Result<Option<Scalar>, Stop> {
         return match (symbol) {
-            "malloc" => { Machine::address_result(this.block(this.count_argument(values, 0, span)?, Machine::BLOCK_ALIGNMENT)) }
+            "malloc" => { Machine::address_result(this.block(this.count_argument(values, 0, span)?, Machine::BLOCK_ALIGNMENT, span)?) }
             // C11 `aligned_alloc(alignment, size)`: a heap block, released by
             // `free`.
             "aligned_alloc" => {
-                Machine::address_result(this.block(this.count_argument(values, 1, span)?, this.count_argument(values, 0, span)?))
+                Machine::address_result(this.block(this.count_argument(values, 1, span)?, this.count_argument(values, 0, span)?, span)?)
             }
             // Windows' own, `(size, alignment)`.
             "_aligned_malloc" => {
-                Machine::address_result(this.block(this.count_argument(values, 0, span)?, this.count_argument(values, 1, span)?))
+                Machine::address_result(this.block(this.count_argument(values, 0, span)?, this.count_argument(values, 1, span)?, span)?)
             }
             "free" | "_aligned_free" => {
                 this.free(this.address_argument(values, 0, span)?, span)?;
@@ -638,7 +830,7 @@ type struct Machine {
                 if (this.is_c_to_format(&made)) { return this.call_c(symbol, values, result, span); }
                 const text: String = made?;
                 this.list_is_read(values, 2, span)?;
-                const block: Address = this.block(text.length() + 1, Machine::BLOCK_ALIGNMENT);
+                const block: Address = this.block(text.length() + 1, Machine::BLOCK_ALIGNMENT, span)?;
                 Machine::checked(this.memory.put_text(block, text.as_str()), span)?;
                 this.store(this.address_argument(values, 0, span)?, Scalar::Pointer(block), span)?;
                 this.integer_result(text.length() as u64, result, span)
@@ -693,11 +885,12 @@ type struct Machine {
             // console.
             "_get_osfhandle" | "GetConsoleMode" if (!this.c.is_connected()) => { this.integer_result(0, result, span) }
             "__cryo_panic_taken_message" => { Machine::address_result(this.text(this.caught_panic(span)?.message.as_str())) }
-            "__cryo_panic_taken_file"    => { Machine::address_result(this.text(Str::new(this.caught_panic(span)?.span.file))) }
-            "__cryo_panic_taken_line"    => { this.integer_result(this.caught_panic(span)?.span.start_line as u64, result, span) }
+            "__cryo_panic_taken_file"    => { Machine::address_result(this.text(Str::new(this.caught_panic(span)?.span.outermost().file))) }
+            "__cryo_panic_taken_line"    => { this.integer_result(this.caught_panic(span)?.span.outermost().start_line as u64, result, span) }
             "__cryo_panic_write_report"  => {
                 const panic: &Stop = this.caught_panic(span)?;
-                const report: String = f"panicked at {panic.span.file}:{panic.span.start_line}:{panic.span.start_col}: {panic.message}\n";
+                const at: SourceSpan = panic.span.outermost();
+                const report: String = f"panicked at {at.file}:{at.start_line}:{at.start_col}: {panic.message}\n";
                 fmt::eprint(report.as_str());
                 Result::Ok(Option::None)
             }
@@ -886,7 +1079,10 @@ type struct Machine {
     const BLOCK_ALIGNMENT: i64 = 16;
 
     /// A heap block of `bytes` bytes, or null for more than a host can give.
-    block(mut &this, bytes: i64, alignment: i64) -> Address { return this.memory.allocate(bytes, alignment, AllocationKind::Heap); }
+    block(mut &this, bytes: i64, alignment: i64, span: SourceSpan) -> Result<Address, Stop> {
+        const made: Address = this.memory.allocate(bytes, alignment, AllocationKind::Heap);
+        return if (this.memory.is_over) { Result::Err(Stop::memory_limit(this.memory.limit, span)) } else { Result::Ok(made) };
+    }
 
     /// `free`: the start of a live heap block, or null.  A block of C's own
     /// allocator goes back to it.
@@ -932,7 +1128,7 @@ type struct Machine {
                 _                                    => { Result::Ok(Address::null()) }
             };
         }
-        const block: Address = this.block(bytes, Machine::BLOCK_ALIGNMENT);
+        const block: Address = this.block(bytes, Machine::BLOCK_ALIGNMENT, span)?;
         if (block.is_null() || address.is_null()) { return Result::Ok(block); }
         const before: i64 = match (this.memory.allocation_at(address)) {
             Option::Some(old) => { old.bytes }
@@ -1006,6 +1202,65 @@ type struct Machine {
             text.push_byte(byte);
         }
         return Result::Err(Machine::violation("a C string with no terminating zero byte", span));
+    }
+
+    /// The text of the `string` that starts at `address`.
+    whole_text(&this, address: Address, span: SourceSpan) -> Result<GivenText, Stop> {
+        const text: String = this.c_string(address, span)?;
+        const part: Option<TextPart> = this.kept_part(address, text.length());
+        return Result::Ok(GivenText { text: text, part: part });
+    }
+
+    /// Of which text the compiler keeps the `length` bytes from `address` are a
+    /// part; none for bytes that the program made.
+    private kept_part(&this, address: Address, length: i64) -> Option<TextPart> {
+        const held: &Allocation = this.memory.allocation_at(address)?;
+        return Option::Some(TextPart { text: this.kept_texts.get(&held.number)?, offset: (address.at - held.start) as i64, length: length });
+    }
+
+    /// The text that the first of `values` leads to.
+    private text_given(&this, values: &[MachineArgument], span: SourceSpan) -> Result<GivenText, Stop> {
+        return this.text_behind(this.address_argument(values, 0, span)?, this.ctx.type_arena.pointee_of(values[0].argument_type), span);
+    }
+
+    /// The text that the value of type `given` at `start` is, or leads to.
+    text_behind(&this, start: Address, given: TypeRef, span: SourceSpan) -> Result<GivenText, Stop> {
+        const arena: TypeArena* = this.ctx.type_arena;
+        mut place: Address = start;
+        mut held: TypeRef = given;
+        while (arena.pointee_of(held).is_valid()) {
+            place = this.load_address(place, span)?;
+            held = arena.pointee_of(held);
+        }
+        return this.text_at(place, held, span);
+    }
+
+    /// The text of the value of type `held` at `place`: a `string`, a `Str`, or a
+    /// value that holds its text as one.
+    text_at(&this, place: Address, held: TypeRef, span: SourceSpan) -> Result<GivenText, Stop> {
+        if (this.ctx.type_arena.kind_of(held) == TypeKind::String) { return this.whole_text(this.load_address(place, span)?, span); }
+        const view: TypeRef = this.ctx.decl_index.type_of_def(this.ctx.declared.wellknown(LangItem::Str));
+        const parts: [Located] = this.parts(place, held, span)?;
+        if (held != view) {
+            for (part in parts.iterate_references()) { if (part.held == view) { return this.text_at(part.address, view, span); } }
+            return Result::Err(Stop::not_covered(String::from("a text that is held as no `Str`"), span));
+        }
+        const start: Scalar = this.load(parts[0].address, ScalarForm::Pointer, span)?;
+        const length: Scalar = this.load(parts[1].address, this.layout.form(parts[1].held).unwrap(), span)?;
+        return match ((start, length)) {
+            (Scalar::Pointer(address), Scalar::Integer(count, _)) => { Result::Ok(GivenText { text: this.byte_run(address, count as i64, span)?, part: this.kept_part(address, count as i64) }) }
+            _                                                     => { Result::Err(Stop::not_covered(String::from("a `Str` that is no address and length"), span)) }
+        };
+    }
+
+    /// How many elements the list at `place` has, of type `held`: a slice or an
+    /// array, each of which starts with their address and then their number.
+    count_at(&this, place: Address, held: TypeRef, span: SourceSpan) -> Result<i64, Stop> {
+        const parts: [Located] = this.parts(place, held, span)?;
+        return match (this.load(parts[1].address, this.layout.form(parts[1].held).unwrap(), span)?) {
+            Scalar::Integer(count, _) => { Result::Ok(count as i64) }
+            _                         => { Result::Err(Stop::not_covered(String::from("a list whose length is no number"), span)) }
+        };
     }
 
     /// `count` bytes from `address`.
@@ -1084,7 +1339,7 @@ type struct Machine {
     /// named `inside`, made once for each place.
     location(mut &this, at: SourceSpan, inside: string, span: SourceSpan) -> Result<Address, Stop> {
         const key: LocationKey = LocationKey {
-            file: at.file as u8* as u64, line: at.start_line, column: at.start_col, inside: inside as u8* as u64,
+            file: at.file as u8* as u64, line: at.start_line, column: at.start_col, inside: inside as u8* as u64, pasted: at.pasted as u8* as u64,
         };
         match (this.locations.get(&key)) {
             Option::Some(made) => { return Result::Ok(made); }
@@ -1093,11 +1348,12 @@ type struct Machine {
         const t: TypeRef = this.ctx.decl_index.type_of_def(this.ctx.declared.wellknown(LangItem::Location));
         const number: IntegerKind = IntegerKind::new(32, false);
         const place: Address = this.allocate(t, AllocationKind::Stack);
-        const file: Address = this.text(Str::new(this.ctx.program_file_names.name_of(at.file)));
+        const stands: SourceSpan = at.outermost();
+        const file: Address = this.text(Str::new(this.ctx.program_file_names.name_of(stands.file)));
         this.store(place.advanced(this.layout.field_offset(t, 0)), Scalar::Pointer(file), span)?;
-        this.store(place.advanced(this.layout.field_offset(t, 1)), Scalar::Integer(at.start_line as u64, number), span)?;
-        this.store(place.advanced(this.layout.field_offset(t, 2)), Scalar::Integer(at.start_col as u64, number), span)?;
-        this.store(place.advanced(this.layout.field_offset(t, 3)), Scalar::Pointer(this.text(Str::new(inside))), span)?;
+        this.store(place.advanced(this.layout.field_offset(t, 1)), Scalar::Integer(stands.start_line as u64, number), span)?;
+        this.store(place.advanced(this.layout.field_offset(t, 2)), Scalar::Integer(stands.start_col as u64, number), span)?;
+        this.store(place.advanced(this.layout.field_offset(t, 3)), Scalar::Pointer(this.text(Str::new(at.inside(inside, &this.ctx.program_file_names)))), span)?;
         this.memory.seal(place.allocation);
         this.locations.insert(key, place);
         return Result::Ok(place);
@@ -1114,6 +1370,7 @@ type struct Machine {
         }
         const made: Address = this.text(Str::from_raw(bytes, length));
         this.literals.insert(key, made);
+        this.kept_texts.insert(made.allocation, text);
         return made;
     }
 

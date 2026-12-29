@@ -5,7 +5,8 @@
 namespace compiler::ast::pattern;
 
 import compiler::ast::{
-    cryo_ast_arena_alloc, ExpressionNode, LiteralKind, Node, NodeId, NodeNumbering, PatternBinding, PatternElement, Stmt, TypeAnnotation, Walk, WrittenPath,
+    CompileTimeForm, cryo_ast_arena_alloc, DeclarationNode, ExpressionNode, Listed, LiteralKind, Node, NodeId, NodeNumbering, PatternBinding, PatternElement, Stmt, TypeAnnotation, Walk, WrittenPath,
+    WrittenName,
 };
 import compiler::diag::{ SourceSpan };
 import compiler::lex::{ Lexer };
@@ -41,12 +42,12 @@ type struct Pattern {
 
     /// A name, binding the whole subject; it is read as a constant where
     /// name resolution finds the name is one's (`Reading::ConstantPattern`).
-    static binding(name: SymbolStr, span: SourceSpan) -> mut Pattern* {
+    static binding(name: WrittenName, span: SourceSpan) -> mut Pattern* {
         return Pattern::of(PatternKind::Binding(BindingPattern::new(name)), span);
     }
 
     /// `Enum::Variant`, with no elements yet.
-    static enum_variant(variant_name: SymbolStr, span: SourceSpan) -> mut Pattern* {
+    static enum_variant(variant_name: WrittenName, span: SourceSpan) -> mut Pattern* {
         return Pattern::of(PatternKind::Enum(EnumPattern::new(variant_name, span)), span);
     }
 
@@ -161,20 +162,18 @@ type struct RangePattern {
 
 /// A name that binds the whole subject.
 type struct BindingPattern {
-    name:         SymbolStr;
+    name: WrittenName;
 
-    static new(name: SymbolStr) -> mut BindingPattern* {
-        return new BindingPattern {
-            name:           name,
-        };
-    }
+    static new(name: WrittenName) -> mut BindingPattern* { return new BindingPattern { name: name }; }
 }
 
 /// `Enum::Variant` or `Enum::Variant(elements)`.
 type struct EnumPattern {
     /// The segments before the variant, as written.
     enum_path:    WrittenPath;
-    variant_name: SymbolStr;
+    /// Whether that is the keyword `This`, the type the pattern is written in.
+    is_of_this_type: boolean;
+    variant_name: WrittenName;
     elements:     [PatternElement];
     // Per-segment spans so tooling (LSP hover) can tell the cursor apart on
     // the enum-path side (`Option` in `Option::Some`) from the variant side
@@ -193,9 +192,10 @@ type struct EnumPattern {
     /// and for one compiler-written code made.
     written_path: ExpressionNode*;
 
-    static new(variant_name: SymbolStr, span: SourceSpan) -> mut EnumPattern* {
+    static new(variant_name: WrittenName, span: SourceSpan) -> mut EnumPattern* {
         return new EnumPattern {
             enum_path:       WrittenPath::empty(),
+            is_of_this_type: false,
             variant_name:    variant_name,
             elements:        [],
             enum_span:       span,
@@ -247,7 +247,9 @@ type struct EnumPattern {
 
     /// Visit the nested sub-patterns in source order.
     static walk_children<V>(n: EnumPattern*, v: mut &V) -> void where V: Walk {
-        for (mut i: i64 = 0; i < n.elements.length(); i++) { v.walk_node(Node::Pattern(n.sub_at(i))); }
+        WrittenPath::walk_children(&n.enum_path, v);
+        v.walk_name(&n.variant_name);
+        v.walk_elements(&n.elements);
     }
 }
 
@@ -287,7 +289,7 @@ type struct TuplePattern {
 
     /// Visit the nested patterns in source order.
     static walk_children<V>(n: TuplePattern*, v: mut &V) -> void where V: Walk {
-        for (mut i: i64 = 0; i < n.elements.length(); i++) { v.walk_node(Node::Pattern(n.sub_at(i))); }
+        v.walk_elements(&n.elements);
     }
 }
 
@@ -323,7 +325,8 @@ implement trait Allocate for struct EnumPattern {
     }
 }
 
-/// One arm of a `match`: its patterns, an optional guard and the body.
+/// One arm of a `match`: its patterns, an optional guard and the body.  Or a
+/// form that stands in place of an arm, which has none of the three.
 type struct MatchArmNode {
     /// The node's identity in its module's tree (`NodeNumbering`).
     id: NodeId;
@@ -338,12 +341,14 @@ type struct MatchArmNode {
     /// type-checked as a `boolean` in a scope where the arm's pattern
     /// bindings are visible. Null for an unguarded arm.
     guard:     ExpressionNode*;
+    /// What stands in place of the arm; null for an arm.
+    form:      CompileTimeForm*;
 
     /// An arm at `span` with no patterns, guard or body yet.
     static new(span: SourceSpan) -> mut MatchArmNode* {
         return new MatchArmNode {
             id: NodeNumbering::take(), span: span, generated: false,
-            patterns: [], body: null, guard: null,
+            patterns: [], body: null, guard: null, form: null,
         };
     }
 
@@ -364,6 +369,7 @@ type struct MatchArmNode {
         for (mut i: i64 = 0; i < n.patterns.length(); i++) { v.walk_node(Node::Pattern(n.patterns[i])); }
         v.walk_expr(n.guard);
         v.walk_stmt(n.body);
+        if (n.form != null) { v.walk_form(n.span, n.form); }
     }
 }
 
@@ -380,6 +386,7 @@ implement trait Allocate for struct MatchArmNode {
 /// `_` (default), which must be last. `body` is a block (or a single-statement
 /// block synthesized by the parser), exactly like a regular match arm. There is
 /// no `guard`: matching is on type identity alone, decided for each instance.
+/// A form that stands in place of an arm has neither types nor a body.
 type struct StaticMatchArmNode {
     /// The node's identity in its module's tree (`NodeNumbering`).
     id: NodeId;
@@ -388,12 +395,14 @@ type struct StaticMatchArmNode {
     generated:     boolean;
     type_patterns: [TypeAnnotation*];
     body:          Stmt*;
+    /// What stands in place of the arm; null for an arm.
+    form:          CompileTimeForm*;
 
     /// An arm at `span` with no patterns or body yet.
     static new(span: SourceSpan) -> mut StaticMatchArmNode* {
         return new StaticMatchArmNode {
             id: NodeNumbering::take(), span: span, generated: false,
-            type_patterns: [], body: null,
+            type_patterns: [], body: null, form: null,
         };
     }
 
@@ -404,6 +413,7 @@ type struct StaticMatchArmNode {
     static walk_children<V>(n: StaticMatchArmNode*, v: mut &V) -> void where V: Walk {
         v.walk_annotations(&n.type_patterns);
         v.walk_stmt(n.body);
+        if (n.form != null) { v.walk_form(n.span, n.form); }
     }
 }
 
@@ -560,23 +570,49 @@ type struct DirectiveNode {
     /// compiler's own tables, never used to find a declaration.
     directive_kind: Keyword;
     args:           [DirectiveArg];
+    /// What is written, where the name is none of the compiler's: an attribute that
+    /// the program declares, or one that nothing does.  Null for a name that is.
+    used:           AttributeUse*;
+
+    /// The attribute `name` as a program writes it.
+    static marked(name: string) -> string { return f"![{name}]".into_raw(); }
 
     /// `![directive_kind]` at `span`, with no arguments yet.
     static new(directive_kind: Keyword, span: SourceSpan) -> mut DirectiveNode* {
         return new DirectiveNode {
             id: NodeNumbering::take(), span: span, generated: false,
-            directive_kind: directive_kind, args: [],
+            directive_kind: directive_kind, args: [], used: null,
         };
+    }
+
+    static walk_children<V>(n: DirectiveNode*, v: mut &V) -> void where V: Walk {
+        if (n.used == null) { return; }
+        v.walk_expr(n.used.name);
+        for (given in n.used.arguments.iter()) { v.walk_expr(given); }
     }
 
     add_arg(mut &this, a: DirectiveArg) -> void {
         this.args.push(a);
     }
 
+    /// Whether one of `directives` is an attribute that the program declares, or nothing.
+    static any_used(directives: &[DirectiveNode*]) -> boolean {
+        return directives.iterate_references().any((each: &DirectiveNode*) -> boolean { return each.used != null; });
+    }
+
+    /// Whether its name is one that says where what it is written on is built.
+    names_gate(&this) -> boolean {
+        return match (this.directive_kind.as_string()) {
+            "config" | "target" | "not" | "windows" | "linux" | "macos" | "unix" => { true }
+            _                                                                    => { false }
+        };
+    }
+
     /// The directive as written between `![` and `]`: its name, then its
     /// arguments in parentheses when it has any, a nested one in full
     /// (`config(any(unix, windows))`).
     to_text(&this) -> string {
+        if (this.used != null) { return this.used.written; }
         mut out: string = this.directive_kind.as_string();
         if (this.args.length() == 0) { return out; }
         out = out + "(";
@@ -585,6 +621,39 @@ type struct DirectiveNode {
             out = out + this.args[i].to_text();
         }
         return out + ")";
+    }
+}
+
+/// The attribute `written`, on the item `item` or a member of it, as code that is put
+/// beside the item.
+type struct AppliedAttribute {
+    written: DirectiveNode*;
+    item:    DeclarationNode*;
+    /// What the attribute is on, as the item lists it.
+    target:  Listed<DeclarationNode>;
+}
+
+implement trait Allocate for struct AppliedAttribute {
+    static allocate(size: u64, align: u64) -> mut void* {
+        return cryo_ast_arena_alloc(size, align);
+    }
+}
+
+/// `name(arguments)` between `![` and `]`, where the name is none of the compiler's.
+type struct AttributeUse {
+    /// An identifier or a path.
+    name:             ExpressionNode*;
+    /// As a macro is given them.
+    arguments:        [ExpressionNode*];
+    /// Whether parentheses follow the name.
+    has_parentheses:  boolean;
+    /// All of it, for a message.
+    written:          string;
+}
+
+implement trait Allocate for struct AttributeUse {
+    static allocate(size: u64, align: u64) -> mut void* {
+        return cryo_ast_arena_alloc(size, align);
     }
 }
 

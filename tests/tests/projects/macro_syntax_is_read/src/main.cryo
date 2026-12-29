@@ -1,0 +1,450 @@
+///! What the parser makes of macros and of the forms written with `#` and `$`:
+///! the tree of each, and what of it is refused because nothing expands it.
+
+namespace Main;
+
+import compiler::ast::{ ASTDumper, ProgramNode };
+import compiler::diag::{ Diagnostic };
+import compiler::host_llvm::{ HostLlvm };
+import compiler::lex::{ Lexer };
+import compiler::modules::{ SourceContext };
+import compiler::options::{ BuildOptions, CompileMode };
+import compiler::parser::{ Parser };
+import std::fmt;
+
+/// A tree's text with each node's children in `[ ]` after it, on one line
+/// and without its places in the file.
+type struct Outline {
+    text:  String;
+    depth: i64;
+
+    static of(tree: Str) -> String {
+        mut outline: Outline = Outline { text: String::new(), depth: 0 };
+        // The first line is the file.
+        for (line in tree.lines().skip(1)) { outline.add(line); }
+        outline.close(1);
+        return outline.text;
+    }
+
+    add(mut &this, line: Str) -> void {
+        mut start: i64 = 0;
+        while (start < line.length()) {
+            const drawn: u8 = line.byte_at(start).unwrap();
+            if (drawn != '|' as u8 && drawn != '`' as u8 && drawn != '-' as u8 && drawn != ' ' as u8) { break; }
+            start += 1;
+        }
+        const depth: i64 = start / 2;
+        if (depth > this.depth) {
+            if (this.depth > 0) { this.text.append(" ["); }
+            this.depth = depth;
+        } else {
+            this.close(depth);
+            this.text.append("; ");
+        }
+        const node: Str = line.byte_substring(start, line.length());
+        match (node.split_once(Str::new(" <line:"))) {
+            Option::Some(parts) => {
+                const rest = parts.second.split_once(Str::new(">")).unwrap();
+                this.text.append(f"{parts.first}{rest.second}");
+            }
+            Option::None => { this.text.append(node); }
+        }
+    }
+
+    close(mut &this, depth: i64) -> void {
+        while (this.depth > depth) {
+            this.text.append("]");
+            this.depth -= 1;
+        }
+    }
+}
+
+type struct Forms {
+    read:   i32;
+    failed: i32;
+
+    /// Read `source`, whose items are to give `tree`, and of which `refused`
+    /// is to be refused.
+    give(mut &this, source: string, tree: string, refused: string) -> void {
+        this.read += 1;
+        mut context: SourceContext = SourceContext::new(BuildOptions::defaults(CompileMode::SingleFile, HostLlvm::default_triple()), "<form>");
+        mut lexer: Lexer = Lexer::new("<form>", source, context.diagnostics);
+        mut parser: Parser = Parser::new(lexer.lex_for_parsing(), "<form>", &context);
+        const root: ProgramNode* = parser.parse();
+        const outline: String = Outline::of(ASTDumper::text(root, context.intern_table, false).as_str());
+        mut found: String = String::new();
+        for (mut i: i64 = 0; i < parser.unavailable_forms.length(); i++) {
+            if (i > 0) { found.append(", "); }
+            found.append(parser.unavailable_forms[i].what);
+        }
+        // What is only refused is said last, and a mistake in its place.
+        mut mistakes: String = String::new();
+        const reports: [Diagnostic] = context.diagnostics.reports();
+        for (report in reports) {
+            if (!report.message.as_str().ends_with(Str::new(" is not available yet"))) { mistakes.append(f"\n  mistake {report.message}"); }
+        }
+        if (mistakes.is_empty() && outline.as_str() == Str::new(tree) && found.as_str() == Str::new(refused)) { return; }
+        this.failed += 1;
+        fmt::println(f"FAIL {source}");
+        fmt::println(f"  tree    {outline}");
+        fmt::println(f"  refused {found}{mistakes}");
+    }
+
+    declarations(mut &this) -> void {
+        this.give("macro a() { }",
+            "MacroDecl 'a' [CompoundStmt]",
+            "");
+        this.give("macro a(label: string, body: #block) { f(); g() }",
+            "MacroDecl 'a' [VarDecl 'label' 'string' const; VarDecl 'body' '#block' const; CompoundStmt gives its last [ExprStmt [CallExpr [DeclRefExpr 'f']]; ExprStmt [CallExpr [DeclRefExpr 'g']]]]",
+            "");
+        this.give("macro a<T, U: Copy>(x: #expression, k: #type,) where T: Copy { x }",
+            "MacroDecl 'a' [GenericParam 'T'; GenericParam 'U'; VarDecl 'x' '#expression' const; VarDecl 'k' '#type' const; CompoundStmt gives its last [ExprStmt [DeclRefExpr 'x']]]",
+            "");
+        this.give("macro a(b: #block(i32, i32), l: #loop(Array<i32>), n: #block()) { }",
+            "MacroDecl 'a' [VarDecl 'b' '#block(i32, i32)' const; VarDecl 'l' '#loop(Array<i32>)' const; VarDecl 'n' '#block()' const; CompoundStmt]",
+            "");
+        this.give("macro a(names: string, values: #expression...) { }",
+            "MacroDecl 'a' [VarDecl 'names' 'string' const; VarDecl 'values' '#expression...' const; CompoundStmt]",
+            "");
+        this.give("macro a(s: #struct, e: #enum, f: #function, d: #field, l: #loop) { }",
+            "MacroDecl 'a' [VarDecl 's' '#struct' const; VarDecl 'e' '#enum' const; VarDecl 'f' '#function' const; VarDecl 'd' '#field' const; VarDecl 'l' '#loop' const; CompoundStmt]",
+            "`#struct`, `#enum`, `#function`, `#field`");
+        this.give("function f(code: #block?) -> #type { macro local() { } }",
+            "FunctionDecl 'f' '(#block?) -> #type' [VarDecl 'code' '#block?' const; CompoundStmt [DeclStmt [MacroDecl 'local' [CompoundStmt]]]]",
+            "declaring a macro in a function");
+        this.give("macro a() { { 1; } unsafe { 2; } 4 }",
+            "MacroDecl 'a' [CompoundStmt gives its last [CompoundStmt [ExprStmt [IntegerLiteral 1 'int']]; UnsafeBlockStmt [CompoundStmt [ExprStmt [IntegerLiteral 2 'int']]]; ExprStmt [IntegerLiteral 4 'int']]]",
+            "");
+    }
+
+    inserted_values(mut &this) -> void {
+        this.give("macro a() { $x; ($x.y); $x + 1; $x(1, 2); $x.y.$z; $x::$y; a::$x::b(3); }",
+            "MacroDecl 'a' [CompoundStmt [ExprStmt [InsertionExpr [DeclRefExpr 'x']]; ExprStmt [InsertionExpr parenthesized [MemberAccessExpr .y [DeclRefExpr 'x']]]; ExprStmt [BinaryOperator '+' [InsertionExpr [DeclRefExpr 'x']; IntegerLiteral 1 'int']]; ExprStmt [CallExpr [InsertionExpr [DeclRefExpr 'x']; IntegerLiteral 1 'int'; IntegerLiteral 2 'int']]; ExprStmt [MemberAccessExpr .$z [MemberAccessExpr .y [InsertionExpr [DeclRefExpr 'x']]]]; ExprStmt [ScopeResolutionExpr '$x'::'$y']; ExprStmt [CallExpr [ScopeResolutionExpr 'a::$x'::'b'; IntegerLiteral 3 'int']]]]",
+            "inserting `$x`");
+        this.give("macro a() { $x * $x }",
+            "MacroDecl 'a' [CompoundStmt gives its last [ExprStmt [BinaryOperator '*' [InsertionExpr [DeclRefExpr 'x']; InsertionExpr [DeclRefExpr 'x']]]]]",
+            "");
+        this.give("macro a() { ($a + $b) * 2; ($a, $b); ($\"text\" + b); -$x; ($x as i32); $x::<i32>(1); $x::<i32>; $x[0]; }",
+            "MacroDecl 'a' [CompoundStmt [ExprStmt [BinaryOperator '*' [BinaryOperator '+' [InsertionExpr [DeclRefExpr 'a']; InsertionExpr [DeclRefExpr 'b']]; IntegerLiteral 2 'int']]; ExprStmt [TupleLiteral [InsertionExpr [DeclRefExpr 'a']; InsertionExpr [DeclRefExpr 'b']]]; ExprStmt [InsertionExpr parenthesized [BinaryOperator '+' [StringLiteral text 'string'; DeclRefExpr 'b']]]; ExprStmt [UnaryOperator '-' [InsertionExpr [DeclRefExpr 'x']]]; ExprStmt [CastExpr 'i32' [InsertionExpr [DeclRefExpr 'x']]]; ExprStmt [CallExpr <i32> [InsertionExpr [DeclRefExpr 'x']; IntegerLiteral 1 'int']]; ExprStmt [InsertionExpr <i32> [DeclRefExpr 'x']]; ExprStmt [ArrayAccessExpr [InsertionExpr [DeclRefExpr 'x']; IntegerLiteral 0 'int']]]]",
+            "");
+        this.give("macro a() { ($x + 1) * 2; ($x * ($y - 1)); ($x()); ($x[0].y); ($x && $y.z); ($x.y + 1); ($x + \"_a\" + b); ($x + b + \"_a\"); ($x) + 1; }",
+            "MacroDecl 'a' [CompoundStmt [ExprStmt [BinaryOperator '*' [BinaryOperator '+' [InsertionExpr [DeclRefExpr 'x']; IntegerLiteral 1 'int']; IntegerLiteral 2 'int']]; ExprStmt [BinaryOperator '*' [InsertionExpr [DeclRefExpr 'x']; BinaryOperator '-' [InsertionExpr [DeclRefExpr 'y']; IntegerLiteral 1 'int']]]; ExprStmt [CallExpr [InsertionExpr [DeclRefExpr 'x']]]; ExprStmt [InsertionExpr parenthesized [MemberAccessExpr .y [ArrayAccessExpr [DeclRefExpr 'x'; IntegerLiteral 0 'int']]]]; ExprStmt [BinaryOperator '&&' [InsertionExpr [DeclRefExpr 'x']; MemberAccessExpr .z [InsertionExpr [DeclRefExpr 'y']]]]; ExprStmt [BinaryOperator '+' [MemberAccessExpr .y [InsertionExpr [DeclRefExpr 'x']]; IntegerLiteral 1 'int']]; ExprStmt [InsertionExpr parenthesized [BinaryOperator '+' [BinaryOperator '+' [DeclRefExpr 'x'; StringLiteral _a 'string']; DeclRefExpr 'b']]]; ExprStmt [InsertionExpr parenthesized [BinaryOperator '+' [BinaryOperator '+' [DeclRefExpr 'x'; DeclRefExpr 'b']; StringLiteral _a 'string']]]; ExprStmt [BinaryOperator '+' [InsertionExpr parenthesized [DeclRefExpr 'x']; IntegerLiteral 1 'int']]]]",
+            "");
+        this.give("macro a() { ($x[0]); ($x[i + 1].y.z[2]); ($x[0] + 1); ($x[0])(1); ($x)[0]; ($x[(a, b)]); ($x[y[0]]); v.($x[1]); }",
+            "MacroDecl 'a' [CompoundStmt [ExprStmt [InsertionExpr parenthesized [ArrayAccessExpr [DeclRefExpr 'x'; IntegerLiteral 0 'int']]]; ExprStmt [InsertionExpr parenthesized [ArrayAccessExpr [MemberAccessExpr .z [MemberAccessExpr .y [ArrayAccessExpr [DeclRefExpr 'x'; BinaryOperator '+' [DeclRefExpr 'i'; IntegerLiteral 1 'int']]]]; IntegerLiteral 2 'int']]]; ExprStmt [BinaryOperator '+' [ArrayAccessExpr [InsertionExpr [DeclRefExpr 'x']; IntegerLiteral 0 'int']; IntegerLiteral 1 'int']]; ExprStmt [CallExpr [InsertionExpr parenthesized [ArrayAccessExpr [DeclRefExpr 'x'; IntegerLiteral 0 'int']]; IntegerLiteral 1 'int']]; ExprStmt [ArrayAccessExpr [InsertionExpr parenthesized [DeclRefExpr 'x']; IntegerLiteral 0 'int']]; ExprStmt [InsertionExpr parenthesized [ArrayAccessExpr [DeclRefExpr 'x'; TupleLiteral [DeclRefExpr 'a'; DeclRefExpr 'b']]]]; ExprStmt [InsertionExpr parenthesized [ArrayAccessExpr [DeclRefExpr 'x'; ArrayAccessExpr [DeclRefExpr 'y'; IntegerLiteral 0 'int']]]]; ExprStmt [MemberAccessExpr .($..) [DeclRefExpr 'v']]]]",
+            "");
+        this.give("macro a() { $body; f(f\"{$x} and {($x.name)}\"); }",
+            "MacroDecl 'a' [CompoundStmt [ExprStmt [InsertionExpr [DeclRefExpr 'body']]; ExprStmt [CallExpr [DeclRefExpr 'f'; FormatStringExpr \"{} and {}\" [InsertionExpr [DeclRefExpr 'x']; InsertionExpr parenthesized [MemberAccessExpr .name [DeclRefExpr 'x']]]]]]]",
+            "");
+        this.give("macro a() { $T { x: 1, $f: 2, $g }; $T::<i32> { ($f.name): 3 }; T { $h, ($g.x) }; $T::<u8>::make(); }",
+            "MacroDecl 'a' [CompoundStmt [ExprStmt [StructLiteral '$T' [FieldInit 'x' [IntegerLiteral 1 'int']; FieldInit '$f' [IntegerLiteral 2 'int']; FieldInit '$g' [InsertionExpr [DeclRefExpr 'g']]]]; ExprStmt [StructLiteral '$T' [FieldInit '($f.name)' [IntegerLiteral 3 'int']]]; ExprStmt [StructLiteral 'T' [FieldInit '$h' [InsertionExpr [DeclRefExpr 'h']]; FieldInit '($g.x)' [InsertionExpr parenthesized [MemberAccessExpr .x [DeclRefExpr 'g']]]]]; ExprStmt [CallExpr [ScopeResolutionExpr '$T<u8>'::'make']]]]",
+            "");
+        this.give("function f() -> S { S { x: 1, #if (a) { y: 2 } #else #if (b) { y } z: 3 }; new S { #for (g in list) { $g: 1, #if (a) { ($g.x): 2, } } }; }",
+            "FunctionDecl 'f' '() -> S' [CompoundStmt [ExprStmt [StructLiteral 'S' [FieldInit 'x' [IntegerLiteral 1 'int']; CompileTimeForm '#if' [DeclRefExpr 'a'; then [NamedArgumentExpr 'y' [IntegerLiteral 2 'int']]; else [CompileTimeForm '#if' [DeclRefExpr 'b'; then [NamedArgumentExpr 'y' [DeclRefExpr 'y']]]]]; FieldInit 'z' [IntegerLiteral 3 'int']]]; ExprStmt [NewExpr 'S' [StructLiteral 'S' [CompileTimeForm '#for' [VarDecl 'g' mutable; DeclRefExpr 'list'; body [NamedArgumentExpr '$g' [IntegerLiteral 1 'int']; CompileTimeForm '#if' [DeclRefExpr 'a'; then [NamedArgumentExpr '($g.x)' [IntegerLiteral 2 'int']]]]]]]]]]",
+            "");
+        this.give("macro a() { new $T(1); new a::$T { x: 1 }; new $T; new $T[3]; }",
+            "MacroDecl 'a' [CompoundStmt [ExprStmt [NewExpr '$T' [CallExpr [InsertionExpr [DeclRefExpr 'T']; IntegerLiteral 1 'int']]]; ExprStmt [NewExpr 'a::$T' [StructLiteral 'a::$T' [FieldInit 'x' [IntegerLiteral 1 'int']]]]; ExprStmt [NewExpr '$T']; ExprStmt [NewExpr '$T' [IntegerLiteral 3 'int']]]]",
+            "inserting `$T`");
+        this.give("macro a() { ($x: i32) -> i32 { return $x; }; (y: i32, ($x.name): $T) -> i32 { return y; }; }",
+            "MacroDecl 'a' [CompoundStmt [ExprStmt [LambdaExpr [VarDecl '$x' 'i32' const; CompoundStmt [ReturnStmt [InsertionExpr [DeclRefExpr 'x']]]]]; ExprStmt [LambdaExpr [VarDecl 'y' 'i32' const; VarDecl '($x.name)' '$T' const; CompoundStmt [ReturnStmt [DeclRefExpr 'y']]]]]]",
+            "inserting `$x`, inserting `($x.name)`");
+        this.give("macro a() { if ($x) { } if ($x.ready) { } while (!$x) { } match ($x) { _ => { } } return $x; }",
+            "MacroDecl 'a' [CompoundStmt [IfStmt [InsertionExpr [DeclRefExpr 'x']; CompoundStmt]; IfStmt [MemberAccessExpr .ready [InsertionExpr [DeclRefExpr 'x']]; CompoundStmt]; WhileStmt [UnaryOperator '!' [InsertionExpr [DeclRefExpr 'x']]; CompoundStmt]; MatchStmt [InsertionExpr [DeclRefExpr 'x']; MatchArm [Pattern wildcard; CompoundStmt]]; ReturnStmt [InsertionExpr [DeclRefExpr 'x']]]]",
+            "");
+        this.give("macro a() { x as $T; x as ($t.type); sizeof($T); }",
+            "MacroDecl 'a' [CompoundStmt [ExprStmt [CastExpr '$T' [DeclRefExpr 'x']]; ExprStmt [CastExpr '($t.type)' [DeclRefExpr 'x']]; ExprStmt [SizeofExpr $T]]]",
+            "");
+    }
+
+    inserted_names(mut &this) -> void {
+        this.give("macro a() { const $x: i32 = 1; mut ($x.name) = 2; const { $f: $l, $g }: P = p; const ($q, (mut $r, _)) = t; }",
+            "MacroDecl 'a' [CompoundStmt [DeclStmt [VarDecl '$x' 'i32' const [IntegerLiteral 1 'int']]; DeclStmt [VarDecl '($x.name)' mutable [IntegerLiteral 2 'int']]; DeclStmt [DestructureDecl {$f: $l, $g} 'P' const [DeclRefExpr 'p']]; DeclStmt [DestructureDecl {.0: $q, mut .1.0: $r, .1.1: _} const [DeclRefExpr 't']]]]",
+            "inserting `$x`, inserting `($x.name)`, inserting `$f`, inserting `$l`, inserting `$g`, inserting `$q`, inserting `$r`");
+        this.give("macro a() { for ($x in $list) { } for (($x.name) in l) { } for (($a, $b) in l) { } }",
+            "MacroDecl 'a' [CompoundStmt [ForInStmt '$x' [InsertionExpr [DeclRefExpr 'list']; CompoundStmt]]; ForInStmt '($x.name)' [DeclRefExpr 'l'; CompoundStmt]]; ForInStmt [DestructureDecl {mut .0: $a, mut .1: $b} mutable; DeclRefExpr 'l'; CompoundStmt]]]]",
+            "inserting `$x`, inserting `($x.name)`, inserting `$a`, inserting `$b`");
+        this.give("function $f<$T>($p: $T, q: ($t.type)*) -> $R { return $p; }",
+            "FunctionDecl '$f' '($T, ($t.type)*) -> $R' [GenericParam '$T'; VarDecl '$p' '$T' const; VarDecl 'q' '($t.type)*' const; CompoundStmt [ReturnStmt [InsertionExpr [DeclRefExpr 'p']]]]",
+            "inserting `$f`, inserting `$T`, inserting `$p`, inserting `$T`, inserting `($t.type)`, inserting `$R`");
+        this.give("type struct $S<$T: $B> { $f: $T; ($f.name): ($f.type); $m(&this) -> $T { return this.$f; } static ($m.name)<U>() -> void { } const $C: i32 = 1; }",
+            "StructDecl '$S' generic [GenericParam '$T'; FieldDecl '$f' '$T' public; FieldDecl '($f.name)' '($f.type)' public; MethodDecl '$m' '(&This) -> $T' public [VarDecl '&this' '&This' const; CompoundStmt [ReturnStmt [MemberAccessExpr .$f [DeclRefExpr 'this']]]]; MethodDecl '($m.name)' '() -> void' public static [CompoundStmt]]; VarDecl '$C' 'i32' const global [IntegerLiteral 1 'int']",
+            "inserting `$S`, inserting `$T`, inserting `$B`, inserting `$f`, inserting `$T`, inserting `($f.name)`, inserting `($f.type)`, inserting `$m`, inserting `$T`, inserting `($m.name)`, inserting `$C`");
+        this.give("type union $U { $f: i32; }",
+            "UnionDecl '$U' [FieldDecl '$f' 'i32' public]",
+            "inserting `$U`, inserting `$f`");
+        this.give("type enum $E { $A; ($v.name)(i32, $T); }",
+            "CompileTimeForm 'named' [items [EnumDecl '$E' [CompileTimeForm 'code' [InsertionExpr [DeclRefExpr 'A']]; EnumVariant '($v.name)' (i32, $T)]]]",
+            "inserting `$E`, inserting `($v.name)`, inserting `$T`");
+        this.give("type trait $N { type $A: $B; $m(&this) -> $R; }",
+            "TraitDecl '$N' [FunctionDecl '$m' '(&This) -> $R' [VarDecl '&this' '&This' const]]",
+            "inserting `$N`, inserting `$A`, inserting `$B`, inserting `$m`, inserting `$R`");
+        this.give("implement struct $S { $m(&this) -> void { } }",
+            "ImplementBlock '$S' [MethodDecl '$m' '(&This) -> void' public [VarDecl '&this' '&This' const; CompoundStmt]]",
+            "inserting `$S`, inserting `$m`");
+        this.give("implement<$T> trait m::$N<$T> for struct $S<$T> { type $A = $T; ($m.name)(&this) -> void { } }",
+            "ImplementBlock '$S' trait=m::$N<$T> generic [GenericParam '$T'; MethodDecl '($m.name)' '(&This) -> void' public [VarDecl '&this' '&This' const; CompoundStmt]]",
+            "inserting `$T`, inserting `$N`, inserting `$T`, inserting `$S`, inserting `$T`, inserting `$A`, inserting `$T`, inserting `($m.name)`");
+        this.give("implement enum ($s.name) { }",
+            "ImplementBlock '($s.name)'",
+            "inserting `($s.name)`");
+        this.give("type $A = $B;",
+            "TypeAliasDecl '$A' = '$B'",
+            "inserting `$A`, inserting `$B`");
+        this.give("macro $m($p: i32) { }",
+            "MacroDecl '$m' [VarDecl '$p' 'i32' const; CompoundStmt]",
+            "inserting `$m`, inserting `$p`");
+        this.give("macro a() { match (v) { $x => { } $E::$V => { } ($e.name)::A($b, mut $c, _) => { } ($x, 1) => { } } }",
+            "MacroDecl 'a' [CompoundStmt [MatchStmt [DeclRefExpr 'v'; MatchArm [Pattern identifier [InsertionExpr [DeclRefExpr 'x']]; CompoundStmt]; MatchArm [EnumPattern '$E'::'$V'; CompoundStmt]; MatchArm [EnumPattern '($e.name)'::'A' mut $c [Pattern identifier [InsertionExpr [DeclRefExpr 'b']]]; CompoundStmt]; MatchArm [TuplePattern (2 elements) [Pattern identifier [InsertionExpr [DeclRefExpr 'x']]; Pattern literal '1']; CompoundStmt]]]]",
+            "inserting `$x`, inserting `$b`, inserting `$c`, inserting `$x`");
+        this.give("function f<T>() -> void where $T: $B + m::$C, $T::$A: D { }",
+            "FunctionDecl 'f' '() -> void' [GenericParam 'T'; CompoundStmt]",
+            "inserting `$T`, inserting `$B`, inserting `$C`, inserting `$T`, inserting `$A`");
+    }
+
+    inserted_types(mut &this) -> void {
+        this.give("function f(a: $T, b: ($t.type), c: $T*, d: &$T, e: mut &($t.type), f: [$T; 3], g: Array<$T>, h: ($T, i32), i: ($T) -> i32, j: ($T*), k: $m::$T<i32>, l: $T?) -> void { }",
+            "FunctionDecl 'f' '($T, ($t.type), $T*, &$T, mut &($t.type), [$T; 3], Array<$T>, ($T, i32), ($T) -> i32, $T*, $m::$T<i32>, $T?) -> void' [VarDecl 'a' '$T' const; VarDecl 'b' '($t.type)' const; VarDecl 'c' '$T*' const; VarDecl 'd' '&$T' const; VarDecl 'e' 'mut &($t.type)' const; VarDecl 'f' '[$T; 3]' const; VarDecl 'g' 'Array<$T>' const; VarDecl 'h' '($T, i32)' const; VarDecl 'i' '($T) -> i32' const; VarDecl 'j' '$T*' const; VarDecl 'k' '$m::$T<i32>' const; VarDecl 'l' '$T?' const; CompoundStmt]",
+            "inserting `$T`, inserting `($t.type)`, inserting `$T`, inserting `$T`, inserting `($t.type)`, inserting `$T`, inserting `$T`, inserting `$T`, inserting `$T`, inserting `$T`, inserting `$m`, inserting `$T`, inserting `$T`");
+        this.give("function f(a: ($T*)*, b: const $T*, c: [($T::$A)]) -> void { }",
+            "FunctionDecl 'f' '($T**, $T*, [$T::$A]) -> void' [VarDecl 'a' '$T**' const; VarDecl 'b' '$T*' const; VarDecl 'c' '[$T::$A]' const; CompoundStmt]",
+            "inserting `$T`, inserting `$T`, inserting `$T`, inserting `$A`");
+    }
+
+    inserted_items(mut &this) -> void {
+        this.give("/// Doc.\n![inline]\n$items; ($a.items); function f() -> void { $body; }",
+            "CompileTimeForm 'code' [InsertionExpr [DeclRefExpr 'items']]; CompileTimeForm 'code' [InsertionExpr parenthesized [MemberAccessExpr .items [DeclRefExpr 'a']]]; FunctionDecl 'f' '() -> void' [CompoundStmt [ExprStmt [InsertionExpr [DeclRefExpr 'body']]]]",
+            "");
+        this.give("implement struct S { static ($m.name)() -> void { } async $n(&this) -> void { } static $o() -> void { } }",
+            "ImplementBlock 'S' [MethodDecl '($m.name)' '() -> void' public static [CompoundStmt]; MethodDecl '$n' '(&This) -> void' public [VarDecl '&this' '&This' const; CompoundStmt]; MethodDecl '$o' '() -> void' public static [CompoundStmt]]",
+            "inserting `($m.name)`, inserting `$n`, inserting `$o`");
+        this.give("$items; ($a.items); function f() -> void { $body; }",
+            "CompileTimeForm 'code' [InsertionExpr [DeclRefExpr 'items']]; CompileTimeForm 'code' [InsertionExpr parenthesized [MemberAccessExpr .items [DeclRefExpr 'a']]]; FunctionDecl 'f' '() -> void' [CompoundStmt [ExprStmt [InsertionExpr [DeclRefExpr 'body']]]]",
+            "");
+        this.give("type struct S { $fields; x: i32; ($more.all); } type union U { $fields; } type enum E { $variants; A; }",
+            "CompileTimeForm 'named' [items [StructDecl 'S' [CompileTimeForm 'code' [InsertionExpr [DeclRefExpr 'fields']]; FieldDecl 'x' 'i32' public; CompileTimeForm 'code' [InsertionExpr parenthesized [MemberAccessExpr .all [DeclRefExpr 'more']]]]]]; CompileTimeForm 'named' [items [UnionDecl 'U' [CompileTimeForm 'code' [InsertionExpr [DeclRefExpr 'fields']]]]]; CompileTimeForm 'named' [items [EnumDecl 'E' [CompileTimeForm 'code' [InsertionExpr [DeclRefExpr 'variants']]; EnumVariant 'A']]]",
+            "");
+        this.give("type trait T { $methods; } implement struct S { $methods; } implement trait T for struct S { ($m.all); }",
+            "CompileTimeForm 'named' [items [TraitDecl 'T' [CompileTimeForm 'code' [InsertionExpr [DeclRefExpr 'methods']]]]]; CompileTimeForm 'named' [items [ImplementBlock 'S' [CompileTimeForm 'code' [InsertionExpr [DeclRefExpr 'methods']]]]]; CompileTimeForm 'named' [items [ImplementBlock 'S' trait=T [CompileTimeForm 'code' [InsertionExpr parenthesized [MemberAccessExpr .all [DeclRefExpr 'm']]]]]]",
+            "");
+        this.give("macro a() { type struct $S with [Eq] { x: i32; } public function $f() -> void { } implement struct $S { } type A = i32; import std::fmt; ![inline] function g() -> void { } }",
+            "MacroDecl 'a' [CompoundStmt [items [StructDecl '$S' [FieldDecl 'x' 'i32' public]; FunctionDecl '$f' '() -> void' [CompoundStmt]; ImplementBlock '$S'; TypeAliasDecl 'A' = 'i32'; ImportDecl 'std::fmt'; FunctionDecl 'g' '() -> void' [CompoundStmt]]]]",
+            "");
+        this.give("macro a() { const N: i32 = 1; private macro b() { } extern \"C\" { function c() -> void; } $rest; }",
+            "MacroDecl 'a' [CompoundStmt [items [VarDecl 'N' 'i32' const global [IntegerLiteral 1 'int']; MacroDecl 'b' [CompoundStmt]; ExternBlock 'C' [FunctionDecl 'c' '() -> void']; CompileTimeForm 'code' [InsertionExpr [DeclRefExpr 'rest']]]]]",
+            "");
+    }
+
+    arguments(mut &this) -> void {
+        this.give("function f() -> void { retry(3, until: x.is_open(), body: { a(); }, failed: { b() },); }",
+            "FunctionDecl 'f' '() -> void' [CompoundStmt [ExprStmt [CallExpr trailing comma [DeclRefExpr 'retry'; IntegerLiteral 3 'int'; NamedArgumentExpr 'until' [CallExpr [MemberAccessExpr .is_open [DeclRefExpr 'x']]]; NamedArgumentExpr 'body' [CodeExpr [CompoundStmt [ExprStmt [CallExpr [DeclRefExpr 'a']]]]]; NamedArgumentExpr 'failed' [CodeExpr [CompoundStmt gives its last [ExprStmt [CallExpr [DeclRefExpr 'b']]]]]]]]]",
+            "");
+        this.give("function f() -> void { g(a: 1, type: 2, $n: 3, ($n.name): (x) { }); }",
+            "FunctionDecl 'f' '() -> void' [CompoundStmt [ExprStmt [CallExpr [DeclRefExpr 'g'; NamedArgumentExpr 'a' [IntegerLiteral 1 'int']; NamedArgumentExpr 'type' [IntegerLiteral 2 'int']; NamedArgumentExpr '$n' [IntegerLiteral 3 'int']; NamedArgumentExpr '($n.name)' [CodeExpr (1 parameters) [VarDecl 'x' const; CompoundStmt]]]]]]",
+            "inserting `$n`, inserting `($n.name)`");
+        this.give("function f() -> void { each(level, (column, row) { draw(column, row); }); each((x) { x }); each(() { }); each(($a, b) { }); }",
+            "FunctionDecl 'f' '() -> void' [CompoundStmt [ExprStmt [CallExpr [DeclRefExpr 'each'; DeclRefExpr 'level'; CodeExpr (2 parameters) [VarDecl 'column' const; VarDecl 'row' const; CompoundStmt [ExprStmt [CallExpr [DeclRefExpr 'draw'; DeclRefExpr 'column'; DeclRefExpr 'row']]]]]]; ExprStmt [CallExpr [DeclRefExpr 'each'; CodeExpr (1 parameters) [VarDecl 'x' const; CompoundStmt gives its last [ExprStmt [DeclRefExpr 'x']]]]]; ExprStmt [CallExpr [DeclRefExpr 'each'; CodeExpr (0 parameters) [CompoundStmt]]]; ExprStmt [CallExpr [DeclRefExpr 'each'; CodeExpr (2 parameters) [VarDecl '$a' const; VarDecl 'b' const; CompoundStmt]]]]]",
+            "inserting `$a`");
+        this.give("function f() -> void { g(x,); g(); a.b(c: 1).d({ }); e::h::<i32>({ 1 }); new T({ }, x: 1); }",
+            "FunctionDecl 'f' '() -> void' [CompoundStmt [ExprStmt [CallExpr trailing comma [DeclRefExpr 'g'; DeclRefExpr 'x']]; ExprStmt [CallExpr [DeclRefExpr 'g']]; ExprStmt [CallExpr [MemberAccessExpr .d [CallExpr [MemberAccessExpr .b [DeclRefExpr 'a']; NamedArgumentExpr 'c' [IntegerLiteral 1 'int']]]; CodeExpr [CompoundStmt]]]; ExprStmt [CallExpr [ScopeResolutionExpr 'e'::'h'; CodeExpr [CompoundStmt gives its last [ExprStmt [IntegerLiteral 1 'int']]]]]; ExprStmt [NewExpr 'T' [CallExpr [DeclRefExpr 'T'; CodeExpr [CompoundStmt]; NamedArgumentExpr 'x' [IntegerLiteral 1 'int']]]]]]",
+            "");
+        this.give("function f() -> void { g!(1, { }); a::g!::<i32>(x); x.g!(b: 1); x != (y); #g!(2); 1 |> g!(); }",
+            "FunctionDecl 'f' '() -> void' [CompoundStmt [ExprStmt [CallExpr of a macro [DeclRefExpr 'g'; IntegerLiteral 1 'int'; CodeExpr [CompoundStmt]]]; ExprStmt [CallExpr of a macro <i32> [ScopeResolutionExpr 'a'::'g'; DeclRefExpr 'x']]; ExprStmt [CallExpr of a macro [MemberAccessExpr .g [DeclRefExpr 'x']; NamedArgumentExpr 'b' [IntegerLiteral 1 'int']]]; ExprStmt [BinaryOperator '!=' [DeclRefExpr 'x'; DeclRefExpr 'y']]; ExprStmt [RunExpr [CallExpr of a macro [DeclRefExpr 'g'; IntegerLiteral 2 'int']]]; ExprStmt [PipeExpr '|>' [IntegerLiteral 1 'int'; CallExpr of a macro [DeclRefExpr 'g']]]]]",
+            "");
+        this.give("function f() -> void { g({ type struct S { x: i32; } macro b() { 3 } }); g({ S { x: 1 } }); g({ { 1; } }); }",
+            "FunctionDecl 'f' '() -> void' [CompoundStmt [ExprStmt [CallExpr [DeclRefExpr 'g'; CodeExpr [CompoundStmt [items [StructDecl 'S' [FieldDecl 'x' 'i32' public]; MacroDecl 'b' [CompoundStmt gives its last [ExprStmt [IntegerLiteral 3 'int']]]]]]]]; ExprStmt [CallExpr [DeclRefExpr 'g'; CodeExpr [CompoundStmt gives its last [ExprStmt [StructLiteral 'S' [FieldInit 'x' [IntegerLiteral 1 'int']]]]]]]; ExprStmt [CallExpr [DeclRefExpr 'g'; CodeExpr [CompoundStmt [CompoundStmt [ExprStmt [IntegerLiteral 1 'int']]]]]]]]",
+            "");
+    }
+
+    types_as_arguments(mut &this) -> void {
+        this.give("function f() -> void { g(Player*, Array<i32>, mut T*, const T*, &T*, a::B<C, D>*, Array<Array<i32>>, (i32, u8)*, [i32; 4]*, $T*, ((i32) -> u8)*); }",
+            "FunctionDecl 'f' '() -> void' [CompoundStmt [ExprStmt [CallExpr [DeclRefExpr 'g'; CodeExpr 'Player*'; CodeExpr 'Array<i32>'; CodeExpr 'T*'; CodeExpr 'T*'; CodeExpr '&T*'; CodeExpr 'a::B<C, D>*'; CodeExpr 'Array<Array<i32>>'; CodeExpr '(i32, u8)*'; CodeExpr '[i32; 4]*'; CodeExpr '$T*'; CodeExpr '(i32) -> u8*']]]]",
+            "");
+        this.give("function f() -> void { g(a < b, c > (d)); g(a * b); g(&a); g(a); g(a::b); g((a, b)); g(a < b); g(*p); g([a, b]); g(a & b, c << 2); g($a * $b); }",
+            "FunctionDecl 'f' '() -> void' [CompoundStmt [ExprStmt [CallExpr [DeclRefExpr 'g'; BinaryOperator '<' [DeclRefExpr 'a'; DeclRefExpr 'b']; BinaryOperator '>' [DeclRefExpr 'c'; DeclRefExpr 'd']]]; ExprStmt [CallExpr [DeclRefExpr 'g'; BinaryOperator '*' [DeclRefExpr 'a'; DeclRefExpr 'b']]]; ExprStmt [CallExpr [DeclRefExpr 'g'; UnaryOperator '&' [DeclRefExpr 'a']]]; ExprStmt [CallExpr [DeclRefExpr 'g'; DeclRefExpr 'a']]; ExprStmt [CallExpr [DeclRefExpr 'g'; ScopeResolutionExpr 'a'::'b']]; ExprStmt [CallExpr [DeclRefExpr 'g'; TupleLiteral [DeclRefExpr 'a'; DeclRefExpr 'b']]]; ExprStmt [CallExpr [DeclRefExpr 'g'; BinaryOperator '<' [DeclRefExpr 'a'; DeclRefExpr 'b']]]; ExprStmt [CallExpr [DeclRefExpr 'g'; UnaryOperator '*' [DeclRefExpr 'p']]]; ExprStmt [CallExpr [DeclRefExpr 'g'; ArrayLiteral [DeclRefExpr 'a'; DeclRefExpr 'b']]]; ExprStmt [CallExpr [DeclRefExpr 'g'; BinaryOperator '&' [DeclRefExpr 'a'; DeclRefExpr 'b']; BinaryOperator '<<' [DeclRefExpr 'c'; IntegerLiteral 2 'int']]]; ExprStmt [CallExpr [DeclRefExpr 'g'; BinaryOperator '*' [InsertionExpr [DeclRefExpr 'a']; InsertionExpr [DeclRefExpr 'b']]]]]]",
+            "");
+        this.give("function f() -> void { g(kind: Player*, a::<b>(c), Array::<i32>::new(), (x: i32) -> i32 { return x; }, (a + b) * c); }",
+            "FunctionDecl 'f' '() -> void' [CompoundStmt [ExprStmt [CallExpr [DeclRefExpr 'g'; NamedArgumentExpr 'kind' [CodeExpr 'Player*']; CallExpr <b> [DeclRefExpr 'a'; DeclRefExpr 'c']; CallExpr [ScopeResolutionExpr 'Array<i32>'::'new']; LambdaExpr [VarDecl 'x' 'i32' const; CompoundStmt [ReturnStmt [DeclRefExpr 'x']]]; BinaryOperator '*' [BinaryOperator '+' [DeclRefExpr 'a'; DeclRefExpr 'b']; DeclRefExpr 'c']]]]]",
+            "");
+    }
+
+    forms_among_statements(mut &this) -> void {
+        this.give("function f() -> void { #if (a) { b(); } }",
+            "FunctionDecl 'f' '() -> void' [CompoundStmt [CompileTimeForm '#if' [DeclRefExpr 'a'; then [ExprStmt [CallExpr [DeclRefExpr 'b']]]]]]",
+            "");
+        this.give("function f() -> void { #if (a) { b(); } #else { c(); } }",
+            "FunctionDecl 'f' '() -> void' [CompoundStmt [CompileTimeForm '#if' [DeclRefExpr 'a'; then [ExprStmt [CallExpr [DeclRefExpr 'b']]]; else [ExprStmt [CallExpr [DeclRefExpr 'c']]]]]]",
+            "");
+        this.give("function f() -> void { #if (a) { b(); } #else #if (c) { } #else { d } }",
+            "FunctionDecl 'f' '() -> void' [CompoundStmt [CompileTimeForm '#if' [DeclRefExpr 'a'; then [ExprStmt [CallExpr [DeclRefExpr 'b']]]; else [CompileTimeForm '#if' [DeclRefExpr 'c'; then; else ends in a value [ExprStmt [DeclRefExpr 'd']]]]]]]",
+            "");
+        this.give("function f() -> void { #for (field in fields_of(T)) { print(field); #if (x) { y(); } } }",
+            "FunctionDecl 'f' '() -> void' [CompoundStmt [CompileTimeForm '#for' [VarDecl 'field' mutable; CallExpr [DeclRefExpr 'fields_of'; DeclRefExpr 'T']; body [ExprStmt [CallExpr [DeclRefExpr 'print'; DeclRefExpr 'field']]; CompileTimeForm '#if' [DeclRefExpr 'x'; then [ExprStmt [CallExpr [DeclRefExpr 'y']]]]]]]]",
+            "");
+        this.give("function f() -> void { #for ((i, x) in list) { } #for (a, b) in list { } #for x in 0..8 { } }",
+            "FunctionDecl 'f' '() -> void' [CompoundStmt [CompileTimeForm '#for' [DestructureDecl {mut .0: i, mut .1: x} mutable; DeclRefExpr 'list'; body]; CompileTimeForm '#for' [DestructureDecl {mut .0: a, mut .1: b} mutable; DeclRefExpr 'list'; body]; CompileTimeForm '#for' [VarDecl 'x' mutable; RangeExpr '..' [IntegerLiteral 0 'int'; IntegerLiteral 8 'int']; body]]]",
+            "");
+        this.give("function f() -> void { #const N: i32 = 3; #const limits = field.get(![range]); #const (a, b) = pair; #const { x }: P = p; }",
+            "FunctionDecl 'f' '() -> void' [CompoundStmt [CompileTimeForm '#const' [VarDecl 'N' 'i32' const [IntegerLiteral 3 'int']]; CompileTimeForm '#const' [VarDecl 'limits' const [CallExpr [MemberAccessExpr .get [DeclRefExpr 'field']; Directive 'range']]]; CompileTimeForm '#const' [DestructureDecl {.0: a, .1: b} const [DeclRefExpr 'pair']]; CompileTimeForm '#const' [DestructureDecl {x} 'P' const [DeclRefExpr 'p']]]]",
+            "");
+        this.give("macro require(condition: #expression, fallback: #expression) { if (!$condition) { #return $fallback; } #return; }",
+            "MacroDecl 'require' [VarDecl 'condition' '#expression' const; VarDecl 'fallback' '#expression' const; CompoundStmt [IfStmt [UnaryOperator '!' [InsertionExpr [DeclRefExpr 'condition']]; CompoundStmt [CompileTimeForm '#return' [InsertionExpr [DeclRefExpr 'fallback']]]]; CompileTimeForm '#return']]",
+            "");
+        this.give("macro a() { #if (x) { function g() -> void { } private type struct S { a: i32; } static_assert(true); } }",
+            "MacroDecl 'a' [CompoundStmt [items [CompileTimeForm '#if' [DeclRefExpr 'x'; then [FunctionDecl 'g' '() -> void' [CompoundStmt]; StructDecl 'S' [FieldDecl 'a' 'i32' public]; StaticAssertion [BooleanLiteral true 'boolean']]]]]]",
+            "");
+        this.give("function f() -> void { if (x) #if (y) { } else #for (a in b) { } }",
+            "FunctionDecl 'f' '() -> void' [CompoundStmt [IfStmt [DeclRefExpr 'x'; CompileTimeForm '#if' [DeclRefExpr 'y'; then]; CompileTimeForm '#for' [VarDecl 'a' mutable; DeclRefExpr 'b'; body]]]]",
+            "");
+        this.give("function f() -> void { a(); #if (b) { c } #for (d in e) { g } }",
+            "FunctionDecl 'f' '() -> void' [CompoundStmt [ExprStmt [CallExpr [DeclRefExpr 'a']]; CompileTimeForm '#if' [DeclRefExpr 'b'; then ends in a value [ExprStmt [DeclRefExpr 'c']]]; CompileTimeForm '#for' [VarDecl 'd' mutable; DeclRefExpr 'e'; body ends in a value [ExprStmt [DeclRefExpr 'g']]]]]",
+            "");
+        this.give("macro a() { static_assert(N > 1, \"small\"); $rest; }",
+            "MacroDecl 'a' [CompoundStmt [items [StaticAssertion [BinaryOperator '>' [DeclRefExpr 'N'; IntegerLiteral 1 'int']]; CompileTimeForm 'code' [InsertionExpr [DeclRefExpr 'rest']]]]]",
+            "");
+    }
+
+    forms_among_declarations(mut &this) -> void {
+        this.give("#for (part in parts) { import a::$part; export a::($part.name)::b::{ c }; import $part::*; }",
+            "CompileTimeForm '#for' [VarDecl 'part' mutable; DeclRefExpr 'parts'; body [ImportDecl 'a::$part'; ExportDecl 'a::($part.name)::b'; ImportDecl '$part']]",
+            "");
+        this.give("#if (WINDOWS) { function a() -> void { } type struct S { x: i32; } } #else { import a::b; const N: i32 = 1; }",
+            "CompileTimeForm '#if' [DeclRefExpr 'WINDOWS'; then [FunctionDecl 'a' '() -> void' [CompoundStmt]; StructDecl 'S' [FieldDecl 'x' 'i32' public]]; else [ImportDecl 'a::b'; VarDecl 'N' 'i32' const global [IntegerLiteral 1 'int']]]",
+            "");
+        this.give("#for (slot in 0..3) { ![test] function ($n)() -> void { } /// said\nfunction g() -> void { } }",
+            "CompileTimeForm '#for' [VarDecl 'slot' mutable; RangeExpr '..' [IntegerLiteral 0 'int'; IntegerLiteral 3 'int']; body [FunctionDecl '($n)' '() -> void' [CompoundStmt]; FunctionDecl 'g' '() -> void' [CompoundStmt]]]",
+            "");
+        this.give("#if (a) { static_assert(true); extern \"C\" { mut g: i32; } }",
+            "CompileTimeForm '#if' [DeclRefExpr 'a'; then [StaticAssertion [BooleanLiteral true 'boolean']; ExternBlock 'C'; VarDecl 'g' 'i32' mutable global]]",
+            "");
+        this.give("type struct S { #for (field in fields_of(T)) { $field: Array<($field.type)>; } private: a: i32; #if (x) { b: i32; public c: i32; g(&this) -> i32 { return 1; } } }",
+            "CompileTimeForm 'named' [items [StructDecl 'S' [CompileTimeForm '#for' [VarDecl 'field' mutable; CallExpr [DeclRefExpr 'fields_of'; DeclRefExpr 'T']; body [FieldDecl '$field' 'Array<($field.type)>' public]]; FieldDecl 'a' 'i32' private; CompileTimeForm '#if' [DeclRefExpr 'x'; then [FieldDecl 'b' 'i32' private; FieldDecl 'c' 'i32' public; MethodDecl 'g' '(&This) -> i32' private [VarDecl '&this' '&This' const; CompoundStmt [ReturnStmt [IntegerLiteral 1 'int']]]]]]]]",
+            "");
+        this.give("type union U { #if (x) { a: i32; } #else { b: u32; const N: i32 = 1; } }",
+            "CompileTimeForm 'named' [items [UnionDecl 'U' [CompileTimeForm '#if' [DeclRefExpr 'x'; then [FieldDecl 'a' 'i32' public]; else [FieldDecl 'b' 'u32' public; VarDecl 'N' 'i32' const global [IntegerLiteral 1 'int']]]]]]",
+            "");
+        this.give("type enum E { A; #for (n in names) { $n; B(i32) = 2; } #if (x) { C; } }",
+            "CompileTimeForm 'named' [items [EnumDecl 'E' [EnumVariant 'A'; CompileTimeForm '#for' [VarDecl 'n' mutable; DeclRefExpr 'names'; body [CompileTimeForm 'code' [InsertionExpr [DeclRefExpr 'n']]; EnumVariant 'B' (i32) [IntegerLiteral 2 'int']]]; CompileTimeForm '#if' [DeclRefExpr 'x'; then [EnumVariant 'C']]]]]",
+            "");
+        this.give("type trait T { #if (x) { type Item; f(&this) -> void; } #for (n in names) { $n(&this) -> i32; } }",
+            "CompileTimeForm 'named' [items [TraitDecl 'T' [CompileTimeForm '#if' [DeclRefExpr 'x'; then [AssociatedType 'Item'; FunctionDecl 'f' '(&This) -> void' [VarDecl '&this' '&This' const]]]; CompileTimeForm '#for' [VarDecl 'n' mutable; DeclRefExpr 'names'; body [FunctionDecl '$n' '(&This) -> i32' [VarDecl '&this' '&This' const]]]]]]",
+            "");
+        this.give("implement struct S { #for (field in fields) { $field(&this) -> &($field.type) { return &this.$field; } } }",
+            "CompileTimeForm 'named' [items [ImplementBlock 'S' [CompileTimeForm '#for' [VarDecl 'field' mutable; DeclRefExpr 'fields'; body [MethodDecl '$field' '(&This) -> &($field.type)' public [VarDecl '&this' '&This' const; CompoundStmt [ReturnStmt [UnaryOperator '&' [MemberAccessExpr .$field [DeclRefExpr 'this']]]]]]]]]]",
+            "");
+        this.give("implement trait T for S { #if (x) { type Item = i32; } #else { type Item = u8; } }",
+            "CompileTimeForm 'named' [items [ImplementBlock 'S' trait=T [CompileTimeForm '#if' [DeclRefExpr 'x'; then [AssociatedTypeBinding 'Item' = i32]; else [AssociatedTypeBinding 'Item' = u8]]]]]",
+            "");
+        this.give("extern \"C\" { #if (x) { function a(b: i32) -> i32; mut g: i32; } }",
+            "CompileTimeForm 'named' [items [ExternBlock 'C' [CompileTimeForm '#if' [DeclRefExpr 'x'; then [FunctionDecl 'a' '(i32) -> i32' [VarDecl 'b' 'i32' const]; VarDecl 'g' 'i32' mutable global]]]]]",
+            "");
+        this.give("#make_checks(8); type struct S { #fields(3); } type enum E { #variants(); } implement struct S { #methods(); }",
+            "CompileTimeForm 'code' [RunExpr [CallExpr [DeclRefExpr 'make_checks'; IntegerLiteral 8 'int']]]; CompileTimeForm 'named' [items [StructDecl 'S' [CompileTimeForm 'code' [RunExpr [CallExpr [DeclRefExpr 'fields'; IntegerLiteral 3 'int']]]]]]; CompileTimeForm 'named' [items [EnumDecl 'E' [CompileTimeForm 'code' [RunExpr [CallExpr [DeclRefExpr 'variants']]]]]]; CompileTimeForm 'named' [items [ImplementBlock 'S' [CompileTimeForm 'code' [RunExpr [CallExpr [DeclRefExpr 'methods']]]]]]",
+            "");
+        this.give("/// said\n![test]\n#for (a in b) { }",
+            "CompileTimeForm '#for' [VarDecl 'a' mutable; DeclRefExpr 'b'; body]",
+            "");
+        this.give("#error(\"no\"); #warning(\"old\"); ",
+            "CompileTimeForm 'code' [RunExpr [CallExpr [CompileTimeFunction 'error'; StringLiteral no 'string']]]; CompileTimeForm 'code' [RunExpr [CallExpr [CompileTimeFunction 'warning'; StringLiteral old 'string']]]",
+            "");
+    }
+
+    forms_among_values(mut &this) -> void {
+        this.give("function f() -> void { match (color) { #for (variant in variants_of(Color)) { Color::$variant => { return variant.name; } } _ => { } } }",
+            "FunctionDecl 'f' '() -> void' [CompoundStmt [MatchStmt [DeclRefExpr 'color'; MatchArm [CompileTimeForm '#for' [VarDecl 'variant' mutable; CallExpr [DeclRefExpr 'variants_of'; DeclRefExpr 'Color']; body [MatchArm [EnumPattern 'Color'::'$variant'; CompoundStmt [ReturnStmt [MemberAccessExpr .name [DeclRefExpr 'variant']]]]]]]; MatchArm [Pattern wildcard; CompoundStmt]]]]",
+            "");
+        this.give("function f() -> void { const x: i32 = match (y) { #if (a) { 1 => { 2 } } #else { 1 => { match (z) { _ => { 3 } } } } _ => { 0 } }; }",
+            "FunctionDecl 'f' '() -> void' [CompoundStmt [DeclStmt [VarDecl 'x' 'i32' const [MatchExpr [DeclRefExpr 'y'; MatchArm [CompileTimeForm '#if' [DeclRefExpr 'a'; then [MatchArm [Pattern literal '1'; CompoundStmt gives its last [ExprStmt [IntegerLiteral 2 'int']]]]; else [MatchArm [Pattern literal '1'; CompoundStmt [ExprStmt [MatchExpr [DeclRefExpr 'z'; MatchArm [Pattern wildcard; CompoundStmt gives its last [ExprStmt [IntegerLiteral 3 'int']]]]]]]]]]; MatchArm [Pattern wildcard; CompoundStmt gives its last [ExprStmt [IntegerLiteral 0 'int']]]]]]]]",
+            "");
+        this.give("function f() -> void { const x: i32 = match (y) { _ => { #if (a) { match (z) { _ => { 1 } } } #else { 2 } } }; }",
+            "FunctionDecl 'f' '() -> void' [CompoundStmt [DeclStmt [VarDecl 'x' 'i32' const [MatchExpr [DeclRefExpr 'y'; MatchArm [Pattern wildcard; CompoundStmt [CompileTimeForm '#if' [DeclRefExpr 'a'; then [ExprStmt [MatchExpr [DeclRefExpr 'z'; MatchArm [Pattern wildcard; CompoundStmt gives its last [ExprStmt [IntegerLiteral 1 'int']]]]]]; else ends in a value [ExprStmt [IntegerLiteral 2 'int']]]]]]]]]]",
+            "");
+        this.give("function f<T>() -> void { static match (T) { #if (a) { i32 => { b(); } } #for (t in types) { $t => { } } _ => { } } }",
+            "FunctionDecl 'f' '() -> void' [GenericParam 'T'; CompoundStmt [StaticMatchStmt on T [StaticMatchArm  [CompileTimeForm '#if' [DeclRefExpr 'a'; then [StaticMatchArm i32 [CompoundStmt [ExprStmt [CallExpr [DeclRefExpr 'b']]]]]]]; StaticMatchArm  [CompileTimeForm '#for' [VarDecl 't' mutable; DeclRefExpr 'types'; body [StaticMatchArm $t [CompoundStmt]]]]; StaticMatchArm _ [CompoundStmt]]]]",
+            "`#if`, `#for`");
+        this.give("function f<T>() -> i32 { return static match (T) { #if (a) { i32 => { 1 } } _ => { 2 } }; }",
+            "FunctionDecl 'f' '() -> i32' [GenericParam 'T'; CompoundStmt [ReturnStmt [StaticMatchExpr on T [StaticMatchArm  [CompileTimeForm '#if' [DeclRefExpr 'a'; then [StaticMatchArm i32 [CompoundStmt gives its last [ExprStmt [IntegerLiteral 1 'int']]]]]]; StaticMatchArm _ [CompoundStmt gives its last [ExprStmt [IntegerLiteral 2 'int']]]]]]]",
+            "`#if`");
+        this.give("const A: [i32] = [1, #for (i in 0..3) { i, $i } 4, #if (a) { 5, } #else { 6 }, 7];",
+            "VarDecl 'A' '[i32]' const global [ArrayLiteral [IntegerLiteral 1 'int'; CompileTimeForm '#for' [VarDecl 'i' mutable; RangeExpr '..' [IntegerLiteral 0 'int'; IntegerLiteral 3 'int']; body [DeclRefExpr 'i'; InsertionExpr [DeclRefExpr 'i']]]; IntegerLiteral 4 'int'; CompileTimeForm '#if' [DeclRefExpr 'a'; then [IntegerLiteral 5 'int']; else [IntegerLiteral 6 'int']]; IntegerLiteral 7 'int']]",
+            "");
+        this.give("function f() -> void { g(1, #for (i in 0..3) { i, n: i } 4, #if (a) { { b(); }, T* }); g(#for (i in x) { $i }); }",
+            "FunctionDecl 'f' '() -> void' [CompoundStmt [ExprStmt [CallExpr [DeclRefExpr 'g'; IntegerLiteral 1 'int'; CompileTimeForm '#for' [VarDecl 'i' mutable; RangeExpr '..' [IntegerLiteral 0 'int'; IntegerLiteral 3 'int']; body [DeclRefExpr 'i'; NamedArgumentExpr 'n' [DeclRefExpr 'i']]]; IntegerLiteral 4 'int'; CompileTimeForm '#if' [DeclRefExpr 'a'; then [CodeExpr [CompoundStmt [ExprStmt [CallExpr [DeclRefExpr 'b']]]]; CodeExpr 'T*']]]]; ExprStmt [CallExpr [DeclRefExpr 'g'; CompileTimeForm '#for' [VarDecl 'i' mutable; DeclRefExpr 'x'; body [InsertionExpr [DeclRefExpr 'i']]]]]]]",
+            "");
+        this.give("const A: [i32] = [#if (a) { 1 }];",
+            "VarDecl 'A' '[i32]' const global [ArrayLiteral [CompileTimeForm '#if' [DeclRefExpr 'a'; then [IntegerLiteral 1 'int']]]]",
+            "");
+    }
+
+    calls_while_compiling(mut &this) -> void {
+        this.give("const SINES: [f32; 256] = #build_sines();",
+            "VarDecl 'SINES' '[f32; 256]' const global [RunExpr [CallExpr [DeclRefExpr 'build_sines']]]",
+            "");
+        this.give("function f() -> void { #make_checks(8); #a::b(1).c + 2; #a::b::<i32>(x); #f::<T>()[0]; const users = #sql(\"select\"); }",
+            "FunctionDecl 'f' '() -> void' [CompoundStmt [ExprStmt [RunExpr [CallExpr [DeclRefExpr 'make_checks'; IntegerLiteral 8 'int']]]; ExprStmt [BinaryOperator '+' [MemberAccessExpr .c [RunExpr [CallExpr [ScopeResolutionExpr 'a'::'b'; IntegerLiteral 1 'int']]]; IntegerLiteral 2 'int']]; ExprStmt [RunExpr [CallExpr [ScopeResolutionExpr 'a'::'b'; DeclRefExpr 'x']]]; ExprStmt [ArrayAccessExpr [RunExpr [CallExpr <T> [DeclRefExpr 'f']]; IntegerLiteral 0 'int']]; DeclStmt [VarDecl 'users' const [RunExpr [CallExpr [DeclRefExpr 'sql'; StringLiteral select 'string']]]]]]",
+            "");
+        this.give("function f() -> void { #error(\"no\"); #warning(f\"old {x}\"); #checks::error(); }",
+            "FunctionDecl 'f' '() -> void' [CompoundStmt [ExprStmt [RunExpr [CallExpr [CompileTimeFunction 'error'; StringLiteral no 'string']]]; ExprStmt [RunExpr [CallExpr [CompileTimeFunction 'warning'; FormatStringExpr \"old {}\" [DeclRefExpr 'x']]]]; ExprStmt [RunExpr [CallExpr [ScopeResolutionExpr 'checks'::'error']]]]]",
+            "");
+        this.give("function f() -> void { #block::parse(text); #expression::parse(text); #type::parse(text); }",
+            "FunctionDecl 'f' '() -> void' [CompoundStmt [ExprStmt [CallExpr [CompileTimeFunction '#block::parse'; DeclRefExpr 'text']]; ExprStmt [CallExpr [CompileTimeFunction '#expression::parse'; DeclRefExpr 'text']]; ExprStmt [CallExpr [CompileTimeFunction '#type::parse'; DeclRefExpr 'text']]]]",
+            "");
+        this.give("const x: #pick(3) = 1; function f(a: #element(t), b: Array<#types::pick::<i32>()>*) -> #r() { }",
+            "VarDecl 'x' '#pick(..)' const global [IntegerLiteral 1 'int']; FunctionDecl 'f' '(#element(..), Array<#types::pick()>*) -> #r()' [VarDecl 'a' '#element(..)' const; VarDecl 'b' 'Array<#types::pick()>*' const; CompoundStmt]",
+            "");
+        this.give("function f() -> void { const b = #block { a(); b }; const e = #expression a + b; const e2 = #expression { a + b }; const t = #type Array<i32>; const t2 = #type { i32* }; }",
+            "FunctionDecl 'f' '() -> void' [CompoundStmt [DeclStmt [VarDecl 'b' const [CodeExpr kind written [CompoundStmt gives its last [ExprStmt [CallExpr [DeclRefExpr 'a']]; ExprStmt [DeclRefExpr 'b']]]]]; DeclStmt [VarDecl 'e' const [CodeExpr kind written [BinaryOperator '+' [DeclRefExpr 'a'; DeclRefExpr 'b']]]]; DeclStmt [VarDecl 'e2' const [CodeExpr kind written [BinaryOperator '+' [DeclRefExpr 'a'; DeclRefExpr 'b']]]]; DeclStmt [VarDecl 't' const [CodeExpr kind written 'Array<i32>']]; DeclStmt [VarDecl 't2' const [CodeExpr kind written 'i32*']]]]",
+            "");
+        this.give("function make(count: i32) -> #block { mut result = #block { }; result.add(#block { check_slot(slot); }); return result; }",
+            "FunctionDecl 'make' '(i32) -> #block' [VarDecl 'count' 'i32' const; CompoundStmt [DeclStmt [VarDecl 'result' mutable [CodeExpr kind written [CompoundStmt]]]; ExprStmt [CallExpr [MemberAccessExpr .add [DeclRefExpr 'result']; CodeExpr kind written [CompoundStmt [ExprStmt [CallExpr [DeclRefExpr 'check_slot'; DeclRefExpr 'slot']]]]]]; ReturnStmt [DeclRefExpr 'result']]]",
+            "");
+        this.give("function f() -> void { g(![range]); field.get(![range(1, 100)]).min; if (field.has(![a]) && b) { } }",
+            "FunctionDecl 'f' '() -> void' [CompoundStmt [ExprStmt [CallExpr [DeclRefExpr 'g'; Directive 'range']]; ExprStmt [MemberAccessExpr .min [CallExpr [MemberAccessExpr .get [DeclRefExpr 'field']; Directive 'range' [IntegerLiteral 1 'int'; IntegerLiteral 100 'int']]]]; IfStmt [BinaryOperator '&&' [CallExpr [MemberAccessExpr .has [DeclRefExpr 'field']; Directive 'a']; DeclRefExpr 'b']; CompoundStmt]]]",
+            "");
+        this.give("function f() -> void { const x: i32 = (#a(1) + #b()) * 2; g(#type T, #expression 1 + 2, #block { }); }",
+            "FunctionDecl 'f' '() -> void' [CompoundStmt [DeclStmt [VarDecl 'x' 'i32' const [BinaryOperator '*' [BinaryOperator '+' [RunExpr [CallExpr [DeclRefExpr 'a'; IntegerLiteral 1 'int']]; RunExpr [CallExpr [DeclRefExpr 'b']]]; IntegerLiteral 2 'int']]]; ExprStmt [CallExpr [DeclRefExpr 'g'; CodeExpr kind written 'T'; CodeExpr kind written [BinaryOperator '+' [IntegerLiteral 1 'int'; IntegerLiteral 2 'int']]; CodeExpr kind written [CompoundStmt]]]]]",
+            "");
+    }
+
+    attributes(mut &this) -> void {
+        this.give("macro ![range(min: i32, max: i32)];",
+            "MacroDecl 'range' attribute [VarDecl 'min' 'i32' const; VarDecl 'max' 'i32' const]",
+            "");
+        this.give("macro ![command]; private macro ![$n];",
+            "MacroDecl 'command' attribute; MacroDecl '$n' attribute",
+            "inserting `$n`");
+        this.give("macro ![getters] on target: #struct { implement struct $target { #for (field in target.fields) { $field(&this) -> &($field.type) { return &this.$field; } } } }",
+            "MacroDecl 'getters' attribute [VarDecl 'target' '#struct' const; CompoundStmt [items [CompileTimeForm 'named' [items [ImplementBlock '$target' [CompileTimeForm '#for' [VarDecl 'field' mutable; MemberAccessExpr .fields [DeclRefExpr 'target']; body [MethodDecl '$field' '(&This) -> &($field.type)' public [VarDecl '&this' '&This' const; CompoundStmt [ReturnStmt [UnaryOperator '&' [MemberAccessExpr .$field [DeclRefExpr 'this']]]]]]]]]]]]]",
+            "");
+        this.give("macro ![timed(name: String)] on target: #function { #replace target { const start = now(); const result = #original(); return result; } }",
+            "MacroDecl 'timed' attribute [VarDecl 'name' 'String' const; VarDecl 'target' '#function' const; CompoundStmt [items [FunctionDecl '#replace' '() -> void' [CompoundStmt [DeclStmt [VarDecl 'start' const [CallExpr [DeclRefExpr 'now']]]; DeclStmt [VarDecl 'result' const [Original]]; ReturnStmt [DeclRefExpr 'result']]]]]]",
+            "");
+        this.give("macro ![a] on t: #struct { #replace t { x: i32; private y: $t; #if (B) { z: i32; } } }",
+            "MacroDecl 'a' attribute [VarDecl 't' '#struct' const; CompoundStmt [items [CompileTimeForm 'named' [items [StructDecl '#replace' [FieldDecl 'x' 'i32' public; FieldDecl 'y' '$t' private; CompileTimeForm '#if' [DeclRefExpr 'B'; then [FieldDecl 'z' 'i32' public]]]]]]]]",
+            "");
+        this.give("macro ![a] on t: #enum { #replace t { A; B(i32); } }",
+            "MacroDecl 'a' attribute [VarDecl 't' '#enum' const; CompoundStmt [items [EnumDecl '#replace' [EnumVariant 'A'; EnumVariant 'B' (i32)]]]]",
+            "");
+        this.give("macro a() { macro ![b] on t: #struct { #replace t { } } }",
+            "MacroDecl 'a' [CompoundStmt [items [MacroDecl 'b' attribute [VarDecl 't' '#struct' const; CompoundStmt [items [StructDecl '#replace']]]]]]",
+            "");
+    }
+}
+
+function main() -> i32 {
+    mut forms: Forms = Forms { read: 0, failed: 0 };
+    forms.declarations();
+    forms.inserted_values();
+    forms.inserted_names();
+    forms.inserted_types();
+    forms.inserted_items();
+    forms.arguments();
+    forms.types_as_arguments();
+    forms.forms_among_statements();
+    forms.forms_among_declarations();
+    forms.forms_among_values();
+    forms.calls_while_compiling();
+    forms.attributes();
+    if (forms.failed > 0) { return 1; }
+    fmt::println(f"{forms.read} forms read as they are written");
+    return 0;
+}

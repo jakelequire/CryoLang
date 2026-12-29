@@ -4,8 +4,8 @@
 /// places alone.
 ///
 /// Refused here: a call with too few arguments (E0216) or too many (E0215),
-/// an argument its parameter does not take and arguments no overload does
-/// (E0214), a call several functions of a name take and an overloaded
+/// an argument its parameter does not take and arguments no overload, or no
+/// macro of a name, does (E0214), a call several of a name take and an overloaded
 /// function as a value that nothing chooses among (E0154), a call of what is
 /// no function (E0213), a function the caller may not name (E0353), a
 /// `![caller_location]` function as a value (E0151), and a variadic argument
@@ -13,14 +13,59 @@
 
 namespace compiler::typeck::signatures;
 
-import compiler::ast::{ Visibility };
+import compiler::ast::{ CodeKind };
+import compiler::lex::{ Lexer };
 import compiler::diag::{ Applicability, Diagnostic, ErrorCode, SourceSpan, Suggestion };
-import compiler::typeck::{ CompilationContext };
+import compiler::typeck::{ CompilationContext, GenericFunction };
 import compiler::modules::{ ModulePath };
 import compiler::names::{ DefId };
 import compiler::types::{ FunctionType, Type, TypeArena, TypeChecker, TypeCompatibility, TypeKind, TypeRef };
+import std::collections::str::{ Str };
 import std::collections::string::{ String };
 import std::fmt;
+
+/// The parameter an argument is given for, as a refusal says it.
+type enum ArgumentPlace {
+    /// A function's, by its position.
+    InOrder(i64);
+    /// A macro's, which may be given in any order: by its name and where it is
+    /// declared.
+    Named(string, SourceSpan);
+    /// The value the macro of the name is called on, and where its `this` is
+    /// declared.
+    CalledOn(string, SourceSpan);
+}
+
+implement enum ArgumentPlace {
+    /// The argument, for a message.
+    argument(&this) -> string {
+        return match (&this) {
+            ArgumentPlace::InOrder(position) => { fmt::format("argument %lld", position + 1).into_raw() }
+            ArgumentPlace::Named(name, _)    => { fmt::format("the argument for `%s`", name).into_raw() }
+            ArgumentPlace::CalledOn(name, _) => { fmt::format("the value `%s` is called on", name).into_raw() }
+        };
+    }
+
+    /// Why the argument is refused where its type is simply another one than
+    /// the parameter's.
+    not_as_declared(&this) -> string {
+        return match (&this) {
+            ArgumentPlace::InOrder(_)     => { fmt::format("%s doesn't match the parameter's declared type", this.argument()).into_raw() }
+            ArgumentPlace::Named(name, _) => { fmt::format("`%s` was declared with this type; the argument must match", name).into_raw() }
+            ArgumentPlace::CalledOn(name, _) => {
+                f"the macro `{name}` is called on a value of this type".into_raw()
+            }
+        };
+    }
+
+    /// Where the parameter says its type, where a refusal shows it.
+    declared(&this) -> SourceSpan {
+        return match (&this) {
+            ArgumentPlace::InOrder(_)                                      => { SourceSpan::none() }
+            ArgumentPlace::Named(_, place) | ArgumentPlace::CalledOn(_, place) => { place }
+        };
+    }
+}
 
 /// Which signature of a function a call means.  The signatures are those of
 /// one family: the functions a module declares under one name.
@@ -126,6 +171,9 @@ type struct SignatureRules {
 type struct WrittenCall {
     span:      SourceSpan;
     arguments: [SourceSpan];
+    /// Whether `#if` says which arguments it has, so its last may stand in
+    /// braces.
+    is_chosen: boolean;
 }
 
 /// How a parameter takes an argument.
@@ -160,17 +208,14 @@ type struct CallRefusals {
     wrong_count(&this, call: &WrittenCall, callee: string, expected: i64, is_variadic: boolean, parameters: &[TypeRef]) -> void {
         const given: i64 = call.arguments.length();
         if (given < expected) {
-            mut diag: Diagnostic = Diagnostic::error(ErrorCode::E0216_TOO_FEW_ARGS,
-                fmt::format("%s takes %s%lld argument(s) but %lld were supplied", callee,
-                    if (is_variadic) { "at least " } else { "" }, expected, given));
+            mut diag: Diagnostic = Diagnostic::wrong_count(callee, expected, is_variadic, given);
             diag = diag.at_with_label(call.span,
                 fmt::format("missing %lld argument%s", expected - given, if (expected - given == 1) { "" } else { "s" }));
             if (parameters.length() == expected) { diag = this.with_missing_arguments(diag, call, parameters); }
             this.ctx.diagnostics.emit(diag);
             return;
         }
-        mut diag: Diagnostic = Diagnostic::error(ErrorCode::E0215_TOO_MANY_ARGS,
-            fmt::format("%s takes %lld argument(s) but %lld were supplied", callee, expected, given));
+        mut diag: Diagnostic = Diagnostic::wrong_count(callee, expected, is_variadic, given);
         diag = diag.at_with_label(call.span, fmt::format("unexpected argument%s", if (given - expected == 1) { "" } else { "s" }));
         this.ctx.diagnostics.emit(CallRefusals::without_extra_arguments(diag, call, expected));
     }
@@ -179,7 +224,7 @@ type struct CallRefusals {
     /// overload of the `kind` of function named `name` takes.
     no_overload_of_count(&this, call: &WrittenCall, kind: string, name: string) -> void {
         mut diag: Diagnostic = Diagnostic::error(ErrorCode::E0215_TOO_MANY_ARGS,
-            fmt::format("no overload of %s `%s` takes %lld argument(s)", kind, name, call.arguments.length()));
+            f"no overload of {kind} `{name}` takes {Diagnostic::arguments_counted(call.arguments.length())}");
         diag = diag.at_with_label(call.span, "no matching overload for this argument count");
         this.ctx.diagnostics.emit(diag);
     }
@@ -215,7 +260,7 @@ type struct CallRefusals {
             missing = fmt::format("%s%s<%s>", missing, if (i == 0) { "" } else { ", " },
                 this.ctx.type_resolver.message_display(parameters[i])).into_raw();
         }
-        return diag.suggest(Suggestion::single(SourceSpan::new(at.file, at.end_line, at.end_col - 1, at.end_line, at.end_col - 1), missing,
+        return diag.suggest(Suggestion::single(at.part(at.end_line, at.end_col - 1, at.end_line, at.end_col - 1), missing,
             if (parameters.length() - given == 1) { "provide the missing argument" } else { "provide the missing arguments" },
             Applicability::HasPlaceholders));
     }
@@ -226,11 +271,11 @@ type struct CallRefusals {
     private static without_extra_arguments(diag: Diagnostic, call: &WrittenCall, expected: i64) -> Diagnostic {
         const at: &SourceSpan = &call.span;
         const given: i64 = call.arguments.length();
-        if (given <= expected || !at.has_location() || at.end_col == 0) { return diag; }
+        if (call.is_chosen || given <= expected || !at.has_location() || at.end_col == 0) { return diag; }
         const kept: SourceSpan = if (expected == 0) { call.arguments[0] } else { call.arguments[expected - 1] };
         if (!kept.has_location()) { return diag; }
         const from: SourceSpan = if (expected == 0) { kept.start_point() } else { kept.end_point() };
-        const removed: SourceSpan = SourceSpan::new(at.file, from.start_line, from.start_col, at.end_line, at.end_col - 1);
+        const removed: SourceSpan = at.part(from.start_line, from.start_col, at.end_line, at.end_col - 1);
         return diag.suggest(Suggestion::machine_applicable(removed, "",
             if (given - expected == 1) { f"remove the extra argument" }
             else { fmt::format("remove the %lld extra arguments", given - expected) }));
@@ -238,60 +283,56 @@ type struct CallRefusals {
 
     // ---- Each argument ----
 
-    /// How the parameter at `position`, of type `wanted`, takes an argument
-    /// of type `given`.  `is_held` says the argument is an integer literal
+    /// How the parameter that `place` is for, of type `wanted`, takes an
+    /// argument of type `given`.  `is_held` says the argument is an integer literal
     /// whose value `wanted` holds: it is that value there, whatever type it
     /// has on its own.
-    argument_fit(&this, position: i64, given: TypeRef, wanted: TypeRef, is_held: boolean) -> ArgumentFit {
+    argument_fit(&this, place: &ArgumentPlace, given: TypeRef, wanted: TypeRef, is_held: boolean) -> ArgumentFit {
         const compatibility: TypeCompatibility = this.checker.check_compatibility(given, wanted);
         if (compatibility == TypeCompatibility::Incompatible || this.checker.pointer_needs_cast(given, wanted, compatibility)) {
             return ArgumentFit::Unlike;
         }
         if (this.checker.is_const_drop(given, wanted)) {
             return ArgumentFit::Refused(
-                fmt::format("argument %lld is a read-only pointer, and the parameter writes through it; pass a `mut` pointer", position + 1).into_raw());
+                fmt::format("%s is a read-only pointer, and the parameter writes through it; pass a `mut` pointer", place.argument()).into_raw());
         }
-        if (this.checker.changes_inner_const(given, wanted)) { return ArgumentFit::Refused(CallRefusals::not_as_declared(position)); }
+        if (this.checker.changes_inner_const(given, wanted)) { return ArgumentFit::Refused(place.not_as_declared()); }
         if (compatibility != TypeCompatibility::ExplicitCast) { return ArgumentFit::Taken; }
         // A number converts implicitly only where the parameter's type holds
         // every value of the argument's.
         if (this.checker.is_numeric_pair(given, wanted)) {
             if (is_held) { return ArgumentFit::Taken; }
-            return ArgumentFit::Refused(fmt::format("argument %lld would change value for some `%s`, which `%s` cannot hold", position + 1,
+            return ArgumentFit::Refused(fmt::format("%s would change value for some `%s`, which `%s` cannot hold", place.argument(),
                 this.ctx.type_resolver.message_display(given), this.ctx.type_resolver.message_display(wanted)).into_raw());
         }
         const arena: TypeArena* = this.ctx.type_arena;
         if (arena.kind_of(given) == TypeKind::Int && arena.kind_of(wanted) == TypeKind::Char) {
-            return ArgumentFit::Refused(CallRefusals::not_as_declared(position));
+            return ArgumentFit::Refused(place.not_as_declared());
         }
         return ArgumentFit::Taken;
-    }
-
-    /// Why the argument at `position` is refused where its type is simply
-    /// another one.
-    static not_as_declared(position: i64) -> string {
-        return fmt::format("argument %lld doesn't match the parameter's declared type", position + 1).into_raw();
     }
 
     /// Refuse (E0214) `call`, whose arguments of types `given` no signature
     /// of `signatures`, the overloads of `name`, takes.  Nothing is refused
     /// where no signature takes their number, which is the count's refusal.
-    /// `has_literal` says that an argument is a number's literal: an integer
+    /// `literals` says which arguments are numbers' literals: an integer
     /// one is `i32` wherever the signatures differ in its type, so one only
     /// another width accepts is refused, with the help to write it.
-    no_overload(&this, call: &WrittenCall, name: string, signatures: &[TypeRef], given: &[TypeRef], has_literal: boolean) -> void {
+    no_overload(&this, call: &WrittenCall, name: string, signatures: &[TypeRef], given: &[TypeRef], literals: &[boolean]) -> void {
         if (signatures.length() < 2) { return; }
         const rules: SignatureRules = SignatureRules { arena: this.ctx.type_arena };
-        mut literal_is_why: boolean = has_literal;
+        mut literal_is_why: boolean = false;
+        mut is_generic: boolean = false;
         mut candidates: [string] = [];
         for (mut i: i64 = 0; i < signatures.length(); i++) {
             const signature: FunctionType* = rules.function(signatures[i]);
             if (signature == null || signature.param_types.length() != given.length()) { continue; }
             candidates.push(fmt::format("`%s%s`", name, this.parameter_list(&signature.param_types)).into_raw());
+            literal_is_why = literal_is_why || this.differs_in_literals(given, &signature.param_types, literals);
             for (mut k: i64 = 0; k < given.length(); k++) {
                 // A type parameter takes a literal's type; it does not fix
                 // one.
-                if (this.ctx.type_arena.contains_generic_param(signature.param_types[k])) { literal_is_why = false; }
+                if (this.ctx.type_arena.contains_generic_param(signature.param_types[k])) { is_generic = true; }
             }
         }
         if (candidates.is_empty()) { return; }
@@ -299,22 +340,87 @@ type struct CallRefusals {
             fmt::format("no overload of `%s` accepts these arguments", name));
         diag = diag.at_with_label(call.span, fmt::format("no `%s` takes `%s`", name, this.parameter_list(given)));
         diag = diag.with_note(f"candidates are {candidates.join(", ")}");
-        if (literal_is_why) {
+        if (literal_is_why && !is_generic) {
             diag = diag.help(
                 "an integer literal is `i32` where the overloads differ in its type; write the type you mean with `as`");
         }
         this.ctx.emit_diagnostic(diag);
     }
 
-    /// Refuse (E0154) the call, at `span`, of `name`, a method of `owner` or
-    /// with an invalid one a function: the one declared at `plain`, which has
+    /// Whether arguments of types `given` are what parameters of types `wanted`
+    /// take but for the type of integers among `literals`: to write that type
+    /// is then all the call needs.
+    private differs_in_literals(&this, given: &[TypeRef], wanted: &[TypeRef], literals: &[boolean]) -> boolean {
+        if (given.length() != wanted.length()) { return false; }
+        const arena: TypeArena* = this.ctx.type_arena;
+        mut differs: boolean = false;
+        for (mut i: i64 = 0; i < given.length(); i++) {
+            const kind: TypeKind = arena.kind_of(wanted[i]);
+            if (literals[i] && given[i] != wanted[i] && arena.kind_of(given[i]) == TypeKind::Int && (kind == TypeKind::Int || kind == TypeKind::Float)) {
+                differs = true;
+                continue;
+            }
+            match (this.argument_fit(&ArgumentPlace::InOrder(i), given[i], wanted[i], false)) {
+                ArgumentFit::Taken => { }
+                _                  => { return false; }
+            }
+        }
+        return differs;
+    }
+
+    /// Refuse (E0214) `call`, whose values of types `given` no macro of the name
+    /// `name` takes: neither one of `plain`, which have no type parameters, nor
+    /// of `generic`, which have.  `literals` is as for a function.
+    no_macro(&this, call: &WrittenCall, name: string, plain: &[GenericFunction], generic: &[GenericFunction], given: &[TypeRef], literals: &[boolean]) -> void {
+        mut diag: Diagnostic = Diagnostic::error(ErrorCode::E0214_ARGUMENT_MISMATCH, f"no macro `{name}` takes these arguments");
+        diag = diag.at_with_label(call.arguments[0], f"`{this.ctx.type_resolver.message_display(given[0])}`");
+        for (mut i: i64 = 1; i < given.length(); i++) {
+            diag = diag.also_at(call.arguments[i], f"`{this.ctx.type_resolver.message_display(given[i])}`");
+        }
+        for (mut i: i64 = 0; i < plain.length(); i++) { diag = diag.with_note_at(this.values_taken(&plain[i]), plain[i].declared); }
+        for (mut i: i64 = 0; i < generic.length(); i++) { diag = diag.with_note_at(this.values_taken(&generic[i]), generic[i].declared); }
+        mut literal_is_why: boolean = false;
+        for (called in plain.iterate_references()) {
+            mut compared: [TypeRef] = [];
+            mut wanted: [TypeRef] = [];
+            for (mut i: i64 = 0; i < given.length() && i < called.parameters.length(); i++) {
+                // The value a macro is called on is borrowed where `this` is a reference.
+                const is_borrowed: boolean = match (called.place_of(i)) {
+                    ArgumentPlace::CalledOn(_, _) => { true }
+                    _                             => { false }
+                };
+                compared.push(if (is_borrowed) { this.checker.behind_indirections(given[i]) } else { given[i] });
+                wanted.push(if (is_borrowed) { this.checker.behind_indirections(called.parameters[i]) } else { called.parameters[i] });
+            }
+            literal_is_why = literal_is_why || this.differs_in_literals(&compared, &wanted, literals);
+        }
+        if (literal_is_why && generic.is_empty()) {
+            diag = diag.help("an integer literal is `i32` where the macros differ in its type; write the type you mean with `as`");
+        }
+        this.ctx.emit_diagnostic(diag);
+    }
+
+    /// The values the macro `called` takes, for a message.
+    values_taken(&this, called: &GenericFunction) -> string {
+        mut taken: [string] = [];
+        for (mut i: i64 = 0; i < called.parameters.length(); i++) {
+            match (called.place_of(i)) {
+                ArgumentPlace::Named(name, _)    => { taken.push(f"`{name}: {this.ctx.type_resolver.message_display(called.parameters[i])}`".into_raw()); }
+                ArgumentPlace::CalledOn(_, _)    => { taken.push(f"`this: {this.ctx.type_resolver.message_display(called.parameters[i])}`".into_raw()); }
+                ArgumentPlace::InOrder(_)        => { }
+            }
+        }
+        return f"this `{called.name}` takes {taken.join(", ")}".into_raw();
+    }
+
+    /// Refuse (E0154) the call, at `span`, of `name`, a `kind` - a method of
+    /// `owner`, or with an invalid one a function or a macro: the one declared at `plain`, which has
     /// no type parameters, and those at `generic`, which have, all take its
     /// arguments.  Having none does not put one before the others, and no
     /// generic one is put before another.  `is_written` says that the call
     /// writes type arguments.
-    tied(&this, name: string, owner: TypeRef, plain: Option<SourceSpan>, generic: &[SourceSpan], is_written: boolean, span: SourceSpan) -> void {
+    tied(&this, kind: string, name: string, owner: TypeRef, plain: Option<SourceSpan>, generic: &[SourceSpan], is_written: boolean, span: SourceSpan) -> void {
         const is_method: boolean = owner.is_valid();
-        const kind: string = if (is_method) { "method" } else { "function" };
         const of_owner: String = if (is_method) { f" of `{this.ctx.type_resolver.message_display(owner)}`" } else { String::new() };
         const why: String = if (plain.is_some()) { f"a non-generic and a generic {kind}{of_owner} both accept" } else {
             f"more than one generic {kind}{of_owner} accepts"
@@ -334,14 +440,15 @@ type struct CallRefusals {
             position++;
         }
         if (plain.is_some()) {
+            const mark: string = if (kind == "macro") { "!" } else { "" };
             diag = diag.help(if (is_method) { f"a method is not preferred for being non-generic; rename one of them" } else {
-                f"a function is not preferred for being non-generic; rename one of them, or call the generic one with its type arguments (`{name}::<T>(...)`)"
+                f"a {kind} is not preferred for being non-generic; rename one of them, or call the generic one with its type arguments (`{name}{mark}::<T>(...)`)"
             });
         } else if (is_method) {
             diag = diag.help("rename one of them, or write the type arguments that leave one applying");
         } else if (is_written) {
-            diag = diag.help("the type arguments written fit more than one of them, and no generic function is preferred over another; rename one of them");
-        } else { diag = diag.help("no generic function is preferred over another; rename one of them"); }
+            diag = diag.help(f"the type arguments written fit more than one of them, and no generic {kind} is preferred over another; rename one of them");
+        } else { diag = diag.help(f"no generic {kind} is preferred over another; rename one of them"); }
         this.ctx.emit_diagnostic(diag);
     }
 
@@ -365,7 +472,7 @@ type struct CallRefusals {
         diag = diag.with_note(fmt::format("a variadic argument is passed with no type, and is read back as a `%s` type or a pointer",
             trait_shown));
         diag = diag.help(fmt::format("convert the value to a type that implements `%s`, or format it with an f-string", trait_shown));
-        this.ctx.emit_diagnostic(diag);
+        this.ctx.emit_lack(given, diag);
     }
 
     // ---- The callee ----
@@ -378,32 +485,30 @@ type struct CallRefusals {
         mut diag: Diagnostic = Diagnostic::error(ErrorCode::E0213_NON_CALLABLE,
             fmt::format("expected function, found `%s`", this.ctx.type_resolver.message_display(found)));
         diag = diag.at_with_label(callee, "call expression requires function");
+        if (this.ctx.type_arena.lookup(found).code_kind() == Option::Some(CodeKind::Function)) {
+            const written: string = this.ctx.source_text(callee);
+            const is_name: boolean = Str::new(written).chars().all((c: char) -> boolean { return Lexer::is_identifier_continue(c); });
+            const called: string = if (is_name) { f"${written}(...)".into_raw() } else { f"(${written})(...)".into_raw() };
+            const shown: string = if (written.length() > 0) { f": `{called}`".into_raw() } else { "" };
+            diag = diag.help(f"a `#function` stands for a function of the program, to ask it something; to call that function, put it in the code with `$`, in a `#for` or a macro{shown}");
+        }
         this.ctx.emit_diagnostic(diag);
     }
 
-    /// Refuse (E0353) the function `callee`, named at `span` in `caller`,
-    /// where it is not visible there.  Visibility is a gate and never a
-    /// choice among functions: leaving a hidden one out of the selection
-    /// would bind the call to another function without a word.
-    hidden(&this, callee: DefId, caller: ModulePath, span: SourceSpan) -> void {
-        if (!this.ctx.names.hidden_from(callee, caller)) { return; }
-        const shown: string = this.ctx.intern_table.shown(this.ctx.defs.path_of(callee));
-        const is_internal: boolean = this.ctx.names.declared_visibility(callee) == Visibility::Internal;
-        mut diag: Diagnostic = Diagnostic::error(ErrorCode::E0353_PRIVATE_ACCESS,
-            fmt::format("`%s` is %s and cannot be called from `%s`", shown, if (is_internal) { "internal" } else { "private" },
-                this.ctx.intern_table.shown(caller.decl_name())));
-        diag = diag.at_with_label(span,
-            if (is_internal) { fmt::format("`%s` is internal to its declaring package", shown) }
-            else { fmt::format("`%s` is private to its declaring module", shown) });
-        const home: ModulePath = this.ctx.names.declaring_module(callee);
-        diag = diag.with_note(
-            if (this.ctx.names.declared_visibility(this.ctx.names.module_def_of(home)) == Visibility::Internal) {
-                fmt::format("`%s` is an internal module, so nothing it declares reaches another package",
-                    this.ctx.intern_table.shown(home.decl_name()))
-            } else {
-                f"declare it `public` to allow calls from other modules"
-            });
-        this.ctx.emit_diagnostic(diag);
+    /// Refuse the function `callee`, named at `span` in `caller`, where it is
+    /// not visible there.  Visibility is a gate and never a choice among
+    /// functions: leaving a hidden one out of the selection would bind the call
+    /// to another function without a word.
+    hidden(&this, callee: DefId, caller: ModulePath, span: SourceSpan, chosen: Option<SourceSpan>) -> void {
+        match (this.ctx.names.hidden_call(callee, caller, span)) {
+            Option::Some(refusal) => {
+                this.ctx.emit_diagnostic(match (chosen) {
+                    Option::Some(declared) => { refusal.with_note_at("of the functions with this name, this is the one meant here", declared) }
+                    Option::None           => { refusal }
+                });
+            }
+            Option::None          => { }
+        }
     }
 
     // ---- A function as a value ----

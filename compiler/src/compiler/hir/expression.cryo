@@ -7,9 +7,12 @@
 
 namespace compiler::hir::expression;
 
-import compiler::ast::{ AsmConstraintKind, AsmDialect, AsmOpDir, AsmPiece, LiteralKind };
+import compiler::ast::{ CodeKind, CodeQuestion, AsmConstraintKind, AsmDialect, AsmOpDir, AsmPiece, LiteralKind, ReportedAs };
 import compiler::diag::{ SourceSpan };
-import compiler::hir::{ HirExpressionId, HirLocalId, HirLoopId, HirOrigin, HirPath, HirPatternId, HirSegment, HirStatementId, HirTypeId };
+import compiler::hir::{
+    HirCapturedId, HirChoiceId, HirCodeId, HirExpressionId, HirLocalId, HirLoopId, HirOrigin, HirPath, HirPatternId, HirSegment, HirSiteId, HirStatementId,
+    HirTemplateId, HirTypeId,
+};
 import compiler::lex::{ Lexer, TokenType };
 import compiler::names::{ DefId, SymbolID, SymbolStr };
 
@@ -263,6 +266,11 @@ type struct HirNew {
 type struct HirParameter {
     local:          HirLocalId;
     parameter_type: Option<HirTypeId>;
+    /// The types of the values a macro gives the code this takes.
+    given_types:    [HirTypeId];
+    /// Whether this parameter of a macro takes any number of values, each of the
+    /// type written.
+    is_several:     boolean;
 }
 
 type struct HirLambda {
@@ -273,17 +281,152 @@ type struct HirLambda {
     body:       HirExpressionId;
     /// `move`: each capture is taken by value.
     moves:      boolean;
-    /// The number its first local has, and its first expression: every local
-    /// and expression of the lambda is numbered from these on, so a local it
-    /// names that is numbered before is one it captures.
-    first_local:      u32;
+    /// How many lambdas its body is in, with this one: a local it names that
+    /// is declared in fewer is one it captures.
+    depth:      u32;
+    /// The number its first expression has: every one of the lambda is
+    /// numbered from it on.
     first_expression: u32;
+}
+
+/// A type written where a value is.
+type struct HirTypeValue {
+    written:   HirTypeId;
+    /// Whether it is written `#type T`, a value wherever one stands; if not, it
+    /// is one only where a question is asked about it.
+    is_marked: boolean;
+}
+
+/// An attribute where a value is, `![range]`: what a question asks for.
+type enum HirNamedAttribute {
+    /// One that a program declares.
+    Declared(DefId);
+    /// One of the compiler's, by its place among `Directive::built_in`.
+    BuiltIn(i64);
+}
+
+/// `#block { ... }` or `#expression value` where a value is: each time it is
+/// come to, it makes a piece of code that remembers what the names around it
+/// are then.
+type struct HirTemplate {
+    id:       HirTemplateId;
+    /// A borrow of each value it reads that is declared outside it.
+    captured: [HirExpressionId];
+}
+
+/// The code a macro is given, named as a value.
+type struct HirNamedCode {
+    code:     HirCodeId;
+    /// The code as a template, for a function that runs as a whole while
+    /// compiling: it is over when what it gives is pasted, so what the code
+    /// reads has to be remembered.  None in code that runs while the body
+    /// around it is compiled, whose variables are still there.
+    template: Option<HirTemplate>;
+}
+
+/// What runs while compiling.
+type struct HirRun {
+    /// What runs; for a name of a `#for`, the value it kept for the name in
+    /// each pass.
+    called:           HirExpressionId;
+    /// Which pass of the `#for` the name is read in; none for a run of its
+    /// own.
+    pass:             Option<u32>;
+    /// The number the first expression in it has, as for a lambda.
+    first_expression: u32;
+    /// Where the code it gives is put; none where that is a value, in code that
+    /// runs while compiling, and for what `$` inserts.
+    put_at:           Option<HirChoiceId> = Option::None;
+    /// Whether a `#` runs it, and not a `$` that inserts what it gives.
+    is_called:        boolean = false;
+    /// Whether a member, a method or an element of what it gives is written, as in
+    /// `#fields_of(T).length()`: the list is then asked, and is not put.
+    is_object:        boolean = false;
+    /// The word of the form that what it gives decides, `if` or `for`; "" for
+    /// any other run.
+    decides:          string = "";
+}
+
+/// `#error(message)` or `#warning(message)`.
+type struct HirReport {
+    reported:  ReportedAs;
+    /// The message, which runs while compiling, as what follows does.
+    message:   HirRun;
+    /// The piece of the program it is reported at, `at:`.
+    place:     Option<HirRun>;
+    /// What the reader may do about it, `help:`.
+    help:      Option<HirRun>;
+    /// Whether an `if`, a `match` or a loop of the program is around it in
+    /// the code it is written in, which has no say in it.
+    is_guarded: boolean;
+    /// Whether it is written in a macro.
+    is_in_macro: boolean;
+
+    /// All it runs, in the order it is written.
+    runs(&this) -> [HirRun] {
+        mut all: [HirRun] = [this.message];
+        match (this.place) { Option::Some(run) => { all.push(run); } Option::None => { } }
+        match (this.help) { Option::Some(run) => { all.push(run); } Option::None => { } }
+        return all;
+    }
+}
+
+/// A macro a call may mean.
+type struct HirCalledMacro {
+    definition: DefId;
+    /// The position among its parameters of the one each value is for.
+    parameters: [i64];
+}
+
+/// What an attribute that runs code is written on.
+type enum HirAttributeTarget with [Clone] {
+    /// A struct or an enum, and how many of the attributes that give it its fields go
+    /// before this one, which sees what the last of those gave.
+    Type(DefId, i64);
+    /// A field or a variant of a type, by its name.
+    Part(DefId, SymbolStr);
+    /// A function or a method.
+    Function(DefId);
+}
+
+/// A call of a macro, or an attribute that runs code for what it is written on.
+type struct HirSite {
+    id:             HirSiteId;
+    /// The one it means; or those the types of the values choose from.  None
+    /// where no macro in scope that is called on a value has the name.
+    macros:         [HirCalledMacro];
+    /// Its name where it is called on the first of its values, `value.name!(..)`; none
+    /// where it is called by its name alone.
+    on_value:       Option<SymbolStr>;
+    /// Where the call names it, and its `!`.
+    callee:         SourceSpan;
+    mark:           SourceSpan;
+    type_arguments: [HirTypeId];
+    /// The values it gives, in the order the call writes them: each is worked
+    /// out where the call is, before the macro's code.
+    values:         [HirExpressionId];
+    /// What the attribute is written on; none for a call.
+    target:         Option<HirAttributeTarget>;
+}
+
+/// Code that `#if` decides about: what it is, is lowered once each condition
+/// before it has run.
+type struct HirChoice {
+    id:          HirChoiceId;
+    /// Whether it gives a value; if not, it stands for statements.
+    gives_value: boolean;
 }
 
 type struct HirBlock {
     statements: [HirStatementId];
     /// `unsafe { ... }`.
     is_unsafe:  boolean;
+    /// Whether it is code pasted where a macro says so, or that `#if` chose.
+    is_pasted:  boolean;
+    /// Whether it gives a value, its last statement's.
+    gives_value: boolean;
+    /// Whether it is written where a value is, whether or not it gives one.
+    is_value:   boolean;
 }
 
 type struct HirArm {
@@ -333,6 +476,9 @@ type struct HirAssembly {
 }
 
 type enum HirExpressionKind {
+    /// The block of `#execute { ... }`, which `return` leaves; only as what a
+    /// `HirRun` calls.
+    Executed(HirExpressionId);
     Literal(HirLiteral);
     Local(HirLocalId);
     /// A function, global, constant, variant or type named by a path.
@@ -375,12 +521,41 @@ type enum HirExpressionKind {
     Continue(Option<HirLoopId>);
     Return(Option<HirExpressionId>);
     Await(HirExpressionId);
+    /// `#original()`: what the call gives, or `()` where the function returns nothing.
+    Original(HirExpressionId);
     Yield(Option<HirExpressionId>);
+    /// `![range]`, which only a question about a piece of the program is given.
+    Attribute(HirNamedAttribute);
     SizeOf(HirTypeId);
     AlignOf(HirTypeId);
     /// `typeof(value)` where a value is written.
     TypeOf(HirExpressionId);
+    TypeValue(HirTypeValue);
+    Code(HirNamedCode);
+    Template(HirTemplate);
+    /// What a name in code made from a template was when the code was made.
+    Captured(HirCapturedId);
+    /// Any number of pieces of code of a kind that a macro is given, named as a
+    /// value: each a `Code`, or a `TypeValue` for a type.
+    Pieces(CodeKind, [HirExpressionId]);
+    /// `fields_of(T)`: what a function that is there in every program gives of
+    /// the type the expression is.
+    Ask(CodeQuestion, HirExpressionId);
     Assembly(HirAssembly);
+    /// A macro's call, whose code is not pasted yet: the type check asks for
+    /// it as it comes here, and says what it became.
+    Site(HirSite);
+    Choice(HirChoice);
+    /// `#f(x)`: the call runs while the program is compiled, and what it gives
+    /// is a constant.
+    Run(HirRun);
+    Report(HirReport);
+    /// How many elements a fixed array or a row of pieces has, which a `#for`
+    /// goes through by position in a program with no `Iterator`.
+    Count(HirExpressionId);
+    /// What the names of a `#for` hold in one pass over its items, given to
+    /// the compiler, which goes through them while the program is compiled.
+    Keep([HirExpressionId]);
     /// Syntax the parser recovered from, or a name resolution refused, with
     /// the expressions written inside it: the refusal is reported, and
     /// nothing more is said about it.
@@ -465,4 +640,6 @@ type struct HirLocal {
     /// `mut`, or the empty place a `mut` goes.  No location for a local a
     /// pattern or a lowering declares.
     keyword: SourceSpan;
+    /// How many lambdas it is declared in.
+    lambda_depth: u32;
 }

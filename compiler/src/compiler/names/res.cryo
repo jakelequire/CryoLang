@@ -47,7 +47,7 @@ import std::fmt;
 import std::core::hash::{ Hash };
 
 import compiler::names::{ DeclName, InternTable, LangItem, SymbolID, SymbolStr };
-import compiler::diag::{ SourceSpan };
+import compiler::diag::{ RepeatedCode, SourceSpan };
 import compiler::utils::{ OrderedJobs };
 import std::core::intrinsics;
 
@@ -125,6 +125,11 @@ type enum DefKind {
     Type;
     /// A free function, method or intrinsic.
     Function;
+    /// A macro that is called.
+    Macro;
+    /// An attribute that a program declares: the type of what it holds where it
+    /// is written.
+    Attribute;
     /// A constant or a global variable.
     Value;
     /// A primitive type: declared nowhere, registered by the compiler with
@@ -161,10 +166,12 @@ type enum DefKind {
 /// it never coincides with a declaration the program wrote: every store
 /// keyed by a definition's path, and every symbol mangled from one, keeps
 /// the two apart: a generated name can never be one a program wrote.
-///
+/// `Replaced` is what a function was before an attribute gave it another body,
+/// `main::f$original`: its leaf has a `$` in it, which no written one has.
 type enum NameOrigin {
     Written;
     Generated;
+    Replaced;
 }
 
 /// Which modules may name a definition, as its registration recorded: every
@@ -216,6 +223,10 @@ private:
     prim_defs:   [DefId];
 
 public:
+    /// The code whose declarations are registered, as it is read this time; null
+    /// for code that is there once.
+    reading:     RepeatedCode*;
+
     static new(intern: mut InternTable*) -> DefTable {
         g_def_table_tags = g_def_table_tags + 1;
         return DefTable {
@@ -231,6 +242,7 @@ public:
             refused:    [],
             origins:    [],
             prim_defs:   [],
+            reading:     null,
         };
     }
 
@@ -274,6 +286,12 @@ public:
     register_generated(mut &this, parent: DefId, declared_in: DefId, leaf: SymbolStr, kind: DefKind,
                        span: SourceSpan) -> DefId {
         return this.append(parent, declared_in, leaf, kind, span, NameOrigin::Generated);
+    }
+
+    /// Append what the function `named` was before it was given another body, under
+    /// `leaf`, beside it.
+    register_replaced(mut &this, named: DefId, leaf: SymbolStr, span: SourceSpan) -> DefId {
+        return this.append(this.parent_of(named), this.module_of(named), leaf, this.kind_of(named), span, NameOrigin::Replaced);
     }
 
     /// Every definition of the kind `kind`, in the order they were
@@ -323,8 +341,8 @@ public:
     /// marked `$` for a generated one.  The one place the marker is spelled.
     static spelled_in(origin: NameOrigin, leaf: string) -> string {
         return match (origin) {
-            NameOrigin::Written   => { leaf }
-            NameOrigin::Generated => { "$" + leaf }
+            NameOrigin::Written | NameOrigin::Replaced => { leaf }
+            NameOrigin::Generated                      => { "$" + leaf }
         };
     }
 
@@ -346,7 +364,7 @@ public:
         this.leaves.push(leaf);
         this.kinds.push(kind);
         this.paths.push(path);
-        this.spans.push(span);
+        this.spans.push(RepeatedCode::place(this.reading, span));
         this.visibility.push(DeclVisibility::Unrecorded);
         this.refused.push(false);
         return made;
@@ -407,15 +425,16 @@ public:
         this.visibility[this.slot(d)] = v;
     }
 
-    /// Record that `d`'s written signature carries a name the name layer
-    /// refused, so its registration registers no signature for it.
-    record_signature_refused(mut &this, d: DefId) -> void {
+    /// Record that something the declaration of `d` says was refused: a
+    /// function has no signature then, and a type lacks a part it is written
+    /// with.
+    record_refused(mut &this, d: DefId) -> void {
         if (!d.is_valid()) { return; }
         this.refused[this.slot(d)] = true;
     }
 
-    /// Whether `d`'s signature was refused where it was written.
-    signature_refused(&this, d: DefId) -> boolean {
+    /// Whether something the declaration of `d` says was refused.
+    is_refused(&this, d: DefId) -> boolean {
         if (!d.is_valid()) { return false; }
         return this.refused[this.slot(d)];
     }
@@ -426,7 +445,6 @@ public:
         return this.visibility[this.slot(d)];
     }
 }
-
 
 
 /// The part of a type-relative path the name layer DID finish.
@@ -460,6 +478,16 @@ type enum ResBase {
 }
 
 implement enum ResBase {
+    /// The answer of a path that is this type and nothing after it.
+    answer(&this) -> Res {
+        return match (this) {
+            ResBase::Def(definition)      => { Res::Def(definition) }
+            ResBase::GenericParam(symbol) => { Res::GenericParam(symbol) }
+            ResBase::PrimTy(name)         => { Res::PrimTy(name) }
+            ResBase::TraitThis(_)         => { Res::TypeRelative(*this, 0) }
+        };
+    }
+
     /// The primitives are a table the language fixes, not
     /// declarations, so no scope binds them and their spelling is the only
     /// thing that names them.

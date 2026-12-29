@@ -31,6 +31,7 @@ import compiler::diag::span_label;
 import compiler::diag::diagnostic;
 import compiler::diag::suggestion;
 import compiler::diag::renderer;
+import compiler::typeck::compilation_context;
 
 import lsp::server::diag_render_cache;
 import lsp::server::docs;
@@ -176,36 +177,21 @@ type struct DiagnosticConverter {
         };
     }
 
-    /// Build the `params` object for a `textDocument/publishDiagnostics`
-    /// notification:
-    ///
-    ///   { "uri": "<uri>", "diagnostics": [ ... ] }
-    ///
-    /// Filters `diags` to only those whose `span.file` matches the URI's
-    /// filesystem path - multi-module project compiles populate the sink
-    /// with diagnostics from EVERY module they touched, but each
-    /// `publishDiagnostics` notification is per-URI on the wire.  Without
-    /// the filter, an editor showing `main.cryo` would render diagnostics
-    /// from sibling files at made-up positions in the active buffer.
-    ///
-    /// `notice`, when there is one, is a warning on the document's first
-    /// line; each of `lines` is an error on the line it names.
-    static build_publish_params(uri: str::Str, diags: &[diagnostic::Diagnostic],
-                                notice: Option<String>, lines: &Array<LineNotice>,
-                                cache: mut diag_render_cache::DiagRenderCache*,
-                                positions: &docs::Docs) -> value::Value {
-        // Open a publish cycle for this URI: drops the cache entries this
-        // URI left last time and arms `cache.insert` to track the ids about
-        // to be repopulated below (see DiagRenderCache).
-        cache.begin_publish(uri);
-
-        mut fs_path_owned: String = UriPath::uri_to_fs_path(uri);
-        const fs_path: str::Str = fs_path_owned.as_str();
+    /// The diagnostics of the file `fs_path`: those of the analysis `ctx`, where
+    /// there is one, placed in it,
+    /// `notice` on its first line, and each of `lines`.
+    static of_file(fs_path: str::Str, ctx: compilation_context::CompilationContext*,
+                   notice: Option<String>, lines: &Array<LineNotice>,
+                   cache: mut diag_render_cache::DiagRenderCache*,
+                   positions: &docs::Docs) -> Array<value::Value> {
         // One renderer for the whole batch.  It caches source files across
         // diagnostics, so reusing it holds each publish to a single read per
         // file.  `plain()` config: no ANSI, no leading rule - the rendered
         // text lands in an LSP `message`, not a terminal.
         mut renderer: renderer::DiagRenderer = renderer::DiagRenderer::new(renderer::RenderConfig::plain());
+        const none: [diagnostic::Diagnostic] = [];
+        const diags: &[diagnostic::Diagnostic] = if (ctx == null) { &none } else { &ctx.diagnostics.diagnostics };
+        if (ctx != null) { renderer.hold_texts_of(ctx.source.diag_renderer); }
         mut arr: Array<value::Value> = Array::<value::Value>::with_capacity(diags.length());
         for (mut i: i64 = 0; i < diags.length(); i++) {
             if (DiagnosticConverter::diag_is_for_path(&diags[i], fs_path)) {
@@ -231,12 +217,7 @@ type struct DiagnosticConverter {
             arr.push(DiagnosticConverter::notice_json(positions.range_of_span(line.span),
                                                       severity::Severity::Error, line.message.clone()));
         }
-        mem::drop(fs_path_owned);
-
-        mut params: value::Object = value::Object::new();
-        params.put("uri", value::Value::from(uri));
-        params.put("diagnostics", value::Value::Array(arr));
-        return value::Value::Object(params);
+        return arr;
     }
 
     /// A diagnostic of the server's own over `range` saying `message`: what
@@ -279,11 +260,15 @@ type struct DiagnosticConverter {
 
     /// Build one `DiagnosticRelatedInformation` entry: a `{ location, message }`
     /// pair the editor renders as a clickable jump target beneath the
-    /// diagnostic.
-    static related_info_json(file: string, span: source_span::SourceSpan,
-                             message: String, positions: &docs::Docs) -> value::Value {
+    /// diagnostic.  An editor opens no text made while compiling: what is said
+    /// of one is at what made it into code.
+    static related_info_json(said_at: source_span::SourceSpan, said: String,
+                             renderer: &renderer::DiagRenderer, positions: &docs::Docs) -> value::Value {
+        const made_at: option::Option<source_span::SourceSpan> = renderer.text_made_at(said_at.file);
+        const span: source_span::SourceSpan = made_at.unwrap_or(said_at);
+        const message: String = if (made_at.is_some()) { f"line {said_at.start_line} of the text made here: {said}" } else { said };
         mut loc: value::Object = value::Object::new();
-        loc.put("uri",   value::Value::String(UriPath::uri_string_from_fs_path(file)));
+        loc.put("uri",   value::Value::String(UriPath::uri_string_from_fs_path(span.file)));
         loc.put("range", DiagnosticConverter::range_json_from_span(positions, span));
 
         mut o: value::Object = value::Object::new();
@@ -293,12 +278,13 @@ type struct DiagnosticConverter {
     }
 
     /// Collect a diagnostic's secondary span labels and located child
-    /// diagnostics into an LSP `relatedInformation` array.  Primary labels
-    /// are skipped - the diagnostic's own `range` already covers the primary
-    /// site - and so are spanless children: they have no editor position,
-    /// but the rendered `message` still carries their text.
+    /// diagnostics, each with what its own labels say, into an LSP
+    /// `relatedInformation` array.  The diagnostic's primary labels are
+    /// skipped - its own `range` already covers the primary site - and so
+    /// are spanless children: they have no editor position, but the rendered
+    /// `message` still carries their text.
     static related_information_array(diag: &diagnostic::Diagnostic, report: &diagnostic::Diagnostic,
-                                     positions: &docs::Docs) -> Array<value::Value> {
+                                     renderer: &renderer::DiagRenderer, positions: &docs::Docs) -> Array<value::Value> {
         mut arr: Array<value::Value> = Array::<value::Value>::new();
 
         // The other places of the folded report this diagnostic belongs
@@ -310,7 +296,7 @@ type struct DiagnosticConverter {
                 if (!label.is_primary || !label.span.has_location()) { continue; }
                 if (label.span == diag.span) { continue; }
                 const text: String = f"{report_id}, same cause: {label.message}";
-                arr.push(DiagnosticConverter::related_info_json(label.span.file, label.span, text, positions));
+                arr.push(DiagnosticConverter::related_info_json(label.span, text, renderer, positions));
             }
         }
 
@@ -318,14 +304,18 @@ type struct DiagnosticConverter {
             const label: &span_label::SpanLabel = &diag.labels[i];
             if (label.is_primary)            { continue; }
             if (!label.span.has_location())  { continue; }
-            arr.push(DiagnosticConverter::related_info_json(label.span.file, label.span, label.message.clone(), positions));
+            arr.push(DiagnosticConverter::related_info_json(label.span, label.message.clone(), renderer, positions));
         }
 
         for (mut i: i64 = 0; i < diag.children.length(); i++) {
             const child: &diagnostic::Diagnostic = &diag.children[i];
             if (!child.span.has_location()) { continue; }
             const text: String = f"{child.severity.label()}: {child.message}";
-            arr.push(DiagnosticConverter::related_info_json(child.span.file, child.span, text, positions));
+            arr.push(DiagnosticConverter::related_info_json(child.span, text, renderer, positions));
+            for (label in child.labels.iterate_references()) {
+                if (!label.span.has_location() || label.message == child.message) { continue; }
+                arr.push(DiagnosticConverter::related_info_json(label.span, label.message.clone(), renderer, positions));
+            }
         }
 
         return arr;
@@ -484,7 +474,7 @@ type struct DiagnosticConverter {
 
         // relatedInformation: clickable navigation to every secondary span
         // and located child diagnostic.
-        o.put("relatedInformation", value::Value::Array(DiagnosticConverter::related_information_array(diag, report, positions)));
+        o.put("relatedInformation", value::Value::Array(DiagnosticConverter::related_information_array(diag, report, renderer, positions)));
 
         return value::Value::Object(o);
     }

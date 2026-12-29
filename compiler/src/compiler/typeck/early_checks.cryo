@@ -1,0 +1,231 @@
+/// What was checked, or asked by code that ran, before all of the program was
+/// declared, held to what is declared in the end.
+///
+/// A form among a file's items may declare one more function of a name, or give a
+/// type a method or a trait, after code used what was there.  That code would mean
+/// something else if it were read again, so what changes its meaning is refused.
+/// One more function of a name that the code used is refused whatever it takes: what
+/// a name offers is settled once code that ran has used it.
+
+namespace compiler::typeck::early_checks;
+
+import compiler::diag::{ CheckAround, Diagnostic, ErrorCode, SourceSpan };
+import compiler::hir::{ HirExpressionId, HirExpressionKind, HirOwner, HirProgram, OwnerId };
+import compiler::names::{ DefId, LangItem, SymbolStr };
+import compiler::typeck::{ BodyChecker, CalledFunction, CheckedBodies, CodeQuestions, CompilationContext, PastedPiece, TypeckResults };
+import compiler::types::{ OverloadId, OwnershipQuery, ProgramNames, TypeChecker, TypeRef, TypeSubstitution };
+import std::collections::hashset::{ HashSet };
+import std::collections::string::{ String };
+
+implement struct BodyChecker {
+    /// Refuse each declaration that changes what a body, or code that ran, was
+    /// read as before it.
+    static judge_early(ctx: mut CompilationContext*, program: &HirProgram) -> void {
+        CodeQuestions { ctx: ctx }.judge_early();
+        BodyChecker::judge_releases(ctx);
+        const bodies: mut &CheckedBodies = &ctx.checked_bodies;
+        mut names: HashSet<u32> = HashSet::<u32>::new();
+        mut named_after: i64 = -1;
+        for (mut i: i64 = 0; i < bodies.count(); i++) {
+            if (named_after != bodies.declared_before(i)) {
+                named_after = bodies.declared_before(i);
+                names = ctx.decl_index.names_after(named_after);
+            }
+            if (!names.is_empty() && !bodies.at(i).is_unready) { BodyChecker::judge_uses(ctx, program, bodies.at(i), &TypeSubstitution::empty(), named_after, &names); }
+        }
+    }
+
+    /// Refuse each `Drop` of a type that code which ran had a value of, and left
+    /// there as one with nothing to release.
+    private static judge_releases(ctx: mut CompilationContext*) -> void {
+        mut refused: [TypeRef] = [];
+        for (asked in ctx.ownership.early.iterate_references()) {
+            match (OwnershipQuery::released_in(ctx.type_arena, ctx.generic_registry, ctx.intern_table, asked.held)) {
+                Option::Some(part) if (!refused.contains(&part)) => {
+                    refused.push(part);
+                    match (ctx.generic_registry.head_for(ctx.declared.wellknown(LangItem::Drop), part)) {
+                        Option::Some(head) => { EarlyRefusals { ctx: ctx }.release(ProgramNames { ctx: ctx, is_short: true }.type_name(part), head.span, asked.span); }
+                        Option::None       => { }
+                    }
+                }
+                _                                                => { }
+            }
+        }
+    }
+
+    /// Hold each use in the body that `results` is the check of, of a function named
+    /// by one of `names`, to the function it would be of now that more than the
+    /// first `declared` are.  The type parameters that `known` replaces are what it
+    /// says there.
+    private static judge_uses(ctx: mut CompilationContext*, program: &HirProgram, results: &TypeckResults, known: &TypeSubstitution, declared: i64, names: &HashSet<u32>) -> void {
+        const owner: &HirOwner = program.owner(results.owner);
+        mut callees: HashSet<u32> = HashSet::<u32>::new();
+        for (mut i: i64 = 0; i < owner.expressions.length(); i++) {
+            match (&owner.expressions[i].kind) {
+                HirExpressionKind::Call(callee, _) => { callees.insert(callee.index); }
+                _                                  => { }
+            }
+        }
+        for (mut i: i64 = 0; i < owner.expressions.length(); i++) {
+            const id: HirExpressionId = HirExpressionId { index: i as u32 };
+            // What names the function, which its answer is kept for.
+            const naming: HirExpressionId = match (&owner.expressions[i].kind) {
+                HirExpressionKind::Call(callee, _) => { callee }
+                HirExpressionKind::MethodCall(_)   => { id }
+                HirExpressionKind::Path(_) | HirExpressionKind::QualifiedPath(_, _) if (!callees.contains(&id.index)) => { id }
+                _                                  => { continue; }
+            };
+            match (BodyChecker::function_named(&owner.expression(naming).kind)) {
+                Option::Some(name) if (names.contains(&name.id)) => { }
+                _                                                => { continue; }
+            }
+            match (results.functions.get(&naming.index)) {
+                Option::Some(used) => { BodyChecker::judge_use(ctx, program, results, known, declared, id, naming, used); }
+                Option::None       => { }
+            }
+        }
+        for (arm in results.narrowed.iterate_references()) {
+            mut inside: TypeSubstitution = TypeSubstitution::from_params(&known.params, &known.replacements);
+            inside.add(arm.subject, arm.listed);
+            BodyChecker::judge_uses(ctx, program, &arm.results, &inside, declared, names);
+        }
+    }
+
+    /// What the function `entry` takes, as a message writes it after its name.
+    private takes(&this, entry: OverloadId) -> string {
+        return this.calls().parameter_list(&this.signature_rules().function(this.ctx.decl_index.entry_signature(entry)).param_types);
+    }
+
+    /// Check `id`, a call or a function as a value, again without a word, and refuse
+    /// what makes it one of another function than `used`, or a value that may be of
+    /// either.
+    private static judge_use(ctx: mut CompilationContext*, program: &HirProgram, results: &TypeckResults, known: &TypeSubstitution, declared: i64, id: HirExpressionId,
+                             naming: HirExpressionId, used: CalledFunction) -> void {
+        const owner: &HirOwner = program.owner(results.owner);
+        const stood_in: i64 = BodyChecker::enter_module_of(ctx, owner);
+        const around: CheckAround = ctx.diagnostics.begin_check(true);
+        const checker: TypeChecker = TypeChecker::new(ctx.type_arena, ctx.decl_index, ctx.type_resolver);
+        mut check: BodyChecker = BodyChecker::of(ctx, program, &checker, results.owner,
+            ctx.checked_bodies.scope_of(ctx, program, program.holder_of(results.owner).unwrap_or(results.owner))).narrowed(known);
+        for (mut i: i64 = 0; i < results.locals.length(); i++) { check.results.locals[i] = results.locals[i]; }
+        for (mut i: i64 = 0; i < owner.expressions.length(); i++) {
+            match (results.pasted.get_reference(&(i as u32))) {
+                Option::Some(piece) => {
+                    mut arguments: [TypeRef] = [];
+                    arguments.append(&piece.type_arguments);
+                    check.results.pasted.insert(i as u32, PastedPiece { called: piece.called, first: piece.first, root: piece.root, type_arguments: arguments });
+                }
+                Option::None        => { }
+            }
+        }
+        check.before = Option::Some(results);
+        // What a piece of code in it is to the body was noted when that was checked, and
+        // nothing answers a question here.
+        check.runs = 1;
+        check.expression(id, results.type_of(id));
+        const means: Option<CalledFunction> = check.results.functions.get(&naming.index);
+        ctx.diagnostics.end_check(around);
+        const at: SourceSpan = owner.expression(id).span;
+        const before: OverloadId = ctx.decl_index.entry_of_def(used.definition(ctx));
+        const refusals: EarlyRefusals = EarlyRefusals { ctx: ctx };
+        match (means) {
+            Option::Some(CalledFunction::Declared(entry)) if (ctx.decl_index.is_after(entry, declared) && ctx.decl_index.entry_definition(entry) != used.definition(ctx)) => {
+                refusals.function(used.definition(ctx), check.takes(before), check.takes(entry), ctx.decl_index.entry_span(entry), at);
+            }
+            _ if (results.only_ones.contains(&naming.index)) => {
+                const signature: TypeRef = ctx.decl_index.entry_signature(before);
+                for (entry in ctx.decl_index.overloads_of(before).iter()) {
+                    if (!ctx.decl_index.is_after(entry, declared) || ctx.decl_index.entry_signature(entry) == signature) { continue; }
+                    refusals.undecided(used.definition(ctx), check.takes(before), check.takes(entry), ctx.decl_index.entry_span(entry), at);
+                    break;
+                }
+            }
+            _ => {
+                // A trait's method has no others of its name beside it.
+                match (used) {
+                    CalledFunction::Declared(called) | CalledFunction::GivenClosures(called, _) => {
+                        for (entry in ctx.decl_index.overloads_of(called).iter()) {
+                            if (!ctx.decl_index.is_after(entry, declared) || ctx.decl_index.entry_definition(entry) == used.definition(ctx)) { continue; }
+                            refusals.another(used.definition(ctx), check.takes(called), check.takes(entry), ctx.decl_index.entry_span(entry), at);
+                            break;
+                        }
+                    }
+                    _ => { }
+                }
+            }
+        }
+        BodyChecker::return_to_module(ctx, stood_in);
+    }
+}
+
+/// The refusals of what is declared after code that ran has used what it changes.
+type struct EarlyRefusals {
+    ctx: mut CompilationContext*;
+
+    /// Of the function at `late`, which takes `wanted`, and which the call at `call`
+    /// means that ran as one of `called`, which takes `given`.
+    function(&this, called: DefId, given: string, wanted: string, late: SourceSpan, call: SourceSpan) -> void {
+        const name: string = this.ctx.intern_table.shown(this.ctx.defs.leaf_of(called));
+        if (given == wanted) {
+            this.refuse(f"this `{name}` is declared after code that ran has used another `{name}`, in whose place it comes", late,
+                f"here the other `{name}` was used, and with this declaration the code means this one", call,
+                f"what decides whether a method is declared cannot use the one that it hides: give one of the two another name");
+            return;
+        }
+        this.refuse(f"`{name}{wanted}` is declared after code that ran has called `{name}{given}` where it fits better", late,
+            f"here `{name}{given}` was called, and with this declaration the call means `{name}{wanted}`", call,
+            f"what decides whether a function is declared cannot call another of its name that it replaces: give one of the two another name");
+    }
+
+    /// Of the function at `late`, which takes `wanted`, and with which nothing at
+    /// `use` says any more that `called`, which takes `given`, is meant.
+    undecided(&this, called: DefId, given: string, wanted: string, late: SourceSpan, use: SourceSpan) -> void {
+        const name: string = this.ctx.intern_table.shown(this.ctx.defs.leaf_of(called));
+        this.refuse(f"`{name}{wanted}` is declared after code that ran has used `{name}` where it could mean either", late,
+            f"here `{name}{given}` was meant, and with this declaration nothing says which of the two is", use,
+            f"say there which `{name}` is meant, by the type of a variable it is put in or of an argument, or give one of the two another name");
+    }
+
+    /// Of the function at `late`, which takes `wanted`, one more of a name that the
+    /// code at `use` found only `called` by, which takes `given` and is still meant.
+    another(&this, called: DefId, given: string, wanted: string, late: SourceSpan, use: SourceSpan) -> void {
+        const name: string = this.ctx.intern_table.shown(this.ctx.defs.leaf_of(called));
+        this.refuse(f"`{name}{wanted}` is declared after code that ran has used another `{name}`", late,
+            f"here `{name}{given}` was used, before there was a second `{name}`", use,
+            f"what decides whether a function is declared cannot use another of its name: give one of the two another name");
+    }
+
+    /// Of the method at `late` of the type `name`, whose methods the code at `asked`
+    /// went through.
+    method(&this, name: string, late: SourceSpan, asked: SourceSpan) -> void {
+        this.refuse(f"`{name}` is given a method after code that ran has gone through its methods", late, String::from("here its methods were read, without this one"), asked,
+            f"what decides whether a method is declared cannot depend on the methods of `{name}`: write the method in the type, or have the code leave it out");
+    }
+
+    /// Of the implementation at `late` of the trait `given` for the type `name`,
+    /// which the code at `asked` was told it does not have.
+    implementation(&this, name: string, given: string, late: SourceSpan, asked: SourceSpan) -> void {
+        this.refuse(f"`{name}` is given the trait `{given}` after code that ran was told it does not have it", late, f"here the answer was that `{name}` does not have `{given}`", asked,
+            f"what decides whether `{given}` is implemented cannot ask for it: write the implementation, or the `import` that brings it in, outside the form, or ask about something else");
+    }
+
+    /// Of the `Drop` at `late` for the type `name`, a value of which the code at
+    /// `asked` had without it.
+    release(&this, name: string, late: SourceSpan, asked: SourceSpan) -> void {
+        this.refuse(f"`{name}` is given the trait `Drop` after code that ran has used a value of it", late, f"here code ran that did not call `drop` for a `{name}`", asked,
+            f"what decides whether `Drop` is implemented cannot use a value of the type: write the implementation outside the form");
+    }
+
+    /// Of `name`, declared at `late` with the attribute `attribute` on it, which is not in
+    /// the list that `question` gave the code at `asked`.
+    listed(&this, name: string, attribute: string, question: string, late: SourceSpan, asked: SourceSpan) -> void {
+        this.refuse(f"`{name}` is given the attribute `{attribute}` after code that ran has read which declarations have it", late,
+            f"here `{question}({attribute})` was read, without `{name}`", asked,
+            f"code that is made from this list, or waits for code that is, cannot add to it: declare `{name}` outside that code, or without `{attribute}`");
+    }
+
+    private refuse(&this, message: String, late: SourceSpan, used: String, at: SourceSpan, help: String) -> void {
+        this.ctx.emit_diagnostic(Diagnostic::error(ErrorCode::E0654_DECLARED_TOO_LATE, message).at_with_label(late, "declared too late for that code")
+            .with_note_at(used, at).help(help));
+    }
+}

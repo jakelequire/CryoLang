@@ -11,7 +11,7 @@ import std::collections::array::{ Array };
 import std::encoding::value;
 
 import compiler::typeck::{ CompilationContext };
-import compiler::ast::{ DeclarationNode, DeclKind, FunctionDecl, ImplBlock, MethodDecl, NodeLocator, ProgramNode, VarDecl };
+import compiler::ast::{ CodePass, CompileTimeForm, DeclarationNode, DeclKind, FunctionDecl, ImplBlock, MethodDecl, Node, NodeLocator, ProgramNode, VarDecl };
 import compiler::diag::{ SourceSpan };
 import compiler::names::{ SymbolStr };
 
@@ -89,9 +89,15 @@ type struct Outline {
         return n.span.file.eq(this.file);
     }
 
-    /// `n` with the members it declares nested under it.
+    /// `n` with the members it declares nested under it.  What is written in an
+    /// `#if` or a `#for` stands where that does.
     nested(&this, docs: &docs::Docs, out: mut &Array<value::Value>, n: DeclarationNode*) -> void {
         if (!this.written_here(n)) { return; }
+        const form: CompileTimeForm* = CompileTimeForm::in_place_of(Node::Decl(n));
+        if (form != null) {
+            for (held in Outline::members(n).iter()) { this.nested(docs, out, held); }
+            return;
+        }
         const kind: i64 = Outline::kind_of(n);
         if (kind == 0) { return; }
         const name: string = this.name_of(n);
@@ -118,7 +124,7 @@ type struct Outline {
     flat(&this, docs: &docs::Docs, out: mut &Array<value::Value>, n: DeclarationNode*, query: str::Str) -> void {
         if (out.length() >= WORKSPACE_LIMIT || !this.written_here(n)) { return; }
         const kind: i64 = Outline::kind_of(n);
-        if (kind == 0) { return; }
+        if (kind == 0 && CompileTimeForm::in_place_of(Node::Decl(n)) == null) { return; }
         const name: string = this.name_of(n);
         if (name.length() > 0 && Outline::holds(name, query)) {
             mut loc: value::Object = value::Object::new();
@@ -143,37 +149,45 @@ type struct Outline {
 
     /// The declarations `n` holds: a type's fields, constants and methods,
     /// an enum's variants, a trait's, an implementation's or an extern
-    /// block's functions.
+    /// block's functions; and those in the lists of an `#if` or a `#for`.
     static members(n: DeclarationNode*) -> [DeclarationNode*] {
         mut out: [DeclarationNode*] = [];
         match (n.kind) {
             DeclKind::Impl(d) => {
-                for (mut i: i64 = 0; i < d.constants.length(); i++) { out.push(d.constants[i]); }
-                for (mut i: i64 = 0; i < d.methods.length(); i++) { out.push(d.methods[i]); }
+                for (mut i: i64 = 0; i < d.constants.length(); i++) { out.push(d.constants[i].as_written()); }
+                for (mut i: i64 = 0; i < d.methods.length(); i++) { out.push(d.methods[i].as_written()); }
             }
             DeclKind::Trait(d) => {
-                for (mut i: i64 = 0; i < d.methods.length(); i++) { out.push(d.methods[i]); }
+                for (mut i: i64 = 0; i < d.methods.length(); i++) { out.push(d.methods[i].as_written()); }
             }
             DeclKind::Enum(d) => {
-                for (mut i: i64 = 0; i < d.variants.length(); i++) { out.push(d.variants[i]); }
+                for (mut i: i64 = 0; i < d.variants.length(); i++) { out.push(d.variants[i].as_written()); }
             }
             DeclKind::Extern(d) => {
-                for (mut i: i64 = 0; i < d.functions.length(); i++) { out.push(d.functions[i]); }
+                for (mut i: i64 = 0; i < d.functions.length(); i++) { out.push(d.functions[i].as_written()); }
             }
             DeclKind::Union(d) => {
-                for (mut i: i64 = 0; i < d.fields.length(); i++) { out.push(d.fields[i]); }
-                for (mut i: i64 = 0; i < d.constants.length(); i++) { out.push(d.constants[i]); }
-                for (mut i: i64 = 0; i < d.methods.length(); i++) { out.push(d.methods[i]); }
+                for (mut i: i64 = 0; i < d.fields.length(); i++) { out.push(d.fields[i].as_written()); }
+                for (mut i: i64 = 0; i < d.constants.length(); i++) { out.push(d.constants[i].as_written()); }
+                for (mut i: i64 = 0; i < d.methods.length(); i++) { out.push(d.methods[i].as_written()); }
             }
             DeclKind::Struct(d) => {
-                for (mut i: i64 = 0; i < d.fields.length(); i++) { out.push(d.fields[i]); }
-                for (mut i: i64 = 0; i < d.constants.length(); i++) { out.push(d.constants[i]); }
-                for (mut i: i64 = 0; i < d.methods.length(); i++) { out.push(d.methods[i]); }
+                for (mut i: i64 = 0; i < d.fields.length(); i++) { out.push(d.fields[i].as_written()); }
+                for (mut i: i64 = 0; i < d.constants.length(); i++) { out.push(d.constants[i].as_written()); }
+                for (mut i: i64 = 0; i < d.methods.length(); i++) { out.push(d.methods[i].as_written()); }
+            }
+            DeclKind::Form(form) => {
+                for (list in form.lists().iter()) {
+                    for (entry in list.entries.iter()) {
+                        const held: DeclarationNode* = entry.as_decl();
+                        if (held != null && !Outline::owned_by_type(held)) { out.push(held); }
+                    }
+                }
             }
             DeclKind::Import(_) | DeclKind::Intrinsic(_)
             | DeclKind::Module(_) | DeclKind::Variant(_) | DeclKind::Destructure(_)
             | DeclKind::TypeAlias(_) | DeclKind::Field(_) | DeclKind::GenericParam(_)
-            | DeclKind::Variable(_) | DeclKind::Function(_) | DeclKind::Method(_) => { }
+            | DeclKind::Variable(_) | DeclKind::Function(_) | DeclKind::Method(_) | DeclKind::Macro(_) => { }
         }
         return out;
     }
@@ -195,6 +209,7 @@ type struct Outline {
         return match (n.kind) {
             DeclKind::Method(_)    => { 6 }
             DeclKind::Function(_)  => { 12 }
+            DeclKind::Macro(_)     => { 12 }
             DeclKind::Trait(_)     => { 11 }
             DeclKind::TypeAlias(_) => { 26 }
             DeclKind::Enum(_)      => { 10 }
@@ -210,7 +225,7 @@ type struct Outline {
                 k
             }
             DeclKind::Import(_) | DeclKind::Module(_)
-            | DeclKind::Destructure(_) | DeclKind::GenericParam(_) => { 0 }
+            | DeclKind::Destructure(_) | DeclKind::GenericParam(_) | DeclKind::Form(_) => { 0 }
         };
     }
 
@@ -218,24 +233,15 @@ type struct Outline {
     /// implementation block's head.
     name_of(&this, n: DeclarationNode*) -> string {
         match (n.kind) {
-            DeclKind::Method(m) => {
-                if (m.func == null) { return ""; }
-                return this.text(DeclarationNode::fn_of(m.func).name);
-            }
-            DeclKind::Function(f)  => { return this.text(f.name); }
-            DeclKind::Trait(t)     => { return this.text(t.name); }
-            DeclKind::TypeAlias(a) => { return this.text(a.alias_name); }
-            DeclKind::Enum(e)      => { return this.text(e.name); }
-            DeclKind::Union(u)     => { return this.text(u.name); }
-            DeclKind::Struct(s)    => { return this.text(s.name); }
             DeclKind::Intrinsic(i) => { return this.text(i.name); }
-            DeclKind::Variant(v)   => { return this.text(v.name); }
-            DeclKind::Field(f)     => { return this.text(f.name); }
             DeclKind::Extern(_)    => { return "extern"; }
-            DeclKind::Impl(ib)     => { return "implement " + this.text(ib.target_type); }
-            DeclKind::Variable(v)  => { return this.text(v.name); }
-            DeclKind::Import(_) | DeclKind::Module(_)
-            | DeclKind::Destructure(_) | DeclKind::GenericParam(_) => { return ""; }
+            DeclKind::Impl(ib)     => { return "implement " + ib.target_type.text(this.ctx.intern_table, CodePass::as_written()); }
+            _                      => {
+                return match (DeclarationNode::name_of(n)) {
+                    Option::Some(name) => { name.text(this.ctx.intern_table, CodePass::as_written()) }
+                    Option::None       => { "" }
+                };
+            }
         }
     }
 

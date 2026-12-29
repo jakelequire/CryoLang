@@ -1,0 +1,251 @@
+/// The modules of a program: found from its entry file, read, and their names
+/// declared.
+///
+/// An `import` that code leaves names a module when that code is decided, which
+/// is after every module found before it is declared.  So each step here takes
+/// the modules that have not been through it yet, and the first modules and
+/// those that a line brings in later come the same way.
+
+namespace compiler::driver::program_modules;
+
+import compiler::ast::{ ASTDumper, NodeNumbering };
+import compiler::deps::{ LockedVendor };
+import compiler::diag::{ ErrorCode };
+import compiler::driver::{ CompilerInstance, PassID, PassRegistry, Provision, ProvisionSet };
+import compiler::modules::{ ModuleGraph, ModuleInfo, ModuleLoader, ModuleOrigin, ModulePackage, PathLine };
+import compiler::names::{ LangModule, SymbolStr };
+import compiler::options::{ CompileMode, EmittedForm };
+import compiler::resolver::{ LeftLine };
+import compiler::typeck::{ CompilationContext };
+import compiler::utils::{ Log, LogArea };
+import std::collections::str::{ Str };
+import std::collections::string::{ String };
+import std::core::mem;
+import std::fs::path::{ Path, PathBuf };
+
+type struct ProgramModules {
+    ctx:    mut CompilationContext*;
+    loader: ModuleLoader;
+    /// Whether the program is given the standard library.
+    has_library:     boolean;
+    /// The lock file that says which bindings the program was built with, where
+    /// this build keeps or checks it, and whether it may not change.
+    vendor_lock:     Option<PathBuf>;
+    is_locked:       boolean;
+    /// How many vendor libraries are among those that the program is linked with.
+    linked_vendors:  i64 = 0;
+    /// How many modules have a place in the graph, and how many of them are declared.
+    placed:          i64 = 0;
+    declared:        i64 = 0;
+
+    /// Have the program linked with each vendor library that a module found since
+    /// binds, and hold their bindings to those that the lock file names; whether they
+    /// are the same.
+    link_vendors(mut &this) -> boolean {
+        const from: i64 = this.linked_vendors;
+        this.linked_vendors = this.loader.used_vendor_keys.length();
+        if (from == this.linked_vendors) { return true; }
+        if (this.ctx.project_config != null) { this.loader.merge_vendor_links(this.ctx.project_config, from); }
+        return match (&this.vendor_lock) {
+            Option::Some(lock) => {
+                const used: [LockedVendor] = this.loader.collect_vendor_locks();
+                used.is_empty() || CompilerInstance::sync_vendor_lock(lock.as_path(), &used, this.is_locked)
+            }
+            Option::None       => { true }
+        };
+    }
+
+    /// End the search for modules: what the files found use of the standard library
+    /// without naming it is found too, and the graph holds what each names.
+    end_search(mut &this) -> void {
+        const graph: mut ModuleGraph* = this.ctx.module_graph;
+        // An f-string's builder calls name their language items and import no
+        // module.  The one that claims those items is no part of the prelude: what
+        // it depends on would come into every program, and the C functions among
+        // it would clash with the intrinsics of the same names.
+        if (this.has_library && graph.uses_fstring) { this.find_library_module(LangModule::Interp); }
+        this.loader.forget_unloaded_files();
+        Log::debug(LogArea::Loader, f"discovered {graph.module_count()} modules");
+        graph.resolve_edges(this.placed);
+    }
+
+    /// Find the module of the standard library that is `wanted`, as an import of it
+    /// does: which file declares it is the library's own choice.
+    find_library_module(mut &this, wanted: LangModule) -> void {
+        const path: string = this.loader.resolve_import_path(this.ctx.intern_table, this.ctx.intern_table.intern(wanted.path()), "", PathLine::Names);
+        if (path.length() > 0) { this.loader.discover_module(this.ctx.intern_table, this.ctx.module_graph, this.ctx.diagnostics, path); }
+    }
+
+    /// Hand the packages over to the side that answers by them now: the loader while
+    /// it searches, the graph at any other time.
+    hand_over_packages(mut &this) -> void { mem::swap(&this.ctx.module_graph.package_roots, &this.loader.package_roots); }
+
+    /// Give each module found since its place in the graph: whose it is, what it
+    /// sees, and where it stands in the order they are compiled in.  Whether every
+    /// one may be used and has a place.
+    place(mut &this) -> boolean {
+        const graph: mut ModuleGraph* = this.ctx.module_graph;
+        const from: i64 = this.placed;
+        this.placed = graph.module_count() as i64;
+        for (mut i: i64 = from; i < this.placed; i++) {
+            const info: mut ModuleInfo* = &graph.modules[i];
+            const package: ModulePackage = graph.package_roots.package_of(Path::from(info.file_path));
+            info.origin = package.origin;
+            info.origin_name = package.origin_name.clone();
+            // Warnings pointing into a generated binding are not the
+            // consuming author's to act on; the sink drops them from here on.
+            if (package.origin == ModuleOrigin::Vendor) { this.ctx.diagnostics.mark_vendor_file(info.file_path); }
+        }
+        // The prelude's own `module` lines say what it is; without a standard
+        // library there is none.
+        this.ctx.declared.register_prelude_namespaces(graph.prelude_set(this.ctx.intern_table));
+        // A module given the prelude uses its modules as it uses the ones it
+        // imports - a method whose body decides its return is typed by its
+        // own module's pass, and an instance is owned by the module that
+        // depends on the others - so it depends on them as on an import.
+        for (mut i: i64 = from; i < this.placed; i++) {
+            const namespace_name: Str = Str::new(this.ctx.intern_table.shown(graph.modules[i].namespace_path().decl_name()));
+            if (this.ctx.options.gives_prelude(namespace_name)) { graph.modules[i].implicit_dependencies = graph.prelude_set(this.ctx.intern_table); }
+        }
+        graph.find_visible_modules();
+        return this.may_use_vendors(from) && this.put_in_order();
+    }
+
+    /// Whether the project allows each vendor library that a module from `from` on
+    /// binds.  Binding a C++ library is experimental, and is asked for by name.
+    private may_use_vendors(&this, from: i64) -> boolean {
+        if (this.ctx.project_config == null || this.ctx.project_config.cxx_ffi) { return true; }
+        mut is_allowed: boolean = true;
+        for (mut i: i64 = from; i < this.placed; i++) {
+            const info: ModuleInfo* = &this.ctx.module_graph.modules[i];
+            if (info.origin != ModuleOrigin::Vendor) { continue; }
+            const at: i64 = this.loader.vendor_registry.find_index(info.origin_name.as_str());
+            if (at < 0 || !this.loader.vendor_registry.entries[at].is_cxx()) { continue; }
+            this.ctx.emit_error(ErrorCode::E0505_EXPERIMENTAL_FEATURE, f"`import vendor::{info.origin_name}` uses the experimental C++ binding generator");
+            is_allowed = false;
+        }
+        if (!is_allowed) {
+            this.ctx.emit_help(
+                "C++ FFI (Strategy-A mangled-symbol binding) is experimental; enable it by adding `[experimental]` with `cxx_ffi = true` to this project's cryoconfig");
+        }
+        return is_allowed;
+    }
+
+    /// Put each module after those that it depends on; whether that can be done.
+    private put_in_order(mut &this) -> boolean {
+        const graph: mut ModuleGraph* = this.ctx.module_graph;
+        if (graph.compute_order()) { return true; }
+        mut message: String = String::from_str(Str::new("circular module dependency detected; cannot determine compilation order"));
+        for (mut i: i64 = 0; i < graph.topo_unplaced.length(); i++) {
+            message.append(if (i == 0) { Str::new(". Modules in the cycle: ") } else { Str::new(", ") });
+            message.append(this.ctx.intern_table.shown(graph.modules[graph.topo_unplaced[i]].path().decl_name()));
+        }
+        this.ctx.emit_error(ErrorCode::E0501_CIRCULAR_IMPORT, message);
+        return false;
+    }
+
+    /// The modules that are placed and not declared yet, in the order they are
+    /// compiled in.
+    private undeclared(&this) -> [u32] {
+        mut found: [u32] = [];
+        for (index in this.ctx.module_graph.topo_order.iter()) { if (index as i64 >= this.declared) { found.push(index); } }
+        return found;
+    }
+
+    /// Read each module placed since: Lexing, Parsing, then the expansion that
+    /// completes the tree as written - ConfigGating, the C header import and the
+    /// automatic imports, with ASTValidation between them.  Each module's nodes
+    /// are numbered from the start of its parse to the end of its expansion, and
+    /// nothing adds to the tree or removes from it after.  Whether each was read.
+    read(mut &this) -> boolean {
+        mut pipeline: PassRegistry = PassRegistry::new();
+        pipeline.set_passes([PassID::Lexing, PassID::Parsing, PassID::ConfigGating, PassID::ASTValidation, PassID::CHeaderImport, PassID::AutoImport]);
+        pipeline.validate(ProvisionSet::empty());
+        const unread: [u32] = this.undeclared();
+        Log::debug(LogArea::Driver, f"frontend over {unread.length()} modules");
+        for (index in unread.iter()) {
+            this.ctx.options.yield_between_modules();
+            this.ctx.names.switch_to_module(index as i64);
+            NodeNumbering::go_on(this.ctx.resolutions.node_count());
+            const is_written: boolean = pipeline.run_all(this.ctx);
+            const numbered: u64 = NodeNumbering::close();
+            this.ctx.resolutions.reserve_nodes(numbered);
+            Log::debug(LogArea::Driver, f"{numbered} nodes written up to {this.ctx.module_graph.modules[index].file_path}");
+            if (!is_written) {
+                Log::error(LogArea::Driver, f"the frontend failed for module {this.ctx.module_graph.modules[index].file_path}");
+                return false;
+            }
+            this.ctx.module_graph.set_module_ast(index, this.ctx.source.tree);
+        }
+        return true;
+    }
+
+    /// Declare the names of each module read since: ImportResolution +
+    /// NameDeclaration, before any module's `export` lines are bound or its names
+    /// resolved (`Rounds`).  Whether each was declared.
+    ///
+    /// The sweeps are separate because an import is answered from the declaring
+    /// module's EXPORTS, which exist only once that module has been declared,
+    /// and has bound the `export` lines that pass names on.
+    /// Declaring and resolving a module together makes that a property of the
+    /// topological order, and inside an import cycle no order can put every
+    /// declarer first: the module walked first processes its import against a
+    /// partner that has exported nothing, declares no symbol for it, and the
+    /// name stays absent from its scope for the whole compilation.  Declaring
+    /// every module first makes the invariant true by construction.
+    declare(mut &this) -> boolean {
+        mut pipeline: PassRegistry = PassRegistry::new();
+        pipeline.set_passes([PassID::ImportResolution, PassID::NameDeclaration]);
+        mut provided: ProvisionSet = ProvisionSet::empty();
+        provided.mark(Provision::ASTValidated);
+        provided.mark(Provision::ImportsDiscovered);
+        pipeline.validate(provided);
+        const undeclared: [u32] = this.undeclared();
+        for (index in undeclared.iter()) {
+            // Between two modules nothing of the last one is half done, so the
+            // language server may run here.
+            this.ctx.options.yield_between_modules();
+            this.ctx.names.switch_to_module(index as i64);
+            this.ctx.source.tree = this.ctx.module_graph.get_module_ast(index);
+            if (!pipeline.run_all(this.ctx)) { return false; }
+        }
+        this.declared = this.placed;
+        // The tree as written, now that expansion has completed it.
+        match (this.ctx.options.emitted_form) {
+            EmittedForm::Syntax => {
+                for (index in undeclared.iter()) {
+                    const text: String = ASTDumper::text(this.ctx.module_graph.get_module_ast(index), this.ctx.intern_table, false);
+                    this.ctx.write_module_text(index as i64, "syntax", &text);
+                }
+            }
+            _                   => { }
+        }
+        return true;
+    }
+
+    /// Bring in the modules that `lines` name, as those that the program's files name
+    /// were: each that is not there yet is found, read and declared.  Whether every
+    /// one was; why not is said.
+    bring_in(mut &this, lines: &[LeftLine]) -> boolean {
+        const ctx: mut CompilationContext* = this.ctx;
+        this.hand_over_packages();
+        mut named: [ModuleInfo] = [];
+        mut is_found: boolean = true;
+        for (left in lines.iterate_references()) {
+            mut edges: ModuleInfo = ModuleInfo::with_namespace(SymbolStr::empty(), "", SymbolStr::empty());
+            is_found = this.loader.follow_left_line(ctx.intern_table, ctx.module_graph, ctx.diagnostics, left.module_index as i64, left.line, left.pass, &edges) && is_found;
+            named.push(edges);
+        }
+        this.end_search();
+        this.hand_over_packages();
+        if (!is_found || !this.link_vendors()) { return false; }
+        for (mut i: i64 = 0; i < named.length(); i++) { ctx.module_graph.add_edges(lines[i].module_index as i64, &named[i]); }
+        for (mut i: i64 = this.placed; i < ctx.module_graph.module_count() as i64; i++) {
+            Log::debug(LogArea::Driver, f"{ctx.module_graph.modules[i].file_path} is brought in by a line that code leaves");
+            // The search for modules that a build starts with does not find it, so
+            // whether it changed is asked as it is of any other file read.
+            ctx.source.note_read_file(ctx.module_graph.modules[i].file_path);
+        }
+        return this.place() && this.read() && this.declare();
+    }
+}

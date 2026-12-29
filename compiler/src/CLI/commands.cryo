@@ -5,20 +5,19 @@ import std::env;
 import std::fs::file::{ File, OpenOptions };
 import std::fs::directory::{ Directory, DirectoryEntries };
 import std::io::error::{ IoError };
+import compiler::analysis::{ ExpandedSource };
 import compiler::mir::{ MirProgram };
 import compiler::deps::{ Cache };
 import std::io::stdio;
-import compiler::driver::{ CompilationResult, CompilerConfig, CompilerInstance, instance, ProjectBuild };
+import compiler::driver::{ CompilationResult, CompilerConfig, CompilerInstance, instance, InterpretedProgram, ProjectBuild, RereadText };
+import compiler::diag::{ Diagnostic, ErrorCode };
 import compiler::options::{ OutputKind };
 import compiler::typeck::{ CompilationContext };
 import compiler::project::{ ExecutablePath, project_config, ProjectConfig };
 import compiler::host_llvm::{ HostLlvm };
 import compiler::command_line::{ CommandKind, ParsedArgs, Program };
 import compiler::names::demangler;
-import compiler::codegen::{ HostCode };
-import compiler::interpret::{ Machine, MirInterpreter, Stop };
-import compiler::link::{ LinkerConfig, ProgramLibraries };
-import std::alloc::box::{ Box };
+import compiler::interpret::{ HostProcess, Machine, MirInterpreter };
 import cli::api_index;
 import cli::text_tree::{ TextTree };
 import compiler::vendor::registry;
@@ -91,6 +90,16 @@ type struct NegExpect {
     severity: string;
     code:     String;
     msg:      String;
+    /// Texts the diagnostic says somewhere below its header.
+    says:     [String];
+}
+
+/// The `//~` annotations of a compile-fail file.
+type struct NegAnnotations {
+    expected:   [NegExpect];
+    /// Why the first annotation that says nothing the runner knows is refused;
+    /// empty where every one is read.
+    unreadable: String;
 }
 
 /// One diagnostic parsed back out of a build's rendered output: `severity`
@@ -106,6 +115,9 @@ type struct NegDiag {
     code:     String;
     message:  String;
     file:     String;
+    /// What is printed of it below its header, without the lines of source
+    /// shown there: those hold the annotations themselves.
+    body:     String;
 }
 
 /// The options of a `cryo test` that the commands it runs of its compile-fail
@@ -136,7 +148,7 @@ type struct SuiteFlags {
 /// `compile_fail` is a recognized alias for `build` + `fails`, and
 /// `expect.diagnostic` is sugar for `fails` + an `error[<code>]` marker in
 /// `output_contains`.
-type struct ProjSpec {
+type struct ProjSpec with [Clone] {
     /// FIXTURE: 0 = collect (run the project's own `cryo test`), 1 = build
     /// (`cryo build`), 2 = run (`cryo run`), 3 = interpret (`cryo
     /// interpret`, given the file `arguments` names), 4 = command
@@ -223,6 +235,10 @@ type struct ProjSpec {
     /// source and exit with `applied.exit_code` (default 0).
     applied: boolean;
     applied_exit_code: i64;
+    /// test.json `expanded`: the project is checked a second time, by the same
+    /// assertions, in a copy where each of its sources is what `cryo expand`
+    /// prints of it.
+    expanded: boolean;
     /// test.json `rebuild`: the project is built twice into one build
     /// directory.  A copy of it is built once, which must succeed; then each
     /// `rebuild_files[k]` in the copy is overwritten with the project's own
@@ -240,6 +256,10 @@ type struct ProjSpec {
     /// every process it started, which fails the project.
     /// `ProgramRun::TIME_LIMIT_SECONDS` when the test.json writes none.
     time_limit: u64;
+    /// test.json `memory_limit`: the MiB each of those commands may hold before
+    /// it is stopped the same way.  `ProgramRun::MEMORY_LIMIT_MIB` when the
+    /// test.json writes none.
+    memory_limit: u64;
 
     static empty() -> ProjSpec {
         return ProjSpec {
@@ -249,9 +269,9 @@ type struct ProjSpec {
             stdout_line_prefixes: [], stderr_line_prefixes: [],
             file: String::new(), file_contains: [], file_excludes: [],
             directory: String::new(), directory_matches: String::new(),
-            applied: false, applied_exit_code: 0,
+            applied: false, applied_exit_code: 0, expanded: false,
             rebuild: false, rebuild_files: [], rebuild_sources: [], rebuild_arguments: [],
-            rebuild_sets_arguments: false, time_limit: ProgramRun::TIME_LIMIT_SECONDS
+            rebuild_sets_arguments: false, time_limit: ProgramRun::TIME_LIMIT_SECONDS, memory_limit: ProgramRun::MEMORY_LIMIT_MIB
         };
     }
 
@@ -263,6 +283,7 @@ type struct ProjSpec {
         mut first: ProjSpec = ProjSpec::empty();
         first.outcome = if (this.outcome == 0) { 0 } else { 1 };
         first.time_limit = this.time_limit;
+        first.memory_limit = this.memory_limit;
         for (mut i: i64 = 0; i < this.environment.length(); i++) {
             first.environment.push(this.environment[i].clone());
         }
@@ -280,6 +301,7 @@ type struct ProjSpec {
         run.outcome = 2;
         run.exit_code = this.applied_exit_code;
         run.time_limit = this.time_limit;
+        run.memory_limit = this.memory_limit;
         for (mut i: i64 = 0; i < this.environment.length(); i++) {
             run.environment.push(this.environment[i].clone());
         }
@@ -289,6 +311,18 @@ type struct ProjSpec {
     }
 }
 
+/// A second run of a project, in a copy of it that differs in one way.
+type struct CopiedRun {
+    /// How the copy differs, as a failure says it: `with its fixes applied`.
+    difference: string;
+    /// What the run is held to.
+    spec:       ProjSpec;
+    /// The copy's directory.
+    directory:  String;
+    /// The job that runs it, or -1 where the copy could not be made.
+    job:        i64;
+}
+
 /// One of a project's `steps`: a command of the compiler, its arguments
 /// verb first (test.json `["fetch"]`), or a file the runner writes itself,
 /// its missing parent directories made first (test.json `{"write": <path>,
@@ -296,7 +330,7 @@ type struct ProjSpec {
 /// In a project with git fixtures, `{cache:<fixture>@<tag>}` in either
 /// stands for the directory the project's package cache extracts that
 /// commit of that fixture to.
-type struct ProjStep {
+type struct ProjStep with [Clone] {
     /// The compiler's arguments; empty for a step that writes a file.
     arguments: [String];
     /// The file a write step writes, relative to the project's directory
@@ -322,7 +356,7 @@ type enum ActionEnd {
     /// It ran past its time limit, in seconds, and was stopped with every
     /// process it started.
     TimedOut(u64);
-    /// It held more memory than its cap, in bytes, and was stopped the same
+    /// It held more memory than its limit, in MiB, and was stopped the same
     /// way.
     OverMemory(u64);
 }
@@ -342,7 +376,7 @@ implement enum ActionEnd {
         return match (this) {
             ActionEnd::Exited(_)         => { String::new() }
             ActionEnd::TimedOut(seconds) => { f"stopped after {seconds} s, its time limit" }
-            ActionEnd::OverMemory(bytes) => { f"stopped holding more than {bytes / 1048576} MiB, its memory cap" }
+            ActionEnd::OverMemory(limit) => { f"stopped holding more than {limit} MiB, its memory limit" }
         };
     }
 }
@@ -350,7 +384,7 @@ implement enum ActionEnd {
 /// A program a suite job runs, where its streams go, and the time it may
 /// take.  It is started directly, not through a shell, so the process the
 /// runner watches is the program itself: past its time limit, or holding
-/// more than `MEMORY_CAP_BYTES`, it is stopped with every process it
+/// more than `memory_mib`, it is stopped with every process it
 /// started, and only its own job fails.
 type struct ProgramRun {
     program:   String;
@@ -368,12 +402,13 @@ type struct ProgramRun {
     /// output's file.
     errors:  String;
     seconds: u64;
+    /// The most memory it may hold, in MiB, as `Child.memory_bytes` reads it.
+    memory_mib: u64;
 
-    /// The most memory one program may hold, in bytes, as
-    /// `Child.memory_bytes` reads it.  Far above what any test's compile
-    /// holds, far below what parallel jobs can hold at once without
-    /// exhausting the machine.
-    const MEMORY_CAP_BYTES: u64 = 8589934592;
+    /// The MiB a program may hold when nothing sets its limit: above what a
+    /// program of a test's size takes to compile, and little enough that as many
+    /// as run at once leave the machine room when each of them fills it.
+    const MEMORY_LIMIT_MIB: u64 = 2048;
 
     /// The seconds a program may run when nothing sets its limit: far
     /// above what any test's build and run takes, far below a build that
@@ -426,8 +461,8 @@ type struct ProgramRun {
             }
             match (child.memory_bytes()) {
                 Result::Ok(bytes) => {
-                    if (bytes > ProgramRun::MEMORY_CAP_BYTES) {
-                        return ProgramRun::stop(&child, ActionEnd::OverMemory(ProgramRun::MEMORY_CAP_BYTES));
+                    if (bytes > this.memory_mib * 1048576) {
+                        return ProgramRun::stop(&child, ActionEnd::OverMemory(this.memory_mib));
                     }
                 }
                 // Read again at the next poll; the time limit still ends it.
@@ -505,7 +540,7 @@ implement enum SuiteAction {
 /// One of a project's `git_fixtures`: a repository named `name`, whose
 /// commits are made in order, each holding exactly the files of one
 /// directory below `from` and tagged.
-type struct ProjFixture {
+type struct ProjFixture with [Clone] {
     name:    String;
     from:    String;
     commits: [ProjFixtureCommit];
@@ -513,7 +548,7 @@ type struct ProjFixture {
 
 /// One commit of a git fixture: the directory below the fixture's `from`
 /// whose files it holds, and the tag it carries.
-type struct ProjFixtureCommit {
+type struct ProjFixtureCommit with [Clone] {
     tree: String;
     tag:  String;
     /// The commit's id, once the fixture is built.
@@ -765,6 +800,7 @@ type struct Executor {
             CommandKind::Run     => { return Executor::cmd_run(args); }
             CommandKind::Test    => { return Executor::cmd_test(args); }
             CommandKind::Check   => { return Executor::cmd_check(args); }
+            CommandKind::Expand  => { return Executor::cmd_expand(args); }
             CommandKind::Fmt     => { return Executor::cmd_fmt(args); }
             CommandKind::Interpret => { return Executor::cmd_interpret(args); }
             CommandKind::Demangle => { return Executor::cmd_demangle(args); }
@@ -1326,8 +1362,15 @@ type struct Executor {
     /// test's source.  `SEV` is `ERROR` or `WARN`/`WARNING`; each `^` after `//~`
     /// backs the target line up one (`//~^` = previous line).  `<msg>` (the rest
     /// of the line, trimmed) is an optional message-substring assertion.
-    static parse_neg_expectations(content: Str) -> [NegExpect] {
+    ///
+    /// A `//~|` line goes on with the annotation above it: with a severity and
+    /// a code it is one more diagnostic of the same line, and otherwise a text
+    /// that diagnostic says in its labels, notes or help.  An annotation that
+    /// is none of these would check nothing, so it is unreadable.
+    static parse_neg_expectations(content: Str) -> NegAnnotations {
         mut out: [NegExpect] = [];
+        mut unreadable: String = String::new();
+        const bar: str::Str = str::Str::new("|");
         const newline: str::Str = str::Str::new("\n");
         const marker: str::Str = str::Str::new("//~");
         const caret: str::Str = str::Str::new("^");
@@ -1344,14 +1387,25 @@ type struct Executor {
                 up += 1;
                 rest = rest.byte_substring(1, rest.length());
             }
-            const found: Option<Pair<str::Str, str::Str>> = rest.trim_start().split_once(open);
-            if (found.is_none()) { continue; }
-            const severity_and_code: Pair<str::Str, str::Str> = found.unwrap();
+            const goes_on: boolean = up == 0 && rest.starts_with(bar);
+            if (goes_on) { rest = rest.byte_substring(1, rest.length()); }
+            rest = rest.trim();
+            const severity_and_code: Pair<str::Str, str::Str> = rest.split_once(open).unwrap_or(Pair::new(rest, str::Str::new("")));
             const written: str::Str = severity_and_code.first;
             mut severity: string = "";
             if (written == "ERROR") { severity = "error"; }
             else if (written == "WARN" || written == "WARNING") { severity = "warning"; }
-            if (severity.length() == 0) { continue; }
+            if (goes_on && !out.is_empty() && severity.length() == 0 && !rest.is_empty()) {
+                out[out.length() - 1].says.push(String::from_str(rest));
+                continue;
+            }
+            if (severity.length() == 0 || (goes_on && out.is_empty())) {
+                if (unreadable.is_empty()) {
+                    unreadable = f"line {line_no}: `{line.trim()}` checks nothing: write `//~ ERROR[CODE] text` or `//~ WARN[CODE] text`, or `//~| text` below one of these";
+                }
+                continue;
+            }
+            const pinned: i64 = if (goes_on) { out[out.length() - 1].line } else { line_no - up };
             // `CODE]` and then the optional message substring, trimmed.  A
             // code with no `]` keeps the whole rest, which matches nothing.
             rest = severity_and_code.second;
@@ -1361,11 +1415,11 @@ type struct Executor {
                 Option::Some(parts) => { code = parts.first; message = parts.second.trim(); }
                 Option::None        => { }
             }
-            out.push(NegExpect { line: line_no - up, severity: severity,
+            out.push(NegExpect { line: pinned, severity: severity,
                                  code: String::from_str(code),
-                                 msg: String::from_str(message) });
+                                 msg: String::from_str(message), says: [] });
         }
-        return out;
+        return NegAnnotations { expected: out, unreadable: unreadable };
     }
 
     /// The rendered marker a negative test's expected code must appear as.
@@ -1384,6 +1438,13 @@ type struct Executor {
         }
         if (expected.starts_with(str::Str::new("W"))) { return f"warning[{expected}]"; }
         return f"error[{expected}]";
+    }
+
+    /// Whether `line` of a rendered diagnostic is a line of source: a number,
+    /// then a bar.
+    static shows_source(line: Str) -> boolean {
+        const number: Option<Pair<str::Str, str::Str>> = line.split_once(str::Str::new("|"));
+        return number.is_some() && u64::parse_radix(number.unwrap().first.trim().as_bytes(), 10).is_some();
     }
 
     /// Enumerate the diagnostics rendered into `out` that are anchored in the
@@ -1406,8 +1467,14 @@ type struct Executor {
         // arrow, stacked under the header, and each is a diagnostic of that
         // code at that line.
         mut stacked: Option<i64> = Option::None;
+        // The first in `diags` of those the text being read belongs to.
+        mut told_of: i64 = 0;
         for (raw in out.split(newline)) {
             const line: str::Str = raw.trim_end();
+            if (line.starts_with(error_header) || line.starts_with(warning_header)) { told_of = diags.length(); }
+            else if (!Executor::shows_source(line)) {
+                for (mut d: i64 = told_of; d < diags.length(); d++) { diags[d].body.append(f"{line}\n"); }
+            }
             if (stacked.is_some()) {
                 if (line.trim_start().starts_with(arrow)) {
                     const head: i64 = stacked.unwrap();
@@ -1416,7 +1483,7 @@ type struct Executor {
                         const site: NegDiag = NegDiag { line: place.second, severity: diags[head].severity,
                                                         code: diags[head].code.clone(),
                                                         message: diags[head].message.clone(),
-                                                        file: String::from_str(place.first) };
+                                                        file: String::from_str(place.first), body: String::new() };
                         diags.push(site);
                     }
                     continue;
@@ -1438,7 +1505,7 @@ type struct Executor {
                 pending = Option::Some(NegDiag { line: -1, severity: severity,
                                                  code: String::from_str(code),
                                                  message: String::from_str(message.trim_start()),
-                                                 file: String::new() });
+                                                 file: String::new(), body: String::new() });
                 continue;
             }
             // The diagnostic's first arrow places it, and binds it to the test
@@ -1467,13 +1534,19 @@ type struct Executor {
         for (mut a: i64 = 0; a < anns.length(); a++) {
             const e: const NegExpect* = &anns[a];
             mut matched: boolean = false;
-            for (mut d: i64 = 0; d < diags.length(); d++) {
+            mut unsaid: String = String::new();
+            for (mut d: i64 = 0; d < diags.length() && !matched; d++) {
                 const g: const NegDiag* = &diags[d];
                 if (g.severity == e.severity && g.code == e.code && g.line == e.line
                         && (e.msg.length() == 0 || g.message.contains(e.msg.as_str()))) {
-                    matched = true; break;
+                    unsaid = String::new();
+                    for (text in e.says.iterate_references()) {
+                        if (unsaid.is_empty() && !g.body.contains(text.as_str())) { unsaid = text.clone(); }
+                    }
+                    matched = unsaid.is_empty();
                 }
             }
+            if (!unsaid.is_empty()) { return f"{e.severity}[{e.code}] at line {e.line} does not say \"{unsaid}\""; }
             if (!matched) {
                 if (e.msg.length() > 0) {
                     return f"expected {e.severity}[{e.code}] at line {e.line} containing \"{e.msg}\"";
@@ -1669,7 +1742,7 @@ type struct Executor {
                 cmds.push([SuiteAction::Run(ProgramRun {
                     program: String::from_str(self_exe), arguments: arguments, directory: String::new(),
                     environment: [], output: out_path, appends: false, errors: String::new(),
-                    seconds: ProgramRun::TIME_LIMIT_SECONDS,
+                    seconds: ProgramRun::TIME_LIMIT_SECONDS, memory_mib: ProgramRun::MEMORY_LIMIT_MIB,
                 })]);
             }
             contents.push(content);
@@ -1754,8 +1827,9 @@ type struct Executor {
                 Executor::remove_capture(path::Path::from(out_path.as_str()));
                 // A warning-only file still exits 0, so the suite asserts on the
                 // rendered marker, not the exit status.
-                const anns: [NegExpect] = Executor::parse_neg_expectations(content);
-                const want: String = Executor::neg_expected_marker(expected, &anns);
+                const annotations: NegAnnotations = Executor::parse_neg_expectations(content);
+                const anns: &[NegExpect] = &annotations.expected;
+                const want: String = Executor::neg_expected_marker(expected, anns);
                 // A check stopped at its limit fails whatever it printed; one
                 // without the marker says how it exited, since a crash prints
                 // nothing it could be told by.
@@ -1772,8 +1846,12 @@ type struct Executor {
                 // message text and source line, and that every diagnostic anchored in
                 // the file is annotated (so an unexpected cascade fails).  Files with
                 // no annotations keep the code-presence-only behavior.
+                if (passed && !annotations.unreadable.is_empty()) {
+                    passed = false;
+                    detail = annotations.unreadable.clone();
+                }
                 if (passed && anns.length() > 0) {
-                    detail = Executor::check_annotations(&anns, out.as_str(), name);
+                    detail = Executor::check_annotations(anns, out.as_str(), name);
                     if (detail.length() > 0) { passed = false; }
                 }
                 if (passed) {
@@ -1917,9 +1995,9 @@ type struct Executor {
 
     /// Parse a project's `test.json` into a `ProjSpec`, or say what makes the
     /// file malformed (the caller reports that as a failing project).  A key
-    /// whose value has the wrong shape makes the file malformed: read as
-    /// absent, it would drop the assertion it spells and pass whatever the
-    /// project does.
+    /// that nothing reads, or whose value has the wrong shape, makes the file
+    /// malformed: read as absent, it would drop the assertion it spells and
+    /// pass whatever the project does.
     static parse_test_json(content: Str) -> Result<ProjSpec, String> {
         mut root: value::Value = match (json::Json::parse(content)) {
             Result::Ok(v)      => { v }
@@ -1927,6 +2005,7 @@ type struct Executor {
         };
         mut spec: ProjSpec = ProjSpec::empty();
         mut problems: [String] = [];
+        Executor::check_keys(&root, "test.json", "outcome ignore requires environment arguments command steps git_fixtures applied expanded time_limit memory_limit rebuild expect", &problems);
 
         // Outcome selects the FIXTURE: collect (default) / build / run.
         // `compile_fail` is a recognized alias for `build` + `fails`, so the
@@ -1979,6 +2058,7 @@ type struct Executor {
                         Option::Some(step) => {
                             mut one: ProjStep = ProjStep { arguments: [], write: String::new(), text: String::new(), refused: false };
                             if (step.is_object()) {
+                                Executor::check_keys(step, "a step", "write text fails", &problems);
                                 one.write = registry::VendorRegistry::text_field(step, str::Str::new("write"), str::Str::new(""));
                                 one.text = registry::VendorRegistry::text_field(step, str::Str::new("text"), str::Str::new(""));
                                 match (step.get(str::Str::new("fails"))) {
@@ -2025,6 +2105,7 @@ type struct Executor {
                 for (mut i: i64 = 0; i < fp.length(); i++) {
                     match (fp.at(i)) {
                         Option::Some(fixture) => {
+                            Executor::check_keys(fixture, "a git fixture", "name from commits", &problems);
                             mut one: ProjFixture = ProjFixture {
                                 name: registry::VendorRegistry::text_field(fixture, str::Str::new("name"), str::Str::new("")),
                                 from: registry::VendorRegistry::text_field(fixture, str::Str::new("from"), str::Str::new("")),
@@ -2035,6 +2116,7 @@ type struct Executor {
                                     for (mut j: i64 = 0; j < cp.length(); j++) {
                                         match (cp.at(j)) {
                                             Option::Some(commit) => {
+                                                Executor::check_keys(commit, "a git fixture's commit", "tree tag", &problems);
                                                 const made: ProjFixtureCommit = ProjFixtureCommit {
                                                     tree: registry::VendorRegistry::text_field(commit, str::Str::new("tree"), str::Str::new("")),
                                                     tag:  registry::VendorRegistry::text_field(commit, str::Str::new("tag"), str::Str::new("")),
@@ -2063,6 +2145,7 @@ type struct Executor {
         match (root.get(str::Str::new("applied"))) {
             Option::Some(ap) => {
                 spec.applied = true;
+                Executor::check_keys(ap, "\"applied\"", "exit_code", &problems);
                 match (ap.get(str::Str::new("exit_code"))) {
                     Option::Some(xp) => {
                         match (xp.as::<i64>()) {
@@ -2075,18 +2158,17 @@ type struct Executor {
             }
             Option::None => { }
         }
-        const time_limit_shape: string = "\"time_limit\" is a whole number of seconds above 0, as in \"time_limit\": 60";
-        match (root.get(str::Str::new("time_limit"))) {
-            Option::Some(tp) => {
-                match (tp.as::<i64>()) {
-                    Option::Some(n) => {
-                        if (n > 0) { spec.time_limit = n as u64; } else { problems.push(String::from_string(time_limit_shape)); }
-                    }
-                    Option::None => { problems.push(String::from_string(time_limit_shape)); }
+        match (root.get(str::Str::new("expanded"))) {
+            Option::Some(value) => {
+                match (value.as::<boolean>()) {
+                    Option::Some(is_expanded) => { spec.expanded = is_expanded; }
+                    Option::None              => { problems.push(String::from_string("\"expanded\" is true or false, as in \"expanded\": true")); }
                 }
             }
             Option::None => { }
         }
+        Executor::read_limit(&root, "time_limit", "\"time_limit\" is a whole number of seconds above 0, as in \"time_limit\": 60", &spec.time_limit, &problems);
+        Executor::read_limit(&root, "memory_limit", "\"memory_limit\" is a whole number of MiB above 0, as in \"memory_limit\": 4096", &spec.memory_limit, &problems);
         // A `rebuild` that replaces no file and changes no argument would
         // build the same project twice and prove nothing about the second
         // build, and a replacement missing either side names nothing to
@@ -2096,11 +2178,13 @@ type struct Executor {
             Option::Some(rp) => {
                 spec.rebuild = true;
                 if (!rp.is_object()) { problems.push(String::from_string(rebuild_shape)); }
+                Executor::check_keys(rp, "\"rebuild\"", "replace arguments", &problems);
                 match (rp.get(str::Str::new("replace"))) {
                     Option::Some(list) => {
                         if (!list.is_array()) { problems.push(String::from_string(rebuild_shape)); }
                         for (mut i: i64 = 0; i < list.length(); i++) {
                             const entry: value::Value* = list.at(i).unwrap();
+                            Executor::check_keys(entry, "a replacement", "file with", &problems);
                             const target: Option<str::Str> = match (entry.get(str::Str::new("file"))) {
                                 Option::Some(fp) => { fp.as::<str::Str>() }
                                 Option::None     => { Option::None }
@@ -2127,6 +2211,7 @@ type struct Executor {
         match (root.get(str::Str::new("expect"))) {
             Option::Some(ep) => {
                 if (!ep.is_object()) { problems.push(String::from_string("\"expect\" holds the assertions by name, as in \"expect\": { \"exit_code\": 0, \"output_contains\": [\"text\"] }")); }
+                Executor::check_keys(ep, "\"expect\"", "exit_code fails diagnostic stdout_contains output_contains output_excludes output_in_order stderr_contains stderr_excludes stdout_line_prefixes stderr_line_prefixes file file_contains file_excludes directory directory_matches", &problems);
                 match (ep.get(str::Str::new("exit_code"))) {
                     Option::Some(xp) => {
                         match (xp.as::<i64>()) {
@@ -2197,6 +2282,37 @@ type struct Executor {
         }
         if (problems.length() > 0) { return Result::Err(problems[0].clone()); }
         return Result::Ok(spec);
+    }
+
+    /// Add to `problems` each key of `object`, which `place` says in a message,
+    /// that is not among `keys`, the ones read there, separated by spaces.
+    private static check_keys(object: &value::Value, place: string, keys: string, problems: mut &[String]) -> void {
+        match (object) {
+            value::Value::Object(entries) => {
+                for (mut i: i64 = 0; i < entries.length(); i++) {
+                    const key: Str = entries.key_at(i).unwrap();
+                    mut is_read: boolean = false;
+                    for (known in Str::new(keys).split(" ")) { is_read = is_read || known == key; }
+                    if (!is_read) { problems.push(f"{place} takes no \"{key}\", only {Str::new(keys).replace(" ", ", ")}"); }
+                }
+            }
+            _ => { }
+        }
+    }
+
+    /// Read the number `object.key` into `into`; a missing key leaves it, and one
+    /// that is no whole number above 0 adds `shape`, its correct form, to
+    /// `problems`.
+    private static read_limit(object: &value::Value, key: string, shape: string, into: mut &u64, problems: mut &[String]) -> void {
+        match (object.get(Str::new(key))) {
+            Option::Some(written) => {
+                match (written.as::<i64>()) {
+                    Option::Some(limit) if (limit > 0) => { *into = limit as u64; }
+                    _                                  => { problems.push(String::from_string(shape)); }
+                }
+            }
+            Option::None => { }
+        }
     }
 
     /// Read the path `object.key` into `into`; a missing key leaves it, and
@@ -2271,9 +2387,8 @@ type struct Executor {
         mut verdict_of: [i32]      = [];
         mut reason_of:  [String]   = [];
         mut job_of:     [i64]      = [];
-        //   applied_job_of[i]: the job running the copy of project i with its
-        //                      fixes applied, or -1 when it has no `applied`
-        mut applied_job_of: [i64]  = [];
+        //   copies_of[i]: the further runs of project i, each in a copy
+        mut copies_of:  [[CopiedRun]] = [];
         //   copy_of[i]: the copy project i runs in - the one holding its git
         //               fixtures, or the one a `rebuild` project was built
         //               twice in - or empty when it runs in place
@@ -2343,7 +2458,7 @@ type struct Executor {
                     Result::Err(why) => { verdict = 7; reason = why; }
                 }
             } else if (verdict == 0 && spec.rebuild) {
-                copy_text = f"{tmp.as_path().as_str()}.rebuild.{cmds.length()}";
+                copy_text = f"{tmp.as_path().as_str()}.rebuild.{names.length()}";
                 const failure: String = Executor::build_first(self_exe, stdlib_abs, proj_dir.as_path(),
                     path::Path::from(copy_text.as_str()), &spec, flags);
                 if (failure.length() > 0) {
@@ -2372,33 +2487,39 @@ type struct Executor {
                 }
                 cmds.push(Executor::project_command(self_exe, stdlib_abs, run_dir.as_path(), &spec,
                     out_path.as_str(), flags));
-                // The fixes are made in a copy, never in the tree's own
-                // sources; the copy's build output is left behind so its
-                // first build analyses the source as written.  A copy that
-                // cannot be made, or that still holds an earlier run's copy or
-                // build output it could not remove, fails the project (-2).
-                mut applied_job: i64 = -1;
+                // The fixes are made, and the macro calls filled in, in a
+                // copy, never in the tree's own sources.
+                mut copies: [CopiedRun] = [];
                 if (spec.applied) {
-                    const copy_text: String = f"{tmp.as_path().as_str()}.applied.{cmds.length()}";
-                    const copy_dir: path::Path = path::Path::from(copy_text.as_str());
-                    applied_job = -2;
-                    const fresh: boolean = !copy_dir.exists() || Directory::remove_all(copy_dir).is_ok();
-                    const copied: boolean = fresh
-                        && Directory::copy_all(proj_dir.as_path(), copy_dir).is_ok();
-                    const copied_build: path::PathBuf = copy_dir.join(str::Str::new("build"));
-                    if (copied && (!copied_build.as_path().exists()
-                            || Directory::remove_all(copied_build.as_path()).is_ok())) {
-                        const applied_spec: ProjSpec = spec.applied_run();
-                        applied_job = cmds.length() as i64;
-                        const applied_out: String = Executor::job_tmp_path(tmp.as_path(), applied_job as u64);
-                        cmds.push(Executor::project_command(self_exe, stdlib_abs, copy_dir,
-                            &applied_spec, applied_out.as_str(), flags));
+                    mut run: CopiedRun = CopiedRun {
+                        difference: "with its fixes applied", spec: spec.applied_run(), directory: f"{tmp.as_path().as_str()}.applied.{cmds.length()}", job: -1,
+                    };
+                    if (Executor::copy_unbuilt(proj_dir.as_path(), path::Path::from(run.directory.as_str()))) {
+                        run.job = cmds.length();
+                        const run_out: String = Executor::job_tmp_path(tmp.as_path(), run.job as u64);
+                        cmds.push(Executor::project_command(self_exe, stdlib_abs, path::Path::from(run.directory.as_str()), &run.spec, run_out.as_str(), flags));
                     }
+                    copies.push(run);
                 }
-                applied_job_of.push(applied_job);
+                if (spec.expanded) {
+                    mut run: CopiedRun = CopiedRun {
+                        difference: "with its macro calls filled in", spec: spec.clone(), directory: f"{tmp.as_path().as_str()}.expanded.{cmds.length()}", job: -1,
+                    };
+                    const copy: path::Path = path::Path::from(run.directory.as_str());
+                    if (Executor::copy_unbuilt(proj_dir.as_path(), copy)) {
+                        run.job = cmds.length();
+                        const run_out: String = Executor::job_tmp_path(tmp.as_path(), run.job as u64);
+                        mut actions: [SuiteAction] = Executor::expansions(self_exe, stdlib_abs, proj_dir.as_path(), copy, &spec, run_out.as_str());
+                        const checked: [SuiteAction] = Executor::project_command(self_exe, stdlib_abs, copy, &run.spec, run_out.as_str(), flags);
+                        for (action in checked) { actions.push(action); }
+                        cmds.push(actions);
+                    }
+                    copies.push(run);
+                }
+                copies_of.push(copies);
             } else {
                 job_of.push(-1);
-                applied_job_of.push(-1);
+                copies_of.push([]);
             }
             specs.push(spec);
         }
@@ -2511,34 +2632,26 @@ type struct Executor {
                         if (res.passed) { res = ProjOutcome { passed: false, detail: f"cannot remove the {left} it wrote" }; }
                     }
                 }
-                // The run of the copy with its fixes applied is judged on its
-                // own, and fails the project when the project itself passed.
-                mut show_applied: boolean = false;
-                mut applied_out: String = String::new();
-                const applied_job: i64 = applied_job_of[i];
-                if (applied_job == -2 && res.passed) {
-                    res = ProjOutcome { passed: false,
-                        detail: String::from_str(str::Str::new("the project could not be copied to apply its fixes")) };
-                }
-                if (applied_job >= 0) {
-                    Executor::wait_job(done.as_pointer(), applied_job as u64);
-                    applied_out = Executor::job_tmp_path(tmp.as_path(), applied_job as u64);
-                    const copy_text: String = f"{tmp.as_path().as_str()}.applied.{applied_job}";
-                    const copy_dir: path::Path = path::Path::from(copy_text.as_str());
-                    const applied_spec: ProjSpec = specs[i].applied_run();
-                    const applied: ProjOutcome = Executor::project_outcome(&applied_spec, &ends[applied_job],
-                        applied_out.as_str(), copy_dir);
-                    if (res.passed && !applied.passed) {
-                        res = ProjOutcome { passed: false,
-                            detail: f"with its fixes applied: {applied.detail}" };
-                        show_applied = true;
+                // The run of a copy is judged on its own, and fails the
+                // project when the project itself passed.
+                mut shown_job: i64 = k as i64;
+                for (mut c: i64 = 0; c < copies_of[i].length(); c++) {
+                    const run: &CopiedRun = &copies_of[i][c];
+                    const copy: path::Path = path::Path::from(run.directory.as_str());
+                    if (run.job < 0) {
+                        if (res.passed) { res = ProjOutcome { passed: false, detail: f"the project could not be copied to run it {run.difference}" }; }
+                        continue;
                     }
-                    match (Directory::remove_all(copy_dir)) {
-                        Result::Ok(_)  => { }
-                        // A copy left behind is removed before the next run
-                        // copies the project there, or fails that project.
-                        Result::Err(_) => { }
+                    Executor::wait_job(done.as_pointer(), run.job as u64);
+                    const run_out: String = Executor::job_tmp_path(tmp.as_path(), run.job as u64);
+                    const outcome: ProjOutcome = Executor::project_outcome(&run.spec, &ends[run.job], run_out.as_str(), copy);
+                    if (res.passed && !outcome.passed) {
+                        res = ProjOutcome { passed: false, detail: f"{run.difference}: {outcome.detail}" };
+                        shown_job = run.job;
                     }
+                    // A copy left behind is removed before the next run
+                    // copies the project there, or fails that project.
+                    mem::drop(Directory::remove_all(copy));
                 }
                 Executor::proj_report(is_pretty, is_compact, color_on, res.passed, res.detail.as_str());
                 if (!res.passed) {
@@ -2548,10 +2661,10 @@ type struct Executor {
                     if (!is_compact) {
                         const steps_text: String = Executor::read_file_or_empty(path::Path::from(steps_output.as_str()));
                         if (steps_text.length() > 0) { fmt::printf("%.*s\n", steps_text.length() as i32, steps_text.as_str().as_pointer()); }
-                        const shown_path: str::Str = if (show_applied) { applied_out.as_str() } else { out_path.as_str() };
-                        const out: String = Executor::read_file_or_empty(path::Path::from(shown_path));
+                        const shown_path: String = Executor::job_tmp_path(tmp.as_path(), shown_job as u64);
+                        const out: String = Executor::read_file_or_empty(path::Path::from(shown_path.as_str()));
                         if (out.length() > 0) { fmt::printf("%.*s\n", out.length() as i32, out.as_str().as_pointer()); }
-                        const shown_error: String = Executor::stderr_path(shown_path);
+                        const shown_error: String = Executor::stderr_path(shown_path.as_str());
                         const err: String = Executor::read_file_or_empty(path::Path::from(shown_error.as_str()));
                         if (err.length() > 0) { fmt::printf("%.*s\n", err.length() as i32, err.as_str().as_pointer()); }
                     }
@@ -2564,10 +2677,12 @@ type struct Executor {
                 if (copy_text.length() > 0) {
                     match (Directory::remove_all(path::Path::from(copy_text))) { Result::Ok(_) => { } Result::Err(_) => { } }
                 }
-                if (applied_out.length() > 0) {
-                    const applied_error: String = Executor::stderr_path(applied_out.as_str());
-                    Executor::remove_capture(path::Path::from(applied_out.as_str()));
-                    Executor::remove_capture(path::Path::from(applied_error.as_str()));
+                for (mut c: i64 = 0; c < copies_of[i].length(); c++) {
+                    if (copies_of[i][c].job < 0) { continue; }
+                    const run_out: String = Executor::job_tmp_path(tmp.as_path(), copies_of[i][c].job as u64);
+                    const run_error: String = Executor::stderr_path(run_out.as_str());
+                    Executor::remove_capture(path::Path::from(run_out.as_str()));
+                    Executor::remove_capture(path::Path::from(run_error.as_str()));
                 }
                 ran += 1;
             }
@@ -2716,6 +2831,51 @@ type struct Executor {
         return actions;
     }
 
+    /// Copy the project at `project` to `copy`, in place of an earlier run's
+    /// copy and without its build output, so that its first build analyses
+    /// the source as written; whether all of that was done.
+    private static copy_unbuilt(project: path::Path, copy: path::Path) -> boolean {
+        if (copy.exists() && Directory::remove_all(copy).is_err()) { return false; }
+        if (Directory::copy_all(project, copy).is_err()) { return false; }
+        const build: path::PathBuf = copy.join(str::Str::new("build"));
+        return !build.as_path().exists() || Directory::remove_all(build.as_path()).is_ok();
+    }
+
+    /// The runs that write each source of the project at `project` into its
+    /// copy at `copy` as `cryo expand` prints it, what they say on their error
+    /// stream going to that of the capture `output`.
+    private static expansions(self_exe: Str, stdlib_abs: Str, project: path::Path, copy: path::Path, spec: &ProjSpec, output: Str) -> [SuiteAction] {
+        mut sources: [String] = [];
+        Executor::sources_below(project, str::Str::new("src"), &sources);
+        Executor::sources_below(project, str::Str::new("tests"), &sources);
+        mut actions: [SuiteAction] = [];
+        for (source in sources.iterate_references()) {
+            mut arguments: [String] = [String::from_str(str::Str::new("expand")), source.clone()];
+            if (stdlib_abs.length() > 0) { arguments.push(f"--stdlib={stdlib_abs}"); }
+            const written: path::PathBuf = copy.join(source.as_str());
+            actions.push(SuiteAction::Run(Executor::project_run(self_exe, project, spec, arguments,
+                String::from_str(written.as_path().as_str()), false, Executor::stderr_path(output))));
+        }
+        return actions;
+    }
+
+    /// Add to `sources` each source file below `directory` of the project at
+    /// `project`, by its path from there.
+    private static sources_below(project: path::Path, directory: Str, sources: mut &[String]) -> void {
+        const entries: DirectoryEntries = match (Directory::entries(project.join(directory).as_path())) {
+            Result::Ok(listing) => { listing }
+            Result::Err(_)      => { return; }
+        };
+        for (entry in entries) {
+            const below: String = f"{directory}/{entry.name()}";
+            if (entry.is_directory()) {
+                Executor::sources_below(project, below.as_str(), sources);
+            } else if (below.as_str().ends_with(".cryo")) {
+                sources.push(below);
+            }
+        }
+    }
+
     /// One run for a project, in its directory, with its environment and
     /// time limit: of this compiler, or of the `cryo` tool beside it for a
     /// command the tool runs.
@@ -2733,7 +2893,7 @@ type struct Executor {
         return ProgramRun {
             program: program, arguments: arguments,
             directory: String::from_str(proj_dir.as_str()), environment: environment,
-            output: output, appends: appends, errors: errors, seconds: spec.time_limit,
+            output: output, appends: appends, errors: errors, seconds: spec.time_limit, memory_mib: spec.memory_limit,
         };
     }
 
@@ -3194,6 +3354,9 @@ type struct Executor {
         if (args.has_arg("target")) {
             config.target_triple_override = args.get_value("target");
         }
+        config.no_std = args.has_flag("no-std");
+        config.no_runtime = args.has_flag("no-runtime");
+        if (!config.read_warning_options(&args)) { return 1; }
 
         mut compiler: instance::CompilerInstance = instance::CompilerInstance::new(config);
         const result: instance::CompilationResult = compiler.compile_for_check(file);
@@ -3212,6 +3375,71 @@ type struct Executor {
         fmt::eprintf("Check failed (%u errors, %u warnings)\n",
             result.error_count, result.warning_count);
         return 1;
+    }
+
+    /// `cryo expand <file>`: print the file with what each macro call pastes
+    /// in place of the call.
+    static cmd_expand(args: ParsedArgs) -> int {
+        const file: string = args.input_file();
+        if (file == "") {
+            fmt::eprintln("Error: No input file specified.\nUsage: cryo expand <file> [flags]");
+            return 1;
+        }
+        if (!path::Path::from(file).exists()) {
+            fmt::eprintln(f"error: file not found: {file}");
+            return 1;
+        }
+        mut config: instance::CompilerConfig = instance::CompilerConfig::default();
+        if (args.has_arg("stdlib")) { config.stdlib_path_override = args.get_value("stdlib"); }
+        if (args.has_arg("target")) { config.target_triple_override = args.get_value("target"); }
+        config.no_std = args.has_flag("no-std");
+        config.no_runtime = args.has_flag("no-runtime");
+        // The text is all that goes to the standard output: code that runs
+        // while compiling may print, and what it prints is no part of it.
+        const output: i32 = libc::dup(1);
+        libc::dup2(2, 1);
+        mut compiler: instance::CompilerInstance = instance::CompilerInstance::new(config);
+        const build: instance::ProjectBuild = compiler.compile_for_expand(file);
+        if (!build.result.success || build.ctx == null) { return 1; }
+        const position: i64 = build.ctx.module_graph.find_module_by_path(Str::new(file));
+        if (position < 0) {
+            fmt::eprintln(f"error: no file of its project imports {file}");
+            fmt::eprintln("help: a file is part of the program once a file that is part of it imports it");
+            return 1;
+        }
+        const expanded: String = ExpandedSource::text_of(build.ctx, build.ctx.module_graph.get_module_ast(position as u32), file);
+        match (SourceFormatter::format(expanded.as_str())) {
+            Result::Ok(laid_out)  => {
+                const named: string = build.ctx.module_graph.modules[position].file_path;
+                const read: RereadText = compiler.read_again(file, named, laid_out.into_raw());
+                libc::fflush(null);
+                libc::dup2(output, 1);
+                fmt::print(f"{read.text}");
+                Executor::note_refusals(&read.refusals);
+            }
+            Result::Err(refusal) => {
+                fmt::eprintln(f"error: the filled in text of {file} could not be laid out: {refusal.reason}");
+                return 1;
+            }
+        }
+        return 0;
+    }
+
+    /// Say why the text `cryo expand` printed is no program, for each of
+    /// `refusals`, what the compiler refuses in it: a macro may name what is
+    /// private to its module, which the file it is called in may not.
+    private static note_refusals(refusals: &[Diagnostic]) -> void {
+        if (refusals.is_empty()) { return; }
+        fmt::eprintln("note: the printed text does not build in place of the file:");
+        mut are_private: boolean = true;
+        for (mut i: i64 = 0; i < refusals.length(); i++) {
+            fmt::eprintln(f"  line {refusals[i].span.start_line}: {refusals[i].message}");
+            match (refusals[i].code) {
+                ErrorCode::E0353_PRIVATE_ACCESS | ErrorCode::E0503_PRIVATE_SYMBOL_ACCESS => { }
+                _                                                                 => { are_private = false; }
+            }
+        }
+        if (are_private) { fmt::eprintln("help: a macro's code may name what is private to the module of the macro, and the file that calls it may not: declare it `public` for the text to build"); }
     }
 
     /// `cryo interpret [file|directory] [-- arguments...]`: the `check` front end over the
@@ -3260,50 +3488,14 @@ type struct Executor {
         return Executor::interpret(build.ctx, build.program, step_limit, &args);
     }
 
-    /// Run `program`, built in `ctx`, by the interpreter, and write what it
-    /// wrote and how it ended when it did not end by itself: its exit code.
+    /// Run `program`, built in `ctx`, by the interpreter, and end as it
+    /// did: its exit code.
     private static interpret(ctx: mut CompilationContext*, program: mut MirProgram*, step_limit: u64, args: &ParsedArgs) -> int {
-        mut running: Box<MirInterpreter> = Box::new(MirInterpreter::new(ctx, program, step_limit));
-        const interpreter: mut MirInterpreter* = running.get_mutable();
+        mut run: InterpretedProgram = InterpretedProgram::new(ctx, program, step_limit);
+        const interpreter: mut MirInterpreter* = run.interpreter();
         interpreter.machine.fixed_random = args.has_flag("fixed-random");
         interpreter.machine.arguments = args.program_arguments();
-        mut libraries: Box<ProgramLibraries> = Box::new(ProgramLibraries::of(ctx, program));
-        mut code: Option<Box<HostCode>> = Option::None;
-        // Only the host's own programs can call what is in this process.
-        if (LinkerConfig::linker_config_for_triple(ctx.options.target_triple).host) {
-            match (HostCode::make(ctx)) {
-                Result::Ok(made)    => { code = Option::Some(made); }
-                Result::Err(reason) => { fmt::eprintln(f"warning: the program cannot call C: {reason}"); }
-            }
-        }
-        match (&code) {
-            Option::Some(made) => { interpreter.machine.c.connect(made.get_mutable(), libraries.get_mutable()); }
-            Option::None       => { }
-        }
-        const ending: Result<i32, Stop> = interpreter.run();
-        const ends_by_exit: boolean = interpreter.machine.c.ends_by_exit;
-        // What a call of C that has not ended goes on with stays until the
-        // process ends.
-        if (interpreter.machine.threads.outlive_the_run()) {
-            running.into_raw();
-            libraries.into_raw();
-            match (code.take()) {
-                Option::Some(made) => { made.into_raw(); }
-                Option::None       => { }
-            }
-        }
-        libc::fflush(null);
-        const status: i32 = match (&ending) {
-            Result::Ok(code)  => { code }
-            Result::Err(stop) => {
-                stop.report();
-                stop.exit_code()
-            }
-        };
-        // C has functions of the program to call at an ordinary exit, and
-        // the program is over.
-        if (ends_by_exit) { libc::_exit(status); }
-        return status as int;
+        return HostProcess::ends_as(&interpreter.run_program());
     }
 
     /// `cryo demangle <symbol>`: decode a mangled symbol to its

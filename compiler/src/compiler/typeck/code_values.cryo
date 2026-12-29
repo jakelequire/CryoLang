@@ -1,0 +1,1266 @@
+/// The pieces of the program that code running while compiling holds as
+/// values, and what is known of each: the one place a question about the
+/// program is answered.
+///
+/// Such code holds a piece by a number, which is its position here, so a
+/// value of one is copied and kept as any number is.  A piece is what it is
+/// of, never a copy of what was known when it was named: what it says is read
+/// from the declarations when it is asked.
+
+namespace compiler::typeck::code_values;
+
+import compiler::ast::{ CodeFunction, CodeKind, CodeQuestion, DeclarationNode, Directive, DirectiveNode, Visibility };
+import compiler::declarations::{ InstanceTypes, ItemScope };
+import compiler::diag::{ SourceSpan };
+import compiler::hir::{ CodeLooking, HirAttribute, HirAttributeTarget, HirCapturedId, HirField, HirGivenCode, HirGlobal, HirItem, HirItemKind, HirLocal, HirLocalKind, HirMemberCode, HirModule, HirOwner, HirParameter, HirProgram, HirSignature, HirTemplateId, HirTypeId, HirVariant, OwnerId };
+import compiler::names::{ DefId, DefKind, LangItem, SymbolStr };
+import compiler::typeck::{ BodyChecker, CompilationContext, EarlyRefusals, InstanceParts, MethodHeads, StructShape };
+import compiler::types::{
+    CompileTimeConstant, CompileTimeValue, EnumVariantInfo, FamilyOwner, GenericBinding, HeadBound, HeadUnifier, OverloadId, ProgramNames, ResolutionContext, StaticBlockId, StaticData,
+    TemplateEntry, TraitChecker, Type, TypeArena, TypeChecker, TypeKind, TypeRef, TypeSubstitution,
+};
+import std::collections::str::{ Str };
+import std::collections::string::{ String };
+import std::core::cmp::{ Ordering };
+import std::core::intrinsics;
+import std::core::mem;
+
+/// A piece of the program.
+type enum CodeValue {
+    Type(TypeRef);
+    /// What an attribute is written on, where that is a type: a struct, a union or an
+    /// enum, as the item that declares it, and the type that holds the
+    /// fields or the variants it is seen with: what it was before, to an attribute that
+    /// gives it others.
+    Declared(TypeRef, TypeRef);
+    /// A field, by its position in the struct or the union.
+    Field(TypeRef, i64);
+    /// A variant, by its position in the enum.
+    Variant(TypeRef, i64);
+    /// A function or a method.
+    Function(FunctionPiece);
+    /// A parameter of a function, by its position.
+    Parameter(FunctionPiece, i64);
+    /// A constant or a global variable.
+    Constant(DefId);
+    /// Code a macro is given, or a part of some.
+    Code(GivenCode);
+    /// A row of pieces, by their numbers.
+    Row([u64]);
+}
+
+/// A function of the program, or a method as a value of a type has it.
+type struct FunctionPiece {
+    /// The type that has the method; invalid for a function of no type, and for a
+    /// method that a trait asks for.
+    owner:      TypeRef;
+    definition: DefId;
+    /// Invalid for a method that a trait asks for, which has no signature before a
+    /// type gives it one: what it takes and gives is what it writes.
+    entry:      OverloadId;
+    /// Where code asks that is made for one set of types: the type that has the method
+    /// there, invalid as `owner` is, and what each type parameter stands for.  `owner`
+    /// and nothing for one that is asked about as it is declared.
+    had_by:     TypeRef;
+    given:      TypeSubstitution;
+    /// Whether it is what an attribute is written on.
+    is_target:  boolean = false;
+
+    /// `definition` as a value of the type `owner` has it.
+    static of(owner: TypeRef, definition: DefId, entry: OverloadId) -> FunctionPiece {
+        return FunctionPiece { owner: owner, definition: definition, entry: entry, had_by: owner, given: TypeSubstitution::empty() };
+    }
+
+    copied(&this) -> FunctionPiece {
+        return FunctionPiece { owner: this.owner, definition: this.definition, entry: this.entry, had_by: this.had_by, given: this.given.copied(), is_target: this.is_target };
+    }
+}
+
+/// Code a macro is given.
+type struct GivenCode {
+    /// The program it is in, and whose body it is given in.
+    ctx:   mut CompilationContext*;
+    owner: OwnerId;
+    given: HirGivenCode;
+    /// The type parameters it names that no body declares, and the type each
+    /// is: those in force where it was made from a template.
+    types: [GenericBinding];
+
+    /// The code `given`, whose names mean what this one's do.
+    beside(&this, given: HirGivenCode) -> GivenCode {
+        mut types: [GenericBinding] = [];
+        types.append(&this.types);
+        return GivenCode { ctx: this.ctx, owner: this.owner, given: given, types: types };
+    }
+}
+
+/// A value that code made from a template remembers.
+type struct CapturedValue {
+    held:         TypeRef;
+    constant:     CompileTimeConstant;
+    /// Whether it is a piece of the program, or holds one.
+    holds_pieces: boolean;
+
+    /// The value `constant`, of type `held`, of the program `ctx`.
+    static of(ctx: CompilationContext*, constant: CompileTimeConstant, held: TypeRef) -> CapturedValue {
+        const holds_pieces: boolean = match (constant.value) {
+            CompileTimeValue::Stored(block) => { !ctx.const_table.pieces_in(block).is_empty() }
+            _                               => { ctx.type_arena.kind_of(held) == TypeKind::Code }
+        };
+        return CapturedValue { held: held, constant: constant, holds_pieces: holds_pieces };
+    }
+}
+
+/// What a question comes to.
+type enum CodeAnswer {
+    Text(string);
+    Truth(boolean);
+    Number(i64);
+    /// A piece of the program, or a row of them, by their numbers.
+    One(u64);
+    Several([u64]);
+    /// It has no answer: why, as the headline of what is reported, and what
+    /// to ask instead, or nothing.
+    None(String, String);
+    /// It has none, for what was reported already.
+    Refused;
+}
+
+/// What an attribute holds that is on a piece of the program.
+type struct HeldAttribute {
+    block:     StaticBlockId;
+    /// The struct that lies there.
+    attribute: TypeRef;
+}
+
+/// The attributes on a piece of the program: those a program declares, and the
+/// compiler's own.
+type struct CarriedAttributes {
+    attributes: &[HirAttribute];
+    directives: &[Directive];
+
+    has_built_in(&this, name: string) -> boolean {
+        for (directive in this.directives.iterate_references()) { if (directive.is(name)) { return true; } }
+        return false;
+    }
+}
+
+/// The attribute that a question about the whole program names.
+type enum AttributeAsked {
+    /// One that a program declares, by the struct that holds its values.
+    Declared(TypeRef);
+    /// One of the compiler's, by its name.
+    BuiltIn(string);
+}
+
+implement enum AttributeAsked {
+    /// Whether `other` is the same attribute, and not only one of its name.
+    is(&this, other: &AttributeAsked) -> boolean {
+        return match ((this, other)) {
+            (AttributeAsked::Declared(a), AttributeAsked::Declared(b)) => { a == b }
+            (AttributeAsked::BuiltIn(a), AttributeAsked::BuiltIn(b))   => { Str::new(a) == Str::new(b) }
+            _                                                          => { false }
+        };
+    }
+}
+
+/// A question about a type that a later declaration may give another answer.
+type struct EarlyQuestion {
+    question: CodeQuestion;
+    held:     TypeRef;
+    about:    TypeRef;
+    /// How many pieces the answer had, or 1 for `true` and 0 for `false`.
+    answered: i64;
+    /// The code that asked first.
+    span:     SourceSpan;
+}
+
+/// A question about the whole program that code asked before all of it was declared.
+type struct EarlyList {
+    question: CodeQuestion;
+    asked:    AttributeAsked;
+    /// What was found.
+    found:    [OwnerId];
+    /// The code that asked first.
+    span:     SourceSpan;
+}
+
+type struct CodeValues {
+    private values: [CodeValue];
+    /// By `HirCapturedId`.
+    captured: [CapturedValue];
+    /// How many of those were captured before the program's code asked another program
+    /// about itself: a piece among them is known by its number here, and one captured
+    /// later by its number there.  None where it asks no other.
+    own_captured: Option<i64>;
+    /// What was asked of a type while not all of the program was declared, each
+    /// question once, and whether such questions are kept now.
+    early:    [EarlyQuestion];
+    is_early: boolean;
+    /// What was asked of the whole program then.
+    early_lists: [EarlyList];
+
+    static new() -> CodeValues { return CodeValues { values: [], captured: [], own_captured: Option::None, early: [], is_early: false, early_lists: [] }; }
+
+    /// What the next value is that is captured.
+    next_captured(&this) -> HirCapturedId { return HirCapturedId { index: this.captured.length() as u32 }; }
+
+    /// Whether `value` was captured before the program's code asked another one.
+    is_captured_before(&this, value: HirCapturedId) -> boolean { return this.own_captured.is_some() && (value.index as i64) < this.own_captured.unwrap(); }
+
+    /// The number `value` is held by.  Zero is none, so that storage nothing
+    /// was put in names no piece.
+    held(mut &this, value: CodeValue) -> u64 {
+        this.values.push(value);
+        return this.values.length() as u64;
+    }
+
+    /// The piece `number` holds; none for a number that holds none.
+    at(&this, number: u64) -> Option<&CodeValue> {
+        if (number == 0 || number > this.values.length() as u64) { return Option::None; }
+        return Option::Some(&this.values[number as i64 - 1]);
+    }
+
+    /// The type `number` holds; invalid where it holds no type.
+    type_at(&this, number: u64) -> TypeRef {
+        return match (this.at(number)) {
+            Option::Some(CodeValue::Type(held)) => { held }
+            _                                   => { TypeRef::invalid() }
+        };
+    }
+}
+
+/// The program that code running while compiling asks about, where that is
+/// another than the one it runs in: one read to run the code of a build for
+/// another machine asks about the program being built.
+type trait AskedProgram {
+    asked_context(&this) -> mut CompilationContext*;
+
+    /// The piece `held` of the program the code runs in, as one of this program's.
+    piece_named(mut &this, held: &CodeValue) -> CodeAnswer;
+
+    /// The number of the piece `number` of the asked program as a piece of the
+    /// one the code at `span` is in, among whose own pieces it is held; none
+    /// where that program does not have it, which is reported there.
+    piece_here(mut &this, number: u64, span: SourceSpan) -> Option<u64>;
+
+    /// Where `held`, of the asked program, lies in the one the code runs in; none
+    /// as by `piece_here`.
+    attribute_here(mut &this, held: &HeldAttribute, span: SourceSpan) -> Option<StaticData>;
+
+    /// The template of the asked program that `id` is in the one the code runs
+    /// in; none where it does not have it, which is reported at `span`.
+    template_there(mut &this, id: HirTemplateId, span: SourceSpan) -> Option<HirTemplateId>;
+
+    /// The value `data`, of type `held`, of the program the code runs in, as one
+    /// of the asked program; none as by `template_there`.
+    value_there(mut &this, data: &StaticData, held: TypeRef, span: SourceSpan) -> Option<CapturedValue>;
+}
+
+/// Asks about the pieces of one program.
+type struct CodeQuestions {
+    ctx: mut CompilationContext*;
+
+    /// Those that the code of the program `ctx` that runs while compiling asks.
+    static asked_in(ctx: mut CompilationContext*) -> CodeQuestions {
+        return CodeQuestions {
+            ctx: match (ctx.asked_program) {
+                Option::Some(other) => { other.asked_context() }
+                Option::None        => { ctx }
+            },
+        };
+    }
+
+    /// The type `held` of the program `ctx` as a piece of the one that its code
+    /// asks.
+    static type_asked(ctx: mut CompilationContext*, held: TypeRef) -> CodeAnswer {
+        return match (ctx.asked_program) {
+            Option::Some(other) => { other.piece_named(&CodeValue::Type(held)) }
+            Option::None        => { CodeQuestions { ctx: ctx }.a_type(held) }
+        };
+    }
+
+    /// What `question` comes to of the piece `subject`; `about` is the number
+    /// of the type or the trait it names, or the position it asks for, and
+    /// zero for one that names nothing.  The code at `span` asks.
+    answer(&this, question: CodeQuestion, subject: u64, about: u64, span: SourceSpan) -> CodeAnswer {
+        if (span.has_location()) { this.ctx.generic_registry.contents.asking = span; }
+        match (question) {
+            _ if (question.is_of_program_with_built_in()) => { return this.of_program(question, AttributeAsked::BuiltIn(Directive::built_in()[subject as i64]), span); }
+            _ if (this.ctx.code_values.at(subject).is_none()) => { return CodeQuestions::never_given(); }
+            _ if (question.is_of_program()) => { return this.of_program(question, AttributeAsked::Declared(this.ctx.code_values.type_at(subject)), span); }
+            CodeQuestion::Has | CodeQuestion::HasBuiltIn if (this.is_any_type(this.ctx.code_values.type_at(subject))) => {
+                return this.attributes_not_known(this.ctx.code_values.type_at(subject));
+            }
+            CodeQuestion::Has        => { return CodeAnswer::Truth(this.value_carried(subject, about).is_some()); }
+            CodeQuestion::HasBuiltIn => {
+                return CodeAnswer::Truth(match (this.carried_by(subject)) {
+                    Option::Some(carried) => { carried.has_built_in(Directive::built_in()[about as i64]) }
+                    Option::None          => { false }
+                });
+            }
+            _                        => { }
+        }
+        return match (this.ctx.code_values.at(subject)) {
+            Option::Some(CodeValue::Type(kept))                       => {
+                // The answer adds values, which may move the one it is about.
+                const held: TypeRef = kept;
+                const named: TypeRef = this.ctx.code_values.type_at(about);
+                const known: CodeAnswer = this.of_type(question, held, named);
+                if (this.ctx.code_values.is_early && question.is_of_implementations()) { this.keep_early(EarlyQuestion { question: question, held: held, about: named, answered: CodeQuestions::extent_of(&known), span: span }); }
+                known
+            }
+            Option::Some(CodeValue::Declared(held, seen))             => { this.of_declared(question, held, seen) }
+            Option::Some(CodeValue::Field(owner, position))           => { this.of_field(question, owner, position) }
+            Option::Some(CodeValue::Variant(owner, position))         => { this.of_variant(question, owner, position) }
+            Option::Some(CodeValue::Function(piece))            => { this.of_function(question, piece) }
+            Option::Some(CodeValue::Parameter(piece, position)) => { this.of_parameter(question, piece, position) }
+            Option::Some(CodeValue::Constant(definition))              => { this.of_constant(question, definition) }
+            Option::Some(CodeValue::Code(code))                        => { this.of_code(question, &code) }
+            Option::Some(CodeValue::Row(pieces))                       => { CodeQuestions::of_row(question, &pieces, about) }
+            Option::None => { CodeQuestions::never_given() }
+        };
+    }
+
+    /// What is said of storage that nothing put a piece in.
+    static never_given() -> CodeAnswer { return CodeAnswer::None(String::from("this names no part of the program: it was never given one"), String::new()); }
+
+    private keep_early(&this, asked: EarlyQuestion) -> void {
+        const is_known: boolean = this.ctx.code_values.early.iterate_references().any((each: &EarlyQuestion) -> boolean {
+            return each.question == asked.question && each.held == asked.held && each.about == asked.about;
+        });
+        if (!is_known) { this.values().early.push(asked); }
+    }
+
+    /// How many pieces `answer` has; 1 for `true`, and 0 for anything else.
+    private static extent_of(answer: &CodeAnswer) -> i64 {
+        return match (answer) {
+            CodeAnswer::Several(pieces) => { pieces.length() }
+            CodeAnswer::Truth(holds)    => { if (holds) { 1 } else { 0 } }
+            _                           => { 0 }
+        };
+    }
+
+    /// Refuse each declaration that gives a question asked before it another answer.
+    judge_early(&this) -> void {
+        mut early: [EarlyQuestion] = [];
+        mem::swap(&early, &this.values().early);
+        for (asked in early.iterate_references()) {
+            const answer: CodeAnswer = this.of_type(asked.question, asked.held, asked.about);
+            if (CodeQuestions::extent_of(&answer) == asked.answered) { continue; }
+            const name: string = this.written(asked.held);
+            const refusals: EarlyRefusals = EarlyRefusals { ctx: this.ctx };
+            match (answer) {
+                CodeAnswer::Several(methods) => {
+                    refusals.method(name, this.place_of(methods[methods.length() - 1]).unwrap_or(asked.span), asked.span);
+                }
+                _                            => {
+                    const given: DefId = this.ctx.type_arena.lookup(asked.about).as_object().trait_def;
+                    const late: SourceSpan = match (this.ctx.generic_registry.head_for(given, this.ctx.type_arena.follow_alias(asked.held))) {
+                        Option::Some(head) => { head.span }
+                        Option::None       => { asked.span }
+                    };
+                    refusals.implementation(name, this.ctx.intern_table.shown(this.ctx.defs.leaf_of(given)), late, asked.span);
+                }
+            }
+        }
+        this.judge_lists();
+    }
+
+    /// Refuse the first declaration that each list which code was given lacks.
+    private judge_lists(&this) -> void {
+        mut lists: [EarlyList] = [];
+        mem::swap(&lists, &this.values().early_lists);
+        for (list in lists.iterate_references()) {
+            for (id in this.those_with(list.question, &list.asked).iter()) {
+                if (list.found.contains(&id)) { continue; }
+                const item: &HirItem = &this.ctx.program.owner(id).item;
+                EarlyRefusals { ctx: this.ctx }.listed(this.ctx.intern_table.resolve(item.name), this.name_of(&list.asked), list.question.name(), item.name_span, list.span);
+                break;
+            }
+        }
+    }
+
+    values(&this) -> mut &CodeValues { return &this.ctx.code_values; }
+
+    /// `numbers` as the one piece they are together.
+    row(&this, numbers: [u64]) -> u64 { return this.values().held(CodeValue::Row(numbers)); }
+
+    /// What `question` comes to of the row `pieces`, `at` being the position it
+    /// asks for.
+    private static of_row(question: CodeQuestion, pieces: &[u64], at: u64) -> CodeAnswer {
+        return match (question) {
+            CodeQuestion::Pieces                              => { CodeAnswer::Several(pieces.clone()) }
+            CodeQuestion::Length                              => { CodeAnswer::Number(pieces.length()) }
+            CodeQuestion::At if (at < pieces.length() as u64) => { CodeAnswer::One(pieces[at as i64]) }
+            CodeQuestion::At                                  => { CodeAnswer::None(f"there is no element {at as i64} in a row of {pieces.length()}", String::new()) }
+            _                                                 => { CodeQuestions::unasked() }
+        };
+    }
+
+    a_type(&this, held: TypeRef) -> CodeAnswer { return CodeAnswer::One(this.values().held(CodeValue::Type(held))); }
+
+    private several_types(&this, held: &[TypeRef]) -> CodeAnswer {
+        mut numbers: [u64] = [];
+        for (mut i: i64 = 0; i < held.length(); i++) { numbers.push(this.values().held(CodeValue::Type(held[i]))); }
+        return CodeAnswer::Several(numbers);
+    }
+
+    /// `ty` as a program writes it.
+    private written(&this, ty: TypeRef) -> string { return ProgramNames { ctx: this.ctx, is_short: true }.type_name(ty); }
+
+    /// The item that declares `ty`; none for a type no item declares.
+    private declaration_of(&this, ty: TypeRef) -> Option<&HirOwner> {
+        return MethodHeads::new(this.ctx, &this.ctx.program).owner_defining(InstanceParts::declaring(this.ctx, ty));
+    }
+
+    /// What the doc comment `written` says.
+    private static said(written: string) -> string { return DeclarationNode::documentation_text(Str::from(written)).into_raw(); }
+
+    /// Where the piece `number` is written; none for one the program does not
+    /// write.
+    place_of(&this, number: u64) -> Option<SourceSpan> {
+        const written: SourceSpan = match (this.ctx.code_values.at(number)?) {
+            CodeValue::Type(held) | CodeValue::Declared(held, _) => { this.declaration_of(held)?.item.name_span }
+            CodeValue::Field(owner, position)     => { this.field_written(owner, position)?.span }
+            CodeValue::Variant(owner, position)   => { this.variant_written(owner, position)?.span }
+            CodeValue::Function(piece)            => { this.item_defining(piece.definition)?.item.name_span }
+            CodeValue::Parameter(piece, position) => {
+                const function_: &HirOwner = this.item_defining(piece.definition)?;
+                function_.local(CodeQuestions::signature_of(function_).parameters[position].local).span
+            }
+            CodeValue::Constant(definition)       => { this.item_defining(definition)?.item.name_span }
+            CodeValue::Code(code)                 => { code.ctx.pasting.looking().extent(&code.given) }
+            CodeValue::Row(_)                     => { return Option::None; }
+        };
+        return if (written.has_location()) { Option::Some(written) } else { Option::None };
+    }
+
+    // ---- Of the attributes on a piece ----
+
+    /// The attributes on the piece `number`; none for one that nothing in the
+    /// program declares.
+    private carried_by(&this, number: u64) -> Option<CarriedAttributes> {
+        match (this.ctx.code_values.at(number)?) {
+            CodeValue::Type(held) | CodeValue::Declared(held, _) => {
+                const item: &HirItem = &this.declaration_of(this.ctx.type_arena.follow_alias(held))?.item;
+                return Option::Some(CarriedAttributes { attributes: &item.attributes, directives: &item.directives });
+            }
+            CodeValue::Field(owner, position)   => {
+                const field: &HirField = this.field_written(owner, position)?;
+                return Option::Some(CarriedAttributes { attributes: &field.attributes, directives: &field.directives });
+            }
+            CodeValue::Variant(owner, position) => {
+                const variant: &HirVariant = this.variant_written(owner, position)?;
+                return Option::Some(CarriedAttributes { attributes: &variant.attributes, directives: &variant.directives });
+            }
+            CodeValue::Function(piece)          => {
+                const item: &HirItem = &this.item_defining(piece.definition)?.item;
+                return Option::Some(CarriedAttributes { attributes: &item.attributes, directives: &item.directives });
+            }
+            CodeValue::Constant(definition)     => {
+                const item: &HirItem = &this.item_defining(definition)?.item;
+                return Option::Some(CarriedAttributes { attributes: &item.attributes, directives: &item.directives });
+            }
+            _                                   => { return Option::None; }
+        }
+    }
+
+    /// The constant that holds what the attribute is given, on the piece
+    /// `subject`, whose struct is the type `about` holds; none where it is not
+    /// on it.
+    private value_carried(&this, subject: u64, about: u64) -> Option<DefId> {
+        return this.held_among(this.carried_by(subject)?.attributes, this.ctx.code_values.type_at(about));
+    }
+
+    /// The constant that holds what the one of `attributes` is given whose struct is
+    /// `asked`; none where it is not among them.
+    private held_among(&this, attributes: &[HirAttribute], asked: TypeRef) -> Option<DefId> {
+        for (attribute in attributes.iterate_references()) {
+            if (this.ctx.decl_index.type_of_def(attribute.attribute) == asked) { return Option::Some(attribute.value); }
+        }
+        return Option::None;
+    }
+
+    // ---- Of the whole program ----
+
+    /// Each function, each type or each constant, as `question` asks for, that has the
+    /// attribute `asked` on it: module after module by their paths, and as they are written in each.
+    private of_program(&this, question: CodeQuestion, asked: AttributeAsked, span: SourceSpan) -> CodeAnswer {
+        // What is to run begins only once this is known; what it says here is taken back.
+        if (this.ctx.generic_registry.contents.lacks_program(this.name_of(&asked))) { return CodeQuestions::never_given(); }
+        const found: [OwnerId] = this.those_with(question, &asked);
+        mut pieces: [u64] = [];
+        for (id in found.iter()) {
+            const definition: DefId = this.ctx.program.owner(id).item.definition;
+            pieces.push(this.values().held(match (CodeFunction::gives(question)) {
+                CodeKind::Function => { CodeValue::Function(this.piece_of(definition)) }
+                CodeKind::Constant => { CodeValue::Constant(definition) }
+                _                  => { CodeValue::Type(this.ctx.type_resolver.written_bare_template(&this.ctx.program, this.ctx.decl_index.type_of_def(definition))) }
+            }));
+        }
+        if (this.ctx.code_values.is_early) { this.keep_list(EarlyList { question: question, asked: asked, found: found, span: span }); }
+        return CodeAnswer::Several(pieces);
+    }
+
+    private keep_list(&this, list: EarlyList) -> void {
+        const is_known: boolean = this.ctx.code_values.early_lists.iterate_references().any((each: &EarlyList) -> boolean {
+            return each.question == list.question && each.asked.is(&list.asked) && each.found.length() == list.found.length();
+        });
+        if (!is_known) { this.values().early_lists.push(list); }
+    }
+
+    /// The attribute `asked` as it is written, without what is before its name.
+    private name_of(&this, asked: &AttributeAsked) -> string {
+        return match (asked) {
+            AttributeAsked::Declared(attribute) => { this.ctx.intern_table.shown(this.ctx.defs.leaf_of(this.ctx.decl_index.def_of(attribute, this.ctx.type_arena))) }
+            AttributeAsked::BuiltIn(name)       => { DirectiveNode::marked(name) }
+        };
+    }
+
+    /// What `question` finds with `asked` on it.
+    private those_with(&this, question: CodeQuestion, asked: &AttributeAsked) -> [OwnerId] {
+        const kind: CodeKind = CodeFunction::gives(question);
+        mut found: [OwnerId] = [];
+        for (module_ in this.modules_by_path().iter()) {
+            for (id in this.ctx.program.modules()[module_].items.iter()) {
+                if (this.is_one_with(kind, id, asked)) { found.push(id); }
+                const members: &Slice<OwnerId> = this.ctx.program.owner(id).item.members();
+                for (mut i: i64 = 0; i < members.length(); i++) { if (this.is_one_with(kind, members[i], asked)) { found.push(members[i]); } }
+            }
+        }
+        return found;
+    }
+
+    /// The positions of the program's modules, in the order of their paths.
+    private modules_by_path(&this) -> [i64] {
+        const modules: &[HirModule] = this.ctx.program.modules();
+        mut order: [i64] = [];
+        for (mut i: i64 = 0; i < modules.length(); i++) { order.push(i); }
+        order.sort_by((a: &i64, b: &i64) -> Ordering {
+            return Str::new(this.path_of_module(&modules[*a])).compare(Str::new(this.path_of_module(&modules[*b])));
+        });
+        return order;
+    }
+
+    private path_of_module(&this, module_: &HirModule) -> string { return this.ctx.intern_table.shown(this.ctx.module_graph.get_module(module_.index as i64).path().decl_name()); }
+
+    /// Whether the item or the member `id` is of `kind` and has `asked` on it.  What it was
+    /// before an attribute replaced it is none of the program's.
+    private is_one_with(&this, kind: CodeKind, id: OwnerId, asked: &AttributeAsked) -> boolean {
+        const item: &HirItem = &this.ctx.program.owner(id).item;
+        const is_of_kind: boolean = match (&item.kind) {
+            HirItemKind::Function(_)                                              => { kind == CodeKind::Function }
+            HirItemKind::Global(_)                                                => { kind == CodeKind::Constant }
+            HirItemKind::Struct(_) | HirItemKind::Union(_) | HirItemKind::Enum(_) => { kind == CodeKind::Type }
+            _                                                                     => { false }
+        };
+        if (!is_of_kind || item.original_of.is_some()) { return false; }
+        return match (asked) {
+            AttributeAsked::Declared(attribute) => { this.held_among(&item.attributes, attribute).is_some() }
+            AttributeAsked::BuiltIn(name)       => { item.has_directive(name) }
+        };
+    }
+
+    /// The function `definition` as a piece of the program: one that no type has is told of
+    /// without one.
+    private piece_of(&this, definition: DefId) -> FunctionPiece {
+        return FunctionPiece::of(this.ctx.decl_index.type_of_def(this.ctx.defs.parent_of(definition)), definition, this.ctx.decl_index.entry_of_def(definition));
+    }
+
+    /// What the attribute `about` on the piece `subject` holds, worked out now
+    /// where nothing asked for it before; the answer to give instead where that is
+    /// not on it.
+    attribute_held(&this, subject: u64, about: u64) -> Result<HeldAttribute, CodeAnswer> {
+        if (this.ctx.code_values.at(subject).is_none()) { return Result::Err(CodeQuestions::never_given()); }
+        const attribute: TypeRef = this.ctx.code_values.type_at(about);
+        const shown: string = this.written(attribute);
+        if (this.is_any_type(this.ctx.code_values.type_at(subject))) { return Result::Err(this.attributes_not_known(this.ctx.code_values.type_at(subject))); }
+        const value: DefId = match (this.value_carried(subject, about)) {
+            Option::Some(found) => { found }
+            Option::None        => {
+                return Result::Err(CodeAnswer::None(f"{this.shown_piece(subject)} has no attribute `{shown}`", f"ask first whether it is there, with `has({shown})`"));
+            }
+        };
+        const owner: &HirOwner = MethodHeads::new(this.ctx, &this.ctx.program).owner_defining(value).unwrap();
+        match (this.ctx.const_table.given_by(owner.id, owner.value_or_body().unwrap())) {
+            Option::Some(constant) => {
+                match (constant.value) {
+                    CompileTimeValue::Stored(block) => { return Result::Ok(HeldAttribute { block: block, attribute: attribute }); }
+                    _                               => { }
+                }
+            }
+            Option::None           => { }
+        }
+        if (!this.ctx.checked_bodies.is_unfinished(owner.id)) { return Result::Err(CodeAnswer::Refused); }
+        return Result::Err(CodeAnswer::None(f"what `{shown}` on {this.shown_piece(subject)} holds is what this code works out",
+            String::from("give the attribute values that do not ask for the attribute itself")));
+    }
+
+    /// The piece `number`, for a message.
+    private shown_piece(&this, number: u64) -> String {
+        const what: string = match (this.ctx.code_values.at(number)) {
+            Option::Some(CodeValue::Type(held))     => { return f"the type `{this.written(held)}`"; }
+            Option::Some(CodeValue::Declared(held, _)) => { this.kind_declared(held).word() }
+            Option::Some(CodeValue::Field(_, _))    => { "field" }
+            Option::Some(CodeValue::Variant(_, _))  => { "variant" }
+            Option::Some(CodeValue::Function(_))    => { "function" }
+            Option::Some(CodeValue::Constant(definition)) => { this.word_for(definition) }
+            _                                       => { return String::from("this"); }
+        };
+        return match (this.answer(CodeQuestion::Name, number, 0, SourceSpan::none())) {
+            CodeAnswer::Text(name) => { f"the {what} `{name}`" }
+            _                      => { f"the {what}" }
+        };
+    }
+
+    // ---- Of a type ----
+
+    private of_type(&this, question: CodeQuestion, held: TypeRef, about: TypeRef) -> CodeAnswer {
+        const arena: mut TypeArena* = this.ctx.type_arena;
+        const ty: TypeRef = arena.follow_alias(held);
+        match (this.of_open_type(question, ty, about)) {
+            Option::Some(answer) => { return answer; }
+            Option::None         => { }
+        }
+        return match (question) {
+            CodeQuestion::FieldsOf   => { this.fields_of(ty) }
+            CodeQuestion::VariantsOf => { this.variants_of(ty) }
+            CodeQuestion::MethodsOf  => { this.methods_of(ty) }
+            CodeQuestion::Text       => { CodeAnswer::Text(this.written(held)) }
+            CodeQuestion::IsType     => { CodeAnswer::Truth(this.is_type(ty, arena.follow_alias(about))) }
+            CodeQuestion::Implements => { CodeAnswer::Truth(this.implements(ty, about)) }
+            CodeQuestion::IsStruct   => { CodeAnswer::Truth(this.is_union(ty) == Option::Some(false)) }
+            CodeQuestion::IsUnion    => { CodeAnswer::Truth(this.is_union(ty) == Option::Some(true)) }
+            CodeQuestion::IsEnum     => { CodeAnswer::Truth(this.is_enum(ty)) }
+            CodeQuestion::Arguments  => {
+                // A generic type itself, as an attribute on it has it, is written with its
+                // own parameters.
+                const template: const TemplateEntry* = this.ctx.generic_registry.template_of_type(ty);
+                if (template != null) { this.several_types(&template.param_types) } else { this.several_types(&arena.inst_type_args(ty)) }
+            }
+            CodeQuestion::Size       => { this.size_of(ty) }
+            _                        => { CodeQuestions::unasked() }
+        };
+    }
+
+    // ---- Of a type written with type parameters ----
+
+    /// The answer to `question` about `ty` where that, or `about`, is written with type
+    /// parameters and what they are given may decide it: it is not known.  None where
+    /// it is the same for every type.
+    private of_open_type(&this, question: CodeQuestion, ty: TypeRef, about: TypeRef) -> Option<CodeAnswer> {
+        const is_template: boolean = this.ctx.generic_registry.is_template(ty);
+        if (!is_template && !this.ctx.type_arena.contains_generic_param(ty) && !this.ctx.type_arena.contains_generic_param(about)) { return Option::None; }
+        const shown: string = this.written(ty);
+        const what: String = match (question) {
+            CodeQuestion::IsType if (this.may_be(ty, this.ctx.type_arena.follow_alias(about))) => { f"whether `{shown}` is `{this.written(about)}` is" }
+            CodeQuestion::Implements if (!is_template && this.may_implement(ty, about))        => { f"whether `{shown}` implements `{this.trait_named(about)}` is" }
+            CodeQuestion::IsStruct if (this.is_any_type(ty))                                   => { f"whether `{shown}` is a struct is" }
+            CodeQuestion::IsUnion if (this.is_any_type(ty))                                    => { f"whether `{shown}` is a union is" }
+            CodeQuestion::IsEnum if (this.is_any_type(ty))                                     => { f"whether `{shown}` is an enum is" }
+            CodeQuestion::Arguments if (this.is_any_type(ty))                                  => { f"which types `{shown}` is written with is" }
+            CodeQuestion::FieldsOf if (this.has_open_parts(ty))                                => { f"which fields `{shown}` has is" }
+            CodeQuestion::VariantsOf if (this.has_open_parts(ty))                              => { f"which variants `{shown}` has is" }
+            CodeQuestion::MethodsOf if (this.has_open_parts(ty) || InstanceParts::are_methods_of(this.ctx, this.declared(ty))) => { f"which methods `{shown}` has is" }
+            _                                                                                  => { return Option::None; }
+        };
+        return Option::Some(this.not_known(what, ty, about));
+    }
+
+    /// The trait that `object`, a trait object's type, is of, as a program writes it.
+    private trait_named(&this, object: TypeRef) -> string {
+        return this.ctx.intern_table.shown(this.ctx.defs.leaf_of(this.ctx.type_arena.lookup(object).as_object().trait_def));
+    }
+
+    /// Whether `ty` is a type parameter or an associated type of one: any type at all.
+    private is_any_type(&this, ty: TypeRef) -> boolean {
+        return match (this.ctx.type_arena.kind_of(this.ctx.type_arena.follow_alias(ty))) {
+            TypeKind::GenericParam | TypeKind::AssocProjection => { this.ctx.type_arena.contains_generic_param(ty) }
+            _                                                  => { false }
+        };
+    }
+
+    /// Whether which fields or variants `ty` has depends on what its type parameters are
+    /// given.
+    private has_open_parts(&this, ty: TypeRef) -> boolean { return this.is_any_type(ty) || InstanceParts::are_of(this.ctx, this.declared(ty)); }
+
+    /// Whether `ty` is `about` for some of the types that their type parameters may be
+    /// given, and not for others.
+    private may_be(&this, ty: TypeRef, about: TypeRef) -> boolean {
+        if (this.ctx.generic_registry.is_template(ty) || this.is_type(ty, about)) { return false; }
+        const open: [TypeRef] = this.parameters_in(ty, about);
+        return HeadUnifier::meeting(this.ctx.type_arena, &open, &[]).unify(ty, about);
+    }
+
+    /// As by `may_be`, for whether `ty` has the trait that `object` is of.
+    private may_implement(&this, ty: TypeRef, object: TypeRef) -> boolean {
+        const asked: HeadBound = this.asked_trait(ty, object);
+        if (this.is_had_by_all(&asked, 0)) { return false; }
+        if (this.is_any_type(ty)) { return true; }
+        const arena: TypeArena* = this.ctx.type_arena;
+        const traits: TraitChecker = this.ctx.traits();
+        if (arena.kind_of(ty) == TypeKind::Array && traits.answered_through_slice(asked.definition)) { return this.may_implement(arena.lookup(ty).as_array().element, object); }
+        if (this.ctx.generic_registry.has_head_for(asked.definition, ty, this.ctx.intern_table)) { return true; }
+        if (!traits.is_structural_marker(asked.definition) && asked.definition != this.ctx.generic_registry.declared.wellknown(LangItem::Drop)) { return false; }
+        // What a type is made of says whether it has one of these, and an `i32` stands in
+        // the way of none: a type that lacks it with that lacks it with any other.
+        mut most: TypeSubstitution = TypeSubstitution::empty();
+        for (parameter in this.parameters_in(ty, TypeRef::invalid()).iter()) { most.add(parameter, arena.get_i32()); }
+        const known: TypeRef = arena.concrete(this.ctx.type_resolver.apply_reduced(&most, ty));
+        return arena.contains_projection(known) || this.implements(known, object);
+    }
+
+    /// Whether the subject of `asked` has its trait whatever the type parameters that either
+    /// is written with are given: each condition of an implementation holds by what a
+    /// parameter is bounded by where it is declared, or for every type.  `depth` counts as
+    /// `TraitChecker.type_implements_trait`'s does.
+    private is_had_by_all(&this, asked: &HeadBound, depth: i32) -> boolean {
+        const arena: TypeArena* = this.ctx.type_arena;
+        const traits: TraitChecker = this.ctx.traits();
+        const subject: TypeRef = asked.subject;
+        const is_open: boolean = arena.contains_generic_param(subject) || asked.trait_arguments.iter().any((each: TypeRef) -> boolean { return arena.contains_generic_param(each); });
+        const kind: TypeKind = arena.kind_of(subject);
+        if (!is_open || kind == TypeKind::Object) { return traits.has_at(subject, asked.definition, &asked.trait_arguments, &asked.associated); }
+        if (this.is_any_type(subject)) { return kind == TypeKind::GenericParam && this.is_bounded_by(asked); }
+        if (traits.is_structural_marker(asked.definition)) { return traits.has_at(subject, asked.definition, &[], &[]); }
+        if (kind == TypeKind::Array && traits.answered_through_slice(asked.definition)) { return this.is_had_by_all(&this.asked_of(asked, arena.lookup(subject).as_array().element), depth); }
+        if (asked.definition == this.ctx.generic_registry.declared.wellknown(LangItem::Drop)) {
+            if (kind == TypeKind::Pointer) { return this.is_had_by_all(&this.asked_of(asked, arena.lookup(subject).as_pointer().pointee), depth); }
+            if (traits.has_at(subject, this.ctx.generic_registry.declared.wellknown(LangItem::Copy), &[], &[])) { return true; }
+        }
+        for (head in this.ctx.generic_registry.recorded_candidates(asked.definition, subject).iter()) {
+            if (!traits.recorded_head_applies(&head.terms, &asked.trait_arguments, &asked.associated, subject, depth)) { continue; }
+            const given: HeadUnifier = this.ctx.type_resolver.head_bound_to(&head.terms, subject, &asked.trait_arguments).unwrap();
+            if (head.terms.bounds.iterate_references().all((bound: &HeadBound) -> boolean { return this.holds_for_all(bound, &given, subject, depth); })) { return true; }
+        }
+        return false;
+    }
+
+    /// Whether `bound`, of an implementation for `asking` whose parameters stand for what
+    /// `given` binds them to, holds as `is_had_by_all` says.
+    private holds_for_all(&this, bound: &HeadBound, given: &HeadUnifier, asking: TypeRef, depth: i32) -> boolean {
+        if (given.is_open(bound.subject)) { return true; }
+        const traits: TraitChecker = this.ctx.traits();
+        const subject: TypeRef = this.ctx.type_resolver.reduce_projections(given.resolved(bound.subject), false);
+        const step: i32 = traits.step_depth(asking, subject, depth);
+        return !traits.bound_step_spent(bound.span, step) && this.is_had_by_all(&HeadBound {
+            subject: subject, definition: bound.definition, trait_arguments: this.ctx.type_resolver.settled(&bound.trait_arguments, given),
+            associated: this.ctx.type_resolver.settled(&bound.associated, given), span: bound.span, trait_span: bound.trait_span,
+        }, step);
+    }
+
+    /// Whether the type parameter that `asked` is about is bounded by its trait, or by one
+    /// that inherits it, where it is declared.
+    private is_bounded_by(&this, asked: &HeadBound) -> boolean {
+        const program: &HirProgram = &this.ctx.program;
+        for (bound in program.bounds_of(this.ctx.type_arena.generic_param_or_null(asked.subject).param_sym).iter()) {
+            const scope: ResolutionContext = ItemScope::of(this.ctx, program, bound.owner);
+            for (given in this.ctx.type_resolver.written_bounds(program, program.owner(bound.owner), &scope).iterate_references()) {
+                if (given.subject != asked.subject || !this.ctx.traits().recorded_traits_from(given.definition).contains(&asked.definition)) { continue; }
+                const along: [TypeRef] = this.ctx.type_resolver.recorded_trait_arguments(given.definition, &given.trait_arguments, asked.subject, asked.definition);
+                if (!BodyChecker::agree(&along, &asked.trait_arguments)) { continue; }
+                if (asked.associated.is_empty() || (given.definition == asked.definition && BodyChecker::agree(&given.associated, &asked.associated))) { return true; }
+            }
+        }
+        return false;
+    }
+
+    /// What `asked` asks, of `subject`.
+    private asked_of(&this, asked: &HeadBound, subject: TypeRef) -> HeadBound {
+        return HeadBound { subject: subject, definition: asked.definition, trait_arguments: [], associated: [], span: asked.span, trait_span: asked.trait_span };
+    }
+
+    /// Each type parameter that `ty` or `about` is written with, once.
+    private parameters_in(&this, ty: TypeRef, about: TypeRef) -> [TypeRef] {
+        mut named: [TypeRef] = [];
+        this.ctx.type_arena.generic_params_in(ty, &named);
+        if (about.is_valid()) { this.ctx.type_arena.generic_params_in(about, &named); }
+        mut each: [TypeRef] = [];
+        for (parameter in named.iter()) { if (!each.contains(&parameter)) { each.push(parameter); } }
+        return each;
+    }
+
+    private attributes_not_known(&this, ty: TypeRef) -> CodeAnswer { return this.not_known(f"which attributes `{this.written(ty)}` has is", ty, TypeRef::invalid()); }
+
+    /// The answer to a question about `ty`, and `about` where that names something: that
+    /// `what` depends on what their type parameters are given.
+    private not_known(&this, what: String, ty: TypeRef, about: TypeRef) -> CodeAnswer {
+        const template: const TemplateEntry* = this.ctx.generic_registry.template_of_type(ty);
+        mut open: [TypeRef] = [];
+        if (template != null) { open.append(&template.param_types); } else { open = this.parameters_in(ty, about); }
+        const having: string = if (template != null) { "" } else if (open.length() == 1) { f", or of a function that has `{this.written(open[0])}`".into_raw() } else { ", or of a function that has them" };
+        const there: string = f"in a `#if` or a `#for` in the body of a method{having}: that code is made for each type".into_raw();
+        return CodeAnswer::None(f"{what} not known before {this.are_given(&open)}",
+            if (template == null) { f"ask it {there}" } else { f"ask it of the type with that given: `#type {this.written(ty)}<...>`, or {there}" });
+    }
+
+    /// The names of the type parameters `open`, and that they are given.
+    private are_given(&this, open: &[TypeRef]) -> String {
+        mut names: [string] = [];
+        for (parameter in open.iter()) { names.push(f"`{this.written(parameter)}`".into_raw()); }
+        return f"{names.join(" and ")} {if (names.length() == 1) { "is" } else { "are" }} given";
+    }
+
+    /// A question the check lets nobody ask of what it was asked of.
+    static unasked() -> CodeAnswer { return CodeAnswer::None(String::from("this is no question about what it is asked of"), String::new()); }
+
+    is_enum(&this, ty: TypeRef) -> boolean { return this.ctx.type_arena.kind_of(this.declared(ty)) == TypeKind::Enum; }
+
+    /// Whether `ty`, a struct or a union, is a union; none for any other type.
+    private is_union(&this, ty: TypeRef) -> Option<boolean> { return Option::Some(StructShape::known(this.ctx, ty)?.is_union); }
+
+    /// What `ty`, which an item declares, is declared as.
+    kind_declared(&this, ty: TypeRef) -> CodeKind {
+        if (this.is_enum(ty)) { return CodeKind::Enum; }
+        return if (this.is_union(ty) == Option::Some(true)) { CodeKind::Union } else { CodeKind::Struct };
+    }
+
+    /// `ty`, or the declaration it is an instance of.
+    declared(&this, ty: TypeRef) -> TypeRef {
+        const base: TypeRef = this.ctx.type_arena.inst_generic_base(ty);
+        return if (base.is_valid()) { base } else { ty };
+    }
+
+    private fields_of(&this, ty: TypeRef) -> CodeAnswer {
+        if (this.ctx.generic_registry.lacks_contents(ty)) { return CodeAnswer::Refused; }
+        match (StructShape::of(this.ctx, ty)) {
+            Option::Some(shape) => {
+                mut fields: [u64] = [];
+                for (mut i: i64 = 0; i < shape.fields.length(); i++) { fields.push(this.values().held(CodeValue::Field(ty, i))); }
+                return CodeAnswer::Several(fields);
+            }
+            Option::None        => { }
+        }
+        const name: string = this.written(ty);
+        return CodeAnswer::None(f"`{CodeQuestion::FieldsOf.name()}` takes a struct or a union, and `{name}` is {if (this.is_enum(ty)) { "an enum" } else { "neither" }}",
+            if (this.is_enum(ty)) { f"the variants of an enum are `{CodeQuestion::VariantsOf.name()}({this.written(ty)})`" } else { this.asked_first("is_struct()") });
+    }
+
+    /// The variants of the enum `ty`.
+    variants_in(&this, ty: TypeRef) -> &[EnumVariantInfo] { return &this.ctx.type_arena.lookup(this.laid_out(ty)).as_enum().variants; }
+
+    private variants_of(&this, ty: TypeRef) -> CodeAnswer {
+        if (this.is_enum(ty)) {
+            if (this.ctx.generic_registry.lacks_contents(ty)) { return CodeAnswer::Refused; }
+            const count: i64 = this.variants_in(ty).length();
+            mut variants: [u64] = [];
+            for (mut i: i64 = 0; i < count; i++) { variants.push(this.values().held(CodeValue::Variant(ty, i))); }
+            return CodeAnswer::Several(variants);
+        }
+        const name: string = this.written(ty);
+        const refused: String = f"`{CodeQuestion::VariantsOf.name()}` takes an enum, and `{name}` is ";
+        return match (this.is_union(ty)) {
+            Option::Some(is_union) => {
+                const what: string = if (is_union) { "a union" } else { "a struct" };
+                CodeAnswer::None(f"{refused}{what}", f"the fields of {what} are `{CodeQuestion::FieldsOf.name()}({name})`")
+            }
+            Option::None           => { CodeAnswer::None(f"{refused}none", this.asked_first("is_enum()")) }
+        };
+    }
+
+    private asked_first(&this, question: string) -> String {
+        return f"ask first: `#if ((#type T).{question}) {{ ... }}` of a type `T`, or `if (kind.{question}) {{ ... }}` where `kind` holds the type";
+    }
+
+    /// `ty` as a type of its own, an instance's parts at its arguments.
+    private laid_out(&this, ty: TypeRef) -> TypeRef {
+        InstanceTypes { ctx: this.ctx }.settle(ty);
+        return this.ctx.type_arena.concrete(ty);
+    }
+
+    /// The methods of `ty`: those its own body writes, then those `implement`
+    /// blocks for it without a trait write, each in the order written.
+    private methods_of(&this, ty: TypeRef) -> CodeAnswer {
+        const heads: MethodHeads = MethodHeads::new(this.ctx, &this.ctx.program);
+        InstanceParts::read_methods(this.ctx, ty);
+        const owner: TypeRef = this.ctx.decl_index.method_owner(ty, this.ctx.type_arena);
+        mut entries: [OverloadId] = [];
+        if (owner.is_valid()) {
+            const names: [SymbolStr] = this.ctx.decl_index.method_names(owner);
+            for (mut i: i64 = 0; i < names.length(); i++) {
+                const named: [OverloadId] = this.ctx.decl_index.lookup_family_entries(FamilyOwner::Type(owner), names[i]);
+                for (mut k: i64 = 0; k < named.length(); k++) {
+                    if (this.ctx.decl_index.entry_trait(named[k]).is_valid() || this.written_as(named[k]).is_none()) { continue; }
+                    if (heads.head_of(named[k], ty, &[]).is_some()) { entries.push(named[k]); }
+                }
+            }
+        }
+        // A block's methods come after the type's own, whichever file is read
+        // first.
+        mut methods: [u64] = [];
+        for (is_of_block in [false, true]) {
+            mut last: i64 = -1;
+            while (true) {
+                mut next: Option<OverloadId> = Option::None;
+                mut next_at: i64 = -1;
+                for (mut i: i64 = 0; i < entries.length(); i++) {
+                    const at: i64 = this.written_as(entries[i]).unwrap().id.index as i64;
+                    if (heads.written_by(entries[i]).is_some() != is_of_block || at <= last || (next_at >= 0 && at >= next_at)) { continue; }
+                    next = Option::Some(entries[i]);
+                    next_at = at;
+                }
+                match (next) {
+                    Option::Some(entry) => { methods.push(this.values().held(CodeValue::Function(FunctionPiece::of(ty, this.ctx.decl_index.entry_definition(entry), entry)))); }
+                    Option::None        => { break; }
+                }
+                last = next_at;
+            }
+        }
+        return CodeAnswer::Several(methods);
+    }
+
+    /// The function `entry` as it is written; none for one no item writes.
+    private written_as(&this, entry: OverloadId) -> Option<&HirOwner> {
+        return this.item_defining(this.ctx.decl_index.entry_definition(entry));
+    }
+
+    private item_defining(&this, definition: DefId) -> Option<&HirOwner> { return MethodHeads::new(this.ctx, &this.ctx.program).owner_defining(definition); }
+
+    /// Whether `ty` is `about`, or where that is a generic type itself, one of its
+    /// instances.  A generic type is no instance of itself.
+    private is_type(&this, ty: TypeRef, about: TypeRef) -> boolean {
+        if (this.ctx.generic_registry.is_template(ty)) { return ty == about; }
+        return TypeChecker::new(this.ctx.type_arena, this.ctx.decl_index, this.ctx.type_resolver).is_same_type(ty, about);
+    }
+
+    /// Whether `ty` has the trait that `object`, a trait object's type, is of: a type with
+    /// type parameters, a generic type itself among them, whatever those are given.
+    private implements(&this, ty: TypeRef, object: TypeRef) -> boolean {
+        const template: const TemplateEntry* = this.ctx.generic_registry.template_of_type(ty);
+        if (template != null) { return this.implements(this.ctx.type_arena.create_instantiation(ty, &template.param_types), object); }
+        return this.is_had_by_all(&this.asked_trait(ty, object), 0);
+    }
+
+    /// The question whether `ty` has the trait that `object`, a trait object's type, is of.
+    private asked_trait(&this, ty: TypeRef, object: TypeRef) -> HeadBound {
+        const asked: Type* = this.ctx.type_arena.lookup(object);
+        const required: DefId = asked.as_object().trait_def;
+        const count: i64 = this.ctx.type_resolver.trait_parameter_count(required);
+        mut arguments: [TypeRef] = [];
+        mut associated: [TypeRef] = [];
+        for (mut i: i64 = 0; i < asked.as_object().args.length(); i++) {
+            const argument: TypeRef = asked.as_object().args[i];
+            if (i < count) { arguments.push(argument); } else { associated.push(argument); }
+        }
+        return HeadBound {
+            subject: ty, definition: required, trait_arguments: this.ctx.type_resolver.written_trait_arguments(&this.ctx.program, required, arguments, ty),
+            associated: associated, span: SourceSpan::none(), trait_span: SourceSpan::none(),
+        };
+    }
+
+    private size_of(&this, ty: TypeRef) -> CodeAnswer {
+        return match (this.laid_out_as(ty, f"the size of `{this.written(ty)}`")) {
+            Result::Ok(stored) => { CodeAnswer::Number(stored.size_bytes() as i64) }
+            Result::Err(none)  => { none }
+        };
+    }
+
+    /// `ty` as its values are laid out; where it has no layout, the answer to a question
+    /// about `what`, which the layout would say.
+    private laid_out_as(&this, ty: TypeRef, what: String) -> Result<Type*, CodeAnswer> {
+        if (this.ctx.type_arena.kind_of(this.declared(ty)) == TypeKind::Trait) {
+            return Result::Err(CodeAnswer::None(f"a trait has no size, and `{this.written(ty)}` is one", String::new()));
+        }
+        // A generic type is laid out at each type it is given, and never by itself.
+        if (this.ctx.generic_registry.is_template(ty) || this.ctx.type_arena.contains_generic_param(ty)) { return Result::Err(this.not_known(f"{what} is", ty, TypeRef::invalid())); }
+        const stored: Type* = InstanceTypes { ctx: this.ctx }.stored(ty);
+        return if (stored == null) { Result::Err(CodeAnswer::None(f"{what} is not known yet", String::new())) } else { Result::Ok(stored) };
+    }
+
+    // ---- Of what an attribute is written on ----
+
+    /// `target` as the piece of the program that it is, and that piece's kind.
+    written_on(&this, target: &HirAttributeTarget) -> (CodeKind, CodeValue) {
+        match (target) {
+            HirAttributeTarget::Type(definition, before) => {
+                const declared: TypeRef = this.ctx.decl_index.type_of_def(definition);
+                return (this.kind_declared(declared), CodeValue::Declared(declared, this.after(definition, before)));
+            }
+            HirAttributeTarget::Part(definition, name) => {
+                const owner: TypeRef = this.ctx.decl_index.type_of_def(definition);
+                return match (&this.declaration_of(owner).unwrap().item.kind) {
+                    HirItemKind::Enum(declared)                                  => {
+                        const at: i64 = declared.variants.iterate_references().position((each: &HirVariant) -> boolean { return each.name == name; }).unwrap();
+                        (CodeKind::Variant, CodeValue::Variant(owner, at))
+                    }
+                    HirItemKind::Struct(declared) | HirItemKind::Union(declared) => {
+                        const at: i64 = declared.fields.iterate_references().position((each: &HirField) -> boolean { return each.name == name; }).unwrap();
+                        (CodeKind::Field, CodeValue::Field(owner, at))
+                    }
+                    _                                                            => { panic("an attribute on a part of what has none", intrinsics::location()) }
+                };
+            }
+            HirAttributeTarget::Function(definition)   => {
+                mut function_: FunctionPiece = this.piece_of(definition);
+                function_.is_target = true;
+                return (CodeKind::Function, CodeValue::Function(function_));
+            }
+        }
+    }
+
+    /// What holds the parts of the type `definition` after `count` of the attributes that
+    /// give it others.
+    private after(&this, definition: DefId, count: i64) -> TypeRef {
+        mut held: [DefId] = [definition];
+        loop {
+            match (this.item_defining(held[held.length() - 1])) {
+                Option::Some(owner) if (owner.item.original.is_some()) => { held.push(owner.item.original.unwrap().definition); }
+                _                                                      => { break; }
+            }
+        }
+        return this.ctx.decl_index.type_of_def(held[held.length() - 1 - count]);
+    }
+
+    // ---- Of a struct or an enum ----
+
+    private of_declared(&this, question: CodeQuestion, held: TypeRef, seen: TypeRef) -> CodeAnswer {
+        const item: &HirItem = &this.declaration_of(held).unwrap().item;
+        return match (question) {
+            CodeQuestion::Name          => { CodeAnswer::Text(this.ctx.resolve_str(item.name)) }
+            CodeQuestion::Fields        => { this.of_type(CodeQuestion::FieldsOf, seen, TypeRef::invalid()) }
+            CodeQuestion::Variants      => { this.of_type(CodeQuestion::VariantsOf, seen, TypeRef::invalid()) }
+            CodeQuestion::Methods       => { this.of_type(CodeQuestion::MethodsOf, held, TypeRef::invalid()) }
+            CodeQuestion::Type          => { this.a_type(held) }
+            CodeQuestion::IsPrivate     => { CodeAnswer::Truth(this.ctx.names.declared_visibility(item.definition) == Visibility::Private) }
+            CodeQuestion::IsInternal    => { CodeAnswer::Truth(this.ctx.names.declared_visibility(item.definition) == Visibility::Internal) }
+            CodeQuestion::Documentation => { CodeAnswer::Text(CodeQuestions::said(item.documentation)) }
+            _                           => { CodeQuestions::unasked() }
+        };
+    }
+
+    // ---- Of a field ----
+
+    private of_field(&this, question: CodeQuestion, owner: TypeRef, position: i64) -> CodeAnswer {
+        const shape: StructShape = StructShape::of(this.ctx, owner).unwrap();
+        const written: Option<&HirField> = this.field_written(owner, position);
+        return match (question) {
+            CodeQuestion::Name          => { CodeAnswer::Text(shape.fields[position].display_name(this.ctx.intern_table)) }
+            CodeQuestion::Type          => { this.a_type(shape.field_type(this.ctx, position)) }
+            CodeQuestion::IsPrivate     => { CodeAnswer::Truth(shape.fields[position].visibility == Visibility::Private) }
+            CodeQuestion::IsInternal    => { CodeAnswer::Truth(shape.fields[position].visibility == Visibility::Internal) }
+            CodeQuestion::HasDefault    => { CodeAnswer::Truth(shape.fields[position].defaulted) }
+            CodeQuestion::Default       => {
+                match (written) {
+                    Option::Some(field) if (field.default_code != null) => { CodeAnswer::One(this.values().held(CodeValue::Code(this.of_declaration(this.ctx.pasting.looking().on_its_own(field.default_code), this.declaration_of(owner).unwrap().id)))) }
+                    _                                                   => {
+                        CodeAnswer::None(f"the field `{shape.fields[position].display_name(this.ctx.intern_table)}` has no default", "check `has_default()` first")
+                    }
+                }
+            }
+            CodeQuestion::Documentation => {
+                CodeAnswer::Text(match (written) {
+                    Option::Some(field) => { CodeQuestions::said(field.documentation) }
+                    Option::None        => { "" }
+                })
+            }
+            CodeQuestion::Declaration   => {
+                match (written) {
+                    Option::Some(field) if (field.code.is_some()) => { this.member_code(&field.code.unwrap(), owner) }
+                    _                                             => { CodeAnswer::None("what an attribute takes is declared in no struct", String::new()) }
+                }
+            }
+            CodeQuestion::Offset        => {
+                match (this.laid_out_as(owner, f"where `{shape.fields[position].display_name(this.ctx.intern_table)}` lies in a `{this.written(owner)}`")) {
+                    Result::Ok(stored) => { CodeAnswer::Number(stored.as_struct().fields[position].offset as i64) }
+                    Result::Err(none)  => { none }
+                }
+            }
+            _                           => { CodeQuestions::unasked() }
+        };
+    }
+
+    private field_written(&this, owner: TypeRef, position: i64) -> Option<&HirField> {
+        return match (&this.declaration_of(owner)?.item.kind) {
+            HirItemKind::Struct(declared) | HirItemKind::Union(declared) if (position < declared.fields.length()) => { Option::Some(&declared.fields[position]) }
+            _                                                                                                     => { Option::None }
+        };
+    }
+
+    /// The field or the variant `member` of `owner`, as code.
+    private member_code(&this, member: &HirMemberCode, owner: TypeRef) -> CodeAnswer {
+        return CodeAnswer::One(this.values().held(CodeValue::Code(this.of_declaration(this.ctx.pasting.lowering.member_of(this.declaration_of(owner).unwrap().item.definition, member), this.declaration_of(owner).unwrap().id))));
+    }
+
+    // ---- Of a variant ----
+
+    private of_variant(&this, question: CodeQuestion, owner: TypeRef, position: i64) -> CodeAnswer {
+        const variant: &EnumVariantInfo = &this.ctx.type_arena.lookup(this.laid_out(owner)).as_enum().variants[position];
+        return match (question) {
+            CodeQuestion::Name          => { CodeAnswer::Text(variant.display_name(this.ctx.intern_table)) }
+            CodeQuestion::Value         => { CodeAnswer::Number(variant.tag_value as i64) }
+            CodeQuestion::Types         => { this.several_types(&variant.payload_types) }
+            CodeQuestion::Declaration   => { this.member_code(&this.variant_written(owner, position).unwrap().code, owner) }
+            CodeQuestion::Documentation => {
+                CodeAnswer::Text(match (this.variant_written(owner, position)) {
+                    Option::Some(written) => { CodeQuestions::said(written.documentation) }
+                    Option::None          => { "" }
+                })
+            }
+            _                           => { CodeQuestions::unasked() }
+        };
+    }
+
+    private variant_written(&this, owner: TypeRef, position: i64) -> Option<&HirVariant> {
+        return match (&this.declaration_of(owner)?.item.kind) {
+            HirItemKind::Enum(declared) if (position < declared.variants.length()) => { Option::Some(&declared.variants[position]) }
+            _                                                                      => { Option::None }
+        };
+    }
+
+    // ---- Of a constant ----
+
+    private of_constant(&this, question: CodeQuestion, definition: DefId) -> CodeAnswer {
+        const owner: &HirOwner = this.item_defining(definition).unwrap();
+        const declared: &HirGlobal = CodeQuestions::global_of(owner);
+        const visibility: Visibility = declared.visibility;
+        return match (question) {
+            CodeQuestion::Name          => { CodeAnswer::Text(this.ctx.resolve_str(owner.item.name)) }
+            CodeQuestion::Type          => { this.type_of_constant(owner) }
+            CodeQuestion::IsMutable     => { CodeAnswer::Truth(declared.mutable) }
+            CodeQuestion::IsPrivate     => { CodeAnswer::Truth(visibility == Visibility::Private) }
+            CodeQuestion::IsInternal    => { CodeAnswer::Truth(visibility == Visibility::Internal) }
+            CodeQuestion::Documentation => { CodeAnswer::Text(CodeQuestions::said(owner.item.documentation)) }
+            _                           => { CodeQuestions::unasked() }
+        };
+    }
+
+    /// The type of the constant that `owner` declares: where none is written, its value's.
+    private type_of_constant(&this, owner: &HirOwner) -> CodeAnswer {
+        if (BodyChecker::is_untyped_value(&owner.item)) { BodyChecker::checked(this.ctx, &this.ctx.program, owner.id); }
+        const held: TypeRef = this.ctx.decl_index.global_entry_of_def(owner.item.definition).type_ref;
+        if (held.is_valid()) { return this.a_type(held); }
+        if (!owner.is_body_left && !this.ctx.checked_bodies.is_unfinished(owner.id)) { return CodeAnswer::Refused; }
+        const name: string = this.ctx.resolve_str(owner.item.name);
+        return CodeAnswer::None(f"the type of `{name}` is not known yet", f"write its type where it is declared, as in `{name}: i32`");
+    }
+
+    private static global_of(owner: &HirOwner) -> &HirGlobal {
+        return match (&owner.item.kind) {
+            HirItemKind::Global(declared) => { &declared }
+            _                             => { panic("a constant that holds no value", intrinsics::location()) }
+        };
+    }
+
+    /// What `definition`, a constant or a global variable, is called in a message.
+    word_for(&this, definition: DefId) -> string {
+        return if (CodeQuestions::global_of(this.item_defining(definition).unwrap()).mutable) { "global variable" } else { "constant" };
+    }
+
+    // ---- Of a function ----
+
+    private of_function(&this, question: CodeQuestion, piece: &FunctionPiece) -> CodeAnswer {
+        const function_: &HirOwner = this.item_defining(piece.definition).unwrap();
+        const signature: &HirSignature = CodeQuestions::signature_of(function_);
+        return match (question) {
+            CodeQuestion::Name          => { CodeAnswer::Text(this.ctx.resolve_str(function_.item.name)) }
+            CodeQuestion::IsPrivate     => { CodeAnswer::Truth(signature.visibility == Visibility::Private) }
+            CodeQuestion::IsInternal    => { CodeAnswer::Truth(signature.visibility == Visibility::Internal) }
+            CodeQuestion::IsAsync       => { CodeAnswer::Truth(signature.is_async) }
+            CodeQuestion::IsMethod      => { CodeAnswer::Truth(this.ctx.defs.kind_of(piece.definition) == DefKind::Method) }
+            CodeQuestion::Owner         => { this.owner_of(piece, function_) }
+            CodeQuestion::TypeParameters => { this.several_types(&this.parameters_of(piece, function_, signature)) }
+            CodeQuestion::Documentation => { CodeAnswer::Text(CodeQuestions::said(function_.item.documentation)) }
+            CodeQuestion::HasBody       => { CodeAnswer::Truth(this.ctx.pasting.lowering.body_of(piece.definition).is_some()) }
+            CodeQuestion::Body          => {
+                match (this.ctx.pasting.lowering.body_of(piece.definition)) {
+                    Option::Some(body) => { CodeAnswer::One(this.values().held(CodeValue::Code(this.of_declaration(body, function_.id)))) }
+                    Option::None       => { CodeAnswer::None(f"the function `{this.ctx.resolve_str(function_.item.name)}` has no body", "check `has_body()` first") }
+                }
+            }
+            CodeQuestion::Parameters    => {
+                mut parameters: [u64] = [];
+                for (mut i: i64 = 0; i < signature.parameters.length(); i++) { parameters.push(this.values().held(CodeValue::Parameter(piece.copied(), i))); }
+                CodeAnswer::Several(parameters)
+            }
+            CodeQuestion::Result        => { this.a_type(this.result_of(piece, function_, signature)) }
+            _                           => { CodeQuestions::unasked() }
+        };
+    }
+
+    /// The type that has the method `piece`, which `function_` writes; for one that a
+    /// trait declares, the trait.
+    private owner_of(&this, piece: &FunctionPiece, function_: &HirOwner) -> CodeAnswer {
+        if (piece.had_by.is_valid()) { return this.a_type(this.ctx.type_resolver.written_bare_template(&this.ctx.program, piece.had_by)); }
+        return CodeAnswer::None(f"the function `{this.ctx.resolve_str(function_.item.name)}` belongs to no type", "check `is_method()` first");
+    }
+
+    /// The type parameters that `function_` is declared with, and none of its type's.
+    private parameters_of(&this, piece: &FunctionPiece, function_: &HirOwner, signature: &HirSignature) -> [TypeRef] {
+        const scope: ResolutionContext = ItemScope::of(this.ctx, &this.ctx.program, function_.id);
+        mut declared: [TypeRef] = [];
+        for (parameter in signature.generics.iterate_references()) {
+            for (binding in scope.generic_bindings.iter()) { if (binding.sym == parameter.symbol) { declared.push(this.as_given(piece, binding.ty)); } }
+        }
+        return declared;
+    }
+
+    private static signature_of(function_: &HirOwner) -> &HirSignature {
+        return match (&function_.item.kind) {
+            HirItemKind::Function(signature) | HirItemKind::Intrinsic(signature) => { &signature }
+            _ => { panic("a method that is no function", intrinsics::location()) }
+        };
+    }
+
+    /// What a call of `piece` gives; of an `async` one, what its future comes
+    /// to.
+    private result_of(&this, piece: &FunctionPiece, function_: &HirOwner, signature: &HirSignature) -> TypeRef {
+        if (!signature.is_async && piece.entry.is_valid()) {
+            return this.as_had(piece, this.ctx.type_arena.lookup(this.ctx.decl_index.entry_signature(piece.entry)).as_function().return_type);
+        }
+        return match (signature.result) {
+            Option::Some(written) => { this.as_had(piece, this.type_written(function_, written)) }
+            Option::None          => { this.ctx.type_arena.get_void() }
+        };
+    }
+
+    /// The type that the function `function_` writes at `written`.
+    private type_written(&this, function_: &HirOwner, written: HirTypeId) -> TypeRef {
+        const scope: ResolutionContext = ItemScope::of(this.ctx, &this.ctx.program, function_.id);
+        return this.ctx.type_resolver.resolve_written(&this.ctx.program, function_, written, &scope);
+    }
+
+    /// `ty`, which `piece` writes, as the method of a value of its type has it.
+    private as_had(&this, piece: &FunctionPiece, ty: TypeRef) -> TypeRef {
+        if (!piece.had_by.is_valid()) { return this.as_given(piece, ty); }
+        return this.as_given(piece, match (MethodHeads::new(this.ctx, &this.ctx.program).head_of(piece.entry, piece.had_by, &[])) {
+            Option::Some(seen) => { this.ctx.type_resolver.apply_reduced(&seen.bindings, ty) }
+            Option::None       => { ty }
+        });
+    }
+
+    /// `ty` where the type parameters of `piece` stand for what the piece says.
+    private as_given(&this, piece: &FunctionPiece, ty: TypeRef) -> TypeRef {
+        return if (piece.given.params.is_empty() || !ty.is_valid()) { ty } else { this.ctx.type_arena.concrete(this.ctx.type_resolver.apply_reduced(&piece.given, ty)) };
+    }
+
+    /// The type of `parameter`, the one of `piece` at `position`.
+    private taken_by(&this, piece: &FunctionPiece, function_: &HirOwner, parameter: &HirParameter, position: i64) -> TypeRef {
+        if (!piece.entry.is_valid()) {
+            return match (parameter.parameter_type) {
+                Option::Some(written) => { this.type_written(function_, written) }
+                Option::None          => { ItemScope::of(this.ctx, &this.ctx.program, function_.id).this_type }
+            };
+        }
+        const taken: TypeRef = this.ctx.type_arena.lookup(this.ctx.decl_index.entry_signature(piece.entry)).as_function().param_types[position];
+        // A generic type's receiver by value is declared by the type alone, which is
+        // no instance.
+        return if (piece.had_by.is_valid() && taken == this.ctx.type_arena.inst_generic_base(piece.had_by)) { piece.had_by } else { this.as_had(piece, taken) };
+    }
+
+    private of_parameter(&this, question: CodeQuestion, piece: &FunctionPiece, position: i64) -> CodeAnswer {
+        const function_: &HirOwner = this.item_defining(piece.definition).unwrap();
+        const parameter: &HirParameter = &CodeQuestions::signature_of(function_).parameters[position];
+        return match (question) {
+            CodeQuestion::Name => {
+                const local: &HirLocal = function_.local(parameter.local);
+                CodeAnswer::Text(match (local.kind) {
+                    HirLocalKind::Receiver => { "this" }
+                    _                      => { this.ctx.resolve_str(local.name) }
+                })
+            }
+            CodeQuestion::Type => { this.a_type(this.taken_by(piece, function_, parameter, position)) }
+            _                  => { CodeQuestions::unasked() }
+        };
+    }
+}

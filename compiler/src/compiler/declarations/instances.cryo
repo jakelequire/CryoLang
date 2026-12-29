@@ -8,19 +8,23 @@
 
 namespace compiler::declarations::instances;
 
-import compiler::typeck::{ CompilationContext };
+import compiler::typeck::{ CompilationContext, InstanceParts, InstantiationDepth, ReachedInstances };
 import compiler::names::{ DeclName, DefId, DefKind, DefTable, NameOrigin, QualifiedName, SymbolStr };
 import compiler::types::{
-    AsyncFuture, AsyncFutures, EnumType, FieldInfo, MangleContext, MangledName, StructType, TemplateEntry, TemplateKind, Type, TypeArena, TypeKind, TypeLayouts,
+    AsyncFuture, AsyncFutures, DEEPEST_NESTING, EnumType, FieldInfo, MangleContext, MangledName, StructType, TemplateEntry, TemplateKind, Type, TypeArena, TypeKind, TypeLayouts,
     TypeRef, TypeSubstitution,
 };
 import compiler::utils::{ OrderedJobs };
 import std::collections::hashset::{ HashSet };
 
-/// How many types one may hold by value, one inside another, before it is
-/// taken to have no end: each instance of `Nest<T> { inside: Nest<T[2]> }`
-/// holds another.
-const DEEPEST_NESTING: i64 = 128;
+/// What came of laying out a type.
+type enum LaidOut {
+    Whole;
+    /// A part of it has fields that are not known.
+    Waits;
+    /// It holds others by value without end.
+    Endless;
+}
 
 /// The name an instance's methods are linked under.
 type struct InstanceName {
@@ -31,20 +35,69 @@ type struct InstanceName {
     declared_with: DefId;
 }
 
+/// Which futures of `async` functions are looked for.
+type enum SoughtFuture {
+    Any;
+    /// That of one function, by the future's own definition.
+    Of(DefId);
+    /// That of one instance.
+    At(TypeRef);
+    /// Those whose fields are not known and can be.
+    Waiting;
+}
+
+/// A future of an `async` function that something holds.
+type struct FoundFuture {
+    made: &AsyncFuture;
+    /// What it is there.
+    at:   TypeRef;
+    /// How many types, one inside another, are around it.
+    deep: i64;
+}
+
+/// A type to look for a future in.
+type struct HeldType {
+    held:   TypeRef;
+    /// How many types, one inside another, are around it.
+    deep:   i64;
+    /// The future it is held by, by its position among those met; -1 for none.
+    future: i64;
+}
+
 type struct InstanceTypes {
     ctx: mut CompilationContext*;
 
     /// `ty` as what its values are stored as: an alias's target, and a closed
     /// instance once it is a type of its own, with its layout computed; null
-    /// for one that names a type parameter.
+    /// for one that names a type parameter, or waits for an attribute.
     stored(&this, ty: TypeRef) -> Type* {
         if (!ty.is_valid() || this.ctx.type_arena.contains_generic_param(ty)) { return null; }
         mut open: [TypeRef] = [];
-        this.lay_out(ty, &open);
+        if (this.lay_out(ty, &open) == LaidOut::Waits && this.ctx.generic_registry.lacks_layout(ty)) { return null; }
         return this.ctx.type_arena.lookup(this.ctx.type_arena.concrete(ty));
     }
 
-    /// The definition whose path the methods of `owner` are linked under.
+    /// The struct, union or enum that `instance`, a whole one, is.
+    made(&this, instance: TypeRef) -> Type* {
+        const arena: TypeArena* = this.ctx.type_arena;
+        if (arena.kind_of(arena.concrete(instance)) == TypeKind::InstantiatedType) { this.make(arena.concrete(instance)); }
+        return arena.lookup(arena.concrete(instance));
+    }
+
+    /// The path that a method of `owner` is linked under, which implements one of
+    /// `implemented`, invalid for a method of the type's own.  A type no
+    /// declaration names has one for each trait, whichever of its methods is
+    /// asked for first.
+    methods_under(&this, owner: TypeRef, implemented: DefId) -> SymbolStr {
+        const definition: DefId = this.definition_of(owner, implemented);
+        const is_named: boolean = this.ctx.defs.kind_of(definition) != DefKind::Instance || this.ctx.type_arena.inst_generic_base(owner).is_valid();
+        if (is_named || !implemented.is_valid()) { return this.ctx.defs.path_of(definition).spelling(); }
+        const named: InstanceName = this.name_of(owner, implemented);
+        return this.ctx.defs.path_in(named.parent, named.leaf, named.origin);
+    }
+
+    /// The definition of `owner`, a type no declaration names getting one under
+    /// the trait `implemented`.
     definition_of(&this, owner: TypeRef, implemented: DefId) -> DefId {
         const defs: mut DefTable* = this.ctx.defs;
         const known: DefId = this.ctx.decl_index.registered_def(owner);
@@ -91,7 +144,7 @@ type struct InstanceTypes {
         mut reached: TypeRef = ty;
         while (reached.is_valid()) {
             mut open: [TypeRef] = [];
-            this.give_parts(reached, &open);
+            if (!this.give_parts(reached, &open)) { return; }
             reached = this.ctx.type_arena.pointee_of(this.ctx.type_arena.concrete(reached));
         }
     }
@@ -105,93 +158,119 @@ type struct InstanceTypes {
         return given;
     }
 
-    private give_parts(&this, ty: TypeRef, open: mut &[TypeRef]) -> void {
+    /// Give `ty` and what it holds by value their parts; false where that has no end,
+    /// `open` being those around it.
+    private give_parts(&this, ty: TypeRef, open: mut &[TypeRef]) -> boolean {
         const arena: mut TypeArena* = this.ctx.type_arena;
         if (!arena.contains_generic_param(ty)) {
-            this.stored(ty);
-            return;
+            mut around: [TypeRef] = [];
+            if (ty.is_valid()) { this.lay_out(ty, &around); }
+            return true;
         }
         const followed: TypeRef = arena.concrete(ty);
         const kind: TypeKind = arena.kind_of(followed);
-        if (this.is_waiting(followed)) { return; }
+        if (this.is_waiting(followed)) { return true; }
         // One that has its parts has given them theirs.
-        if (kind == TypeKind::Struct || kind == TypeKind::Enum || open.length() >= DEEPEST_NESTING) { return; }
+        if (kind == TypeKind::Struct || kind == TypeKind::Enum) { return true; }
+        if (open.length() >= DEEPEST_NESTING || InstantiationDepth::is_too_large(arena, followed)) { return false; }
         if (kind == TypeKind::InstantiatedType) { this.make(followed); }
-        const held: [TypeRef] = InstanceTypes::held_by(arena.lookup(arena.concrete(followed)));
+        const held: [TypeRef] = TypeLayouts::held_by(arena.lookup(arena.concrete(followed)));
         open.push(followed);
-        for (mut i: i64 = 0; i < held.length(); i++) { this.give_parts(held[i], open); }
+        mut has_end: boolean = true;
+        for (mut i: i64 = 0; i < held.length() && has_end; i++) { has_end = this.give_parts(held[i], open); }
         open.pop();
+        return has_end;
     }
 
-    /// The types a value of `t` holds by value.
-    static held_by(t: Type*) -> [TypeRef] {
-        mut held: [TypeRef] = [];
-        match (t.kind) {
-            TypeKind::Struct   => { for (mut i: i64 = 0; i < t.as_struct().fields.length(); i++) { held.push(t.as_struct().fields[i].field_type); } }
-            TypeKind::Enum     => { for (mut i: i64 = 0; i < t.as_enum().variants.length(); i++) { held.append(&t.as_enum().variants[i].payload_types); } }
-            TypeKind::Tuple    => { held.append(&t.as_tuple().elements); }
-            TypeKind::Array    => { held.push(t.as_array().element); }
-            TypeKind::Optional => { held.push(t.as_optional().wrapped); }
-            _                  => { }
-        }
-        return held;
-    }
-
-    /// Whether a value of type `ty` is or holds by value the future of an
-    /// `async` function: of the one that gives `of` where that is named, at
-    /// any types.  One whose fields are not known holds none that is known of.
-    holds_future(&this, ty: TypeRef, of: Option<&AsyncFuture>) -> boolean {
+    /// The first future of an `async` function that a value of type `ty` is or
+    /// holds by value among those `sought`, at any types.  One whose fields
+    /// are not known holds none that is known of, and what holds one has no
+    /// layout: a type that has its layout holds none that is waiting.
+    future_in(&this, ty: TypeRef, sought: SoughtFuture) -> Option<FoundFuture> {
         const arena: mut TypeArena* = this.ctx.type_arena;
         const futures: &AsyncFutures = &this.ctx.generic_registry.futures;
-        mut reached: [TypeRef] = [ty];
+        const is_for_waiting: boolean = match (sought) {
+            SoughtFuture::Waiting => { true }
+            _                     => { false }
+        };
+        mut reached: [HeldType] = [HeldType { held: ty, deep: 0, future: -1 }];
+        // Those to look at before the next of them.
+        mut first: [HeldType] = [];
+        mut instances: ReachedInstances = ReachedInstances::new();
         mut met: HashSet<u64> = HashSet::<u64>::new();
-        // Those from here on are held one deeper than those before.
-        mut deeper: i64 = 1;
-        mut depth: i64 = 0;
-        for (mut i: i64 = 0; i < reached.length() && depth < DEEPEST_NESTING; i++) {
-            if (i == deeper) { depth++; deeper = reached.length(); }
-            this.settle(reached[i]);
-            const followed: TypeRef = arena.concrete(reached[i]);
+        mut next: i64 = 0;
+        while (next < reached.length() || !first.is_empty()) {
+            const { held, deep, future: around }: HeldType = match (first.pop()) {
+                Option::Some(one) => { one }
+                Option::None      => { next++; reached[next - 1] }
+            };
+            if (deep >= DEEPEST_NESTING) { continue; }
+            this.settle(held);
+            const followed: TypeRef = arena.concrete(held);
+            mut future: i64 = around;
+            const t: Type* = arena.lookup(followed);
+            if (is_for_waiting && TypeLayouts::layout_settled(t)) { continue; }
             if (!met.insert(followed.key())) { continue; }
             match (futures.declaring(arena, followed)) {
                 Option::Some(given) => {
-                    const is_asked: boolean = match (of) {
-                        Option::Some(future) => { given.definition == future.definition }
-                        Option::None         => { true }
+                    const is_sought: boolean = match (sought) {
+                        SoughtFuture::Any            => { true }
+                        SoughtFuture::Of(definition) => { given.definition == definition }
+                        SoughtFuture::At(instance)   => { followed == instance }
+                        SoughtFuture::Waiting        => { this.is_waiting(followed) && (!futures.is_apart(arena, followed) || !arena.contains_generic_param(followed)) }
                     };
-                    if (is_asked) { return true; }
+                    future = instances.add(given.definition, arena.term_size(followed), around);
+                    if (is_sought) { return Option::Some(FoundFuture { made: given, at: followed, deep: deep }); }
                 }
                 Option::None => { }
             }
-            const t: Type* = arena.lookup(followed);
-            if (t != null) { reached.append(&InstanceTypes::held_by(t)); }
+            const after: mut &[HeldType] = if (instances.is_followed(future)) { &first } else { &reached };
+            for (each in TypeLayouts::held_by(t).iter()) { after.push(HeldType { held: each, deep: deep + 1, future: future }); }
         }
-        return false;
+        return Option::None;
     }
 
     /// Make `ty` and every type it holds by value types of their own and
     /// compute their layouts, a held one before its holder.  `open` are those
-    /// being laid out: one that holds itself is left with no layout.  False
-    /// for one with a part whose fields are not known, which is left to be
-    /// laid out once they are.
-    private lay_out(&this, ty: TypeRef, open: mut &[TypeRef]) -> boolean {
+    /// being laid out: one that holds itself is left with no layout, and so is
+    /// each around one with no end, which is gone down once.  One with a part
+    /// whose fields are not known is left to be laid out once they are.  A
+    /// reference to a slice holds the slice's own two words.
+    private lay_out(&this, ty: TypeRef, open: mut &[TypeRef]) -> LaidOut {
         const arena: mut TypeArena* = this.ctx.type_arena;
+        const written: Type* = arena.lookup(arena.concrete(ty));
+        if (written != null && written.is_wide_reference()) { return this.lay_out(written.as_reference().referent, open); }
         const followed: TypeRef = arena.concrete(ty);
-        if (this.is_waiting(followed)) { return false; }
-        if (arena.kind_of(followed) == TypeKind::InstantiatedType) { this.make(followed); }
+        if (this.is_waiting(followed)) { return LaidOut::Waits; }
+        if (arena.kind_of(followed) == TypeKind::InstantiatedType) {
+            if (!open.is_empty() && InstantiationDepth::is_too_large(arena, followed)) { return LaidOut::Endless; }
+            this.make(followed);
+        }
         const t: Type* = arena.lookup(followed);
-        if (t == null || TypeLayouts::layout_settled(t)) { return true; }
-        if (open.contains(&followed) || open.length() >= DEEPEST_NESTING) { return true; }
+        if (t == null || TypeLayouts::layout_settled(t) || open.contains(&followed)) { return LaidOut::Whole; }
+        if (open.length() >= DEEPEST_NESTING) { return LaidOut::Endless; }
         open.push(followed);
-        const held: [TypeRef] = InstanceTypes::held_by(t);
-        mut is_known: boolean = true;
-        for (mut i: i64 = 0; i < held.length(); i++) { is_known = this.lay_out(held[i], open) && is_known; }
+        const held: [TypeRef] = TypeLayouts::held_by(t);
+        mut found: LaidOut = LaidOut::Whole;
+        for (mut i: i64 = 0; i < held.length() && found != LaidOut::Endless; i++) {
+            const part: LaidOut = this.lay_out(held[i], open);
+            if (part != LaidOut::Whole) { found = part; }
+        }
         open.pop();
-        if (is_known && (!OrderedJobs::take_turn() || !TypeLayouts::layout_settled(t))) { TypeLayouts::compute_layout(t, arena); }
-        return is_known;
+        if (found == LaidOut::Whole && (!OrderedJobs::take_turn() || !TypeLayouts::layout_settled(t))) { TypeLayouts::compute_layout(t, arena); }
+        return found;
     }
 
-    private is_waiting(&this, ty: TypeRef) -> boolean { return this.ctx.generic_registry.futures.is_waiting(this.ctx.type_arena, ty); }
+    /// Give `instance`, of a future each instance of which has fields of its own,
+    /// its `fields`.
+    give_fields(&this, instance: TypeRef, fields: [FieldInfo]) -> void {
+        const arena: mut TypeArena* = this.ctx.type_arena;
+        this.make(instance);
+        arena.lookup(arena.concrete(instance)).as_struct().set_fields(fields);
+        this.ctx.generic_registry.futures.settle_instance(arena.concrete(instance));
+    }
+
+    private is_waiting(&this, ty: TypeRef) -> boolean { return this.ctx.generic_registry.is_waiting(ty); }
 
     /// Make the instance `instance` the struct, union or enum it stands for,
     /// or have it lead to that where it names a type parameter: its
@@ -218,7 +297,9 @@ type struct InstanceTypes {
         } else {
             arena.swap_wrapper_to_concrete(instance, this.linked_under(instance), template.declared_in, kind, is_union, display)
         });
-        if (kind == TypeKind::Enum) {
+        if (InstanceParts::has_own(this.ctx, instance)) {
+            InstanceParts::give(this.ctx, instance);
+        } else if (kind == TypeKind::Enum) {
             this.variants(made.as_enum(), arena.lookup(template.base_type).as_enum(), &bound);
         } else {
             this.fields(made.as_struct(), &template.fields, &bound);

@@ -5,13 +5,32 @@
 namespace compiler::ast::expression;
 
 import compiler::ast::{
-    cryo_ast_arena_alloc, DeclarationNode, LiteralKind, MatchArmNode, Node, NodeId, NodeNumbering, StaticMatchArmNode, Stmt, TypeAnnotation, Walk, WrittenPath,
+    AppliedAttribute, CodeExpr, CodeKind, CodePass, CodeQuestion, CompileTimeForm, CompileTimeFunction, cryo_ast_arena_alloc, DeclarationNode, DirectiveNode, Expansion,
+    InsertionExpr, LiteralKind, MatchArmNode, NamedArgumentExpr, NameInPass, Node, NodeId, NodeNumbering, RunExpr, StaticMatchArmNode, Stmt, TypeAnnotation,
+    Walk, WrittenName, WrittenPath,
 };
 import compiler::diag::{ SourceSpan };
 import compiler::lex::{ Token };
 import std::core::option::{ Option };
 import compiler::names::{ InternTable, LangItem, SymbolStr };
 import std::fmt;
+
+/// Where the parentheses around an expression are; its first line is zero where
+/// there are none.
+type struct Parentheses {
+    start_line: u32;
+    start_col:  u32;
+    end_line:   u32;
+    end_col:    u32;
+
+    static none() -> Parentheses { return Parentheses { start_line: 0, start_col: 0, end_line: 0, end_col: 0 }; }
+
+    static over(all: SourceSpan) -> Parentheses {
+        return Parentheses { start_line: all.start_line, start_col: all.start_col, end_line: all.end_line, end_col: all.end_col };
+    }
+
+    are_written(&this) -> boolean { return this.start_line != 0; }
+}
 
 /// Every expression: what all kinds share, and which kind of expression it
 /// is.
@@ -24,6 +43,8 @@ type struct ExpressionNode {
     /// is written at a position - the editor - looks through it to the
     /// written code under it.
     generated:     boolean;
+    /// The outermost parentheses around it, which are no part of `span`.
+    parentheses:   Parentheses;
 
     /// Which expression this is.
     kind: ExprKind;
@@ -33,8 +54,16 @@ type struct ExpressionNode {
             id:            NodeNumbering::take(),
             span:          span,
             generated:     false,
+            parentheses:   Parentheses::none(),
             kind:          kind,
         };
+    }
+
+    /// All that is written for it, the parentheses around it included.
+    extent(&this) -> SourceSpan {
+        const around: &Parentheses = &this.parentheses;
+        if (!around.are_written()) { return this.span; }
+        return this.span.part(around.start_line, around.start_col, around.end_line, around.end_col);
     }
 
     /// `sizeof(type_ann)` at `span`, its operand not yet resolved.
@@ -106,11 +135,9 @@ type struct ExpressionNode {
         return ExpressionNode::of(ExprKind::Tuple(new TupleExpr { elements: [] }), span);
     }
 
-    /// `operand?` at `span`.
-    static try_expr(operand: ExpressionNode*, span: SourceSpan) -> mut ExpressionNode* {
-        return ExpressionNode::of(ExprKind::Try(new TryExpr {
-            operand:   operand,
-        }), span);
+    /// `operand?` at `span`, its `?` at `question`.
+    static try_expr(operand: ExpressionNode*, question: SourceSpan, span: SourceSpan) -> mut ExpressionNode* {
+        return ExpressionNode::of(ExprKind::Try(new TryExpr { operand: operand, question: question }), span);
     }
 
     /// An f-string at `span`, its pieces in the order they are written.
@@ -183,6 +210,13 @@ type struct ExpressionNode {
             then_expr: then_expr,
             else_expr: else_expr,
         }), span);
+    }
+
+    /// The value the block `written` gives: the one expression it holds, or
+    /// where it holds more the block itself.
+    static block_value(written: Stmt*) -> ExpressionNode* {
+        const only: ExpressionNode* = written.as_block().only_value();
+        return if (only != null) { only } else { ExpressionNode::of(ExprKind::Block(written), written.span) };
     }
 
     /// `expression as target_annotation` at `span`, its target not yet
@@ -268,7 +302,7 @@ type struct ExpressionNode {
 
     /// The path `scope::member` as written, the member's own token at
     /// `member_span` and the whole path at `span`, not yet resolved.
-    static written_path_expr(scope: WrittenPath, member_name: SymbolStr, member_span: SourceSpan,
+    static written_path_expr(scope: WrittenPath, member_name: WrittenName, member_span: SourceSpan,
                              span: SourceSpan) -> mut ExpressionNode* {
         return ExpressionNode::of(ExprKind::ScopeResolution(new ScopeResolutionExpr {
             scope:              scope,
@@ -283,7 +317,7 @@ type struct ExpressionNode {
 
     /// `object.member` at `span`, the member's own token at `member_span`,
     /// not yet resolved.
-    static member_access_expr(object: ExpressionNode*, member: SymbolStr,
+    static member_access_expr(object: ExpressionNode*, member: WrittenName,
                               member_span: SourceSpan, span: SourceSpan) -> mut ExpressionNode* {
         return ExpressionNode::of(ExprKind::MemberAccess(new MemberAccessExpr {
             object:              object,
@@ -299,9 +333,11 @@ type struct ExpressionNode {
     static call_expr(callee: ExpressionNode*, span: SourceSpan) -> mut ExpressionNode* {
         return ExpressionNode::of(ExprKind::Call(new CallExpr {
             callee:             callee,
+            macro_mark:         SourceSpan::none(),
             arguments:          [],
             generic_args:       [],
             turbofish_left_out: SourceSpan::none(),
+            trailing_comma:     SourceSpan::none(),
         }), span);
     }
 
@@ -317,6 +353,12 @@ type struct ExpressionNode {
             ExprKind::New(ne) => { ne }
             _                 => { null }
         };
+    }
+
+    /// What `e` says where it is a text; none for anything else.
+    static text_of(e: ExpressionNode*) -> Option<string> {
+        const literal: LiteralExpr* = ExpressionNode::literal_of(e);
+        return if (literal != null && literal.literal_kind == LiteralKind::String) { Option::Some(literal.value) } else { Option::None };
     }
 
     /// The literal `e` is, or null.
@@ -427,12 +469,102 @@ type struct ExpressionNode {
         };
     }
 
+    /// The attribute `e` is, or null.
+    static attribute_of(e: ExpressionNode*) -> DirectiveNode* {
+        if (e == null) { return null; }
+        return match (e.kind) {
+            ExprKind::Attribute(written) => { written }
+            _                            => { null }
+        };
+    }
+
+    /// The insertion `e` is, or null.
+    static insertion_of(e: ExpressionNode*) -> InsertionExpr* {
+        if (e == null) { return null; }
+        return match (e.kind) {
+            ExprKind::Insertion(i) => { i }
+            _                      => { null }
+        };
+    }
+
+    /// What gives the code that `e` pastes where it stands: the value of an
+    /// insertion, or what a run runs; null for any other.
+    static pasted_value(e: ExpressionNode*) -> ExpressionNode* {
+        if (e == null) { return null; }
+        return match (e.kind) {
+            ExprKind::Insertion(i)                      => { i.value }
+            ExprKind::Run(run) if (run.reports().is_none()) => { run.code }
+            _                                           => { null }
+        };
+    }
+
+    /// Whether `e` may stand among the declarations of a file: `$name`,
+    /// `#name(...)`, `#execute { ... }`, or a call of a macro by its name.
+    static may_declare(e: ExpressionNode*) -> boolean {
+        return match (e.kind) {
+            ExprKind::Insertion(_) | ExprKind::Run(_) => { true }
+            ExprKind::Call(call)                      => { call.calls_macro() && ExpressionNode::member_access_of(call.callee) == null }
+            _                                         => { false }
+        };
+    }
+
+    /// Whether `e` is an `#execute { ... }`.
+    static is_executed(e: ExpressionNode*) -> boolean {
+        return match (e.kind) {
+            ExprKind::Run(run) => { match (run.code.kind) { ExprKind::Executed(_) => { true } _ => { false } } }
+            _                  => { false }
+        };
+    }
+
+    /// Whether `e` is a member or an item of what `#` runs, `#name(...)[0].part`.
+    static is_part_of_run(e: ExpressionNode*) -> boolean {
+        const of: ExpressionNode* = match (e.kind) {
+            ExprKind::MemberAccess(access) => { access.object }
+            ExprKind::ArrayAccess(access)  => { access.array }
+            _                              => { return false; }
+        };
+        return match (of.kind) { ExprKind::Run(_) => { true } _ => { ExpressionNode::is_part_of_run(of) } };
+    }
+
+    /// `name` at `span` as a value: a bare name, or what an insertion gives.
+    static named(name: WrittenName, span: SourceSpan) -> mut ExpressionNode* {
+        return match (name.in_pass(CodePass::as_written())) {
+            NameInPass::Spelling(spelled)   => { ExpressionNode::identifier_expr(spelled, span) }
+            NameInPass::Insertion(inserted) => { Expansion::writable(inserted) }
+        };
+    }
+
+    /// What the argument `e` of a call gives: itself, or the value written
+    /// after its name.
+    static argument_value(e: ExpressionNode*) -> ExpressionNode* {
+        return match (e.kind) {
+            ExprKind::NamedArgument(named) => { named.value }
+            _                              => { e }
+        };
+    }
+
     /// The call `e` is, or null.
     static call_of(e: ExpressionNode*) -> CallExpr* {
         if (e == null) { return null; }
         return match (e.kind) {
             ExprKind::Call(c) => { c }
             _                 => { null }
+        };
+    }
+
+    /// The kind of code that the call `e` makes of the text it is given,
+    /// `#block::parse(text)`; none for any other expression.
+    static code_of_text(e: ExpressionNode*) -> Option<CodeKind> {
+        const call: CallExpr* = ExpressionNode::call_of(e);
+        if (call == null) { return Option::None; }
+        return match (call.callee.kind) {
+            ExprKind::CompileTimeFunction(called) => {
+                match (*called) {
+                    CompileTimeFunction::Parse(kind) => { Option::Some(kind) }
+                    _                                => { Option::None }
+                }
+            }
+            _                                     => { Option::None }
         };
     }
 
@@ -456,15 +588,16 @@ type struct ExpressionNode {
 
     /// The source spelling of an expression the constant folder reads -
     /// a literal, a name, a path, a cast, a prefix or a binary operator -
-    /// for a diagnostic that proposes a rewrite.  A binary operand is
-    /// parenthesized; a shape this does not spell reads as `..`.
+    /// for a diagnostic that proposes a rewrite, and of what `$` inserts.  A
+    /// binary operand is parenthesized; a shape this does not spell reads as
+    /// `..`.
     static spell(e: ExpressionNode*, intern: InternTable*) -> string {
         if (e == null) { return ".."; }
         return match (e.kind) {
             ExprKind::Literal(l)         => { l.value }
             ExprKind::Identifier(i)      => { intern.resolve(i.name) }
             ExprKind::ScopeResolution(s) => {
-                fmt::format("%s::%s", s.scope.text(intern), intern.resolve(s.member_name)).into_raw()
+                fmt::format("%s::%s", s.scope.text(intern, CodePass::as_written()), s.member_name.text(intern, CodePass::as_written())).into_raw()
             }
             ExprKind::Cast(c) => {
                 fmt::format("(%s as %s)", ExpressionNode::spell_operand(c.expression, intern),
@@ -477,7 +610,36 @@ type struct ExpressionNode {
                 fmt::format("%s %s %s", ExpressionNode::spell_operand(b.left, intern), b.op.kind.to_string(),
                     ExpressionNode::spell_operand(b.right, intern)).into_raw()
             }
+            ExprKind::MemberAccess(m) => { ExpressionNode::spell_operand(m.object, intern) + "." + m.member.text(intern, CodePass::as_written()) }
+            ExprKind::Insertion(i) => {
+                const written: string = "$" + ExpressionNode::spell(i.value, intern);
+                i.parenthesized ? "(" + written + ")" : written
+            }
+            ExprKind::Run(r) => {
+                const call: CallExpr* = ExpressionNode::call_of(r.code);
+                if (call == null) { f"#{RunExpr::EXECUTE} {{ .. }}".into_raw() } else {
+                    "#" + ExpressionNode::spell(call.callee, intern) + (if (call.arguments.length() == 0) { "()" } else { "(..)" })
+                }
+            }
+            ExprKind::Original => { "#original()" }
+            ExprKind::CompileTimeFunction(f) => {
+                match (*f) {
+                    CompileTimeFunction::Error       => { "error" }
+                    CompileTimeFunction::Warning     => { "warning" }
+                    CompileTimeFunction::Parse(kind) => { f"#{kind.word()}::{CodeQuestion::Parse(kind).name()}".into_raw() }
+                }
+            }
             _ => { ".." }
+        };
+    }
+
+    /// Where the name that `callee` calls is written, without what is before
+    /// it or the type arguments after it.
+    static name_called(callee: ExpressionNode*) -> SourceSpan {
+        return match (callee.kind) {
+            ExprKind::ScopeResolution(path)  => { path.member_span }
+            ExprKind::MemberAccess(accessed) => { accessed.member_span }
+            _                                => { callee.span }
         };
     }
 
@@ -503,22 +665,41 @@ type enum ExprKind {
     Alignof(AlignofExpr*);
     Array(ArrayExpr*);
     ArrayAccess(ArrayAccessExpr*);
+    /// `![name(arguments)]` as a value.
+    Attribute(DirectiveNode*);
+    /// The attribute of a declaration, as code that is put beside it.
+    Applied(AppliedAttribute*);
     Await(AwaitExpr*);
     Binary(BinaryExpr*);
+    /// A block that gives its last line, a `StmtKind::Block`.
+    Block(Stmt*);
     Call(CallExpr*);
     Cast(CastExpr*);
     Delete(DeleteExpr*);
+    /// The block of `#execute { ... }`, a `StmtKind::Block`, whose `return`
+    /// leaves it and gives its value.  It stands only in an `ExprKind::Run`.
+    Executed(Stmt*);
     Identifier(IdentifierExpr*);
     If(IfExpr*);
+    Insertion(InsertionExpr*);
     Lambda(LambdaExpr*);
     Literal(LiteralExpr*);
     Match(MatchExpr*);
     MemberAccess(MemberAccessExpr*);
+    NamedArgument(NamedArgumentExpr*);
     New(NewExpr*);
+    /// `#original()`: a call of the function that a `#replace` gives a new body, as
+    /// it was before.
+    Original;
+    Code(CodeExpr*);
     Coalesce(CoalesceExpr*);
+    CompileTimeFunction(CompileTimeFunction*);
+    /// What stands in place of an array's element or an argument.
+    Form(CompileTimeForm*);
     FormatString(FormatStringExpr*);
     Pipe(PipeExpr*);
     Range(RangeExpr*);
+    Run(RunExpr*);
     ScopeResolution(ScopeResolutionExpr*);
     Sizeof(SizeofExpr*);
     StaticMatch(StaticMatchExpr*);
@@ -743,6 +924,16 @@ type struct PipeExpr {
     /// last and goes last.
     forward:  boolean;
 
+    /// What `call`, the function side, is given: its own arguments and the
+    /// value.
+    arguments_of(&this, call: CallExpr*) -> [ExpressionNode*] {
+        mut given: [ExpressionNode*] = [];
+        if (this.forward) { given.push(this.value); }
+        given.append(&call.arguments);
+        if (!this.forward) { given.push(this.value); }
+        return given;
+    }
+
     /// The operands in the order they are written.
     static walk_children<V>(n: PipeExpr*, v: mut &V) -> void where V: Walk {
         if (n.forward) {
@@ -923,9 +1114,12 @@ implement trait Allocate for struct StaticMatchExpr {
 }
 
 
-/// `callee(arguments)`, a function, method, path or value call.
+/// `callee(arguments)`, a function, method, path or value call, or
+/// `callee!(arguments)`, a macro's.
 type struct CallExpr {
     callee:       ExpressionNode*;
+    /// The `!` of a macro's call; no location on every other call.
+    macro_mark:   SourceSpan;
     arguments:    [ExpressionNode*];
     generic_args: [TypeAnnotation*];
 
@@ -934,11 +1128,17 @@ type struct CallExpr {
     /// spelling there.  No location on every other call.
     turbofish_left_out: SourceSpan;
 
+    /// The comma after the last argument; no location with none written.
+    trailing_comma: SourceSpan;
+
     static walk_children<V>(n: CallExpr*, v: mut &V) -> void where V: Walk {
         v.walk_expr(n.callee);
         for (mut i: i64 = 0; i < n.arguments.length(); i++) { v.walk_expr(n.arguments[i]); }
         v.walk_annotations(&n.generic_args);
     }
+
+    /// Whether it is written as the call of a macro.
+    calls_macro(&this) -> boolean { return this.macro_mark.has_location(); }
 
     add_argument(mut &this, arg: ExpressionNode*) -> void {
         this.arguments.push(arg);
@@ -974,11 +1174,15 @@ type struct NewExpr {
     struct_init:  ExpressionNode*;
 
     static walk_children<V>(n: NewExpr*, v: mut &V) -> void where V: Walk {
+        if (n.names_path()) { WrittenPath::walk_children(&n.type_path, v); }
         v.walk_annotations(&n.generic_args);
         v.walk_expr(n.value);
         v.walk_expr(n.array_size);
         v.walk_expr(n.struct_init);
     }
+
+    /// Whether its path is its own: the call or the literal placed holds the same.
+    names_path(&this) -> boolean { return this.value == null && this.struct_init == null; }
 
     has_array_size(&this) -> boolean { return this.array_size != null; }
     has_struct_init(&this) -> boolean { return this.struct_init != null; }
@@ -1052,11 +1256,17 @@ implement trait Allocate for struct CastExpr {
 }
 
 
-/// A field initializer in a struct literal (e.g., `name: value`).
+/// A field initializer in a struct literal (e.g., `name: value`), or an `#if` or a
+/// `#for` in place of some: that is `value`, whose kind is `ExprKind::Form`, and the
+/// name is empty.
 type struct FieldInit {
-    field_name: SymbolStr;
+    field_name: WrittenName;
+    name_span:  SourceSpan;
     value:      ExpressionNode*;
     span:       SourceSpan;
+
+    /// Whether it is an `#if` or a `#for`.
+    is_form(&this) -> boolean { return this.value != null && CompileTimeForm::listing_in_place_of(Node::Expr(this.value)) != null; }
 }
 
 /// `Name { field: value, ... }`, or `Name::<Args> { ... }`.
@@ -1069,7 +1279,10 @@ type struct StructExpr {
     static walk_children<V>(n: StructExpr*, v: mut &V) -> void where V: Walk {
         WrittenPath::walk_children(&n.type_path, v);
         v.walk_annotations(&n.generic_args);
-        for (mut i: i64 = 0; i < n.field_inits.length(); i++) { v.walk_expr(n.field_inits[i].value); }
+        for (mut i: i64 = 0; i < n.field_inits.length(); i++) {
+            v.walk_name(&n.field_inits[i].field_name);
+            v.walk_expr(n.field_inits[i].value);
+        }
     }
 
     set_generic_args(mut &this, args: [TypeAnnotation*]) -> void {
@@ -1193,7 +1406,7 @@ implement trait Allocate for struct ArrayAccessExpr {
 /// `object.member`, a field read or a method call's callee.
 type struct MemberAccessExpr {
     object:       ExpressionNode*;
-    member:       SymbolStr;
+    member:       WrittenName;
     member_span:  SourceSpan;
     /// Explicit type arguments after the member name: `obj.method<T, U>(...)`.
     /// Empty when the member name has no `<...>` clause.  Carried here so
@@ -1213,6 +1426,7 @@ type struct MemberAccessExpr {
 
     static walk_children<V>(n: MemberAccessExpr*, v: mut &V) -> void where V: Walk {
         v.walk_expr(n.object);
+        v.walk_name(&n.member);
         v.walk_annotations(&n.generic_args);
     }
 
@@ -1234,7 +1448,7 @@ type struct ScopeResolutionExpr {
     /// The scope as written, every segment before the member with its own
     /// span and type arguments; what the name layer reads.
     scope:              WrittenPath;
-    member_name:        SymbolStr;
+    member_name:        WrittenName;
     generic_args:       [TypeAnnotation*];
     member_span:        SourceSpan;
 
@@ -1258,6 +1472,7 @@ type struct ScopeResolutionExpr {
 
     static walk_children<V>(n: ScopeResolutionExpr*, v: mut &V) -> void where V: Walk {
         WrittenPath::walk_children(&n.scope, v);
+        v.walk_name(&n.member_name);
         v.walk_annotations(&n.generic_args);
         v.walk_annotation(n.impl_trait);
     }
@@ -1349,7 +1564,9 @@ implement trait Allocate for struct YieldExpr {
 // `None`.  Which of the two it is depends on the operand's type, so the tree
 // holds the operator as written and the type check reads it.
 type struct TryExpr {
-    operand:   ExpressionNode*;
+    operand:  ExpressionNode*;
+    /// The `?`.
+    question: SourceSpan;
 
     static walk_children<V>(n: TryExpr*, v: mut &V) -> void where V: Walk {
         v.walk_expr(n.operand);

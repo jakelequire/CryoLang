@@ -50,19 +50,30 @@ type trait ForeignLibraries {
     address_of(mut &this, symbol: string) -> Result<u64, String>;
 }
 
+/// Told of all the program asks of C, before it is done.
+type trait ForeignWitness {
+    /// The program calls C's `symbol` with `values`.
+    calls(mut &this, machine: &Machine, symbol: string, values: &[MachineArgument], span: SourceSpan) -> void;
+
+    /// The program has the address of C's variable `variable`.
+    reaches(mut &this, variable: string) -> void;
+
+    /// The program calls a function of C's that it was given the address of.
+    calls_unnamed(mut &this) -> void;
+}
+
 /// What a machine calls C by.
 type struct Foreign {
     private code:        Option<virtual mut &NativeCode>;
     private libraries:   Option<virtual mut &ForeignLibraries>;
+    witness:             Option<virtual mut &ForeignWitness>;
     /// The interpreter that C's calls reach.
     private interpreter: mut MirInterpreter*;
     /// Where each C name looked up so far is.
     private found:       HashMap<u64, u64>;
-    /// Whether the program has C call a function of it at the end.
-    ends_by_exit:        boolean;
 
     /// No way to call C.
-    static none() -> Foreign { return Foreign { code: Option::None, libraries: Option::None, interpreter: null, found: HashMap::<u64, u64>::new(), ends_by_exit: false }; }
+    static none() -> Foreign { return Foreign { code: Option::None, libraries: Option::None, witness: Option::None, interpreter: null, found: HashMap::<u64, u64>::new() }; }
 
     /// Call the functions of `libraries` by what `code` makes.
     connect(mut &this, code: virtual mut &NativeCode, libraries: virtual mut &ForeignLibraries) -> void {
@@ -130,8 +141,33 @@ implement struct Machine {
         if (!this.c.is_connected()) { return Option::None; }
         const texts: u64 = environment();
         if (texts == 0) { return Option::None; }
-        this.memory.c.see();
+        this.witness_variable("environ");
+        this.memory.see_c();
         return Option::Some(Address::outside(texts));
+    }
+
+    /// Tell the witness of a call of C's `symbol`.
+    witness_call(&this, symbol: string, values: &[MachineArgument], span: SourceSpan) -> void {
+        match (&this.c.witness) {
+            Option::Some(witness) => { witness.calls(&this, symbol, values, span); }
+            Option::None          => { }
+        }
+    }
+
+    /// Tell the witness that the program has C's variable `variable`.
+    witness_variable(&this, variable: string) -> void {
+        match (&this.c.witness) {
+            Option::Some(witness) => { witness.reaches(variable); }
+            Option::None          => { }
+        }
+    }
+
+    /// Tell the witness of a call of C at an address.
+    witness_unnamed_call(&this) -> void {
+        match (&this.c.witness) {
+            Option::Some(witness) => { witness.calls_unnamed(); }
+            Option::None          => { }
+        }
     }
 
     /// Whether C's `symbol` does with a thread or its calls what only the
@@ -172,15 +208,16 @@ implement struct Machine {
         if (Machine::changes_the_run(symbol)) { return Result::Err(Stop::not_covered(f"the foreign function `{symbol}`", span)); }
         match (symbol) {
             "fork" => { return this.fork(result, span); }
-            "atexit" | "on_exit" | "_onexit" => { this.c.ends_by_exit = true; }
+            "atexit" | "on_exit" | "_onexit" => { return this.keep_at_exit(symbol, values, result, span); }
             _ => { }
         }
+        this.before_c(symbol, values, span)?;
         return this.call_c_at(this.c_address(symbol, span)?.at, values, result, span);
     }
 
     /// Where C has `symbol`, a function or a variable.
     c_address(mut &this, symbol: string, span: SourceSpan) -> Result<Address, Stop> {
-        this.memory.c.see();
+        this.memory.see_c();
         const key: u64 = symbol as u8* as u64;
         match (this.c.found.get(&key)) {
             Option::Some(known) => { return Result::Ok(Address::outside(known)); }
@@ -211,7 +248,7 @@ implement struct Machine {
             Result::Ok(address) => { address as void* as (u64, u64, u64, u64) -> i32 }
             Result::Err(reason) => { return Result::Err(Stop::not_covered(f"this call of C: {reason}", span)); }
         };
-        this.memory.c.see();
+        this.memory.see_c();
 
         // Each argument where the call reads it: an aggregate where it lies.
         mut words: [u64] = [];
@@ -381,7 +418,7 @@ implement struct MirInterpreter {
             Meaning::Lambda(found)   => { found }
             _                        => { return Result::Err(Machine::violation("a call from C of what is no function", SourceSpan::none())); }
         };
-        if (body.body.variadic.is_some()) {
+        if (body.body.is_variadic) {
             return Result::Err(Machine::not_covered("a function of variable arguments called from C", body.body.source_scopes[0].span));
         }
         mut parameters: [TypeRef] = [];
@@ -402,7 +439,8 @@ implement struct MirInterpreter {
     first_called_from_c(mut &this, place: u64) -> u64 {
         const calling: mut ProgramThread* = this.machine.threads.here();
         if (!this.machine.come_from_c(calling)) { this.stay(calling); }
-        const made: Result<u64, Stop> = this.entry_for(place);
+        const interpreter: mut MirInterpreter* = &this;
+        const made: Result<u64, Stop> = MirInterpreter::guarded(() -> Result<u64, Stop> { return interpreter.entry_for(place); });
         return match (made) {
             Result::Ok(code)  => {
                 CodeTarget::redirect(place, code);
@@ -435,12 +473,13 @@ implement struct MirInterpreter {
     answer_c(mut &this, place: u64, arguments: u64*, result: mut u8*) -> mut void* {
         const calling: mut ProgramThread* = this.machine.threads.here();
         const landing: mut void* = calling.landing;
+        const interpreter: mut MirInterpreter* = &this;
         if (!this.machine.come_from_c(calling)) {
             if (landing == null) { this.stay(calling); }
             calling.let_go();
             return landing;
         }
-        match (this.answered(Address::outside(place), arguments, result)) {
+        match (MirInterpreter::guarded(() -> Result<(), Stop> { return interpreter.answered(Address::outside(place), arguments, result); })) {
             Result::Ok(_)     => {
                 this.machine.leave_for_c(calling);
                 return null;
@@ -616,7 +655,7 @@ private function last_error() -> u32 { return 0; }
 private function environment() -> u64 { return 0; }
 
 ![target(unix)]
-private function environment() -> u64 { return *(libc::dlsym(null, "environ" as u8*) as u64*); }
+private function environment() -> u64 { return libc::environ as u64; }
 
 ![target(windows)]
 private function fork_process() -> i32 { return -1; }

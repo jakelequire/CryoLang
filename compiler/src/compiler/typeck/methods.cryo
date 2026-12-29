@@ -95,17 +95,35 @@ type enum MissingMethod {
     /// `Str` declares it, and the type is the C string.  The receiver as a
     /// place, empty where it is none, and whether that is a single name.
     OfText(string, boolean);
+    /// The code a macro is given answers to it, and this is what that code
+    /// gives: what to write instead.
+    OfCode(string);
     /// The trait declares it, and the type does not implement the trait.
     OfTrait(DefId);
-    /// The names the type has instead.
-    Unknown([string]);
+    /// A macro the caller may call has the name, and is called on no value.
+    OfMacro;
+    /// A macro called on a value has the name, declared in this module, which
+    /// the caller's does not import it from.
+    OfMacroNotImported(string);
+    /// What the type has instead: its methods called on a value, its static
+    /// ones and its fields; and the macros called on a value.
+    Unknown(NamesInstead, [string]);
+}
+
+/// The names a type has, by how each is used.
+type struct NamesInstead {
+    on_value: [string];
+    statics:  [string];
+    fields:   [string];
+
+    static none() -> NamesInstead { return NamesInstead { on_value: [], statics: [], fields: [] }; }
 }
 
 type struct MethodRefusals {
     ctx:     mut CompilationContext*;
     checker: TypeChecker*;
 
-    private shown(&this, ty: TypeRef) -> string { return this.ctx.type_resolver.message_display(ty); }
+    shown(&this, ty: TypeRef) -> string { return this.ctx.type_resolver.message_display(ty); }
 
     /// The arguments of `call` as a path to its method takes them, quoted
     /// from the source: the receiver first - its address, which the call
@@ -225,12 +243,25 @@ type struct MethodRefusals {
     undefined(&this, name: SymbolStr, owner: TypeRef, span: SourceSpan) -> Diagnostic {
         const diag: Diagnostic = Diagnostic::error(ErrorCode::E0358_UNDEFINED_METHOD_IMPL,
             fmt::format("no method named `%s` found on type `%s`", this.ctx.resolve_str(name), this.shown(owner)));
-        return diag.at(span);
+        return this.ctx.with_left_out_member(&diag.at(span), name, owner, span);
     }
 
     /// `undefined`, with what is known of the name.
     missing(&this, name: SymbolStr, owner: TypeRef, known: &MissingMethod, span: SourceSpan) -> Diagnostic {
-        const diag: Diagnostic = this.undefined(name, owner, span);
+        return this.with_known(this.undefined(name, owner, span), name, owner, known, span);
+    }
+
+    /// The refusal (E0202) of the macro `name`, written at `span`, called on a
+    /// value of type `owner`, where none in scope is.
+    missing_macro(&this, name: SymbolStr, owner: TypeRef, known: &MissingMethod, span: SourceSpan) -> Diagnostic {
+        const diag: Diagnostic = Diagnostic::error(ErrorCode::E0202_UNDEFINED_FUNCTION,
+            f"cannot find macro `{this.ctx.resolve_str(name)}` to call on a value of type `{this.shown(owner)}`");
+        return this.with_known(diag.at_with_label(span, "not found in this scope"), name, owner, known, span);
+    }
+
+    /// `diag`, which refuses `name`, called at `span` on a value of type
+    /// `owner`, with what is known of the name.
+    private with_known(&this, diag: Diagnostic, name: SymbolStr, owner: TypeRef, known: &MissingMethod, span: SourceSpan) -> Diagnostic {
         const leaf: string = this.ctx.resolve_str(name);
         const owner_shown: string = this.shown(owner);
         return match (known) {
@@ -238,6 +269,7 @@ type struct MethodRefusals {
                 diag.with_note(fmt::format("the method `%s` is declared for `%s` only, and `%s` is not one of those instances",
                     leaf, head, owner_shown))
             }
+            MissingMethod::OfCode(help) => { diag.help(help) }
             MissingMethod::OfText(place, is_name) => {
                 diag.with_note("a string literal is a `string`, the C string, wherever no other type is asked of it, and `string` has no text methods")
                     .help(if (is_name) {
@@ -254,10 +286,22 @@ type struct MethodRefusals {
                     .help(traits.bound_failure_help(owner, declaring, trait_shown, owner_shown,
                         fmt::format("implement `%s` for `%s`, or change the receiver to a type that already does", trait_shown, owner_shown).into_raw()))
             }
-            MissingMethod::Unknown(has) => {
-                mut names: [string] = [];
-                names.append(&has);
-                diag.did_you_mean(leaf, names, "method", span, span.has_location())
+            MissingMethod::OfMacro => {
+                diag.help(f"`{leaf}` is a macro whose first parameter is not named `this`, so it is called by its name alone, with the value as an argument: `{leaf}!(...)`")
+            }
+            MissingMethod::OfMacroNotImported(declared_in) => {
+                diag.with_note(f"`{leaf}` is a macro called on a value, declared in `{declared_in}`, and this module does not import it")
+                    .help(f"add `import {declared_in}::{{ {leaf} }};` to bring it into scope, and call it as `.{leaf}!(...)`")
+            }
+            MissingMethod::Unknown(has, macros) => {
+                mut called_on_value: [string] = [];
+                for (written in macros.iterate_references()) { called_on_value.push(f"{*written}!".into_raw()); }
+                // Only a method called on a value takes the place of this one as it is written.
+                mut said: Diagnostic = diag.did_you_mean(leaf, has.on_value.clone(), "method", span, span.has_location());
+                if (said.children.length() == diag.children.length()) { said = diag.did_you_mean(leaf, has.statics.clone(), "static method", span, false); }
+                if (said.children.length() == diag.children.length()) { said = diag.did_you_mean(leaf, has.fields.clone(), "field", span, false); }
+                if (said.children.length() == diag.children.length()) { said = diag.did_you_mean(leaf, called_on_value, "macro", span, false); }
+                said
             }
         };
     }
@@ -404,15 +448,14 @@ type struct MethodRefusals {
     }
 
     /// Refuse (E0353) the method `definition`, named `name`, of visibility
-    /// `visibility`, called at `span`, where it does not reach there.  It is
-    /// declared where it is written, at `declared`, which for one in an
-    /// `implement` block is the block's module and not its type's.
-    hidden(&this, definition: DefId, name: SymbolStr, visibility: Visibility, declared: SourceSpan, span: SourceSpan) -> void {
+    /// `visibility`, called at `span`, where it does not reach there.  One in an
+    /// `implement` block is declared in the block's module, not its type's.
+    hidden(&this, definition: DefId, name: SymbolStr, visibility: Visibility, span: SourceSpan) -> void {
         // Asked of every method call: one that is public needs no module
         // looked up by its file.
         if (visibility == Visibility::Public) { return; }
-        const home: ModulePath = this.ctx.names.module_of_file(declared.file);
-        if (this.ctx.names.reaches(visibility, home, this.ctx.names.module_of_file(span.file))) { return; }
+        const home: ModulePath = this.ctx.names.declaring_module(definition);
+        if (this.ctx.names.shows(visibility, home, definition, this.ctx.names.module_of_file(span.file))) { return; }
         const aggregates: AggregateRefusals = AggregateRefusals { ctx: this.ctx };
         mut diag: Diagnostic = Diagnostic::error(ErrorCode::E0353_PRIVATE_ACCESS,
             fmt::format("method `%s` of `%s` is %s", this.ctx.resolve_str(name),

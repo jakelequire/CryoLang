@@ -31,7 +31,7 @@
 
 namespace compiler::project::build_manifest;
 
-import compiler::project::{ ProjectConfig };
+import compiler::project::{ BuildInput, ProjectConfig };
 import compiler::utils::{ BuildStamp, Log, LogArea, StampSlot };
 import std::fs::file::{ File };
 import std::fs::file;
@@ -390,9 +390,9 @@ type struct Manifest {
     }
 
     /// Combined fingerprint over every build input: the module sources,
-    /// `headers`, the files the build's C imports read, and
-    /// `runtime_archives`, the runtime archives its link names.
-    compute_fingerprint(&this, modules: &[ModuleEntry], headers: &[String],
+    /// `inputs`, what the build read besides them, and `runtime_archives`,
+    /// the runtime archives its link names.
+    compute_fingerprint(&this, modules: &[ModuleEntry], inputs: &[BuildInput],
                         runtime_archives: &[PathBuf]) -> u128 {
         mut h: ContentHasher = ContentHasher::new();
         h.fold(Manifest::compiler_fingerprint());
@@ -420,12 +420,9 @@ type struct Manifest {
             h.fold_text(modules[i].origin_subdir.as_str());
             Manifest::fold_file(&h, Path::from(modules[i].source_path));
         }
-        // A header no module source names: its path and its content, so an
-        // edit to it, or to a file it includes, is a changed input.
-        for (mut i: i64 = 0; i < headers.length(); i++) {
-            h.fold_text(headers[i].as_str());
-            Manifest::fold_file(&h, Path::from(headers[i].as_str()));
-        }
+        // What no module source names, as it was when the build read it: a
+        // header, a file the program's own code read.
+        for (mut i: i64 = 0; i < inputs.length(); i++) { inputs[i].fold_into(&h); }
         // The runtime archives, by their bytes: the link reads them, and no
         // module source says when one was rebuilt.
         for (mut i: i64 = 0; i < runtime_archives.length(); i++) {
@@ -435,19 +432,22 @@ type struct Manifest {
         return h.finish128();
     }
 
-    /// The files the C imports of the build that wrote the fingerprint
-    /// sidecar read: its lines after the fingerprint.  Which headers a build
-    /// reads is known only once its imports run, so the up-to-date check
-    /// asks the last build's, and a source edit that names another header
-    /// changes a module source anyway.  Empty when there is no sidecar.
-    recorded_headers(&this) -> [String] {
-        mut headers: [String] = [];
+    /// The inputs the build that wrote the fingerprint sidecar read, as they
+    /// are now: its lines after the fingerprint.  Which they are is known
+    /// only once a build has run, so the up-to-date check asks the last
+    /// build's, and a source edit that names others changes a module source
+    /// anyway.  Empty when there is no sidecar.
+    recorded_inputs(&this) -> [BuildInput] {
+        mut inputs: [BuildInput] = [];
         const fingerprint: PathBuf = this.cfg.fingerprint_path();
         const text: String = Manifest::read_file_trimmed(fingerprint.as_path());
         for (line in text.as_str().split_nonempty("\n").skip(1)) {
-            headers.push(String::from_str(line));
+            match (BuildInput::of_line(line)) {
+                Option::Some(input) => { inputs.push(input); }
+                Option::None        => { }
+            }
         }
-        return headers;
+        return inputs;
     }
 
     /// True when the saved fingerprint matches `fp_hex` AND every artifact
@@ -472,23 +472,31 @@ type struct Manifest {
 
     /// Write the fingerprint sidecar (`incremental/inputs.fp`) the next
     /// build's short-circuit compares, creating the incremental dir first:
-    /// the fingerprint, then one line per file in `headers`, the files this
-    /// build's C imports read, which the next build folds into the
-    /// fingerprint it compares (`recorded_headers`).
-    /// A build that reported warnings records none: skipping the next build
-    /// would skip reporting them, so the next build analyses the program
-    /// again, and reuses every object whose bitcode is unchanged.
-    write_fingerprint(&this, fp_hex_text: string, headers: &[String], reported_warnings: boolean) -> void {
+    /// the fingerprint, then one line per input in `inputs`, which the next
+    /// build folds into the fingerprint it compares (`recorded_inputs`).
+    /// A build whose next must run in full records none (`runs_again`): one
+    /// that reported warnings, which skipping would not report, and one that
+    /// ran code of the program's that reached what cannot be recorded.  Every
+    /// object whose bitcode is unchanged is reused all the same.
+    write_fingerprint(&this, fp_hex_text: string, inputs: &[BuildInput], runs_again: boolean) -> void {
+        mut lines: [String] = [];
+        for (mut i: i64 = 0; i < inputs.length(); i++) {
+            match (inputs[i].line()) {
+                Option::Some(line) => { lines.push(line); }
+                Option::None       => { }
+            }
+        }
+        const has_record: boolean = !runs_again && lines.length() == inputs.length();
         const fp_hex: string = fp_hex_text;
         const incremental: PathBuf = this.cfg.incremental_dir();
         ProjectConfig::mkdir_p(incremental.as_path());
         const path: PathBuf = this.cfg.fingerprint_path();
-        if (reported_warnings) {
+        if (!has_record) {
             if (path.exists()) {
                 match (File::remove(path.as_path())) {
                     Result::Ok(_)  => {}
                     Result::Err(_) => {
-                        fmt::eprintln(f"warning: cannot remove the build fingerprint {path.as_str()}; the next build may skip reporting this build's warnings");
+                        fmt::eprintln(f"warning: cannot remove the build fingerprint {path.as_str()}; the next build may be found up to date though it is not");
                     }
                 }
             }
@@ -497,8 +505,8 @@ type struct Manifest {
         mut text: String = String::new();
         text.append(Str::new(fp_hex));
         text.push_byte(10 as u8);        // LF
-        for (mut i: i64 = 0; i < headers.length(); i++) {
-            text.append(headers[i].as_str());
+        for (mut i: i64 = 0; i < lines.length(); i++) {
+            text.append(lines[i].as_str());
             text.push_byte(10 as u8);
         }
         match (File::write_bytes(path.as_path(), text.as_bytes())) {

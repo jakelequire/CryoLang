@@ -1,0 +1,101 @@
+/// The text of a source file, read by the places the compiler gives in it.
+
+namespace compiler::diag::source_text;
+
+import compiler::lex::{ Lexer, SourceLocation };
+import std::collections::str::{ Str };
+import std::collections::string::{ String };
+import std::core::cmp::{ Ordering };
+
+/// One edit of a file's text, in byte offsets: `[start, end)` replaced.
+type struct ByteEdit {
+    start:       i64;
+    end:         i64;
+    replacement: string;
+
+    /// Whether this edit and `other` touch the same bytes, or insert at the
+    /// same point where what they make together is not certain: the order of
+    /// two imports means nothing, unless both bring in one name.
+    overlaps(&this, other: &ByteEdit) -> boolean {
+        if (this.start == other.start) {
+            return match ((this.imported_name(), other.imported_name())) {
+                (Option::Some(here), Option::Some(there)) => { here == there }
+                _                                         => { true }
+            };
+        }
+        return this.start < other.end && other.start < this.end;
+    }
+
+    /// The name that the `import` line this edit adds brings in: the one in its
+    /// braces, or the last of its path.  None where it adds anything else.
+    private imported_name(&this) -> Option<Str> {
+        if (this.end != this.start) { return Option::None; }
+        const path: Str = Str::new(this.replacement).strip_prefix("import ")?.strip_suffix(";\n")?;
+        if (path.contains(";") || path.contains(",") || path.contains(" as ")) { return Option::None; }
+        mut last: Str = path;
+        for (segment in path.split("::")) { last = segment; }
+        return match (last.strip_prefix("{ ")) {
+            Option::Some(braced) => { braced.strip_suffix(" }") }
+            Option::None         => { Option::Some(last) }
+        };
+    }
+}
+
+type struct SourceText {
+    text:        String;
+    /// The byte each line starts at.
+    line_starts: [i64];
+
+    static of(text: String) -> SourceText {
+        const source: Str = text.as_str();
+        // The first line starts after a byte order mark, as the lexer's
+        // columns do.
+        mut line_starts: [i64] = [Lexer::text_start(source)];
+        for (mut b: i64 = 0; b < source.length(); b++) {
+            match (source.byte_at(b)) {
+                Option::Some(byte) => { if (byte == 10) { line_starts.push(b + 1); } }
+                Option::None       => { }
+            }
+        }
+        return SourceText { text: text, line_starts: line_starts };
+    }
+
+    length(&this) -> i64 { return this.text.as_str().length(); }
+
+    /// The byte offset of 1-based `line` and `column`, a tab as wide as a
+    /// span counts it, or -1 when the line is not in the file.
+    offset_of(&this, line: u32, column: u32) -> i64 {
+        if (line == 0 || column == 0 || (line as i64) > this.line_starts.length()) { return -1; }
+        const start: i64 = this.line_starts[(line - 1) as i64];
+        const end: i64 = if ((line as i64) < this.line_starts.length()) { this.line_starts[line as i64] } else { this.length() };
+        return start + SourceLocation::byte_of_column(this.text.as_str().byte_substring(start, end), column as i64);
+    }
+
+    /// The 1-based line and column of the byte `offset`, as a span counts them.
+    place_of(&this, offset: i64) -> (u32, u32) {
+        const line: i64 = this.line_starts.as_slice().partition_point((start: &i64) -> boolean { return *start <= offset; });
+        const start: i64 = this.line_starts[line - 1];
+        return (line as u32, SourceLocation::column_of_byte(this.text.as_str().byte_substring(start, offset), offset - start) as u32);
+    }
+
+    /// The text from byte `start` to byte `end` with `edits` made, of which
+    /// each is inside it and no two overlap.  Those that insert at one point are
+    /// made in the order of their text.
+    edited(&this, start: i64, end: i64, edits: &[ByteEdit]) -> String {
+        const source: Str = this.text.as_str();
+        mut ordered: [ByteEdit] = [];
+        ordered.append(edits);
+        ordered.sort_by((a: &ByteEdit, b: &ByteEdit) -> Ordering {
+            return if (a.start == b.start) { Str::new(a.replacement).compare(&Str::new(b.replacement)) } else { a.start.compare(&b.start) };
+        });
+        mut made: String = String::new();
+        mut copied_to: i64 = start;
+        for (mut i: i64 = 0; i < ordered.length(); i++) {
+            made.append(source.byte_substring(copied_to, ordered[i].start));
+            made.append(Str::new(ordered[i].replacement));
+            copied_to = ordered[i].end;
+        }
+        made.append(source.byte_substring(copied_to, end));
+        return made;
+    }
+}

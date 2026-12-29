@@ -17,7 +17,8 @@ namespace compiler::types::decl_index;
 
 import compiler::ast::{ cryo_alloc_arena_is_active, cryo_alloc_arena_set_active, Visibility };
 import compiler::types::{ FunctionType, MangledName, ReceiverKind, Type, TypeArena, TypeKey, TypeKind, TypeRef };
-import compiler::names::{ DeclName, DeclVisibility, DefId, DefKey, DefKind, DefTable, InternTable, IntrinsicKind, QualifiedName, SymbolStr };
+import compiler::names::{ DeclName, DefId, DefKey, DefKind, DefTable, InternTable, IntrinsicKind, NameOrigin, QualifiedName, SymbolStr };
+import compiler::resolver::{ NameContext };
 import compiler::declarations::{ FunctionEffects, GlobalEffects, LayoutEffects };
 import compiler::diag::{ SourceSpan };
 import compiler::utils::{ OrderedJobs };
@@ -104,7 +105,7 @@ mut g_overload_index_tags: u32 = 0;
 /// `slot_of`, which refuses an id another index made: a second index's
 /// positions start at 0 too, so a position alone names SOME entry in any
 /// index.
-type struct OverloadId with [Eq, Hash] {
+type struct OverloadId with [Eq, Hash, Clone] {
 private:
     /// Position in the registry's parallel arrays; `0xFFFFFFFF` for none.
     pos: u32;
@@ -459,14 +460,15 @@ private:
     // symbol: the two entries have one.
     yielded_entries:       HashSet<u32, GlobalAllocator, FnvHasher>;
 public:
+    /// Whether the modules' objects are being made, on several threads: every
+    /// symbol they read is settled before.
+    writes_objects: boolean;
 
     // --- Module reachability and declaration visibility --------------------
     // Everything below is keyed by module (`ModulePath`), handed in by the
     // orchestrator rather than reached through a ModuleGraph back-pointer:
     // module_graph.cryo already imports this module, so a back-pointer here
     // would be a compile-time module cycle.
-
-
 
 
     /// The method families holding a method whose SIGNATURE the name layer
@@ -479,7 +481,7 @@ public:
     /// where the type was written, and "no method named" against a
     /// declaration that exists is a second report of the first, stated as
     /// something false.  A free function's refusal is recorded on its
-    /// definition (`DefTable::signature_refused`).
+    /// definition (`DefTable::is_refused`).
     private refused_methods:     HashMap<FamilySlot, boolean, GlobalAllocator, FnvHasher>;
 
     /// The method families holding a method whose signature has a part only
@@ -538,6 +540,7 @@ public:
             extern_declarations: [],
             copied_bodies:      HashMap::<u32, CopiedBody, GlobalAllocator, FnvHasher>::new(),
             pending_symbols:       HashMap::<u32, i64, GlobalAllocator, FnvHasher>::new(),
+            writes_objects:        false,
             pending_symbol_inputs: [],
             symbol_intern:         null,
             symbol_arena:          null,
@@ -774,6 +777,9 @@ public:
     /// Mangle the pending symbol of the entry at `pos`, if it has one.
     settle_symbol(mut &this, pos: u32) -> void {
         if (!this.pending_symbols.contains_key(&pos)) { return; }
+        // What follows sends the allocations of every thread to the arena,
+        // which is for one: a job that has left the others may be writing.
+        if (this.writes_objects) { panic("a symbol is settled while objects are written", intrinsics::location()); }
         OrderedJobs::take_turn();
         match (this.pending_symbols.remove(&pos)) {
             Option::Some(at) => {
@@ -822,6 +828,21 @@ public:
         return this.file_entry(home, FamilySlot::none(), func_type_ref, return_type, symbol, DefId::invalid(), span);
     }
 
+    entry_count(&this) -> i64 { return this.overload_func_types.length(); }
+
+    /// Whether `id` was registered after the first `count` entries.
+    is_after(&this, id: OverloadId, count: i64) -> boolean { return this.slot_of(id) >= count; }
+
+    /// The names that the entries after the first `count` are looked up by.
+    names_after(&this, count: i64) -> HashSet<u32> {
+        mut names: HashSet<u32> = HashSet::<u32>::new();
+        for (mut i: i64 = count; i < this.overload_func_family.length(); i++) {
+            const slot: u64 = this.overload_func_family[i].packed;
+            if (slot != 0) { names.insert(slot as u32); }
+        }
+        return names;
+    }
+
     /// Every entry, in the order they were registered.
     every_entry(&this) -> [OverloadId] {
         mut entries: [OverloadId] = [];
@@ -832,7 +853,8 @@ public:
     }
 
     /// The names of the methods registered on the type `owner`, each once,
-    /// in the order they were registered.
+    /// in the order they were registered; none of what a method was before an attribute
+    /// gave it another body, which no program names.
     method_names(&this, owner: TypeRef) -> [SymbolStr] {
         mut names: [SymbolStr] = [];
         const families: u64 = this.family_slot(FamilyOwner::Type(owner), SymbolStr::empty()).packed >> 32;
@@ -840,7 +862,11 @@ public:
         for (mut i: i64 = 0; i < entries.length(); i++) {
             const slot: u64 = this.overload_func_family[this.slot_of(entries[i])].packed;
             const name: SymbolStr = SymbolStr::from_id(slot as u32);
-            if (slot != 0 && slot >> 32 == families && !names.contains(&name)) { names.push(name); }
+            if (slot == 0 || slot >> 32 != families || names.contains(&name)) { continue; }
+            match (this.defs.origin_of(this.entry_definition(entries[i]))) {
+                NameOrigin::Replaced => { }
+                _                    => { names.push(name); }
+            }
         }
         return names;
     }
@@ -1209,7 +1235,7 @@ public:
     /// and two definitions written under one path are two types.
     register_type(mut &this, def: DefId, ty: TypeRef, visibility: Visibility) -> void {
         this.type_reverse.insert(ty.table_key(), def);
-        this.defs.record_visibility(def, DeclarationIndex::recorded(visibility));
+        this.defs.record_visibility(def, NameContext::recorded_visibility(visibility));
         const slot: i64 = this.defs.slot(def);
         while (this.def_types.length() <= slot) { this.def_types.push(TypeRef::invalid()); }
         this.def_types[slot] = ty;
@@ -1527,16 +1553,7 @@ public:
     /// callee (`hidden_from`), where a module's own private items are never
     /// refused because the modules are compared first.
     set_decl_visibility(mut &this, def: DefId, visibility: Visibility) -> void {
-        this.defs.record_visibility(def, DeclarationIndex::recorded(visibility));
-    }
-
-    /// A written visibility as the definition table records it.
-    static recorded(visibility: Visibility) -> DeclVisibility {
-        return match (visibility) {
-            Visibility::Public   => { DeclVisibility::Public }
-            Visibility::Internal => { DeclVisibility::Internal }
-            Visibility::Private  => { DeclVisibility::Private }
-        };
+        this.defs.record_visibility(def, NameContext::recorded_visibility(visibility));
     }
 
     /// Record that the family `(owner, method)` holds a method whose

@@ -16,9 +16,10 @@ import compiler::ast::{ ReceiverForm };
 import compiler::diag::{ Diagnostic, SourceSpan };
 import compiler::hir::{ HirExpressionId, HirExpressionKind, HirItemKind, HirMethodCall, HirOwner, HirSignature, HirTraitReference, OwnerId };
 import compiler::lex::{ TokenType };
-import compiler::names::{ DefId, LangItem, SymbolStr };
+import compiler::names::{ DefId, LangItem, SymbolID, SymbolStr };
+import compiler::resolver::{ Namespace, Resolver, Scope, ScopeID, Symbol, SymbolKind };
 import compiler::typeck::{
-    BodyChecker, BoundPlace, BoundRefusals, CalledFunction, CheckedReceiver, MethodCandidate, NamedMethods, OperatorTraitMap, UnlicensedOperand,
+    BodyChecker, BoundPlace, BoundRefusals, CalledFunction, CheckedReceiver, HiddenType, MethodCandidate, NamedMethods, OperatorTraitMap, UnlicensedOperand,
 };
 import compiler::types::{
     AssocProjectionType, FunctionType, GenericParamType, HeadBound, HeadUnifier, MethodInfo, ResolutionContext, TraitType, TypeArena, TypeKind, TypeRef,
@@ -208,7 +209,7 @@ implement struct BodyChecker {
         mut held: [TypeRef] = [];
         arena.generic_params_in(subject, &held);
         for (mut i: i64 = 0; i < arguments.length(); i++) { arena.generic_params_in(arguments[i], &held); }
-        mut waits: boolean = (signature.is_variadic && !own.is_empty()) || arguments.contains(&TypeRef::invalid());
+        mut waits: boolean = arguments.contains(&TypeRef::invalid());
         for (mut i: i64 = 0; i < own.length(); i++) { if (held.contains(&own[i])) { waits = true; } }
         const seen: HeadUnifier = this.heads().as_required(declared.declared_in, subject, arguments);
         const written: FunctionType* = this.signature_rules().function(method.function_type);
@@ -248,16 +249,19 @@ implement struct BodyChecker {
     /// bounds give it.
     call_through_bounds(mut &this, id: HirExpressionId, call: &HirMethodCall, receiver: &CheckedReceiver, expected: TypeRef) -> TypeRef {
         const name: SymbolStr = call.method.name;
-        const named: NamedMethods = this.bounded_methods(receiver.value, name, call.required_trait, &[], false);
+        const required: DefId = this.trait_called(call);
+        this.note_named_alone(&call.method, receiver.value);
+        const named: NamedMethods = this.bounded_methods(receiver.value, name, required, &[], false);
         if (!named.given.is_empty()) { return this.call_of_method(id, call, receiver, &named, expected); }
         const is_destructor: boolean = call.arguments.is_empty()
             && this.ctx.declared.names_lang_method(name, LangItem::DropDrop);
-        if (named.is_partial || (call.required_trait.is_valid() && !this.is_parameter(receiver.value))) { return this.wait(id, "method call"); }
-        if (call.required_trait.is_valid()) {
+        if (named.is_partial || (required.is_valid() && !this.is_parameter(receiver.value))) { return this.wait(id, "method call"); }
+        if (required.is_valid()) {
             this.arguments_for(&call.arguments, &[]);
-            this.refuse_unbounded(receiver.value, call.required_trait, &[], this.owner.expression(call.receiver).span);
+            this.refuse_unbounded(receiver.value, required, &[], this.owner.expression(call.receiver).span);
             return TypeRef::invalid();
         }
+        if (!named.has_static && this.refuse_macro_without_mark(call)) { return TypeRef::invalid(); }
         // A call with an argument that was refused is that argument's
         // failure.
         const waiting: i64 = this.results.waiting.length();
@@ -292,7 +296,74 @@ implement struct BodyChecker {
     private no_member_of(&this, name: SymbolStr, parameter: TypeRef, place: &BoundPlace, span: SourceSpan) -> Diagnostic {
         mut is_bounded: boolean = place.is_refused;
         for (mut i: i64 = 0; i < this.results.bounds.length(); i++) { if (this.results.bounds[i].subject == parameter) { is_bounded = true; } }
-        return this.bound_refusals().no_member(name, this.ctx.type_resolver.message_display(parameter), is_bounded, span);
+        const shown: string = this.ctx.type_resolver.message_display(parameter);
+        const refusal: Diagnostic = this.bound_refusals().no_member(name, shown, is_bounded, span);
+        return if (is_bounded) { refusal } else { BoundRefusals::with_hidden(refusal, shown, &this.hidden_by(parameter)) };
+    }
+
+    // ---- A type of a parameter's name ----
+
+    /// The type that would have the name of the type parameter `parameter`
+    /// in the body being checked if the parameter were not declared; none
+    /// where the name is no other type's.
+    hidden_by(&this, parameter: TypeRef) -> Option<HiddenType> {
+        const declared: GenericParamType* = this.ctx.type_arena.generic_param_or_null(parameter);
+        if (declared == null || this.ctx.type_arena.is_this_placeholder(declared)) { return Option::None; }
+        const place: SourceSpan = match (this.type_beside(declared.param_name)) {
+            Option::Some(found) => { found }
+            Option::None        => { return Option::None; }
+        };
+        mut hidden: HiddenType = HiddenType { declared: place, word: SourceSpan::none(), list: "", target: "" };
+        const holder: &HirOwner = this.program.owner(match (this.program.holder_of(this.owner.id)) {
+            Option::Some(found) => { found }
+            Option::None        => { return Option::Some(hidden); }
+        });
+        match (&holder.item.kind) {
+            HirItemKind::Implementation(head) if (head.implemented.is_none()) => {
+                const keyword: SourceSpan = match (&head.kind_keyword) { Option::Some(written) => { written.span } Option::None => { return Option::Some(hidden); } };
+                const target: SourceSpan = holder.type_at(head.target).span;
+                mut last: SourceSpan = target;
+                mut is_declared_here: boolean = false;
+                mut kept: [string] = [];
+                for (generic in head.generics.iterate_references()) {
+                    // One declared by a list before the type is not the target's.
+                    if (generic.span.starts_before(&keyword)) { return Option::Some(hidden); }
+                    last = generic.span;
+                    if (generic.symbol == declared.param_sym) { is_declared_here = true; }
+                    if (this.type_beside(generic.name).is_none()) { kept.push(this.ctx.resolve_str(generic.name)); }
+                }
+                if (!is_declared_here) { return Option::Some(hidden); }
+                const head_start: &SourceSpan = &holder.item.span;
+                const after: u32 = head_start.start_col + "implement".length() as u32;
+                hidden.word = head_start.part(head_start.start_line, head_start.start_col, head_start.start_line, after);
+                hidden.list = f"<{kept.join(", ")}>".into_raw();
+                hidden.target = f"{this.ctx.source_text(target.part(target.start_line, target.start_col, last.end_line, last.end_col))}>".into_raw();
+            }
+            _ => { }
+        }
+        return Option::Some(hidden);
+    }
+
+    /// Where the type that `name` is in the module of the body being checked,
+    /// outside of every declaration, is declared; none where it is no type.
+    private type_beside(&this, name: SymbolStr) -> Option<SourceSpan> {
+        const names: const Resolver* = this.ctx.names.resolver;
+        mut at: ScopeID = this.ctx.names.scope_of(this.ctx.names.module_of_file(this.owner.item.span.file));
+        mut found: SymbolID = SymbolID::invalid();
+        while (at.is_valid() && !found.is_valid()) {
+            const scope: const Scope* = names.get_scope(at);
+            const bound: SymbolID = names.rib_binding(scope, name, Namespace::Type);
+            if (bound.is_valid()) {
+                const held: Symbol = names.get_symbol(bound);
+                if (held.kind == SymbolKind::Import) { found = names.import_target(&held, Namespace::Type); } else if (Namespace::Type.accepts(held.kind)) { found = bound; }
+            }
+            at = scope.parent_id;
+        }
+        if (!found.is_valid()) { found = names.lookup_prelude(name, Option::Some(Namespace::Type)); }
+        if (!found.is_valid()) { return Option::None; }
+        const named: Symbol = names.get_symbol(found);
+        const is_type: boolean = named.kind == SymbolKind::Type || named.kind == SymbolKind::TypeAlias;
+        return if (is_type && named.declaring_span.has_location()) { Option::Some(named.declaring_span) } else { Option::None };
     }
 
     /// The pointer to what `receiver` leads to, as the writer would spell it:
@@ -362,9 +433,10 @@ implement struct BodyChecker {
             Option::Some(beside) => { defaulted[0] == this.checker.behind_indirections(beside) }
             Option::None         => { false }
         };
+        const hides: Option<HiddenType> = if (bounds.is_empty()) { this.hidden_by(subject) } else { Option::None };
         this.bound_refusals().unlicensed(&UnlicensedOperand {
             parameter: this.ctx.type_resolver.message_display(subject), op: op, operator_trait: operator_trait, count: count, bounds: bounds,
-            right: right, is_default: is_default, receives: receives,
+            right: right, is_default: is_default, receives: receives, hides: hides,
         }, &this.bound_place(subject), span);
         return true;
     }

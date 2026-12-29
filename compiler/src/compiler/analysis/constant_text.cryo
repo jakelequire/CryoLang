@@ -1,0 +1,254 @@
+///! A value that was worked out while compiling, as a file writes it: a number,
+///! a text, or a literal of a type whose parts the file may name.
+
+namespace compiler::analysis::constant_text;
+
+import compiler::analysis::{ KnownValue, NamesInFile };
+import compiler::ast::{ Visibility };
+import compiler::interpret::{ FloatValue, Layout };
+import compiler::names::{ DefId, LangItem, SymbolStr };
+import compiler::typeck::{ CompilationContext };
+import compiler::types::{ CompileTimeValue, EnumType, StaticAddress, StaticBlockId, StaticBytes, StaticData, StructType, Type, TypeKind, TypeRef };
+import std::collections::str::{ Str };
+import std::collections::string::{ String };
+
+/// A value inside one that was worked out while compiling.
+type struct PartOfValue {
+    held:     TypeRef;
+    /// What it lies in, `at` bytes from the start; none where the whole is a number.
+    contents: Option<&StaticBytes>;
+    at:       i64;
+}
+
+type struct ConstantText {
+    ctx:    CompilationContext*;
+    /// How the file names what the program declares.
+    names:  NamesInFile;
+    layout: Layout;
+
+    static of_file(names: NamesInFile) -> ConstantText {
+        return ConstantText { ctx: names.ctx, names: names, layout: Layout::new(names.ctx.type_arena) };
+    }
+
+    /// `known` as code; none for a value the file has no text for.
+    of(&this, known: &KnownValue) -> Option<string> {
+        const part: PartOfValue = this.part_of(known)?;
+        if (this.ctx.type_arena.holds_code(part.held)) { return Option::None; }
+        return match (known.constant.value) {
+            CompileTimeValue::Integer(number) => { this.number(number.bits, part.held, false) }
+            CompileTimeValue::Real(number)    => { this.real(number, part.held, false) }
+            CompileTimeValue::Stored(_)       => { this.value(part.contents?, part.at, part.held, false) }
+        };
+    }
+
+    /// `known` as a part of the text of an f-string that says it, where it is a
+    /// text, a whole number or a truth; none for any other.
+    in_text(&this, known: &KnownValue) -> Option<string> {
+        const part: PartOfValue = this.part_of(known)?;
+        if (this.ctx.type_arena.holds_code(part.held)) { return Option::None; }
+        const kind: TypeKind = this.layout.kind_of(part.held);
+        return match (known.constant.value) {
+            CompileTimeValue::Integer(number) if (kind != TypeKind::Char)                                  => { this.number(number.bits, part.held, true) }
+            CompileTimeValue::Stored(_) if (kind == TypeKind::Int || kind == TypeKind::Bool)               => { this.value(part.contents?, part.at, part.held, true) }
+            CompileTimeValue::Stored(_) if (kind == TypeKind::String || part.held == this.formatted_type()) => {
+                const written: string = this.letters(part.contents?, part.at, this.layout.bytes(part.held))?;
+                Option::Some(Str::new(written).replace(Str::new("{"), Str::new("{{")).replace(Str::new("}"), Str::new("}}")).into_raw())
+            }
+            _                                                                                              => { Option::None }
+        };
+    }
+
+    /// What `known` leads to: a field of what is borrowed is one of what the borrow
+    /// leads to, as `field.get(![range]).min` is.  None where an address on the way
+    /// is not that of a value the compiler keeps.
+    private part_of(&this, known: &KnownValue) -> Option<PartOfValue> {
+        mut part: PartOfValue = PartOfValue {
+            held: known.held, at: 0,
+            contents: match (known.constant.value) { CompileTimeValue::Stored(block) => { Option::Some(this.contents_of(block)) } _ => { Option::None } },
+        };
+        for (position in known.path.iter()) {
+            const whole: PartOfValue = this.borrowed_by(part)?;
+            part = PartOfValue { held: this.layout.field_type(whole.held, position), contents: whole.contents, at: whole.at + this.layout.field_offset(whole.held, position) };
+        }
+        return Option::Some(part);
+    }
+
+    /// What `part` borrows, itself where it is no borrow; none where that is not
+    /// kept.
+    private borrowed_by(&this, part: PartOfValue) -> Option<PartOfValue> {
+        if (this.layout.kind_of(part.held) != TypeKind::Reference) { return Option::Some(part); }
+        const leads_to: &StaticAddress = ConstantText::address_in(part.contents?, part.at, this.layout.bytes(part.held))?;
+        return match (&leads_to.data) {
+            StaticData::Block(block, first) => { Option::Some(PartOfValue { held: this.layout.pointee(part.held), contents: Option::Some(this.contents_of(block)), at: first }) }
+            _                               => { Option::None }
+        };
+    }
+
+    private contents_of(&this, block: StaticBlockId) -> &StaticBytes { return &this.ctx.const_table.blocks[block.index].contents; }
+
+    /// The position of the field `name` of what `known` leads to; none where that
+    /// is no struct, or has none.
+    field_named(&this, known: &KnownValue, name: SymbolStr) -> Option<i64> {
+        const whole: PartOfValue = this.borrowed_by(this.part_of(known)?)?;
+        const shape: Type* = this.layout.type_of(whole.held);
+        if (shape == null || shape.kind != TypeKind::Struct) { return Option::None; }
+        const position: i64 = shape.as_struct().field_position(name);
+        return if (position < 0) { Option::None } else { Option::Some(position) };
+    }
+
+    /// The type an f-string is of; invalid in a program with none.
+    private formatted_type(&this) -> TypeRef {
+        const starts: DefId = this.ctx.declared.wellknown(LangItem::FormatNew);
+        if (!starts.is_valid()) { return TypeRef::invalid(); }
+        return this.ctx.type_arena.lookup(this.ctx.decl_index.func_type_of_def(starts)).as_function().return_type;
+    }
+
+    /// The value of type `held` that lies at `at` of `contents`.  Where it
+    /// stands `is_typed`, a number need not say its type.
+    private value(&this, contents: &StaticBytes, at: i64, held: TypeRef, is_typed: boolean) -> Option<string> {
+        const shape: Type* = this.layout.type_of(held);
+        if (shape == null) { return Option::None; }
+        match (shape.kind) {
+            TypeKind::Int | TypeKind::Bool | TypeKind::Char => {
+                return this.number(ConstantText::bits(contents, at, this.layout.bytes(held)), held, is_typed);
+            }
+            TypeKind::Float  => {
+                const bits: u128 = ConstantText::bits(contents, at, this.layout.bytes(held));
+                return this.real(FloatValue::from_bits(bits, this.layout.float_kind(held)?), held, is_typed);
+            }
+            TypeKind::String => { return Option::Some(f"\"{this.letters(contents, at, this.layout.bytes(held))?}\"".into_raw()); }
+            TypeKind::Tuple  => {
+                mut parts: [string] = [];
+                for (mut i: i64 = 0; i < this.layout.field_count(held); i++) {
+                    parts.push(this.value(contents, at + this.layout.field_offset(held, i), this.layout.field_type(held, i), false)?);
+                }
+                return Option::Some(f"({parts.join(", ")})".into_raw());
+            }
+            TypeKind::Array  => {
+                const each: TypeRef = shape.as_array().element;
+                mut elements: [string] = [];
+                for (mut i: i64 = 0; i < shape.as_array().size; i++) { elements.push(this.value(contents, at + i * this.layout.bytes(each), each, false)?); }
+                return Option::Some(f"[{elements.join(", ")}]".into_raw());
+            }
+            TypeKind::Struct if (held == this.formatted_type()) => {
+                const letters: string = this.letters(contents, at, this.layout.bytes(held)).unwrap_or("");
+                return Option::Some(f"f\"{Str::new(letters).replace(Str::new("{"), Str::new("{{")).replace(Str::new("}"), Str::new("}}"))}\"".into_raw());
+            }
+            TypeKind::Struct if (this.ctx.type_arena.default_array_element(held).is_valid()) => { return this.list(contents, at, held, is_typed); }
+            TypeKind::Struct => { return this.record(contents, at, held, shape.as_struct()); }
+            TypeKind::Enum   => { return this.variant(contents, at, held, shape.as_enum()); }
+            _                => { return Option::None; }
+        }
+    }
+
+    private static bits(contents: &StaticBytes, at: i64, count: i64) -> u128 {
+        mut bits: u128 = 0;
+        for (mut i: i64 = count - 1; i >= 0; i--) { bits = (bits << 8) | contents.bytes[at + i] as u128; }
+        return bits;
+    }
+
+    /// The number, the truth or the character of type `held` whose lowest bits
+    /// are those of `bits`.
+    private number(&this, bits: u128, held: TypeRef, is_typed: boolean) -> Option<string> {
+        return match (this.layout.kind_of(held)) {
+            TypeKind::Bool => { Option::Some(if ((bits & 1) != 0) { "true" } else { "false" }) }
+            TypeKind::Char => { Option::Some(f"{bits as u32 as char:?}".into_raw()) }
+            TypeKind::Int  => {
+                const kind: string = this.ctx.type_arena.resolve_display_name(held);
+                const suffix: string = if (is_typed || kind == "i32") { "" } else { kind };
+                const unused: u128 = 128 - this.layout.bytes(held) as u128 * 8;
+                const is_signed: boolean = kind[0] == 'i';
+                Option::Some(if (is_signed) { f"{(bits << unused) as i128 >> unused as i128}{suffix}" } else { f"{(bits << unused) >> unused}{suffix}" }.into_raw())
+            }
+            _              => { Option::None }
+        };
+    }
+
+    private real(&this, number: f64, held: TypeRef, is_typed: boolean) -> Option<string> {
+        // One that is no number, or has no end, has no literal.
+        if (number - number != 0.0) { return Option::None; }
+        const kind: string = this.ctx.type_arena.resolve_display_name(held);
+        const digits: String = if (kind == "f32") { f"{number as f32}" } else { f"{number}" };
+        const point: string = if (digits.contains(".") || digits.contains("e")) { "" } else { ".0" };
+        return Option::Some(f"{digits}{point}{if (is_typed || kind == "f64") { "" } else { kind }}".into_raw());
+    }
+
+    /// What lies first among the `count` bytes from `at` on of `contents` and is
+    /// an address.
+    private static address_in(contents: &StaticBytes, at: i64, count: i64) -> Option<&StaticAddress> {
+        for (address in contents.addresses.iterate_references()) { if (address.offset >= at && address.offset < at + count) { return Option::Some(address); } }
+        return Option::None;
+    }
+
+    /// The text that the value of `count` bytes at `at` of `contents` leads to, as
+    /// a literal writes what is between its quotes.
+    private letters(&this, contents: &StaticBytes, at: i64, count: i64) -> Option<string> {
+        const leads_to: &StaticAddress = ConstantText::address_in(contents, at, count)?;
+        match (&leads_to.data) {
+            // As the literal of the program it is writes it.
+            StaticData::Text(written, _) => { return Option::Some(written); }
+            _                            => { }
+        }
+        const quoted: String = f"{this.ctx.const_table.text_of(&leads_to.data)?.as_str():?}";
+        return Option::Some(String::from_str(quoted.byte_substring(1, quoted.length() - 1)).into_raw());
+    }
+
+    /// The array `held` that grows.  Where nothing around it says its type, a
+    /// variable of it does: `[1]` alone has a fixed size.
+    private list(&this, contents: &StaticBytes, at: i64, held: TypeRef, is_typed: boolean) -> Option<string> {
+        const each: TypeRef = this.ctx.type_arena.default_array_element(held);
+        const size: i64 = this.layout.bytes(each);
+        // An array is the address of its block and then its length.
+        const count: i64 = ConstantText::bits(contents, at + this.layout.field_offset(held, 1), 8) as i64;
+        mut elements: [string] = [];
+        match (ConstantText::address_in(contents, at, this.layout.bytes(held))) {
+            Option::Some(address) if (count > 0) => {
+                match (&address.data) {
+                    StaticData::Block(block, first) => {
+                        const lies_in: &StaticBytes = &this.ctx.const_table.blocks[block.index].contents;
+                        for (mut i: i64 = 0; i < count; i++) { elements.push(this.value(lies_in, first + i * size, each, true)?); }
+                    }
+                    _                                => { return Option::None; }
+                }
+            }
+            Option::None if (count > 0)          => { return Option::None; }
+            _                                    => { }
+        }
+        const written: string = f"[{elements.join(", ")}]".into_raw();
+        return Option::Some(if (is_typed) { written } else { f"{{ const items: {this.names.type_text(held)?} = {written}; items }}".into_raw() });
+    }
+
+    /// The value of the struct type `held`; none where the file may not name one
+    /// of its fields.
+    private record(&this, contents: &StaticBytes, at: i64, held: TypeRef, shape: StructType*) -> Option<string> {
+        const declared: DefId = this.ctx.decl_index.def_of(held, this.ctx.type_arena);
+        if (!declared.is_valid() || this.ctx.declared.declaration_of(declared) == null) { return Option::None; }
+        const is_here: boolean = this.ctx.module_graph.declaring_module(declared) == this.names.module;
+        mut fields: [string] = [];
+        for (mut i: i64 = 0; i < shape.fields.length(); i++) {
+            if (!is_here && shape.fields[i].visibility != Visibility::Public) { return Option::None; }
+            const written: string = this.value(contents, at + this.layout.field_offset(held, i), this.layout.field_type(held, i), true)?;
+            fields.push(f"{shape.fields[i].display_name(this.ctx.intern_table)}: {written}".into_raw());
+        }
+        const name: string = this.names.declared_type(declared);
+        return Option::Some(if (fields.is_empty()) { f"{name} {{ }}" } else { f"{name} {{ {fields.join(", ")} }}" }.into_raw());
+    }
+
+    private variant(&this, contents: &StaticBytes, at: i64, held: TypeRef, shape: EnumType*) -> Option<string> {
+        const declared: DefId = this.ctx.decl_index.def_of(held, this.ctx.type_arena);
+        if (!declared.is_valid()) { return Option::None; }
+        const bytes: i64 = this.layout.bytes(this.ctx.type_arena.enum_tag_type(shape));
+        const tag: u128 = ConstantText::bits(contents, at, bytes);
+        for (mut i: i64 = 0; i < shape.variants.length(); i++) {
+            const unused: u128 = 128 - bytes as u128 * 8;
+            if ((shape.variants[i].tag_value as u128 << unused) >> unused != tag) { continue; }
+            const name: string = f"{this.names.declared_type(declared)}::{shape.variants[i].display_name(this.ctx.intern_table)}".into_raw();
+            mut held_by_it: [string] = [];
+            for (mut k: i64 = 0; k < this.layout.payload_count(held, i); k++) {
+                held_by_it.push(this.value(contents, at + this.layout.payload_offset(held, i, k), this.layout.payload_type(held, i, k), true)?);
+            }
+            return Option::Some(if (held_by_it.is_empty()) { name } else { f"{name}({held_by_it.join(", ")})".into_raw() });
+        }
+        return Option::None;
+    }
+}

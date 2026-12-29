@@ -7,15 +7,48 @@
 namespace compiler::parser::cursor;
 
 import compiler::lex::{ Lexer, Token, TokenType };
-import compiler::diag::{ Diagnostic, ErrorCode, SourceSpan };
-import compiler::ast::{ DeclarationNode, StaticAssertItem };
+import compiler::diag::{ Diagnostic, ErrorCode, PastedFrom, SourceSpan, Suggestion };
+import compiler::ast::{ AwaitedImplementation, DeclarationNode, ExpressionNode, InsertedInItems, InsertedPart, NodeRun, RunExpr, WrittenName };
 import compiler::modules::{ SourceContext };
+import compiler::parser::{ UnavailableForm };
 import compiler::names::{ SymbolStr };
 import std::collections::string::{ String };
 import std::collections::str::{ Str };
 import std::fmt;
 import std::fmt::display::{ Display };
 
+/// A name just read: written, or inserted with `$`.
+type struct ReadName {
+    name:  WrittenName;
+    /// The first token of it, or the one found where a name was expected.
+    token: Token;
+    span:  SourceSpan;
+}
+
+/// Where an item begins, and what there was before it.
+type struct ItemOpened {
+    /// The position of its first token.
+    at:       i64;
+    nodes:    NodeRun;
+    /// How many names `$` had inserted, and how many implementations waited.
+    inserted: i64;
+    awaited:  i64;
+}
+
+/// A name that a `#const` or a `#for` in a body gives to what is known there.
+type struct NameInBody {
+    name:  SymbolStr;
+    /// How many scopes it is in.
+    depth: int;
+}
+
+/// Code that runs while compiling, or a macro's call, outside every body.
+type struct CodeOutsideBodies {
+    code:            ExpressionNode*;
+    /// Whether it names a type parameter of the item it is written in, in a
+    /// member that is still to be made of what it gives.
+    names_parameter: boolean;
+}
 
 /// The recursive-descent parser over one file's tokens.
 type struct Parser {
@@ -24,6 +57,12 @@ type struct Parser {
     source_file:   string;
     ctx:           mut SourceContext*;
     panic_mode:    boolean;
+    /// Where the parser last gave up on what it read; -1 before it has.
+    gave_up_at:    i64;
+    /// Where a value is read after a `<` and a `>` that follow a name, as those
+    /// around generic arguments do, and that `<`; -1 before any is.
+    angles_end:    i64;
+    angles_open:   SourceSpan;
     error_count:   int;
     scope_depth:   int;
     brace_depth:   int;
@@ -102,18 +141,81 @@ type struct Parser {
     current_type_name: string;
 
 
-    /// Module-scope `static_assert(...)` items collected during the top-level
-    /// parse and attached to the ProgramNode before it is returned. Kept off
-    /// the statement stream so they need no item kind or walker handling.
-    static_assert_items: [StaticAssertItem*];
-
     /// The implementations a type's `with [...]` clause generated, waiting
     /// to be listed among the module's items beside the type.
     derived_implementations: [DeclarationNode*];
 
-    /// Whether the tokens are text the compiler wrote, a `with` clause's
-    /// implementation: each method parsed from them is marked `generated`.
-    writes_generated: boolean;
+    /// The forms read that nothing expands, in the order they end, none of
+    /// them inside another.
+    unavailable_forms: [UnavailableForm];
+
+    /// `target: #struct` of the attribute macro whose body is being read;
+    /// null outside one.
+    attribute_target: DeclarationNode*;
+    /// Whether the code of that attribute replaces it, as far as it is read.
+    has_replacement: boolean;
+    /// Whether what is read is the new body of a function.
+    in_replacement: boolean;
+    /// Whether what is read is the block of `#execute`, and no function in it.
+    in_execute: boolean;
+    /// Whether what is read is what a type is given in place of its fields or variants.
+    in_contents: boolean;
+    /// Whether what is read is the code of an attribute whose target was refused.
+    has_refused_target: boolean;
+
+    /// Whether the body of a macro that is called is being read, where `$`
+    /// inserts.
+    in_macro: boolean;
+
+    /// The token at which the parameter of a macro being read may say that it
+    /// takes code, `#block`; -1 while no such parameter is being read.
+    code_type_position: i64;
+
+    /// Whether what is read is a text that is made into code while compiling:
+    /// all of it is one piece of code.
+    reads_text: boolean;
+
+    /// The code that runs while compiling and that was read outside every body.
+    code_outside_bodies: [CodeOutsideBodies] = [];
+
+    /// The names of the type parameters of the item whose members are read.
+    item_parameters: [string] = [];
+
+    /// Whether what is read is items in the braces of a form or of code, whose
+    /// names `$` may insert.
+    in_form_items: boolean = false;
+
+    /// Whether what is read is a declaration in code, which is read once more
+    /// with all that is around it.
+    is_read_again: boolean = false;
+
+    /// The names that `#const` and `#for` declared so far in the bodies around the
+    /// cursor.  What `$` inserts by one is known in the body alone.
+    names_in_bodies: [NameInBody] = [];
+    /// The names of the `#for`s around the cursor whose items are written out, `["a", "b"]`
+    /// or `0..3`: each is a value, and no piece of the program.
+    named_values: [string] = [];
+
+    /// What `$` inserted in them so far where a name or a type stands.
+    inserted_names: [InsertedInItems] = [];
+
+    /// The implementations that wait for such a name, or for the members of a type.
+    awaited_implementations: [AwaitedImplementation] = [];
+
+    /// Whether an attribute that a program declares is above the item that is read, or
+    /// above a form around it: it may give a type other fields or variants.
+    has_attribute_above: boolean = false;
+
+    /// Whether what is read is the text of an implementation that a `with` clause asks
+    /// for, which may name a type by a value that has it.
+    is_derived_text: boolean = false;
+
+    /// What puts what is read where it is; null for a file's own.
+    pasted: PastedFrom* = null;
+
+    /// Whether the item being read holds a form among its members, which says what
+    /// they are once it is decided.
+    waits_for_members: boolean = false;
 }
 
 implement struct Parser {
@@ -125,6 +227,9 @@ implement struct Parser {
             source_file:            source_file,
             ctx:                    ctx,
             panic_mode:             false,
+            gave_up_at:             -1,
+            angles_end:             -1,
+            angles_open:            SourceSpan::none(),
             error_count:            0,
             scope_depth:            0,
             brace_depth:            0,
@@ -140,9 +245,17 @@ implement struct Parser {
             pending_doc_comments:   [],
             last_doc_end_line:      -1,
             current_type_name:      "",
-            static_assert_items:    [],
             derived_implementations: [],
-            writes_generated:       false,
+            unavailable_forms:      [],
+            attribute_target:       null,
+            has_replacement:        false,
+            in_replacement:         false,
+            in_execute:             false,
+            in_contents:            false,
+            has_refused_target:     false,
+            in_macro:               false,
+            code_type_position:     -1,
+            reads_text:             false,
         };
     }
 
@@ -189,7 +302,7 @@ implement struct Parser {
             TokenType::RBrace   => { this.brace_depth -= 1; }
             TokenType::LParen   => { this.paren_depth += 1; }
             TokenType::RParen   => { this.paren_depth -= 1; }
-            TokenType::LSquare  => { this.bracket_depth += 1; }
+            TokenType::LSquare | TokenType::BangBracket => { this.bracket_depth += 1; }
             TokenType::RSquare  => { this.bracket_depth -= 1; }
             _ => {}
         }
@@ -239,7 +352,8 @@ implement struct Parser {
     /// Expect and consume a token of the given kind.
     /// Reports an error and enters panic mode if the token doesn't match.
     ///
-    /// The error offers no inserted token: where the parser stopped is not
+    /// The error offers no inserted token, but for a `;` that is all that is
+    /// missing (`begins_after_a_semicolon`): where the parser stopped is not
     /// always where the token is missing.  A value-yielding `{ x }` nested
     /// below an arm stops at its `}` wanting a `;`, and after a refused arm
     /// the next `_ => {` stops at `{` wanting `=>`; inserting either breaks
@@ -249,8 +363,121 @@ implement struct Parser {
             return this.advance();
         }
 
-        this.error_expected(message);
+        // Where a `{` may stand as well, it is not known which is missing.
+        if (kind == TokenType::Semicolon && message == "`;`" && this.begins_after_a_semicolon()) { this.refuse_missing_semicolon(); } else { this.error_expected(message); }
         return this.current();
+    }
+
+    /// Whether what stands at the cursor begins something of its own, so that
+    /// a `;` missing before it is all that is wrong: a statement, a
+    /// declaration, an `#if` or `#for`, a line, or the end of the braces.  Braces on the same line
+    /// are what is before them wants, as in `unsafe { .. }`.
+    private begins_after_a_semicolon(&this) -> boolean {
+        const last: i64 = this.last_consumed_index();
+        if (last < 0 || this.reads_text) { return false; }
+        if (this.check(TokenType::LBrace) && this.current().line == this.tokens[last].line) { return false; }
+        return this.is_at_end() || this.check(TokenType::RBrace) || this.is_statement_start() || this.is_declaration_start() || this.at_form()
+            || this.current().line > this.tokens[last].line;
+    }
+
+    /// Report that the `;` after the last token consumed is missing: at that
+    /// token's end where what follows is on another line, which may be far
+    /// below, and otherwise at what was found.
+    private refuse_missing_semicolon(mut &this) -> void {
+        const is_told: boolean = this.is_told_here();
+        this.give_up_here();
+        // An `#if` or a `#for` is read whole: nothing in it is to be skipped.
+        if (this.at_form()) { this.panic_mode = false; }
+        this.error_count += 1;
+        if (is_told) { return; }
+        const last: Token = this.tokens[this.last_consumed_index()];
+        const end: SourceSpan = this.end_of_last_consumed();
+        const message: String = f"expected `;`, found {this.found(this.current())}";
+        // After another mistake a `}` may close what was not read.
+        const is_sure: boolean = this.error_count == 1 || !this.check(TokenType::RBrace);
+        const is_below: boolean = is_sure && (this.is_at_end() || this.current().line > last.line);
+        mut diag: Diagnostic = Diagnostic::error(ErrorCode::E0100_EXPECTED_TOKEN, message.clone());
+        diag = if (is_below) { diag.at_with_label(end, "a `;` is missing here") } else { diag.at_with_label(this.current_span(), message) };
+        this.ctx.diagnostics.emit(if (is_sure) { diag.suggest(Suggestion::machine_applicable(end, ";", "end it with `;`")) } else { diag });
+    }
+
+    /// How many tokens the name `offset` tokens ahead takes, written or
+    /// inserted; 0 when none is there.  A keyword is no name here.
+    name_length(&this, offset: i64) -> i64 {
+        if (this.peek_at(offset).kind == TokenType::Identifier) { return 1; }
+        return this.insertion_length(offset);
+    }
+
+    /// `name_length` where a member is named, which a keyword may do.
+    member_name_length(&this, offset: i64) -> i64 {
+        if (this.peek_at(offset).kind.is_keyword()) { return 1; }
+        return this.name_length(offset);
+    }
+
+    /// Read what is at the cursor as a name, a keyword too: the caller has
+    /// seen that a name is there.
+    take_name(mut &this, part: InsertedPart) -> ReadName {
+        const taken: ReadName = this.take_name_or_code();
+        this.note_inserted_name(&taken, part);
+        return taken;
+    }
+
+    /// `take_name` where `$` may insert the name, or a whole value or type: the
+    /// caller notes one that may not stand there once it has seen what follows
+    /// (`note_inserted_name`).
+    take_name_or_code(mut &this) -> ReadName {
+        const start: Token = this.current();
+        if (this.insertion_length(0) > 0) {
+            const inserted: ExpressionNode* = this.parse_insertion();
+            return ReadName { name: WrittenName::insertion(inserted), token: start, span: inserted.span };
+        }
+        this.advance();
+        return ReadName { name: WrittenName::spelled(this.intern_lexeme(start)), token: start, span: this.span_from_token(start) };
+    }
+
+    /// Read a name.  Where none is, the error says `what` was expected, and
+    /// the name is the token found there, which is not consumed.
+    read_name(mut &this, what: string) -> ReadName {
+        const name: ReadName = this.read_name_or_code(what);
+        this.note_inserted_name(&name, InsertedPart::Name);
+        return name;
+    }
+
+    /// `read_name` where `$` may insert the name.
+    read_name_or_code(mut &this, what: string) -> ReadName {
+        if (this.name_length(0) > 0) { return this.take_name_or_code(); }
+        if (this.opens_failed_name(0)) {
+            const open: Token = this.current();
+            this.refuse_failed_name();
+            return ReadName { name: WrittenName::spelled(this.intern_lexeme(open)), token: open, span: this.span_from(open) };
+        }
+        const found: Token = this.consume(TokenType::Identifier, what);
+        return ReadName { name: WrittenName::spelled(this.intern_lexeme(found)), token: found, span: this.span_from_token(found) };
+    }
+
+    /// `read_name` where a keyword is a name too, which stands where `part` says.
+    read_member_name(mut &this, what: string, part: InsertedPart) -> ReadName {
+        const name: ReadName = this.read_member_name_or_code(what);
+        this.note_inserted_name(&name, part);
+        return name;
+    }
+
+    /// `read_member_name` where `$` may insert the name.
+    read_member_name_or_code(mut &this, what: string) -> ReadName {
+        if (this.current().kind.is_keyword()) { return this.take_name_or_code(); }
+        return this.read_name_or_code(what);
+    }
+
+    /// Read the name of a declaration, which stands where `part` says.
+    /// One that is put together without the parentheses that takes is refused.
+    read_declared_name(mut &this, what: string, part: InsertedPart) -> ReadName {
+        const length: i64 = this.loose_name_length(0);
+        if (length > 0) {
+            const first: Token = this.current();
+            this.refuse_loose_name(length);
+            return ReadName { name: WrittenName::spelled(this.intern_lexeme(first)), token: first, span: this.span_from(first) };
+        }
+        return if (part == InsertedPart::Name) { this.read_name(what) } else { this.read_member_name(what, part) };
     }
 
     /// Check if we've reached the end of the token stream.
@@ -268,7 +495,7 @@ implement struct Parser {
             this.source_file,
             tok.line as u32, tok.column as u32,
             tok.line as u32, end_col
-        );
+        ).pasted_by(this.pasted);
     }
 
     /// Get the span of the current token.
@@ -292,7 +519,7 @@ implement struct Parser {
                 this.source_file,
                 start.line as u32, start.column as u32,
                 end_tok.line as u32, end_col
-            );
+            ).pasted_by(this.pasted);
         }
         return this.span_from_token(start);
     }
@@ -427,11 +654,74 @@ implement struct Parser {
     }
 
 
-    /// Report an error at the current position.
-    report_error<T>(mut &this, code: ErrorCode, message: T) -> void where T: Display {
+    /// Give up on what stands at the cursor, which an error is reported about:
+    /// what is read next is skipped to where something else begins.
+    give_up_here(mut &this) -> void {
         this.panic_mode = true;
+        this.gave_up_at = this.pos;
+    }
+
+    /// Go on at the cursor after a refusal that says all that is wrong up to it, the
+    /// `;` that is missing there too.
+    told_at_end(mut &this) -> void {
+        this.panic_mode = false;
+        this.gave_up_at = this.pos;
+    }
+
+    /// Read the `;` that ends the expression just read, unless `told_at_end` was said of it.
+    ///
+    /// Before a `}` the expression may be meant as the value of its block, and
+    /// a name alone may be a misspelt keyword: a `;` would mend neither.
+    consume_end(mut &this) -> void {
+        if (this.is_told_here() && !this.panic_mode && !this.check(TokenType::Semicolon)) { return; }
+        if (this.check(TokenType::RBrace) && !this.is_told_here()) {
+            this.refuse_value_unused();
+            return;
+        }
+        if (!this.check(TokenType::Semicolon) && this.is_after_name_alone()) {
+            this.error_expected("`;`");
+            return;
+        }
+        this.consume(TokenType::Semicolon, "`;`");
+    }
+
+    /// Report that the expression just read, the last of a block that gives no
+    /// value, does not end with `;`.
+    private refuse_value_unused(mut &this) -> void {
+        this.give_up_here();
         this.error_count += 1;
-        this.ctx.diagnostics.error_at(code, message, this.current_span());
+        const message: String = f"expected `;`, found {this.found(this.current())}";
+        const refusal: Diagnostic = Diagnostic::error(ErrorCode::E0100_EXPECTED_TOKEN, message.clone()).at_with_label(this.current_span(), message);
+        const giver: string = if (this.in_execute) { f"`#{RunExpr::EXECUTE}`".into_raw() } else { "a function" };
+        this.ctx.diagnostics.emit(refusal.help(
+            f"this block gives no value, so its last expression ends with `;` as any statement does; {giver} gives its value with `return`"));
+    }
+
+    /// Whether what was just read is one name, with nothing of the same
+    /// statement before it.
+    private is_after_name_alone(&this) -> boolean {
+        const last: i64 = this.last_consumed_index();
+        if (last < 0 || this.tokens[last].kind != TokenType::Identifier) { return false; }
+        mut before: i64 = last - 1;
+        while (before >= 0 && Parser::is_comment(this.tokens[before].kind)) { before--; }
+        if (before < 0) { return true; }
+        return match (this.tokens[before].kind) {
+            TokenType::Semicolon | TokenType::LBrace | TokenType::RBrace => { true }
+            _                                                            => { false }
+        };
+    }
+
+    /// Whether an error is told of what stands at the cursor.
+    is_told_here(&this) -> boolean { return this.gave_up_at == this.pos; }
+
+    /// Report an error at the current position, unless one is told there.
+    report_error<T>(mut &this, code: ErrorCode, message: T) -> void where T: Display {
+        // What is missing where an error is, or where a text ends after one, is
+        // that one's doing.
+        const is_told: boolean = this.is_told_here() || (this.reads_text && this.error_count > 0 && this.is_at_end());
+        this.give_up_here();
+        this.error_count += 1;
+        if (!is_told) { this.ctx.diagnostics.error_at(code, message, this.current_span()); }
     }
 
     /// Report a construct that parses cleanly but is not allowed here.
@@ -444,18 +734,21 @@ implement struct Parser {
         this.ctx.diagnostics.error_at(code, message, span);
     }
 
+    /// `tok` as a message says what was found: as it is written, or the end of
+    /// the file or of a text that is made into code.
+    found(&this, tok: Token) -> string {
+        if (this.reads_text && tok.source_length == 0) { return "the end of the text"; }
+        return if (tok.kind == TokenType::EOF) { "the end of the file" } else { f"`{tok.lexeme}`".into_raw() };
+    }
+
     /// Report "expected X, found Y" error.
     error_expected(mut &this, expected: string) -> void {
-        const tok: Token = this.current();
-        const message: String = fmt::format("expected %s, found `%s`", expected, tok.lexeme);
-        this.report_error(ErrorCode::E0100_EXPECTED_TOKEN, message);
+        this.report_error(ErrorCode::E0100_EXPECTED_TOKEN, f"expected {expected}, found {this.found(this.current())}");
     }
 
     /// Report "unexpected token X" error.
     error_unexpected(mut &this) -> void {
-        const tok: Token = this.current();
-        const message: String = fmt::format("unexpected token `%s`", tok.lexeme);
-        this.report_error(ErrorCode::E0101_UNEXPECTED_TOKEN, message);
+        this.report_error(ErrorCode::E0101_UNEXPECTED_TOKEN, f"unexpected token {this.found(this.current())}");
     }
 
 
@@ -477,7 +770,7 @@ implement struct Parser {
             }
 
             // Sync at statement starts
-            if (this.is_statement_start()) {
+            if (this.is_statement_start() || this.at_form()) {
                 return;
             }
 
@@ -503,16 +796,13 @@ implement struct Parser {
     /// for a keyword that opens a statement or an expression (`match`,
     /// `delete`, `return`, ...): every use of the name would read as that
     /// keyword, so the declaration names something nothing can reach.  A
-    /// word reserved for a future form (`macro`, `tuple`, ...) is refused
+    /// word reserved for a future form (`auto`, `tuple`, ...) is refused
     /// too: a program naming something by it would change meaning when the
     /// form arrives.  A keyword that opens nothing and is kept for nothing
     /// (`default`, `string`) stays a legal name.  A member is named after
     /// `.` or `::` and never reaches this check.
     refuse_declaration_keyword_name(mut &this, tok: Token, what: string) -> void {
-        if (!Parser::opens_declaration(tok.kind) && !Parser::opens_expression_or_statement(tok.kind)
-            && !Parser::reserved_for_future_use(tok.kind)) {
-            return;
-        }
+        if (Parser::names(tok.kind, InsertedPart::Function)) { return; }
         this.report_invalid_at(ErrorCode::E0100_EXPECTED_TOKEN,
             fmt::format("expected %s, found `%s`, which is a reserved word", what, tok.lexeme),
             this.span_from_token(tok));
@@ -534,6 +824,19 @@ implement struct Parser {
         diag = diag.at_with_label(this.span_from_token(tok), "a type's name");
         diag = diag.help("a primitive type's name always means the type, so a path through it reaches the type's items and never a value; choose another name");
         this.ctx.diagnostics.emit(diag);
+    }
+
+    /// Whether a keyword of `kind` may be the name that stands where `part` says.
+    static names(kind: TokenType, part: InsertedPart) -> boolean {
+        return match (part) {
+            InsertedPart::Name | InsertedPart::Variant     => { false }
+            InsertedPart::Member                           => { true }
+            InsertedPart::Function                         => {
+                !Parser::opens_declaration(kind) && !Parser::opens_expression_or_statement(kind) && !Parser::reserved_for_future_use(kind)
+            }
+            InsertedPart::Value                            => { !kind.names_scalar_type() && Parser::names(kind, InsertedPart::Function) }
+            InsertedPart::Type | InsertedPart::Implemented => { kind.is_primitive_type() }
+        };
     }
 
     /// Whether a token of `kind` opens a declaration.
@@ -559,6 +862,7 @@ implement struct Parser {
             TokenType::KwIntrinsic => { true }
             TokenType::KwStatic    => { true }
             TokenType::KwAsync     => { true }
+            TokenType::KwMacro     => { true }
             _                      => { false }
         };
     }
@@ -605,7 +909,6 @@ implement struct Parser {
             TokenType::KwUnsigned => { true }
             TokenType::KwTuple    => { true }
             TokenType::KwOptional => { true }
-            TokenType::KwMacro    => { true }
             _                     => { false }
         };
     }
@@ -629,8 +932,106 @@ implement struct Parser {
         };
     }
 
-    /// Check if current token is a keyword that starts a statement (excludes LBrace).
-    /// Used in match arm blocks where '{' could be an expression block.
+    /// Whether a block or an `asm` block starts here, alone or below the
+    /// directives written on it.
+    opens_block_statement(&this) -> boolean {
+        return this.check(TokenType::LBrace) || this.check(TokenType::BangBracket) || this.check(TokenType::KwAsm);
+    }
+
+    /// How far ahead the token after what closes the bracket `offset` tokens
+    /// ahead is; the end of the file where nothing closes it.
+    after_group(&this, offset: i64) -> i64 {
+        mut depth: i64 = 0;
+        mut at: i64 = offset;
+        loop {
+            match (this.peek_at(at).kind) {
+                TokenType::EOF => { return at; }
+                TokenType::LBrace | TokenType::LParen | TokenType::LSquare | TokenType::BangBracket => { depth += 1; }
+                TokenType::RBrace | TokenType::RParen | TokenType::RSquare                          => { depth -= 1; }
+                _                                                                                   => { }
+            }
+            at += 1;
+            if (depth == 0) { return at; }
+        }
+    }
+
+    /// Consume the token at the cursor, and what follows up to what closes it where
+    /// it is a bracket.
+    pass_group(mut &this) -> void {
+        const ends: i64 = this.pos + this.after_group(0);
+        while (this.pos < ends) { this.advance(); }
+    }
+
+    /// How far ahead the `{` that opens the body of a condition or a subject
+    /// is, which begins `offset` tokens ahead; -1 where no `{` follows it.
+    private body_after(&this, offset: i64) -> i64 {
+        if (this.peek_at(offset).kind == TokenType::LParen) {
+            const after: i64 = this.after_group(offset);
+            return if (this.peek_at(after).kind == TokenType::LBrace) { after } else { -1 };
+        }
+        mut at: i64 = offset;
+        loop {
+            match (this.peek_at(at).kind) {
+                TokenType::LBrace                                                                     => { return at; }
+                TokenType::EOF | TokenType::Semicolon | TokenType::RBrace | TokenType::RParen | TokenType::RSquare => { return -1; }
+                TokenType::LParen | TokenType::LSquare | TokenType::BangBracket                       => { at = this.after_group(at); }
+                _                                                                                     => { at += 1; }
+            }
+        }
+    }
+
+    /// Whether the block being read ends `offset` tokens ahead: at its `}`, or
+    /// where the text it is all of does.
+    ends_block(&this, offset: i64) -> boolean {
+        const kind: TokenType = this.peek_at(offset).kind;
+        return kind == TokenType::RBrace || (this.reads_text && kind == TokenType::EOF);
+    }
+
+    /// Whether the `if` at the cursor is the last statement of its block, with
+    /// every branch in braces.
+    is_last_if(&this) -> boolean {
+        mut at: i64 = 0;
+        loop {
+            const body: i64 = this.body_after(at + 1);
+            if (body < 0) { return false; }
+            at = this.after_group(body);
+            if (this.peek_at(at).kind != TokenType::KwElse) { break; }
+            at += 1;
+            if (this.peek_at(at).kind == TokenType::KwIf) { continue; }
+            if (this.peek_at(at).kind != TokenType::LBrace) { return false; }
+            at = this.after_group(at);
+            break;
+        }
+        return this.ends_block(at);
+    }
+
+    /// Whether the `match` at the cursor, or the `static match`, is the last
+    /// statement of its block.
+    is_last_match(&this) -> boolean {
+        const body: i64 = this.body_after(if (this.check(TokenType::KwStatic)) { 2 } else { 1 });
+        return body >= 0 && this.ends_block(this.after_group(body));
+    }
+
+    /// Whether the block at the cursor is the last statement of its block.
+    is_last_block(&this) -> boolean {
+        return this.check(TokenType::LBrace) && this.ends_block(this.after_group(0));
+    }
+
+    /// Whether the block `offset` tokens ahead, which begins a statement, is
+    /// followed by what only goes on with a value.
+    is_block_continued(&this, offset: i64) -> boolean {
+        const next: TokenType = this.peek_at(this.after_group(offset)).kind;
+        return match (next) {
+            TokenType::Period | TokenType::Question | TokenType::QuestionQuestion | TokenType::KwAs | TokenType::PipeGreater
+                | TokenType::LessPipe => { true }
+            TokenType::DotDot | TokenType::DotDotEq => { false }
+            // Assignments bind loosest, and a block is no place.
+            _ => { next.binary_precedence() > 1 && !next.is_unary_prefix_op() }
+        };
+    }
+
+    /// Check if current token is a keyword that starts a statement no
+    /// expression is spelled as.
     is_statement_keyword(&this) -> boolean {
         const kind: TokenType = this.current().kind;
         return match (kind) {
@@ -746,6 +1147,7 @@ implement struct Parser {
     /// Decrement scope depth.
     exit_scope(mut &this) -> void {
         this.scope_depth -= 1;
+        this.forget_names_past(this.scope_depth);
     }
 
     /// Handle `>>` splitting for nested generics.

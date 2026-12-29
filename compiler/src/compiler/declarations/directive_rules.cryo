@@ -69,6 +69,7 @@ type enum DirectiveTarget {
     /// with no declaration after it.
     Module;
     Function;
+    Macro;
     /// A method of a struct, a union or an implementation.
     Method;
     TraitMethod;
@@ -85,6 +86,7 @@ type enum DirectiveTarget {
     /// An `extern` block, or a function declared in one.
     Extern;
     Import;
+    StaticAssertion;
 }
 
 implement enum DirectiveTarget {
@@ -92,6 +94,7 @@ implement enum DirectiveTarget {
         return match (this) {
             DirectiveTarget::Module         => { "module" }
             DirectiveTarget::Function       => { "function" }
+            DirectiveTarget::Macro          => { "macro" }
             DirectiveTarget::Method         => { "method" }
             DirectiveTarget::TraitMethod    => { "trait method" }
             DirectiveTarget::Field          => { "field" }
@@ -105,6 +108,7 @@ implement enum DirectiveTarget {
             DirectiveTarget::Implementation => { "impl block" }
             DirectiveTarget::Extern         => { "extern block" }
             DirectiveTarget::Import         => { "import" }
+            DirectiveTarget::StaticAssertion => { "static assertion" }
         };
     }
 
@@ -323,6 +327,14 @@ type struct DirectiveRules {
             "functions_only" => {
                 this.takes_none(directive);
                 this.placed(directive, DirectiveRules::applies_unconditionally(name, target), "extern module", target);
+            }
+            "windows" | "linux" | "macos" | "unix" | "config" | "target" | "not" if (target == DirectiveTarget::Field) => {
+                const gate: string = if (directive.arguments.is_empty()) { "" } else { "(...)" };
+                // No edit is offered: one that takes the gate away leaves the
+                // field on every platform.
+                this.ctx.emit_diagnostic(Diagnostic::error(ErrorCode::E0151_DIRECTIVE_MISPLACED, f"directive `![{name}]` does not apply to a field")
+                    .at(directive.span)
+                    .help(f"gate a constant instead, and put the field in an `#if` that asks it: `![{name}{gate}] const HAS_FIELD: boolean = true;`, the same constant as `false` for the other platforms, and `#if HAS_FIELD {{ ... }}` around the field"));
             }
             "windows" | "linux" | "macos" | "unix" => { this.takes_none(directive); }
             "config"     => { this.config(directive, target); }
@@ -613,34 +625,17 @@ type struct DirectiveRules {
     private unknown(&this, directive: &Directive, target: DirectiveTarget) -> void {
         const name: string = directive.name.as_string();
         mut diag: Diagnostic = Diagnostic::warning(ErrorCode::E0153_DIRECTIVE_UNKNOWN, fmt::format(
-            "unknown directive `![%s]`: no built-in with that name; the directive is recorded but has no effect", name));
-        diag = diag.at(directive.span);
-        const known: [string] = [
-            "inline", "noinline", "caller_location", "entry", "test", "ignore",
-            "should_panic", "test_child", "config", "deprecated", "align",
-            "repr", "link", "symbol", "no_mangle", "weak", "naked", "section",
-            "target", "allow", "warn", "deny",
-            "implicit", "functions_only",
-            "windows", "linux", "macos", "unix", "not", "language", "must_use"
-        ];
-        mut views: [Str] = [];
-        for (mut i: i64 = 0; i < known.length(); i++) { views.push(known[i]); }
-        match (find_best_candidate(name, &views)) {
-            Option::Some(best) => {
-                // The span covers `![name(...)]` whole, and nothing may stand
-                // between `![` and the name, so the name starts two bytes in.
-                const column: u32 = directive.span.start_col + 2;
-                const named: SourceSpan = SourceSpan::new(directive.span.file, directive.span.start_line, column,
-                    directive.span.start_line, column + name.length() as u32);
-                // The edit renames the directive and keeps its arguments, so it
-                // is offered only where the new name is certain to be accepted.
-                const applicable: boolean = directive.arguments.is_empty()
-                    && DirectiveRules::applies_unconditionally(known[best], target);
-                diag = diag.similar_name(known[best], "directive", named, applicable);
-            }
-            Option::None => { }
-        }
-        this.ctx.emit_diagnostic(diag);
+            "unknown directive `![%s]`: it is no built-in, and no attribute of that name is in scope; it has no effect", name));
+        diag = diag.at_with_label(directive.span, "nothing declares it");
+        // The edit renames the directive and keeps its arguments, so it is offered
+        // only where the new name is certain to be accepted.
+        const is_given: boolean = directive.is_given;
+        const leaf: Str = match (Str::new(name).split_once_from_end("::")) {
+            Option::Some(parts) => { parts.second }
+            Option::None        => { Str::new(name) }
+        };
+        this.ctx.names.warn_undeclared(directive.name_span, this.ctx.names.with_attribute_meant(diag, this.ctx.intern_table.intern(leaf), directive.name_span, this.module_,
+            (meant: string) -> boolean { return !is_given && DirectiveRules::applies_unconditionally(meant, target); }));
     }
 
     // ---- What a directive asks of its declaration ----
@@ -722,6 +717,10 @@ type struct DirectiveRules {
             return;
         }
         const name: string = directive.name.as_string();
+        if (!Directive::is_built_in(name)) {
+            this.unknown(directive, DirectiveTarget::TraitMethod);
+            return;
+        }
         if (directive.is("caller_location")) {
             if (has_body) {
                 this.takes_none(directive);
@@ -745,6 +744,10 @@ type struct DirectiveRules {
             return;
         }
         const name: string = directive.name.as_string();
+        if (!Directive::is_built_in(name)) {
+            this.unknown(directive, DirectiveTarget::Variant);
+            return;
+        }
         this.misplaced(directive,
             fmt::format("directive `![%s]` does not apply to an enum variant; a variant takes only `![language]`", name),
             f"remove the misplaced `![{name}]` directive");
@@ -828,7 +831,7 @@ type struct DirectiveRules {
     /// a test stands in one of them.  Asked of a project's build alone: a
     /// file checked by itself has no place in a project, and the standard
     /// library's files are in none.
-    test_placement(&this, file: string, marks: &TestMarks) -> void {
+    test_placement(&this, file: string, opens_module: boolean, marks: &TestMarks) -> void {
         if (this.ctx.project_config == null) { return; }
         const checking: boolean = match (this.ctx.options.mode) {
             CompileMode::Check => { true }
@@ -841,11 +844,11 @@ type struct DirectiveRules {
         const root: string = this.ctx.project_config.project_root;
         const in_tests: boolean = root.length() > 0
             && written_in.starts_with(Path::from(root).join("tests").as_path());
-        if (marks.testing_module && !in_tests) {
+        if (opens_module && marks.testing_module && !in_tests) {
             this.ctx.emit_error(ErrorCode::E0151_DIRECTIVE_MISPLACED, fmt::format(
                 "directive `![config(testing)]` may only appear on a namespace inside `tests/`; this file is at `%s`", file));
         }
-        if (in_tests && !marks.testing_module) {
+        if (opens_module && in_tests && !marks.testing_module) {
             this.ctx.emit_error(ErrorCode::E0151_DIRECTIVE_MISPLACED, fmt::format(
                 "file under `tests/` is missing the `![config(testing)]` namespace marker (`%s`)", file));
         }

@@ -6,7 +6,7 @@
 ///! The kinds: `definition`, `hover` and `expandHover`, `completion`,
 ///! `references` and `documentHighlight` (a set of location starts),
 ///! `diagnostics` (the published set, by code and start, with optional
-///! message text), `documentSymbol` and `workspaceSymbol` (names, nested
+///! message text and related places), `documentSymbol` and `workspaceSymbol` (names, nested
 ///! ones as `Parent/child`; a document symbol must also select inside its
 ///! own range), `semanticTokens` (the token starting at each marker, with
 ///! the modifiers it must carry), `inlayHints` (the label at each marker),
@@ -29,6 +29,31 @@ import cryogate::core::text::{ Text };
 import cryogate::lsp::fixture::{ Fixture };
 import cryogate::lsp::reading::{ Reading };
 import cryogate::lsp::wire::{ Locations, Position };
+
+/// A text a published diagnostic must hold.
+public type struct SaidText {
+    /// The diagnostic's key.
+    public diagnostic: String;
+    /// The place of the related information that says it; none for the
+    /// diagnostic's own message.
+    public place:      Option<String>;
+    public text:       String;
+
+    /// Whether `diagnostic` holds the text where it must.
+    public held_by(&this, diagnostic: Value*) -> boolean {
+        match (&this.place) {
+            Option::None        => { return Reading::text(diagnostic, Str::new("message")).contains(this.text.as_str()); }
+            Option::Some(place) => {
+                for (related in Reading::elements(diagnostic, Str::new("relatedInformation")).iterate_references()) {
+                    const start: Position = Position::read(Reading::at(*related, Str::new("location.range.start"))).unwrap_or(Position { line: -1, character: -1 });
+                    if (Locations::position_key(Reading::text(*related, Str::new("location.uri")), start.line, start.character) == *place
+                            && Reading::text(*related, Str::new("message")).contains(this.text.as_str())) { return true; }
+                }
+                return false;
+            }
+        }
+    }
+}
 
 /// A check's outcome: whether it passed, and what a failure prints after
 /// its name.
@@ -219,31 +244,38 @@ public type struct Judges {
     }
 
     /// The diagnostics a `diagnostics` check expects, as sorted keys, and
-    /// the message text each one with a `message` must hold.
-    public static expected_diagnostics(fixture: mut &Fixture, check: Value*) -> Result<Pair<Array<String>, Array<Pair<String, String>>>, String> {
+    /// the texts each one with a `message` or `related` places must hold.
+    public static expected_diagnostics(fixture: mut &Fixture, check: Value*) -> Result<Pair<Array<String>, Array<SaidText>>, String> {
         mut keys: Array<String> = Array::<String>::new();
-        mut texts: Array<Pair<String, String>> = Array::<Pair<String, String>>::new();
+        mut texts: Array<SaidText> = Array::<SaidText>::new();
         for (expected in Reading::elements(check, Str::new("expect")).iterate_references()) {
             const place: Pair<String, Position> = fixture.at(Reading::text(*expected, Str::new("at")))?;
             const code: Str = if (Reading::has_text(*expected, Str::new("code"))) { Reading::text(*expected, Str::new("code")) } else { Str::new("null") };
             const key: String = f"{code}:{place.second.line}:{place.second.character}";
             if (Reading::has_text(*expected, Str::new("message"))) {
-                texts.push(Pair::new(key.clone(), String::from_str(Reading::text(*expected, Str::new("message")))));
+                texts.push(SaidText { diagnostic: key.clone(), place: Option::None, text: String::from_str(Reading::text(*expected, Str::new("message"))) });
+            }
+            for (related in Reading::elements(*expected, Str::new("related")).iterate_references()) {
+                const said_at: Pair<String, Position> = fixture.at(Reading::text(*related, Str::new("at")))?;
+                const uri: String = fixture.uri(said_at.first.as_str());
+                texts.push(SaidText {
+                    diagnostic: key.clone(), place: Option::Some(Locations::position_key(uri.as_str(), said_at.second.line, said_at.second.character)),
+                    text: String::from_str(Reading::text(*related, Str::new("message"))),
+                });
             }
             keys.push(key);
         }
         return Result::Ok(Pair::new(Judges::sorted(keys), texts));
     }
 
-    /// Whether a published set is exactly the expected one, each message
-    /// holding its text.
-    public static diagnostics_hold(params: Value*, keys: &Array<String>, texts: &Array<Pair<String, String>>) -> boolean {
+    /// Whether a published set is exactly the expected one, each diagnostic
+    /// holding its texts.
+    public static diagnostics_hold(params: Value*, keys: &Array<String>, texts: &Array<SaidText>) -> boolean {
         if (Judges::diagnostic_keys(params) != *keys) { return false; }
         for (wanted in texts.iterate_references()) {
             mut said: boolean = false;
             for (diagnostic in Reading::elements(params, Str::new("diagnostics")).iterate_references()) {
-                if (Judges::diagnostic_key(*diagnostic) == wanted.first
-                        && Reading::text(*diagnostic, Str::new("message")).contains(wanted.second.as_str())) { said = true; }
+                if (Judges::diagnostic_key(*diagnostic) == wanted.diagnostic && wanted.held_by(*diagnostic)) { said = true; }
             }
             if (!said) { return false; }
         }

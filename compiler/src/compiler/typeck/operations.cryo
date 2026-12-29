@@ -8,7 +8,7 @@
 namespace compiler::typeck::operations;
 
 import compiler::ast::{ LiteralKind };
-import compiler::diag::{ ErrorCode, SourceSpan };
+import compiler::diag::{ DiagnosticSnapshot, ErrorCode, SourceSpan };
 import compiler::hir::{ BinaryOperator, HirExpression, HirExpressionId, HirExpressionKind, UnaryOperator };
 import compiler::lex::{ Lexer, TokenType };
 import compiler::types::{ ConstantValue, HirConstants, HirOperation, Type, TypeCheckResult, TypeKind, TypeRef };
@@ -150,7 +150,7 @@ implement struct BodyChecker {
     /// The name or field path `id` is (`q`, `this.slot`); empty for any
     /// other expression.
     place_text(&this, id: HirExpressionId) -> string {
-        match (&this.owner.expression(id).kind) {
+        match (&this.owner.expression(this.standing(id)).kind) {
             HirExpressionKind::Local(local) => { return this.ctx.resolve_str(this.owner.local(local).name); }
             HirExpressionKind::Member(object, member) => {
                 const base: string = this.place_text(object);
@@ -180,6 +180,7 @@ implement struct BodyChecker {
             refusals.division_by_zero(op, span);
         }
         const compares: boolean = op.yields_boolean();
+        const before: DiagnosticSnapshot = this.ctx.diagnostics.snapshot();
         // What is expected of a comparison says nothing of what it compares.
         const operands: OperandTypes = this.operand_types(id, operator, left, right, if (compares) { TypeRef::invalid() } else { expected });
         const first: TypeRef = operands.left;
@@ -188,8 +189,16 @@ implement struct BodyChecker {
         // so the condition holding it says nothing more.
         const otherwise: TypeRef = if (compares) { this.ctx.type_arena.get_bool() } else { TypeRef::invalid() };
         if (!first.is_valid() || !second.is_valid()) { return otherwise; }
+        if (this.ctx.diagnostics.errors_since(before) == 0) {
+            const left_refused: boolean = this.refuse_no_value(left, first);
+            if (this.refuse_no_value(right, second) || left_refused) { return otherwise; }
+        }
         if (this.is_open_operation(first, second)) {
             return this.open_operator(id, op, left, first, right, second, otherwise);
+        }
+        if (refusals.has_code(first) || refusals.has_code(second)) {
+            refusals.on_code(op, &this.written_operand(left, first), &this.written_operand(right, second), span);
+            return otherwise;
         }
         if (refusals.has_object(first, second)) {
             refusals.beside_object(op, &this.written_operand(left, first), &this.written_operand(right, second), span);
@@ -220,14 +229,14 @@ implement struct BodyChecker {
         }
         if (beside_address) {
             result.help = refusals.value_beside_address_help(op, &this.written_operand(left, first), &this.written_operand(right, second));
-            refusals.binary(&result, span);
+            refusals.binary(&result, op, &this.written_operand(left, first), &this.written_operand(right, second), span);
             return otherwise;
         }
-        if (refusals.missing_implementation(first, &OperatorTraitMap::for_binary(op), op, span)) { return otherwise; }
+        if (!refusals.joins_text(op, first, second) && refusals.missing_implementation(first, &OperatorTraitMap::for_binary(op), op, span)) { return otherwise; }
         const negative_refused: boolean = !operator.is_shift() && !compares
             && (this.refuse_negative(op, false, left, first, right, false, span)
                 || this.refuse_negative(op, false, right, second, left, true, span));
-        if (!negative_refused) { refusals.binary(&result, span); }
+        if (!negative_refused) { refusals.binary(&result, op, &this.written_operand(left, first), &this.written_operand(right, second), span); }
         return otherwise;
     }
 
@@ -254,7 +263,9 @@ implement struct BodyChecker {
         const result: TypeCheckResult = this.checker.check_binary_op(op, first, second);
         if (result.success) { return result.result_type; }
         const span: SourceSpan = this.owner.expression(id).span;
-        if (!this.operators().missing_implementation(first, &OperatorTraitMap::for_binary(op), op, span)) { this.operators().binary(&result, span); }
+        if (!this.operators().missing_implementation(first, &OperatorTraitMap::for_binary(op), op, span)) {
+            this.operators().binary(&result, op, &this.written_operand(left, first), &this.written_operand(right, second), span);
+        }
         return otherwise;
     }
 
@@ -423,9 +434,15 @@ implement struct BodyChecker {
         second_type = this.results.type_of(second);
         // An associated type is compared as what a bound gives it.
         if (!this.checker.branches_agree(this.as_bounds_give(first_type), this.as_bounds_give(second_type))) {
-            this.refusals.mismatch(ErrorCode::E0238_BRANCH_TYPE_MISMATCH, this.owner.expression(second).span, first_type,
-                this.ctx.type_resolver.message_display(first_type), second_type, BodyRefusals::branches_must_agree(),
-                this.owner.expression(first).span, &Option::Some(this.written_value(second)));
+            // Where one branch gives no value, that is the one that is wrong.
+            const is_first_wrong: boolean = this.ctx.type_arena.kind_of(first_type) == TypeKind::Void;
+            const wrong: HirExpressionId = if (is_first_wrong) { first } else { second };
+            const agreed: TypeRef = if (is_first_wrong) { second_type } else { first_type };
+            this.refusals.mismatch(ErrorCode::E0238_BRANCH_TYPE_MISMATCH, this.owner.expression(wrong).span, agreed,
+                this.ctx.type_resolver.message_display(agreed), if (is_first_wrong) { first_type } else { second_type },
+                BodyRefusals::branches_must_agree(), this.owner.expression(if (is_first_wrong) { second } else { first }).span,
+                &Option::Some(this.written_value(wrong)));
+            if (is_first_wrong) { return second_type; }
         }
         return this.checker.branch_type(first_type, this.owner.is_null(first), second_type);
     }

@@ -1,0 +1,534 @@
+/// The check of a macro's call.  What it is given as values, and its type
+/// arguments, are checked as a function's are, and choose among the macros of
+/// one name as they do among functions.  The macro's code is asked for then,
+/// and is checked as if it were written where the call is: it reads the same
+/// tables, gives its value for the same type, and what is called in it is found
+/// by the same rules.
+
+namespace compiler::typeck::sites;
+
+import compiler::ast::{ CodeKind };
+import compiler::declarations::{ DeclarationChecks, ItemScope };
+import compiler::diag::{ DiagnosticSnapshot, SourceSpan };
+import compiler::expansion::{ ChoiceStep, PastedSite };
+import compiler::hir::{
+    HirAttributeTarget, HirBlock, HirCalledMacro, HirCapturedId, HirChoiceId, HirExpressionId, HirExpressionKind, HirExtent, HirGenericParameter, HirGivenCode, HirHeldValues, HirItemKind, HirLocal, HirLocalId,
+    HirOwner, HirParameter, HirSignature, HirSite, HirStanding, HirStatementKind,
+};
+import compiler::names::{ DefId, SymbolID, SymbolStr };
+import compiler::resolver::{ NameContext };
+import compiler::typeck::{ ArgumentPlace, BodyChecker, CapturedValue, CodeQuestions, CodeValue, GenericFunction, InsertedInPlace, KnownPasses, MethodRefusals, MissingMethod, NamesInstead, PastedPiece, PutAmongItems, Selection, TypeArguments };
+import compiler::types::{ CompileTimeConstant, CompileTimeValue, ConstantValue, DeclaredConstant, FoldedInteger, HeadUnifier, ResolutionContext, StaticData, TypeKind, TypeRef };
+
+/// What a macro's call gives it: which it is, by its position among those the
+/// call may mean, the type of each of its type parameters, and the one each
+/// value is held as.
+type struct GivenToMacro {
+    called:         i64;
+    type_arguments: [TypeRef];
+    held:           [TypeRef];
+    /// What each value is held as that its last parameter takes, where that
+    /// takes any number of them; none where it does not.
+    each:           Option<TypeRef>;
+}
+
+implement struct BodyChecker {
+    /// Paste what the macro's call `id` stands for into the body, and hold what
+    /// is written in it to what a body is held to before it is checked.  None
+    /// where the call is refused, or waits.
+    paste(mut &this, id: HirExpressionId, site: &HirSite) -> Option<HirExpressionId> {
+        // The type of the value the macro is called on; none where the call
+        // names the macro alone.
+        mut receiver: Option<TypeRef> = Option::None;
+        match (&site.on_value) {
+            Option::Some(called) => {
+                const waiting: i64 = this.results.waiting.length();
+                const given: TypeRef = this.expression(site.values[0], TypeRef::invalid());
+                if (!given.is_valid()) {
+                    if (this.results.waiting.length() > waiting) { this.wait(id, "call"); }
+                    return Option::None;
+                }
+                if (site.macros.is_empty()) {
+                    this.refuse_no_macro(site, called, this.checker.behind_indirections(given));
+                    return Option::None;
+                }
+                receiver = Option::Some(given);
+            }
+            Option::None         => { }
+        }
+        const given: GivenToMacro = this.given_at(id, site, receiver)?;
+        const head: &HirOwner = this.heads().owner_defining(site.macros[given.called].definition)?;
+        const said: DiagnosticSnapshot = this.ctx.diagnostics.snapshot();
+        const before: HirExtent = this.owner.extent();
+        const pasted: PastedSite = this.ctx.pasting.expand(this.owner.id, site, given.called);
+        this.make_room(&before);
+        for (mut i: i64 = 0; i < pasted.parameters.length(); i++) {
+            this.results.locals[pasted.parameters[i].local.index as i64] = match (pasted.parameters[i].given) {
+                HirHeldValues::One(position)  => { given.held[position] }
+                HirHeldValues::Several(array) => { this.gathered(array, given.each.unwrap()) }
+            };
+            this.hold_in_its_type(pasted.parameters[i].local);
+        }
+        if (!pasted.type_parameters.is_empty()) {
+            mut bound: ResolutionContext = ResolutionContext::new();
+            const generics: &Slice<HirGenericParameter> = head.item.generics();
+            for (mut i: i64 = 0; i < generics.length(); i++) { bound.add_binding(generics[i].symbol, given.type_arguments[i]); }
+            this.scope.paste_parameters(&pasted.type_parameters, generics, bound);
+        }
+        this.results.pasted.insert(id.index,
+            PastedPiece { called: given.called, first: before.expressions as u32, root: pasted.root, type_arguments: given.type_arguments });
+        this.ctx.const_table.record_standing(this.owner.id, id, pasted.root);
+        return if (this.holds_up(&before, said)) { Option::Some(pasted.root) } else { Option::None };
+    }
+
+    /// Have `local`, which holds what a macro's parameter is given, be a constant
+    /// of the parameter's type where it is a whole number: an operation on it is
+    /// computed in that type.
+    private hold_in_its_type(&this, local: HirLocalId) -> void {
+        const held: TypeRef = this.results.locals[local.index as i64];
+        if (this.ctx.type_arena.kind_of(held) != TypeKind::Int) { return; }
+        match (this.constants().local_constant(this.owner, local)) {
+            Option::Some(value) => {
+                const typed: ConstantValue = value.declared_as(this.ctx.type_arena.resolve_display_name(held), true).unwrap();
+                this.ctx.const_table.record_folded(DeclaredConstant::Local(this.owner.id, local), typed);
+            }
+            Option::None        => { }
+        }
+    }
+
+    /// The type of `array`, which gathers values that are checked already, each
+    /// held as one of type `each`: a `[T]`, however many there are.
+    private gathered(mut &this, array: HirExpressionId, each: TypeRef) -> TypeRef {
+        const held: TypeRef = this.ctx.type_arena.dynamic_array_of(each);
+        this.results.expressions[array.index as i64] = held;
+        return held;
+    }
+
+    /// Refuse the call at `site` on a value of type `value`, where no macro in
+    /// scope that is called on one has the name `called`.
+    private refuse_no_macro(&this, site: &HirSite, called: SymbolStr, value: TypeRef) -> void {
+        const name: string = this.ctx.resolve_str(called);
+        const refusals: MethodRefusals = this.method_refusals();
+        if (this.has_member(value, called)) {
+            this.ctx.emit_diagnostic(NameContext::call_with_needless_mark(f"`{name}` is a member of `{refusals.shown(value)}`, not a macro", site.callee, site.mark, false));
+            return;
+        }
+        const known: MissingMethod = this.missing_macro(called).unwrap_or(MissingMethod::Unknown(NamesInstead::none(), this.macros_taking(value)));
+        this.ctx.emit_diagnostic(refusals.missing_macro(called, value, &known, site.callee));
+    }
+
+    /// Whether `name` may be called on a value of type `value` as a method, or
+    /// as a field that holds a function.
+    private has_member(&this, value: TypeRef, name: SymbolStr) -> boolean {
+        const owner: TypeRef = this.method_owner(value);
+        return (owner.is_valid() && this.member_names(value, owner).contains(&this.ctx.resolve_str(name)))
+            || !this.bounded_methods(value, name, DefId::invalid(), &[], false).given.is_empty()
+            || !this.methods_for_every_type(value, name, DefId::invalid(), &[], false).is_empty();
+    }
+
+    /// Hold what was pasted after `before` to what a body is held to before it
+    /// is checked, and say whether it is right: whether nothing of it was
+    /// refused since `said`.
+    private holds_up(&this, before: &HirExtent, said: DiagnosticSnapshot) -> boolean {
+        DeclarationChecks::pasted(this.ctx, this.program, this.owner, before);
+        BodyChecker::check_what_is_read(this.ctx, this.program, this.owner.id, before);
+        return this.ctx.diagnostics.errors_since(said) == 0;
+    }
+
+    /// Paste what `id`, the choice `choice`, is, what decides it run in turn:
+    /// `id` itself where it leaves declarations, which the results then hold.
+    /// None where one is refused, or nothing runs in this build.
+    choose(mut &this, id: HirExpressionId, choice: HirChoiceId) -> Option<HirExpressionId> {
+        loop {
+            const said: DiagnosticSnapshot = this.ctx.diagnostics.snapshot();
+            const before: HirExtent = this.owner.extent();
+            const step: ChoiceStep = this.ctx.pasting.choose(this.owner.id, choice);
+            this.make_room(&before);
+            if (!this.holds_up(&before, said)) { return Option::None; }
+            match (step) {
+                ChoiceStep::Condition(condition) => { this.ctx.pasting.decide(choice, this.is_met(condition)?); }
+                ChoiceStep::Items(items, kept)   => {
+                    const passes: KnownPasses = this.passes_of(items, &kept)?;
+                    this.ctx.pasting.repeat(choice, &kept, &passes.shown, passes.captured);
+                }
+                ChoiceStep::Name(run, sought)    => {
+                    match (this.inserted_in_place(run, choice, &sought)?) {
+                        InsertedInPlace::Name(name)    => { this.ctx.pasting.name(choice, run, name, Option::None); }
+                        InsertedInPlace::Piece(piece, name) => { this.ctx.pasting.name(choice, run, name, Option::Some(piece)); }
+                        InsertedInPlace::Other(stands) => {
+                            const is_made: boolean = match (&stands) { HirStanding::Code(code) => { code.code.place.maker != null } _ => { false } };
+                            if (is_made && !this.ctx.pasting.takes_code(choice)) { return Option::None; }
+                            this.ctx.pasting.stand(choice, stands);
+                        }
+                    }
+                }
+                ChoiceStep::Put(run, list)       => {
+                    match (this.code_among_items(run, list)?) {
+                        PutAmongItems::Code(given) => {
+                            if (!this.ctx.pasting.takes_code(choice)) { return Option::None; }
+                            this.ctx.pasting.stand(choice, HirStanding::Code(given));
+                        }
+                        PutAmongItems::Nothing     => { this.ctx.pasting.put_nothing(choice); }
+                    }
+                }
+                ChoiceStep::Call(call)           => {
+                    if (!this.put_macro(choice, call)) { return Option::None; }
+                }
+                ChoiceStep::Report(report)       => {
+                    this.expression(report, TypeRef::invalid());
+                    this.ctx.pasting.put_nothing(choice);
+                }
+                ChoiceStep::Code(code)           => {
+                    this.results.pasted.insert(id.index, PastedPiece { called: 0, first: before.expressions as u32, root: code, type_arguments: [] });
+                    this.ctx.const_table.record_standing(this.owner.id, id, code);
+                    return Option::Some(code);
+                }
+                ChoiceStep::Declarations(placed) => {
+                    this.results.declares = Option::Some(placed);
+                    return Option::Some(id);
+                }
+            }
+        }
+    }
+
+    /// Check the macro's `call`, which is the choice `choice` among a module's
+    /// items, run the values it gives, and have the macro put its declarations
+    /// there; whether nothing of it is refused.
+    private put_macro(mut &this, choice: HirChoiceId, call: HirExpressionId) -> boolean {
+        const said: DiagnosticSnapshot = this.ctx.diagnostics.snapshot();
+        const site: &HirSite = match (this.site_at(call)) {
+            Option::Some(found) => { found }
+            Option::None        => { return false; }
+        };
+        const given: GivenToMacro = match (this.given_at(call, site, Option::None)) {
+            Option::Some(found) => { found }
+            Option::None        => { return false; }
+        };
+        const values: [HirCapturedId] = match (this.captured_for(call, &given)) {
+            Option::Some(found) => { found }
+            Option::None        => { return false; }
+        };
+        if (!this.ctx.pasting.takes_call(choice)) { return false; }
+        const parameters: [SymbolID] = this.ctx.pasting.put_macro(this.owner.id, choice, this.site_at(call).unwrap(), given.called, &values);
+        for (mut i: i64 = 0; i < parameters.length(); i++) { this.ctx.type_resolver.made_parameters.insert(parameters[i].table_key(), given.type_arguments[i]); }
+        return this.ctx.diagnostics.errors_since(said) == 0;
+    }
+
+    private site_at(&this, call: HirExpressionId) -> Option<&HirSite> {
+        return match (&this.owner.expression(call).kind) {
+            HirExpressionKind::Site(found) => { Option::Some(&found) }
+            _                              => { Option::None }
+        };
+    }
+
+    /// What the macro's `call` among a module's items gives each parameter of the
+    /// macro that takes a value, captured; none where one gave no constant.
+    private captured_for(mut &this, call: HirExpressionId, given: &GivenToMacro) -> Option<[HirCapturedId]> {
+        const signature: &HirSignature = BodyChecker::macro_signature(this.heads().code_defining(this.site_at(call)?.macros[given.called].definition)?)?;
+        mut captured: [HirCapturedId] = [];
+        for (mut position: i64 = 0; position < signature.parameters.length(); position++) {
+            if (signature.parameters[position].parameter_type.is_none()) { continue; }
+            // The body grows with each array that is made.
+            const site: &HirSite = this.site_at(call)?;
+            mut each: [HirCapturedId] = [];
+            for (mut i: i64 = 0; i < site.values.length(); i++) {
+                if (site.macros[given.called].parameters[i] == position) { each.push(this.capture(site.values[i], given.held[i])?); }
+            }
+            if (!signature.parameters[position].is_several) {
+                captured.push(each[0]);
+                continue;
+            }
+            const run: HirExpressionId = this.ctx.pasting.gathered(this.owner.id, &each, this.owner.expression(call).span);
+            const held: TypeRef = this.ctx.type_arena.dynamic_array_of(given.each.unwrap());
+            this.results.make_room(this.owner);
+            this.expression(run, held);
+            captured.push(this.capture(run, held)?);
+        }
+        match (this.site_at(call)?.target) {
+            Option::Some(target) => { captured.push(this.capture_target(&target)); }
+            Option::None         => { }
+        }
+        return Option::Some(captured);
+    }
+
+    /// Capture what the run `id` gave, held as a value of type `held`; none where
+    /// it gave no constant.
+    private capture(&this, id: HirExpressionId, held: TypeRef) -> Option<HirCapturedId> {
+        if (!this.ctx.const_table.is_decided(this.owner.id, id)) { return Option::None; }
+        const constant: CompileTimeConstant = this.ctx.const_table.given_by(this.owner.id, id)?;
+        const captured: HirCapturedId = this.ctx.code_values.next_captured();
+        this.ctx.code_values.captured.push(CapturedValue::of(this.ctx, constant, held));
+        return Option::Some(captured);
+    }
+
+    /// Capture `target`, which an attribute is written on, as the piece of the program
+    /// that the attribute's code sees.
+    private capture_target(&this, target: &HirAttributeTarget) -> HirCapturedId {
+        const (kind, piece): (CodeKind, CodeValue) = CodeQuestions { ctx: this.ctx }.written_on(target);
+        const captured: HirCapturedId = this.ctx.code_values.next_captured();
+        const held: TypeRef = this.ctx.type_arena.get_code(kind, false);
+        const number: u64 = this.ctx.code_values.held(piece);
+        this.ctx.code_values.captured.push(CapturedValue::of(this.ctx, this.ctx.constant_of(StaticData::Integer(FoldedInteger::unsigned(number as u128)), held), held));
+        return captured;
+    }
+
+    /// Whether what is checked is a form among a module's items.
+    is_among_items(&this) -> boolean { return match (&this.owner.item.kind) { HirItemKind::Form(_) => { true } _ => { false } }; }
+
+    /// Decide `form`, the choice that a form among a module's items is.
+    form_among_items(mut &this, form: HirExpressionId) -> void {
+        match (&this.owner.expression(form).kind) {
+            HirExpressionKind::Choice(choice) => { this.choose(form, choice.id); }
+            _                                 => { }
+        }
+    }
+
+    /// The expression that stands where `id` does: the one it came to, where
+    /// it is a choice that was decided, and `id` itself otherwise.
+    standing(&this, id: HirExpressionId) -> HirExpressionId {
+        mut stands: HirExpressionId = id;
+        while (this.is_choice(stands)) {
+            match (this.results.pasted.get_reference(&stands.index)) {
+                Option::Some(piece) => { stands = piece.root; }
+                Option::None        => { return stands; }
+            }
+        }
+        return stands;
+    }
+
+    /// Whether `condition`, which runs while compiling, is met; none where it
+    /// gives no answer.
+    private is_met(mut &this, condition: HirExpressionId) -> Option<boolean> {
+        this.condition(condition);
+        const given: TypeRef = this.results.type_of(condition);
+        // Nothing uses what a `#if` asks but the choice.
+        if (given.is_valid() && this.ctx.type_arena.kind_of(given) == TypeKind::Void) { this.refuse_condition(given, this.owner.run_at(condition)?.called); }
+        if (this.ctx.type_arena.kind_of(given) != TypeKind::Bool) { return Option::None; }
+        return match (this.ctx.const_table.given_by(this.owner.id, condition)) {
+            Option::Some(given) => {
+                match (given.value) {
+                    CompileTimeValue::Integer(number) => { Option::Some(number.bits != 0) }
+                    _                                 => { Option::None }
+                }
+            }
+            Option::None        => {
+                this.ctx.const_table.times_lacking += 1;
+                Option::None
+            }
+        };
+    }
+
+    /// Check what the call `id`, at `site`, gives the macro it means; none where it
+    /// is refused, or waits.
+    private given_at(mut &this, id: HirExpressionId, site: &HirSite, receiver: Option<TypeRef>) -> Option<GivenToMacro> {
+        return if (site.macros.length() == 1) { this.given_to_macro(id, site, receiver) } else { this.given_to_one(id, site, receiver) };
+    }
+
+    /// Check what the call `id`, at `site`, gives the one macro it may mean;
+    /// none where it is refused, or waits.
+    private given_to_macro(mut &this, id: HirExpressionId, site: &HirSite, receiver: Option<TypeRef>) -> Option<GivenToMacro> {
+        const called: GenericFunction = this.macro_as_called(site, 0, receiver.is_some())?;
+        mut written: [TypeRef] = [];
+        match (this.written_arguments(&called, called.name, &site.type_arguments, this.owner.expression(id).span)) {
+            TypeArguments::Bound(named) => { written = named; }
+            TypeArguments::Waits        => { this.wait(id, "call"); return Option::None; }
+            TypeArguments::Refused      => { this.arguments_after(receiver, &site.values, &[]); return Option::None; }
+        }
+        const given: [TypeRef] = this.own_arguments(&called, receiver, &site.values, &this.expected_of(&called, &written));
+        return this.given_as(id, site, 0, &called, &written, given);
+    }
+
+    /// Check what the call `id`, at `site`, gives the one of the macros it may
+    /// mean that takes its values, by the rules that choose among functions;
+    /// none where it is refused, or waits.  What the macro is called on is
+    /// borrowed for it, as a method's receiver is, so whether each takes it
+    /// borrowed says nothing of which is meant.
+    private given_to_one(mut &this, id: HirExpressionId, site: &HirSite, receiver: Option<TypeRef>) -> Option<GivenToMacro> {
+        const span: SourceSpan = this.owner.expression(id).span;
+        // Those with no type parameters and those with some, where each is
+        // among the macros of the site, and what those are compared as.
+        mut plain: [GenericFunction] = [];
+        mut plain_at: [i64] = [];
+        mut generic: [GenericFunction] = [];
+        mut generic_at: [i64] = [];
+        mut generic_compared: [GenericFunction] = [];
+        mut plain_signatures: [TypeRef] = [];
+        mut signatures: [TypeRef] = [];
+        for (mut i: i64 = 0; i < site.macros.length(); i++) {
+            const called: GenericFunction = this.macro_as_called(site, i, receiver.is_some())?;
+            mut compared: GenericFunction = this.macro_as_called(site, i, receiver.is_some())?;
+            if (receiver.is_some()) { compared.parameters[0] = this.checker.behind_indirections(compared.parameters[0]); }
+            const signature: TypeRef = this.ctx.type_arena.get_function(called.result, this.expected_of(&compared, &[]), false);
+            signatures.push(signature);
+            if (called.variables.is_empty()) {
+                plain_signatures.push(signature);
+                plain.push(called);
+                plain_at.push(i);
+            } else {
+                generic.push(called);
+                generic_at.push(i);
+                generic_compared.push(compared);
+            }
+        }
+        const name: string = if (plain.is_empty()) { generic[0].name } else { plain[0].name };
+        mut is_of_count: boolean = site.type_arguments.is_empty();
+        for (mut i: i64 = 0; i < generic.length(); i++) { is_of_count = is_of_count || generic[i].variables.length() == site.type_arguments.length(); }
+        if (!is_of_count) {
+            this.type_arguments().no_macro(name, &plain, &generic, site.type_arguments.length(), site.callee);
+            this.arguments_after(receiver, &site.values, &[]);
+            return Option::None;
+        }
+        const waiting: i64 = this.results.waiting.length();
+        const given: [TypeRef] = this.arguments_after(receiver, &site.values, &this.signature_rules().agreed_parameters(&signatures, site.values.length()));
+        if (given.contains(&TypeRef::invalid())) {
+            if (this.results.waiting.length() > waiting) { this.wait(id, "call"); }
+            return Option::None;
+        }
+        mut compared: [TypeRef] = this.called_types(&given);
+        if (receiver.is_some()) { compared[0] = this.checker.behind_indirections(compared[0]); }
+        match (this.selected_of(&plain_signatures, &generic_compared, &site.type_arguments, &site.values, &compared, TypeRef::invalid(), span)) {
+            Selection::Plain(chosen)         => { return this.given_as(id, site, plain_at[chosen], &plain[chosen], &[], given); }
+            Selection::Generic(chosen)       => {
+                match (this.written_arguments(&generic[chosen], name, &site.type_arguments, span)) {
+                    TypeArguments::Bound(written) => { return this.given_as(id, site, generic_at[chosen], &generic[chosen], &written, given); }
+                    _                             => { this.wait(id, "call"); }
+                }
+            }
+            Selection::Waits                 => { this.wait(id, "call"); }
+            Selection::Tied(beside, fitting) => {
+                const plain_span: Option<SourceSpan> = match (beside) {
+                    Option::Some(position) => { Option::Some(plain[position].declared) }
+                    Option::None           => { Option::None }
+                };
+                this.calls().tied("macro", name, TypeRef::invalid(), plain_span, &BodyChecker::declared_of(&generic, &fitting),
+                    !site.type_arguments.is_empty(), span);
+            }
+            Selection::Nothing               => {
+                this.calls().no_macro(&this.written_call(id, &site.values), name, &plain, &generic, &given, &this.are_literals(&site.values));
+            }
+        }
+        return Option::None;
+    }
+
+    /// Hold the values of the call `id`, at `site`, of the types `given`, to the
+    /// parameters of `called`, the macro at `position` of those the call may
+    /// mean, where `written` are the type arguments it writes; none where they
+    /// are refused, or wait.  A macro declares no result, so the type expected
+    /// of its value says nothing of what it is given.
+    private given_as(mut &this, id: HirExpressionId, site: &HirSite, position: i64, called: &GenericFunction, written: &[TypeRef],
+                     given: [TypeRef]) -> Option<GivenToMacro> {
+        const span: SourceSpan = this.owner.expression(id).span;
+        // Of one macro the name layer has asked whether it is visible.
+        if (site.macros.length() > 1) {
+            match (this.ctx.names.hidden_call(called.definition, this.ctx.names.module_of_file(site.callee.file), site.callee)) {
+                Option::Some(refusal) => {
+                    this.ctx.emit_diagnostic(refusal.with_note_at(this.calls().values_taken(called), called.declared));
+                    return Option::None;
+                }
+                Option::None          => { }
+            }
+        }
+        mut bound: [TypeRef] = [];
+        const judged: [TypeRef] = this.given_as_functions(called, &given);
+        match (this.arguments_bound(called, written, &site.type_arguments, &site.values, &judged, TypeRef::invalid(), span, SourceSpan::covering(site.callee, site.mark))) {
+            TypeArguments::Bound(found) => { bound = found; }
+            TypeArguments::Waits        => { this.wait(id, "call"); return Option::None; }
+            TypeArguments::Refused      => { return Option::None; }
+        }
+        if (this.refuse_unmet_clause(called, &bound, span)) { return Option::None; }
+        const wanted: [TypeRef] = this.held_by_parameters(&given, &this.signature_rules().function(this.instance_signature(called, &bound)).param_types);
+        mut passed: [TypeRef] = given;
+        this.settle_arguments(&site.values, &passed, &wanted);
+        for (mut i: i64 = 0; i < wanted.length(); i++) { this.give_argument(&called.place_of(i), site.values[i], passed[i], wanted[i]); }
+        const each: Option<TypeRef> = this.each_of_several(site, position, called, &bound);
+        return Option::Some(GivenToMacro { called: position, type_arguments: bound, held: wanted, each: each });
+    }
+
+    /// What the last parameter of `called`, the macro at `position` of those the
+    /// call at `site` may mean, holds each value as with the type arguments
+    /// `bound`, where it takes any number of values; none where it does not.
+    private each_of_several(&this, site: &HirSite, position: i64, called: &GenericFunction, bound: &[TypeRef]) -> Option<TypeRef> {
+        const head: &HirOwner = this.heads().code_defining(site.macros[position].definition)?;
+        const signature: &HirSignature = BodyChecker::macro_signature(head)?;
+        if (signature.parameters.is_empty()) { return Option::None; }
+        const last: &HirParameter = &signature.parameters[signature.parameters.length() - 1];
+        if (!last.is_several) { return Option::None; }
+        const written: TypeRef = this.ctx.type_resolver.resolve_written(this.program, head, last.parameter_type?, &ItemScope::of(this.ctx, this.program, head.id));
+        return Option::Some(this.ctx.type_resolver.reduce_projections(this.with_arguments(called, bound).resolved(written), false));
+    }
+
+    private static macro_signature(head: &HirOwner) -> Option<&HirSignature> {
+        return match (&head.item.kind) {
+            HirItemKind::Macro(declared) => { Option::Some(&declared) }
+            _                            => { Option::None }
+        };
+    }
+
+    /// The macro at `position` of those the call at `site` may mean as the call
+    /// sees it: a function of the values it is given, in the order it is given
+    /// them.  What its code gives says itself of what type it is.  None where the
+    /// type of one of its parameters is refused.
+    private macro_as_called(&this, site: &HirSite, position: i64, is_on_value: boolean) -> Option<GenericFunction> {
+        const taken: &HirCalledMacro = &site.macros[position];
+        const head: &HirOwner = this.heads().code_defining(taken.definition)?;
+        const signature: &HirSignature = BodyChecker::macro_signature(head)?;
+        const read_in: ResolutionContext = ItemScope::of(this.ctx, this.program, head.id);
+        mut parameters: [TypeRef] = [];
+        for (mut i: i64 = 0; i < taken.parameters.length(); i++) {
+            parameters.push(this.ctx.type_resolver.resolve_written(this.program, head,
+                signature.parameters[taken.parameters[i]].parameter_type.unwrap(), &read_in));
+        }
+        // One declared of a type that is refused takes no value yet.
+        if (parameters.contains(&TypeRef::invalid())) { return Option::None; }
+        mut scope: ResolutionContext = ResolutionContext::new();
+        mut called: GenericFunction = this.generic_as_seen(Option::None, head, signature, &scope, &HeadUnifier::selecting(this.ctx.type_arena, &[]),
+            parameters, this.ctx.type_arena.get_void());
+        for (mut i: i64 = 0; i < taken.parameters.length(); i++) {
+            const parameter: &HirLocal = head.local(signature.parameters[taken.parameters[i]].local);
+            called.places.push(if (i == 0 && is_on_value) { ArgumentPlace::CalledOn(called.name, parameter.span) }
+                else { ArgumentPlace::Named(this.ctx.resolve_str(parameter.name), parameter.span) });
+        }
+        // One called on a value belongs to no type all the same.
+        called.is_method = false;
+        return Option::Some(called);
+    }
+
+    /// The types `given` to `called`, a closure given where it declares a
+    /// function as the function it is called as.
+    private given_as_functions(&this, called: &GenericFunction, given: &[TypeRef]) -> [TypeRef] {
+        mut types: [TypeRef] = this.called_types(given);
+        for (mut i: i64 = 0; i < types.length(); i++) {
+            if (this.ctx.type_arena.kind_of(called.parameters[i]) != TypeKind::Function) { types[i] = given[i]; }
+        }
+        return types;
+    }
+
+    /// The type each parameter declared one of `wanted` holds what it is
+    /// given, of the types `given`, as: its own, but for a closure given where
+    /// a function is declared, which nothing keeps as one.
+    private held_by_parameters(&this, given: &[TypeRef], wanted: &[TypeRef]) -> [TypeRef] {
+        const called: [TypeRef] = this.called_types(given);
+        mut held: [TypeRef] = [];
+        for (mut i: i64 = 0; i < wanted.length(); i++) {
+            const is_closure: boolean = this.ctx.type_arena.kind_of(wanted[i]) == TypeKind::Function && this.closures().is_closure(given[i])
+                && called[i] == wanted[i];
+            held.push(if (is_closure) { given[i] } else { wanted[i] });
+        }
+        return held;
+    }
+
+    /// Check `block`, whose last statement is its value, where one of type
+    /// `expected` is expected.
+    block_value(mut &this, block: &HirBlock, expected: TypeRef) -> TypeRef {
+        const last: i64 = block.statements.length() - 1;
+        const value: HirExpressionId = match (&this.owner.statement(block.statements[last]).kind) {
+            HirStatementKind::Expression(expression) => { expression }
+            _                                        => { return this.block(block); }
+        };
+        const entered: boolean = this.reached;
+        const completes: boolean = this.statements(block, last);
+        const given: TypeRef = this.expression(value, expected);
+        this.reached = entered;
+        return if (completes) { given } else { this.completed(false) };
+    }
+}

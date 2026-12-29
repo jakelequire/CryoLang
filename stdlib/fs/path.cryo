@@ -36,6 +36,8 @@ import std::core::intrinsics;
 import std::core::option::{ Option };
 import std::core::result::{ Result };
 import std::core::slice::{ Slice };
+import std::core::clone::{ Clone };
+import std::core::constant::{ Constant };
 import std::core::drop::{ Drop };
 import std::core::ops::{ Deref, Div };
 import std::fmt::display::{ Debug, Display, Formatter };
@@ -632,10 +634,12 @@ public type struct PathBuf<A = GlobalAllocator> {
     /// a root of its own - `/etc`, `C:\dir`, `\dir`, `\\server\share` -
     /// replaces the current path rather than extending it, since appending
     /// one path's root inside another would name nothing.
+    /// The segment may be of this path: `p.push(p.as_str())`.
     public push(mut &this, segment: Str) -> void {
-        if (Path::root_length(segment) > 0) {
+        const added: Str = this.with_room_for(segment);
+        if (Path::root_length(added) > 0) {
             this.view.inner.set_length(0);
-            this.append(segment);
+            this.append(added);
             return;
         }
         const length: i64 = this.view.inner.length();
@@ -643,7 +647,7 @@ public type struct PathBuf<A = GlobalAllocator> {
             mut separator: u8 = SEPARATOR;
             this.append(Str::from_raw(&separator, 1));
         }
-        this.append(segment);
+        this.append(added);
     }
 
     /// Remove the last segment. Returns `true` if anything was popped;
@@ -673,6 +677,26 @@ public type struct PathBuf<A = GlobalAllocator> {
     }
 
 private:
+    /// Make room for `segment` and a separator before it, and give the segment
+    /// where it lies then: growing may free the storage a segment of this path
+    /// points into, so such a segment is followed to where the text moves.
+    /// Panics on allocation failure.
+    with_room_for(mut &this, segment: Str) -> Str {
+        const length: i64 = this.view.inner.length();
+        const start: u64 = this.buffer.pointer() as u64;
+        const from: u64 = segment.as_pointer() as u64;
+        const is_own: boolean = from >= start && from < start + length as u64;
+        const offset: u64 = if (is_own) { from - start } else { 0 };
+        match (this.buffer.reserve(length, segment.length() + 1, INITIAL_CAPACITY)) {
+            Result::Ok(_) => { }
+            Result::Err(_) => {
+                panic("PathBuf: allocation failed", intrinsics::location());
+            }
+        }
+        this.view.inner.set_bytes(this.buffer.pointer());
+        return if (is_own) { Str::from_raw(this.buffer.pointer() + offset as i64, segment.length()) } else { segment };
+    }
+
     /// Append `text`'s bytes to the path as they are, growing the storage
     /// and moving the view with it. Panics on allocation failure.
     append(mut &this, text: Str) -> void {
@@ -684,7 +708,8 @@ private:
             }
         }
         if (text.length() > 0) {
-            libc::memcpy(this.buffer.pointer() + length, text.as_pointer(), text.length() as u64);
+            // A rooted segment of this path is moved within it.
+            libc::memmove(this.buffer.pointer() + length, text.as_pointer(), text.length() as u64);
         }
         this.view.inner.set_bytes(this.buffer.pointer());
         this.view.inner.set_length(length + text.length());
@@ -711,6 +736,21 @@ where A: Allocator {
 implement<A> trait Drop for struct PathBuf<A>
 where A: Allocator {
     drop(mut &this) -> void { }
+}
+
+/// Deep copy: a path that owns a copy of the text.
+implement trait Clone for struct PathBuf<GlobalAllocator> {
+    clone(&this) -> PathBuf { return PathBuf::from(this.view.inner); }
+}
+
+/// A path made while the program is compiled may be a constant: it is kept
+/// with no spare storage.
+implement<A> trait Constant for struct PathBuf<A>
+where A: Allocator {
+    prepare_constant(mut &this) -> void {
+        this.buffer.shrink_to(this.view.inner.length());
+        this.view.inner.set_bytes(this.buffer.pointer());
+    }
 }
 
 // `/` joins, as `join` does: `project / "src" / "main.cryo"`.  A right-hand

@@ -1,0 +1,249 @@
+/// The names that a form among a file's declarations may still declare.
+///
+/// A name that is looked up before every form is decided may come to mean
+/// something else: a declaration that a form leaves hides what the prelude or a
+/// glob import brings in, and is one more function of a name that has some.  So
+/// each such question is kept, for what asked it to wait for the forms, and for
+/// one that could not wait to be asked again once they are decided.
+
+namespace compiler::resolver::open_names;
+
+import compiler::ast::{ NamesToCome, NodeInPass };
+import compiler::diag::{ SourceSpan };
+import compiler::modules::{ ModulePath };
+import compiler::names::{ SymbolID, SymbolStr };
+import compiler::resolver::{ ScopeID };
+import std::collections::hashmap::{ HashMap };
+import std::collections::hashset::{ HashSet };
+import std::core::hash::{ Hash };
+
+/// What a name was asked for as.
+type enum AskedAs with [Eq] {
+    Type;
+    Value;
+    /// A constant, for a name in a pattern, which anything else leaves a new
+    /// variable.
+    Constant;
+    Attribute;
+    /// One of the declarations its module offers to others.
+    Exported;
+    /// An attribute of the module that is written so, where no module in view was.
+    AttributeOf(string);
+}
+
+/// The forms that may declare a name in a scope: those with a declaration of that
+/// name written in them, or, for no name, those that may declare any.
+type struct NameToCome with [Clone, Eq, Hash] {
+    scope: u64;
+    /// The number of the name; 0 for any.
+    name:  u32;
+}
+
+/// A name looked up where a form that is not decided may declare it.
+type struct AskedName {
+    name:     SymbolStr;
+    asked_as: AskedAs;
+    /// Where it is written; no location for one that no code names there.
+    written:  SourceSpan;
+    /// The module it is asked in, and the innermost scope in which its meaning may
+    /// change; for what a module offers, `offered_by` is that module, and for an
+    /// attribute of one that is not in view, the module whose file names it.
+    module_:    ModulePath;
+    start:      ScopeID;
+    offered_by: ModulePath;
+    /// What it meant when it was asked.
+    meant:    [SymbolID];
+    /// Where a declaration of it may still come from.
+    waits_on: [NameToCome];
+}
+
+/// A name that nothing declares, though a form may.
+type struct MissingName with [Clone] {
+    name:     SymbolStr;
+    written:  SourceSpan;
+    waits_on: [NameToCome];
+
+    /// Those of `asked` that meant nothing.
+    static among(asked: &[AskedName]) -> [MissingName] {
+        mut missing: [MissingName] = [];
+        for (each in asked.iterate_references()) {
+            if (each.meant.is_empty()) { missing.push(MissingName { name: each.name, written: each.written, waits_on: each.waits_on.clone() }); }
+        }
+        return missing;
+    }
+}
+
+/// What a scope shows of what `from` declares: everything, or `named` alone, under
+/// the name `shown_as`.
+type struct ShownNames {
+    from:         ScopeID;
+    named:        SymbolStr;
+    shown_as:     SymbolStr;
+    /// Whether it offers that to other modules, as though it declared it.
+    is_passed_on: boolean;
+}
+
+type struct OpenNames {
+private:
+    /// The forms that may declare each.
+    declared_by: HashMap<NameToCome, [NodeInPass]>;
+    /// Where each of those forms is written, by its node.
+    written_at:  HashMap<u64, SourceSpan>;
+    /// Those that bring in all that a module has, by their nodes.
+    whole:       HashSet<u64>;
+    /// The scopes in which one may.
+    scopes:      HashSet<u64>;
+    /// What each scope shows of those.
+    shown:       HashMap<u64, [ShownNames]>;
+
+public:
+    /// Each such question asked, in order.
+    asked:   [AskedName];
+    /// The name that is being looked up.
+    written: SourceSpan;
+    /// Whether what is looked up is what a piece of the program names, tried from
+    /// `NameContext.begin_trial` on, or named by code that is checked to run before
+    /// all is declared: what the compiler asks for itself, as while it declares an
+    /// item, is no question to keep.
+    is_tried: boolean;
+    /// The form that is being decided; none outside of that.
+    deciding: NodeInPass;
+
+    static new() -> OpenNames {
+        return OpenNames {
+            declared_by: HashMap::<NameToCome, [NodeInPass]>::new(), written_at: HashMap::<u64, SourceSpan>::new(), whole: HashSet::<u64>::new(), scopes: HashSet::<u64>::new(), shown: HashMap::<u64, [ShownNames]>::new(), asked: [],
+            written: SourceSpan::none(), is_tried: false, deciding: NodeInPass::none(),
+        };
+    }
+
+    /// Whether no form may declare a name any more.
+    is_empty(&this) -> boolean { return this.declared_by.is_empty(); }
+
+    /// Have no form declare anything, for the forms to be said anew.
+    close(mut &this) -> void {
+        this.declared_by.clear();
+        this.written_at.clear();
+        this.whole.clear();
+        this.scopes.clear();
+        this.shown.clear();
+    }
+
+    /// Say that `form`, written at `written`, may declare `names` in `scope`.
+    open(mut &this, scope: ScopeID, names: &NamesToCome, form: NodeInPass, written: SourceSpan) -> void {
+        this.written_at.insert(form.position(), written);
+        if (names.has_whole_module) { this.whole.insert(form.position()); }
+        if (names.has_made || !names.written.is_empty()) { this.scopes.insert(scope.id); }
+        if (names.has_made) { this.declared_by.get_or_insert(NameToCome { scope: scope.id, name: 0 }, []).push(form); }
+        for (name in names.written.iter()) { this.declared_by.get_or_insert(NameToCome { scope: scope.id, name: name.id }, []).push(form); }
+    }
+
+    /// Say that the scope `into` shows what another does.
+    show(mut &this, into: ScopeID, names: ShownNames) -> void {
+        if (!this.scopes.contains(&names.from.id)) { return; }
+        if (names.is_passed_on) { this.scopes.insert(into.id); }
+        this.shown.get_or_insert(into.id, []).push(names);
+    }
+
+    /// Take out the questions asked after the first `count`.
+    take_since(mut &this, count: i64) -> [AskedName] {
+        mut taken: [AskedName] = [];
+        while (this.asked.length() > count) { taken.push(this.asked.pop().unwrap()); }
+        taken.reverse();
+        return taken;
+    }
+
+    /// Whether what is written at `written` was asked, and a form may still answer it.
+    is_asked_at(&this, written: &SourceSpan) -> boolean {
+        return this.asked.iterate_references().any((each: &AskedName) -> boolean { return each.meant.is_empty() && each.written.is_at(written); });
+    }
+
+    /// Whether a form that may answer what is written at `written` has its name written
+    /// in it, or brings in all that a module has: it is likely to.
+    is_likely_answered(&this, written: &SourceSpan) -> boolean {
+        return this.asked.iterate_references().any((each: &AskedName) -> boolean {
+            return each.meant.is_empty() && each.written.is_at(written) && each.waits_on.iterate_references().any((coming: &NameToCome) -> boolean {
+                if (coming.name != 0) { return true; }
+                // One of a round before has no forms any more.
+                return match (this.declared_by.get_reference(coming)) {
+                    Option::Some(forms) => { forms.iterate_references().any((form: &NodeInPass) -> boolean { return this.whole.contains(&form.position()); }) }
+                    Option::None        => { false }
+                };
+            });
+        });
+    }
+
+    /// Take out what was asked for `name` where one is looked up now and had no
+    /// answer: it is refused there, so what it means later changes nothing.
+    drop_unanswered(mut &this, name: SymbolStr) -> void {
+        const written: SourceSpan = this.written;
+        this.asked.retain((each: &AskedName) -> boolean { return each.name != name || !each.meant.is_empty() || !each.written.is_at(&written); });
+    }
+
+    /// The forms that may declare what `coming` says.
+    forms_of(&this, coming: &NameToCome) -> &[NodeInPass] { return this.declared_by.get_reference(coming).unwrap(); }
+
+    /// Those of them that are known; none for a name of a round before.
+    forms_known_of(&this, coming: &NameToCome) -> [NodeInPass] {
+        return match (this.declared_by.get_reference(coming)) { Option::Some(forms) => { forms.clone() } Option::None => { [] } };
+    }
+
+    /// Where the forms are, but for the one that is being decided, that may still give
+    /// `name` a meaning in `scope`.
+    forms_left_for(&this, scope: ScopeID, name: SymbolStr) -> [SourceSpan] {
+        return this.nodes_left_for(scope, name).iterate_references().map((form: &NodeInPass) -> SourceSpan { return this.place_of(*form); }).collect();
+    }
+
+    /// Where `form` is written, one that may declare a name.
+    place_of(&this, form: NodeInPass) -> SourceSpan { return this.written_at.get(&form.position()).unwrap(); }
+
+    /// Those forms themselves.
+    nodes_left_for(&this, scope: ScopeID, name: SymbolStr) -> [NodeInPass] {
+        mut coming: [NameToCome] = this.may_declare(scope, name);
+        coming.append(&this.may_show(scope, name));
+        mut forms: [NodeInPass] = [];
+        for (each in coming.iterate_references()) {
+            for (form in this.forms_of(each).iter()) { if (form != this.deciding && !forms.contains(&form)) { forms.push(form); } }
+        }
+        return forms;
+    }
+
+    /// Where a declaration of `name` in `scope` itself may come from.
+    may_declare(&this, scope: ScopeID, name: SymbolStr) -> [NameToCome] {
+        mut coming: [NameToCome] = [];
+        this.add_declared(scope, name, &coming);
+        return coming;
+    }
+
+    /// Where a declaration may come from that `scope` shows under `name` and does
+    /// not declare.
+    may_show(&this, scope: ScopeID, name: SymbolStr) -> [NameToCome] {
+        mut coming: [NameToCome] = [];
+        this.add_shown(scope, name, false, &coming);
+        return coming;
+    }
+
+    private add_declared(&this, scope: ScopeID, name: SymbolStr, coming: mut &[NameToCome]) -> void {
+        if (!this.scopes.contains(&scope.id)) { return; }
+        const of_name: NameToCome = NameToCome { scope: scope.id, name: name.id };
+        // Two modules may pass a name on to each other.
+        if (coming.contains(&of_name)) { return; }
+        coming.push(of_name);
+        const of_any: NameToCome = NameToCome { scope: scope.id, name: 0 };
+        if (this.declared_by.contains_key(&of_any)) { coming.push(of_any); }
+        this.add_shown(scope, name, true, coming);
+        if (!this.declared_by.contains_key(&of_name)) { coming.retain((each: &NameToCome) -> boolean { return *each != of_name; }); }
+    }
+
+    private add_shown(&this, scope: ScopeID, name: SymbolStr, only_passed_on: boolean, coming: mut &[NameToCome]) -> void {
+        match (this.shown.get_reference(&scope.id)) {
+            Option::Some(all) => {
+                for (each in all.iterate_references()) {
+                    if (only_passed_on && !each.is_passed_on) { continue; }
+                    if (each.named.is_empty()) { this.add_declared(each.from, name, coming); }
+                    if (!each.named.is_empty() && each.shown_as == name) { this.add_declared(each.from, each.named, coming); }
+                }
+            }
+            Option::None      => { }
+        }
+    }
+}

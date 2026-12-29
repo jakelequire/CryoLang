@@ -5,15 +5,14 @@
 /// A statement diverges by its form alone: `return`, `break`, `continue`, or
 /// an `if` or a `match` of which every branch does.  A call that never
 /// returns is not one, so no warning rests on what a type says.  What an
-/// `unsafe` block holds, and a block that is part of a value, are not
-/// scanned for either lint.
+/// `unsafe` block holds is not scanned for either lint.
 
 namespace compiler::lints::written;
 
 import compiler::diag::{ SourceSpan };
 import compiler::typeck::{ CompilationContext };
 import compiler::hir::{
-    HirArm, HirBlock, HirExpressionId, HirExpressionKind, HirLocal, HirLocalKind, HirOrigin, HirOwner, HirPattern, HirPatternId, HirPatternKind, HirStatement,
+    HirArm, HirBlock, HirExpressionId, HirExpressionKind, HirItemKind, HirLocal, HirLocalKind, HirOrigin, HirOwner, HirPattern, HirPatternId, HirPatternKind, HirStatement,
     HirStatementId, HirStatementKind,
 };
 import compiler::lints::{ BoundPart, LintWarnings };
@@ -24,23 +23,31 @@ type struct WrittenBodies {
     owner: &HirOwner;
     uses:  Resolver*;
 
-    /// Warn of what is in the bodies of `owner`, its own and those of the
-    /// lambdas written in it.
+    /// Warn of what is in the bodies of `owner`: its own, where it has one, and those of the
+    /// lambdas, the blocks and the `#execute` blocks written in it.  Of a function made for
+    /// some types only the names: what control does not reach in it, it may for others.
     static check(ctx: mut CompilationContext*, owner: &HirOwner) -> void {
-        const body: HirExpressionId = match (owner.body) {
-            Option::Some(written) if (owner.origin != HirOrigin::Generated) => { written }
-            _                                                               => { return; }
-        };
+        if (owner.origin == HirOrigin::Generated) { return; }
         const lint: WrittenBodies = WrittenBodies { ctx: ctx, owner: owner, uses: ctx.resolver };
-        lint.scan(body);
+        match (owner.body) {
+            Option::Some(body) => { lint.scan(body); }
+            Option::None       => { }
+        }
+        for (mut i: i64 = 0; i < owner.pasted.length(); i++) { lint.scan(owner.pasted[i]); }
         for (mut i: i64 = 0; i < owner.expressions.length(); i++) {
             match (&owner.expressions[i].kind) {
                 HirExpressionKind::Lambda(lambda)  => { lint.scan(lambda.body); }
+                HirExpressionKind::Executed(body)  => { lint.scan(body); }
                 HirExpressionKind::Match(_, arms) => { lint.arms(&arms); }
+                HirExpressionKind::Block(block) if (block.is_value) => { lint.block(&block); }
                 _                                 => { }
             }
         }
-        lint.pattern_names();
+        match (&owner.item.kind) {
+            // What a `#for` among declarations repeats is declared apart from it, or never.
+            HirItemKind::Form(_) => { }
+            _                    => { lint.pattern_names(); }
+        }
     }
 
     private warnings(&this) -> LintWarnings { return LintWarnings { ctx: this.ctx }; }
@@ -50,7 +57,7 @@ type struct WrittenBodies {
     /// Scan what the statement `id` holds that runs as statements.
     private scan(&this, id: HirExpressionId) -> void {
         match (&this.owner.expression(id).kind) {
-            HirExpressionKind::Block(block) if (!block.is_unsafe) => { this.block(&block); }
+            HirExpressionKind::Block(block) if (!block.is_unsafe && !block.is_value) => { this.block(&block); }
             HirExpressionKind::If(_, then, otherwise) => {
                 this.scan(then);
                 match (otherwise) {
@@ -93,7 +100,8 @@ type struct WrittenBodies {
     private leaves(&this, id: HirExpressionId) -> boolean {
         match (&this.owner.expression(id).kind) {
             HirExpressionKind::Return(_) | HirExpressionKind::Break(_) | HirExpressionKind::Continue(_) => { return true; }
-            HirExpressionKind::Block(block) if (!block.is_unsafe) => {
+            // A macro is written for any code it is given.
+            HirExpressionKind::Block(block) if (!block.is_unsafe && !block.is_pasted) => {
                 for (mut i: i64 = 0; i < block.statements.length(); i++) { if (this.diverges(block.statements[i])) { return true; } }
                 return false;
             }
@@ -160,6 +168,10 @@ type struct WrittenBodies {
             for (mut k: i64 = 0; k < this.owner.locals.length(); k++) {
                 if (this.owner.locals[k].symbol != local.symbol) { continue; }
                 if (k < i) { break; }
+                // A `#for` binds what it repeats once in each pass.
+                mut is_repeated: boolean = false;
+                for (place in places.iterate_references()) { is_repeated = is_repeated || place.is_at(&this.owner.locals[k].span); }
+                if (is_repeated) { continue; }
                 places.push(this.owner.locals[k].span);
                 is_mut.push(this.owner.locals[k].mutable);
             }
@@ -171,6 +183,7 @@ type struct WrittenBodies {
 
     /// Warn of the first of `arms` after one that takes every value.
     private arms(&this, arms: &[HirArm]) -> void {
+        if (this.owner.is_for_types()) { return; }
         for (mut i: i64 = 0; i + 1 < arms.length(); i++) {
             if (arms[i].guard.is_some()) { continue; }
             for (mut k: i64 = 0; k < arms[i].patterns.length(); k++) {

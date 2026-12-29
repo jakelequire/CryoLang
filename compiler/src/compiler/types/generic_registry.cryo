@@ -9,10 +9,10 @@
 namespace compiler::types::generic_registry;
 
 import compiler::resolver::{ Declared };
-import compiler::names::{ DeclName, DefId, DefKey, DefTable, InternTable, SymbolID, SymbolStr };
+import compiler::names::{ DeclName, DefId, DefKey, DefTable, InternTable, SymbolID, SymbolStr, LangItem };
 import std::core::hash::{ Hash };
 import std::core::option::{ Option };
-import compiler::types::{ AsyncFutures, DeclarationIndex, FieldInfo, HeadUnifier, TypeArena, TypeKey, TypeRef, TypeResolver };
+import compiler::types::{ AsyncFutures, DeclarationIndex, FieldInfo, HeadUnifier, OpenContents, TypeArena, TypeKey, TypeLayouts, TypeRef, TypeResolver };
 import std::collections::hashmap::{ HashMap };
 import compiler::modules::{ ModulePath };
 import compiler::diag::{ SourceSpan };
@@ -246,11 +246,20 @@ type struct GenericRegistry {
     /// order.  Such a head is for every type, so it is filed under no target
     /// and offered for each subject after the subject's own heads.
     blanket_heads:    [TraitImplHead];
+    /// How many of all these are of `Drop`.
+    drops:            i64;
 
 
     /// The futures the program's `async` functions give.
     futures: AsyncFutures;
-
+    /// The instances whose own parts are being found, each asked for by the one
+    /// before it.
+    parted:  [TypeRef];
+    /// The types that wait for an attribute to give them their contents.
+    contents: OpenContents;
+    /// How many of the blocks whose methods depend on the types that the type they
+    /// are for is given were read for each instance of it.
+    given_blocks: HashMap<TypeKey, i64, GlobalAllocator, FnvHasher>;
 
     static new(arena: mut TypeArena*, decls: DeclarationIndex*, declared: Declared*) -> GenericRegistry {
         return GenericRegistry {
@@ -263,11 +272,50 @@ type struct GenericRegistry {
             type_index:        HashMap::<TypeKey, i64, GlobalAllocator, FnvHasher>::new(),
             trait_heads:       [],
             futures:           AsyncFutures::new(),
+            parted:            [],
+            contents:          OpenContents::none(),
+            given_blocks:      HashMap::<TypeKey, i64, GlobalAllocator, FnvHasher>::new(),
             open_questions:    [],
             trait_head_index:  HashMap::<TraitImplKey, [i64], GlobalAllocator, FnvHasher>::new(),
             target_head_index: HashMap::<TypeKey, [i64], GlobalAllocator, FnvHasher>::new(),
             blanket_heads:     [],
+            drops:             0,
         };
+    }
+
+    /// Whether what `t` holds is not known yet: it is a future, an instance whose own
+    /// parts are being found, or a struct that waits for an attribute.
+    is_waiting(&this, t: TypeRef) -> boolean { return this.parted.contains(&t) || this.futures.is_waiting(this.arena, t) || this.has_open_contents(t); }
+
+    /// Whether what the declared type or the whole instance numbered `id` holds is not
+    /// known yet.
+    lacks_parts(&this, id: u64) -> boolean {
+        return this.futures.is_waiting_struct(id) || this.contents.has_numbered(id)
+            || this.parted.iterate_references().any((parted: &TypeRef) -> boolean { return parted.key() == id; });
+    }
+
+    /// Whether an attribute has not given `t`, or the declaration it is an instance of,
+    /// its fields yet.
+    has_open_contents(&this, t: TypeRef) -> boolean { return !this.contents.is_empty() && this.contents.has(this.impl_target_of(t)); }
+
+    /// Whether `t` lacks its fields, for one that needs them, which is noted.
+    lacks_contents(mut &this, t: TypeRef) -> boolean {
+        if (!this.has_open_contents(t)) { return false; }
+        this.contents.ask(this.impl_target_of(t));
+        return true;
+    }
+
+    /// Whether `t`, or what it holds by value, lacks its fields, for one that needs its
+    /// layout, which is noted.
+    lacks_layout(mut &this, t: TypeRef) -> boolean {
+        if (this.contents.is_empty()) { return false; }
+        mut reached: [TypeRef] = [t];
+        for (mut i: i64 = 0; i < reached.length(); i++) {
+            const met: TypeRef = this.arena.concrete(reached[i]);
+            if (this.lacks_contents(met)) { return true; }
+            for (held in TypeLayouts::held_by(this.arena.lookup(met)).iter()) { if (!reached.contains(&held)) { reached.push(held); } }
+        }
+        return false;
     }
 
     //  Template registration & lookup
@@ -318,10 +366,10 @@ type struct GenericRegistry {
     }
 
 
-
     /// File `head` under its trait and target, or under its trait alone when
     /// it has no target: a head for every type.
     register_head(mut &this, head: TraitImplHead) -> void {
+        if (head.trait_id == this.declared.wellknown(LangItem::Drop)) { this.drops += 1; }
         if (!head.target.is_valid()) {
             this.blanket_heads.push(head);
             return;
@@ -396,16 +444,19 @@ type struct GenericRegistry {
     /// Whether the head of some implementation of `trait_id` is for
     /// `subject`, its where-clause not asked; a parameter `subject` names
     /// may stand for any type.
-    has_head_for(&this, trait_id: DefId, subject: TypeRef, intern: mut InternTable*) -> boolean {
+    has_head_for(&this, trait_id: DefId, subject: TypeRef, intern: mut InternTable*) -> boolean { return this.head_for(trait_id, subject).is_some(); }
+
+    /// The head that is, as `has_head_for` asks.
+    head_for(&this, trait_id: DefId, subject: TypeRef) -> Option<const TraitImplHead*> {
         mut open: [TypeRef] = [];
         this.arena.generic_params_in(subject, &open);
         const candidates: [const TraitImplHead*] = this.recorded_candidates(trait_id, subject);
         for (mut i: i64 = 0; i < candidates.length(); i++) {
             const terms: &HeadTerms = &candidates[i].terms;
             mut unifier: HeadUnifier = HeadUnifier::meeting(this.arena, &terms.parameters, &open);
-            if (unifier.unify(terms.subject, subject)) { return true; }
+            if (unifier.unify(terms.subject, subject)) { return Option::Some(candidates[i]); }
         }
-        return false;
+        return Option::None;
     }
 
     /// Record the fields of the struct or union template `definition`, their

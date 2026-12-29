@@ -7,10 +7,10 @@
 ///!   cryo-doc-coverage self-test <fixture root> <fixture golden>
 ///!
 ///! Every `.cryo` file under <root> is lexed and parsed with the compiler
-///! library; nothing is resolved. Counted: public free functions, types
-///! (struct, union, enum, trait, alias), the methods and statics of a type,
-///! of an inherent `implement` block and of a trait, and globals and type
-///! constants.  Not counted: anything private or internal, anything in an
+///! library; nothing is resolved. Counted: public free functions, macros,
+///! attributes, types (struct, union, enum, trait, alias), the methods and
+///! statics of a type, of an inherent `implement` block and of a trait, and
+///! globals and type constants.  Not counted: anything private or internal, anything in an
 ///! `internal module`, the members of a type that is not public, the
 ///! methods of a trait implementation (their documentation is the trait's),
 ///! fields and variants, and the functions of an `extern` block, which bind
@@ -39,8 +39,8 @@ import compiler::options::{ BuildOptions, CompileMode };
 import compiler::modules::{ SourceContext };
 import compiler::parser::{ SourceTree };
 import compiler::ast::{
-    DeclarationNode, EnumDecl, FunctionDecl, ImplBlock, MethodDecl, ModuleDecl, ProgramNode, StructDecl, TraitDecl, TypeAliasDecl, UnionDecl, VarDecl,
-    Visibility,
+    CodePass, DeclarationNode, EnumDecl, FunctionDecl, ImplBlock, Listed, MacroDecl, MethodDecl, ModuleDecl, ProgramNode, StructDecl, TraitDecl, TypeAliasDecl,
+    UnionDecl, VarDecl, Visibility,
 };
 import compiler::names::{ SymbolStr };
 
@@ -145,7 +145,17 @@ type struct CoverageScan {
         const free_function: FunctionDecl* = DeclarationNode::fn_of(declaration);
         if (free_function != null) {
             if (free_function.visibility == Visibility::Public) {
-                this.record(declaration, null, f"{namespace_name}::{this.spelled(free_function.name)}");
+                this.record(declaration, null, f"{namespace_name}::{free_function.name.text(this.context.intern_table, CodePass::as_written())}");
+            }
+            return;
+        }
+        const written_macro: MacroDecl* = DeclarationNode::macro_of(declaration);
+        if (written_macro != null) {
+            if (written_macro.visibility == Visibility::Public) {
+                const name: string = written_macro.name.text(this.context.intern_table, CodePass::as_written());
+                // An attribute may have the name of a function or a macro.
+                const shown: String = if (written_macro.is_attribute) { f"![{name}]" } else { String::from(name) };
+                this.record(declaration, null, f"{namespace_name}::{shown}");
             }
             return;
         }
@@ -165,7 +175,7 @@ type struct CoverageScan {
         const block: ImplBlock* = DeclarationNode::impl_of(declaration);
         if (block != null) {
             if (block.is_trait_impl()) { return; }
-            const owner: String = f"{namespace_name}::{this.spelled(block.target_type)}";
+            const owner: String = f"{namespace_name}::{this.spelled(block.target_type.spelling(CodePass::as_written()))}";
             if (this.hidden_types.contains(&owner)) { return; }
             this.walk_methods(&owner, &block.methods);
             return;
@@ -174,40 +184,41 @@ type struct CoverageScan {
         if (variable != null) {
             if (variable.visibility != Visibility::Public) { return; }
             if (variable.owner == null) {
-                this.record(declaration, null, f"{namespace_name}::{this.spelled(variable.name)}");
+                this.record(declaration, null, f"{namespace_name}::{variable.name.text(this.context.intern_table, CodePass::as_written())}");
                 return;
             }
             const owner_name: Option<String> = this.owner_name(variable.owner);
             if (owner_name.is_none()) { return; }
             const owner: String = f"{namespace_name}::{owner_name.unwrap()}";
             if (this.hidden_types.contains(&owner)) { return; }
-            this.record(declaration, null, f"{owner}::{this.spelled(variable.name)}");
+            this.record(declaration, null, f"{owner}::{variable.name.text(this.context.intern_table, CodePass::as_written())}");
         }
     }
 
     /// The public methods and statics of `owner`, `Owner.method` and
     /// `Owner::static`.
-    walk_methods(mut &this, owner: &String, methods: &[DeclarationNode*]) -> void {
+    walk_methods(mut &this, owner: &String, methods: &[Listed<DeclarationNode>]) -> void {
         for (mut i: i64 = 0; i < methods.length(); i++) {
-            const item: DeclarationNode* = methods[i];
+            const item: DeclarationNode* = methods[i].as_written();
             const method: MethodDecl* = DeclarationNode::method_of(item);
             if (method == null || method.visibility != Visibility::Public || method.func == null) { continue; }
             const method_function: FunctionDecl* = DeclarationNode::fn_of(method.func);
             if (method_function == null) { continue; }
             const separator: string = if (method.is_static) { "::" } else { "." };
-            this.record(item, method.func, f"{owner.as_str()}{separator}{this.spelled(method_function.name)}");
+            this.record(item, method.func, f"{owner.as_str()}{separator}{method_function.name.text(this.context.intern_table, CodePass::as_written())}");
         }
     }
 
     /// The methods and statics a public trait declares, `Trait.method` and
     /// `Trait::static`: every one is as public as the trait, and the parser
     /// holds each as the function itself.
-    walk_trait_methods(mut &this, owner: &String, methods: &[DeclarationNode*]) -> void {
+    walk_trait_methods(mut &this, owner: &String, methods: &[Listed<DeclarationNode>]) -> void {
         for (mut i: i64 = 0; i < methods.length(); i++) {
-            const method_function: FunctionDecl* = DeclarationNode::fn_of(methods[i]);
+            const item: DeclarationNode* = methods[i].as_written();
+            const method_function: FunctionDecl* = DeclarationNode::fn_of(item);
             if (method_function == null) { continue; }
             const separator: string = if (method_function.is_static) { "::" } else { "." };
-            this.record(methods[i], null, f"{owner.as_str()}{separator}{this.spelled(method_function.name)}");
+            this.record(item, null, f"{owner.as_str()}{separator}{method_function.name.text(this.context.intern_table, CodePass::as_written())}");
         }
     }
 
@@ -224,15 +235,15 @@ type struct CoverageScan {
     /// other declaration.
     type_name(&this, declaration: DeclarationNode*) -> Option<String> {
         const structure: StructDecl* = DeclarationNode::struct_of(declaration);
-        if (structure != null) { return Option::Some(String::from_string(this.spelled(structure.name))); }
+        if (structure != null) { return Option::Some(String::from_string(structure.name.text(this.context.intern_table, CodePass::as_written()))); }
         const union_type: UnionDecl* = DeclarationNode::union_of(declaration);
-        if (union_type != null) { return Option::Some(String::from_string(this.spelled(union_type.name))); }
+        if (union_type != null) { return Option::Some(String::from_string(union_type.name.text(this.context.intern_table, CodePass::as_written()))); }
         const enumeration: EnumDecl* = DeclarationNode::enum_of(declaration);
-        if (enumeration != null) { return Option::Some(String::from_string(this.spelled(enumeration.name))); }
+        if (enumeration != null) { return Option::Some(String::from_string(enumeration.name.text(this.context.intern_table, CodePass::as_written()))); }
         const trait_type: TraitDecl* = DeclarationNode::trait_of(declaration);
-        if (trait_type != null) { return Option::Some(String::from_string(this.spelled(trait_type.name))); }
+        if (trait_type != null) { return Option::Some(String::from_string(trait_type.name.text(this.context.intern_table, CodePass::as_written()))); }
         const alias: TypeAliasDecl* = DeclarationNode::alias_of(declaration);
-        if (alias != null) { return Option::Some(String::from_string(this.spelled(alias.alias_name))); }
+        if (alias != null) { return Option::Some(String::from_string(alias.alias_name.text(this.context.intern_table, CodePass::as_written()))); }
         return Option::None;
     }
 
@@ -254,7 +265,7 @@ type struct CoverageScan {
     /// inherent `implement` block's target.
     owner_name(&this, owner: DeclarationNode*) -> Option<String> {
         const block: ImplBlock* = DeclarationNode::impl_of(owner);
-        if (block != null) { return Option::Some(String::from_string(this.spelled(block.target_type))); }
+        if (block != null) { return Option::Some(String::from_string(this.spelled(block.target_type.spelling(CodePass::as_written())))); }
         return this.type_name(owner);
     }
 

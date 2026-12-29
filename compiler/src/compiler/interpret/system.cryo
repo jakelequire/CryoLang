@@ -12,6 +12,7 @@ import compiler::types::{ TypeRef };
 import std::collections::string::{ String };
 import std::encoding::utf16::{ Utf16 };
 import std::ffi::libc;
+import std::ffi::libc::{ ClockId };
 import std::sys::syscall;
 import std::time::clock::{ Instant };
 
@@ -259,7 +260,7 @@ implement struct Machine {
     /// `bytes` bytes of zeroes, a heap block at the start of a page, or null
     /// where the host has no memory for them.
     private pages(mut &this, bytes: i64, span: SourceSpan) -> Result<Address, Stop> {
-        const made: Address = this.block(bytes, Machine::PAGE_BYTES as i64);
+        const made: Address = this.block(bytes, Machine::PAGE_BYTES as i64, span)?;
         if (!made.is_null()) { Machine::checked(this.memory.fill(made, 0, bytes), span)?; }
         return Result::Ok(made);
     }
@@ -923,13 +924,29 @@ implement struct Machine {
                 Result::Err(Machine::not_covered("this name of `sysconf`", span))
             }
             // POSIX locks, conditions and barriers.
-            "pthread_mutex_init" | "pthread_cond_init" | "pthread_rwlock_init" => {
+            "pthread_mutex_init" | "pthread_rwlock_init" => {
                 this.no_attributes(values, 1, span)?;
-                this.begin_lock(this.address_argument(values, 0, span)?, match (symbol) {
-                    "pthread_mutex_init" => { 40 }
-                    "pthread_cond_init"  => { 48 }
-                    _                    => { 56 }
-                }, span)?;
+                this.begin_lock(this.address_argument(values, 0, span)?, if (symbol == "pthread_mutex_init") { 40 } else { 56 }, span)?;
+                this.integer_result(0, result, span)
+            }
+            // A condition's attributes are the number of its clock.
+            "pthread_condattr_init" => {
+                this.store_number(this.address_argument(values, 0, span)?, ClockId::CLOCK_REALTIME as u64, 32, span)?;
+                this.integer_result(0, result, span)
+            }
+            "pthread_condattr_setclock" => {
+                const clock: i64 = this.code_argument(values, 1, span)?;
+                if (clock != ClockId::CLOCK_REALTIME as i64 && clock != ClockId::CLOCK_MONOTONIC as i64) {
+                    return this.integer_result(libc::EINVAL as u64, result, span);
+                }
+                this.store_number(this.address_argument(values, 0, span)?, clock as u64, 32, span)?;
+                this.integer_result(0, result, span)
+            }
+            "pthread_condattr_destroy" => { this.integer_result(0, result, span) }
+            "pthread_cond_init" => {
+                const attributes: Address = this.address_argument(values, 1, span)?;
+                const clock: u64 = if (attributes.is_null()) { ClockId::CLOCK_REALTIME as u64 } else { this.load_number(attributes, 32, span)? };
+                this.begin_condition(this.address_argument(values, 0, span)?, clock, span)?;
                 this.integer_result(0, result, span)
             }
             "pthread_mutex_destroy" | "pthread_cond_destroy" | "pthread_rwlock_destroy" | "pthread_barrier_destroy" => { this.integer_result(0, result, span) }
@@ -954,8 +971,11 @@ implement struct Machine {
                 this.integer_result(0, result, span)
             }
             "pthread_cond_timedwait" => {
-                const until: i64 = this.time_at(this.address_argument(values, 2, span)?, span)?.saturating_subtract(this.threads.epoch);
-                const told: boolean = this.wait_condition(this.address_argument(values, 0, span)?, this.address_argument(values, 1, span)?, false, until, span)?;
+                const condition: Address = this.address_argument(values, 0, span)?;
+                const stated: i64 = this.time_at(this.address_argument(values, 2, span)?, span)?;
+                const of_day: boolean = this.condition_clock(condition, span)? == ClockId::CLOCK_REALTIME as u64;
+                const until: i64 = if (of_day) { stated.saturating_subtract(this.threads.epoch) } else { stated };
+                const told: boolean = this.wait_condition(condition, this.address_argument(values, 1, span)?, false, until, span)?;
                 this.integer_result(if (told) { 0 } else { libc::ETIMEDOUT as u64 }, result, span)
             }
             "pthread_cond_signal" | "pthread_cond_broadcast" => {

@@ -1,0 +1,271 @@
+///! MadeCode
+///!
+///! `Parser`'s reading of `#block::parse(text)`, and of the text itself once
+///! code that runs while compiling has made it.
+
+namespace compiler::parser::made_code;
+
+import compiler::ast::{
+    CodeKind, CodePass, CodeQuestion, CompileTimeFunction, DeclarationNode, DeclKind, DirectiveNode, EnumDecl, EnumVariant, Expansion, ExpressionNode, ExprKind,
+    FormEntries, HeldMember, ImplBlock, InsertedPart, ItemsOfCode, Listed, ListKind, MembersOfList, Node, NodeId, NodeNumbering, NodeRun, PieceOfCode, Stmt, StructDecl,
+    UnionDecl, WrittenName,
+};
+import compiler::diag::{ Diagnostic, DiagnosticSnapshot, ErrorCode, PastedFrom, SourceSpan };
+import compiler::lex::{ Lexer, Token, TokenType };
+import compiler::modules::{ SourceContext };
+import compiler::parser::{ BlockUse, Parser, ReadName };
+import std::core::mem;
+import std::core::option::{ Option };
+import std::thread;
+
+/// The stack a parser runs on: 64 MiB, reserved rather than committed.  It
+/// recurses once per level of nesting and refuses past its limit (E0111); a
+/// thread of its own with this stack trips the limit long before it runs out.
+private const PARSER_STACK_BYTES: u64 = 64 << 20;
+
+implement struct Parser {
+    // The call
+
+    /// Parse `kind::parse(text)`, whose `#` is `start`: the code of `kind` that
+    /// a text spells.  It is a value, so it is refused where none is
+    /// (`gives_value`).
+    parse_code_of_text(mut &this, kind: CodeKind, start: Token, gives_value: boolean) -> mut ExpressionNode* {
+        this.advance(); // consume the word
+        this.advance(); // consume '::'
+        const word: ReadName = this.read_member_name("`parse` after `::`", InsertedPart::Member);
+        if (this.panic_mode) { return null; }
+        const callee: mut ExpressionNode* = ExpressionNode::of(ExprKind::CompileTimeFunction(new CompileTimeFunction::Parse(kind)), this.span_from(start));
+        this.check_code_function(kind, &word, callee.span);
+        if (!this.check(TokenType::LParen) && !this.at_macro_mark()) {
+            this.error_expected("`(` and the text to make code of");
+            return null;
+        }
+        const call: mut ExpressionNode* = if (this.at_macro_mark()) { this.parse_macro_call(callee) } else { this.parse_call_args(callee) };
+        if (call == null || this.panic_mode) { return call; }
+        const count: i64 = ExpressionNode::call_of(call).arguments.length();
+        if (count != 1) {
+            this.error_count += 1;
+            mut diag: Diagnostic = Diagnostic::error(if (count == 0) { ErrorCode::E0216_TOO_FEW_ARGS } else { ErrorCode::E0215_TOO_MANY_ARGS },
+                f"`{ExpressionNode::spell(callee, this.ctx.intern_table)}` takes one text but {count} were supplied");
+            diag = diag.at_with_label(call.span, if (count == 0) { "the text is missing" } else { "more than one text" });
+            const is_block: boolean = kind == CodeKind::Block;
+            this.ctx.diagnostics.emit(if (count == 0) {
+                diag.help_with_example("write what the code is to be", if (is_block) { "#block::parse(\"show(1);\")" } else { f"#{kind.word()}::parse(\"i32\")".into_raw() })
+            } else {
+                diag.help_with_example("put values into the text itself", if (is_block) { "#block::parse(f\"show({value});\")" } else { f"#{kind.word()}::parse(f\"[{{name}}]\")".into_raw() })
+            });
+        } else if (!gives_value) {
+            this.error_count += 1;
+            const diag: Diagnostic = Diagnostic::error(ErrorCode::E0104_EXPECTED_TYPE, "expected type, found a piece of code as a value");
+            this.ctx.diagnostics.emit(diag.at_with_label(call.span, "gives the code, and does not put it here")
+                .help("return it from a function that gives a `#type`, and write `#name(...)` here"));
+        }
+        return call;
+    }
+
+    /// Refuse `word`, written after `#kind::` in `written`, where it is not
+    /// what makes code of `kind` from a text.
+    private check_code_function(mut &this, kind: CodeKind, word: &ReadName, written: SourceSpan) -> void {
+        const known: string = CodeQuestion::Parse(kind).name();
+        const name: string = word.name.text(this.ctx.intern_table, CodePass::as_written());
+        if (word.name.inserted(CodePass::as_written()) != null || (name == known && kind.is_made_of_text())) { return; }
+        this.error_count += 1;
+        mut diag: Diagnostic = Diagnostic::error(ErrorCode::E0202_UNDEFINED_FUNCTION, f"cannot find function `{name}` of `#{kind.word()}`");
+        if (kind.is_made_of_text()) {
+            diag = diag.at_with_label(word.span, "no such function").did_you_mean(name, [known], "function", word.span, true);
+            this.ctx.diagnostics.emit(diag.help(f"`#{kind.word()}::{known}(text)` makes a text into code"));
+            return;
+        }
+        this.ctx.diagnostics.emit(diag.at_with_label(written, f"`#{kind.word()}` has no functions")
+            .help("a text is made into code with `#block::parse(text)`, `#expression::parse(text)` or `#type::parse(text)`"));
+    }
+
+    // The text
+
+    /// The parser of `text`, code made while compiling that is read as a file of
+    /// the name `name`.
+    static of_text(text: string, name: string, ctx: mut SourceContext*) -> Parser {
+        mut lexer: Lexer = Lexer::new(name, text, ctx.diagnostics);
+        mut parser: Parser = Parser::new(Lexer::joined(&lexer.lex_for_parsing()), name, ctx);
+        parser.reads_text = true;
+        return parser;
+    }
+
+    /// The code of `kind` that all of `text` spells, read as a file of the name
+    /// `name`; nothing where it spells none, once that is reported.
+    static parse_text(text: string, name: string, kind: CodeKind, ctx: mut SourceContext*) -> Option<PieceOfCode> {
+        const before: DiagnosticSnapshot = ctx.diagnostics.snapshot();
+        mut parser: Parser = Parser::of_text(text, name, ctx);
+        const parser_at: mut Parser* = &parser;
+        const read: PieceOfCode = Parser::on_its_own_stack(move () -> PieceOfCode { return parser_at.parse_whole_text(kind); });
+        return if (ctx.diagnostics.errors_since(before) == 0) { Option::Some(read) } else { Option::None };
+    }
+
+    /// What `parse` gives, run with the stack that a parser's nesting needs.
+    static on_its_own_stack<F, T>(parse: F) -> T
+    where F: () -> T + Send, T: Send {
+        return thread::Builder::new().stack_size(PARSER_STACK_BYTES).spawn::<F, T>(parse).join().unwrap();
+    }
+
+    // Items
+
+    /// The item `written` with `members` in place of its own; `runs_code` says that
+    /// code among them runs while compiling.
+    static holding(written: DeclarationNode*, members: &[HeldMember], runs_code: boolean) -> DeclarationNode* {
+        const item: mut DeclarationNode* = DeclarationNode::without_members(written);
+        item.runs_code = written.runs_code || runs_code;
+        for (held in members.iterate_references()) { Parser::hold_member(item, held.member, held.pass); }
+        return item;
+    }
+
+    /// The variant that `$name;` is among those of an enum: `given` inserts its name,
+    /// and `documentation` and `directives` are written above it.
+    static variant_named(given: ExpressionNode*, documentation: string, directives: &[DirectiveNode*]) -> DeclarationNode* {
+        const variant: mut DeclarationNode* = DeclarationNode::of(DeclKind::Variant(EnumVariant::new(WrittenName::insertion(given))), given.span);
+        variant.set_name_span(given.span);
+        variant.set_documentation(documentation);
+        for (directive in directives.iter()) { variant.add_directive(directive); }
+        return variant;
+    }
+
+    /// Have `item`, a generic type or an implementation for one as it is for one set
+    /// of types, declare what is that instance's alone: its type parameters are types
+    /// where it stands, and a method of `open`, the same item with every form left
+    /// open that asks about them, is one of each instance.
+    static as_instance(item: DeclarationNode*, open: DeclarationNode*) -> void {
+        const of_each: [Listed<DeclarationNode>] = DeclarationNode::methods_of(open);
+        match (item.kind) {
+            DeclKind::Struct(declared) => {
+                const written: mut StructDecl* = Expansion::writable(declared);
+                written.generic_params.clear();
+                written.where_bounds.clear();
+                Parser::leave_out_methods(&written.methods, &of_each);
+            }
+            DeclKind::Union(declared)  => {
+                const written: mut UnionDecl* = Expansion::writable(declared);
+                written.generic_params.clear();
+                written.where_bounds.clear();
+                Parser::leave_out_methods(&written.methods, &of_each);
+            }
+            DeclKind::Enum(declared)   => {
+                const written: mut EnumDecl* = Expansion::writable(declared);
+                written.generic_params.clear();
+                written.where_bounds.clear();
+            }
+            DeclKind::Impl(declared)   => {
+                const written: mut ImplBlock* = Expansion::writable(declared);
+                written.generic_params.clear();
+                Parser::leave_out_methods(&written.methods, &of_each);
+            }
+            _                          => { }
+        }
+    }
+
+    /// Leave those of `methods` out that are among `others`.
+    private static leave_out_methods(methods: mut &[Listed<DeclarationNode>], others: &[Listed<DeclarationNode>]) -> void {
+        methods.retain((method: &Listed<DeclarationNode>) -> boolean {
+            const written: NodeId = method.in_any().id;
+            return !others.iterate_references().any((other: &Listed<DeclarationNode>) -> boolean { return other.in_any().id == written; });
+        });
+    }
+
+    /// Read `items`, code that `pasted` puts among a file's declarations and in
+    /// which nothing is one, as such for what `$` inserts in it.
+    static read_items_in(items: ItemsOfCode*, pasted: PastedFrom*, ctx: mut SourceContext*) -> void {
+        const read: mut ItemsOfCode* = Expansion::writable(items);
+        read.is_read = true;
+        const list: mut FormEntries* = Parser::read_code_in(items, ListKind::Items, pasted, ctx);
+        mem::swap(&read.list, list);
+    }
+
+    /// Read `items`, code that `pasted` puts in `list`, a list of members, as
+    /// entries of it.
+    static read_members_in(items: ItemsOfCode*, list: ListKind, pasted: PastedFrom*, ctx: mut SourceContext*) -> FormEntries* {
+        const members: FormEntries* = Parser::read_code_in(items, list, pasted, ctx);
+        Expansion::writable(items).as_members.push(MembersOfList { list: list, entries: members });
+        return members;
+    }
+
+    /// Read the tokens of `items`, code that `pasted` puts in `list`, as entries of
+    /// it.  They are there once: a pass over them says what puts them there again.
+    private static read_code_in(items: ItemsOfCode*, list: ListKind, pasted: PastedFrom*, ctx: mut SourceContext*) -> mut FormEntries* {
+        mut tokens: [Token] = [];
+        tokens.append(&items.tokens);
+        mut parser: Parser = Parser::new(tokens, items.list.span.file, ctx);
+        parser.pasted = pasted;
+        parser.in_form_items = true;
+        const parser_at: mut Parser* = &parser;
+        const numbered_from: NodeRun = NodeNumbering::here();
+        const entries: [Node] = Parser::on_its_own_stack(move () -> [Node] { return parser_at.parse_members(list); });
+        const held: mut FormEntries* = new FormEntries {
+            entries: entries, span: items.list.span.pasted_by(pasted), ends_in_value: false, nodes: NodeNumbering::since(numbered_from),
+            runs_code: !parser.code_outside_bodies.is_empty(),
+        };
+        mem::swap(&held.names, &parser.inserted_names);
+        mem::swap(&held.awaited, &parser.awaited_implementations);
+        return held;
+    }
+
+    /// Parse the text from its start to its end as code of `kind`.
+    private parse_whole_text(mut &this, kind: CodeKind) -> PieceOfCode {
+        const code: PieceOfCode = match (kind) {
+            CodeKind::Block => { PieceOfCode::Block(this.parse_text_block()) }
+            CodeKind::Type  => { PieceOfCode::Type(this.parse_type_annotation()) }
+            _               => { PieceOfCode::Expression(this.parse_text_expression()) }
+        };
+        if (this.error_count == 0 && !this.is_at_end()) { this.refuse_rest_of_text(kind); }
+        this.refuse_unavailable_forms();
+        return code;
+    }
+
+    /// Parse the statements that the text is all of, as a block with no braces.
+    private parse_text_block(mut &this) -> Stmt* {
+        const start: Token = this.current();
+        const block: mut Stmt* = Stmt::block(this.current_span());
+        block.generated = true;
+        match (this.members_at(0)) {
+            Option::Some(members) => {
+                while (!this.is_at_end()) { this.advance(); }
+                block.span = this.span_from(start);
+                this.read_as_members(block, 0, &members);
+                return block;
+            }
+            Option::None          => { }
+        }
+        this.parse_statements(Expansion::writable(block.as_block()), BlockUse::Code);
+        if (this.pos > 0) { block.span = this.span_from(start); }
+        if (this.error_count == 0) { this.read_as_items(block, 0, 0); }
+        return block;
+    }
+
+    /// Parse the expression that the text is to be.
+    private parse_text_expression(mut &this) -> ExpressionNode* {
+        const value: ExpressionNode* = this.parse_expression();
+        if (value == null && this.error_count == 0) {
+            this.report_error(ErrorCode::E0102_EXPECTED_EXPRESSION, f"expected expression, found {this.found(this.current())}");
+        }
+        return value;
+    }
+
+    /// Refuse what is at the cursor, after the code of `kind` that the text
+    /// begins with.
+    private refuse_rest_of_text(mut &this, kind: CodeKind) -> void {
+        const message: String = f"expected the end of the text, found {this.found(this.current())}";
+        this.error_count += 1;
+        const diag: Diagnostic = Diagnostic::error(ErrorCode::E0100_EXPECTED_TOKEN, message);
+        if (kind == CodeKind::Block) {
+            this.ctx.diagnostics.emit(diag.at_with_label(this.current_span(), "closes nothing in the text"));
+            return;
+        }
+        const ends: Diagnostic = diag.at_with_label(this.current_span(), f"{kind.named_as_one()} ends before this");
+        this.ctx.diagnostics.emit(if (kind == CodeKind::Expression) { ends.help("`#block::parse(text)` makes a text of several statements into code") } else { ends });
+    }
+
+    /// Refuse the `$` at the cursor.
+    refuse_dollar_in_text(mut &this) -> void {
+        this.error_count += 1;
+        const diag: Diagnostic = Diagnostic::error(ErrorCode::E0111_INVALID_SYNTAX, "`$` inserts nothing into a text");
+        this.ctx.diagnostics.emit(diag.at_with_label(this.current_span(), "written in a text that is made into code")
+            .help_with_example("put what it names into the text itself; code is put there by its text", "#block::parse(f\"use({code.text()});\")"));
+    }
+}

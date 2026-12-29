@@ -9,9 +9,9 @@ namespace compiler::resolver::resolver;
 
 import std::fmt;
 import compiler::modules::{ ModuleGraph, ModuleKey, ModulePath };
-import compiler::resolver::{ Namespace, ScopeID, ScopeKind, Symbol, SymbolKind, SymbolVisibility };
-import compiler::names::{ DeclName, DefId, DefKey, DefKind, DefTable, InternTable, Res, SymbolID, SymbolIds, SymbolKey, SymbolStr };
-import compiler::diag::{ SourceSpan };
+import compiler::resolver::{ AskedAs, AskedName, Namespace, NameToCome, OpenNames, PlacedNames, PutCode, ScopeID, ScopeKind, Symbol, SymbolKind, SymbolVisibility };
+import compiler::names::{ DeclName, DefId, DefKey, DefKind, DefTable, InternTable, Res, ResBase, SymbolID, SymbolIds, SymbolKey, SymbolStr };
+import compiler::diag::{ RepeatedCode, SourceSpan };
 import std::core::option::{ Option };
 import compiler::utils::{ Log, LogArea, LogLevel };
 import std::collections::hashmap::{ HashMap };
@@ -33,7 +33,8 @@ type struct ParamBound {
     arguments: [TypeAnnotation*];
 }
 
-/// One name bound directly in a scope, with the TIER it occupies.  A scope's
+/// One name bound directly in a scope, in one namespace, with the TIER it
+/// occupies.  A scope's
 /// bindings are ordered:
 ///
 ///     locals / generic params
@@ -65,12 +66,9 @@ type struct ScopeEntry {
     ///         in a Function/Block scope); true = brought in by an `import`
     ///         (tier 3).
     is_import: boolean;
-    /// Whether the binding is in the type namespace.
-    in_type_ns: boolean;
-
-    static new(name: SymbolStr, sym: SymbolID, is_import: boolean, in_type_ns: boolean) -> ScopeEntry {
-        return ScopeEntry { name: name, sym: sym, is_import: is_import, in_type_ns: in_type_ns };
-    }
+    namespace_: Namespace;
+    /// The scope's next entry of the same name, in another namespace; -1 for none.
+    beside:    i64;
 }
 
 /// A scope of the tree the resolver walks: a rib, holding the bindings
@@ -89,6 +87,8 @@ public:
     owner_name:      string;
     span:            SourceSpan;
     child_scope_ids: [ScopeID];
+    /// What is declared elsewhere and seen here by the names that `$` makes alone.
+    for_made_names:  [SymbolID];
 
     static new(id: ScopeID, kind: ScopeKind, parent: ScopeID,
                owner: string, span: SourceSpan) -> Scope {
@@ -99,10 +99,10 @@ public:
             owner_name:         owner,
             span:               span,
             child_scope_ids:    [],
+            for_made_names:     [],
             symbols:            [],
             symbol_index:       HashMap::<u32, i64, GlobalAllocator, FnvHasher>::new(),
             overloads:          [],
-            overload_in_type_ns: [],
             meetings:           [],
             ambig_name_ids:     [],
             ambig_module_a:     [],
@@ -111,7 +111,7 @@ public:
         };
     }
 
-    /// How many names the scope binds directly.
+    /// How many names the scope binds directly, one in two namespaces being two.
     binding_count(&this) -> i64 {
         return this.symbols.length();
     }
@@ -127,19 +127,20 @@ public:
     }
 
 private:
-    // One entry per name bound directly in this scope, in insertion order.
+    // One entry per name and namespace bound directly in this scope, in
+    // insertion order.
     symbols:         [ScopeEntry];
 
-    // Fast lookup index: SymbolStr.id -> index in symbols[]
+    // Fast lookup index: SymbolStr.id -> index in symbols[] of the name's first
+    // entry, which leads to the others.
     symbol_index:    HashMap<u32, i64, GlobalAllocator, FnvHasher>;
 
-    // Overloaded names: flat array of (name_key, SymbolID) pairs, and
-    // beside each whether that binding is in the type namespace.
+    // Overloaded names, each a further binding of a name in the namespace that
+    // an entry has it in: flat array of (name_key, SymbolID) pairs.
     overloads:       [Pair<u32, SymbolID>];
-    overload_in_type_ns: [boolean];
 
-    // Every binding added under a name the scope already bound: `.first`
-    // the binding the name held, `.second` the one added.  The scope keeps
+    // Every binding added under a name the scope already bound in the same
+    // namespace: `.first` the binding the name held, `.second` the one added.  The scope keeps
     // one of the two (or both, as overloads); the name layer reads these to
     // refuse a declaration beside an import of its name.
     meetings:        [Pair<SymbolID, SymbolID>];
@@ -152,128 +153,112 @@ private:
     ambig_module_b:   [ModulePath];   // the conflicting import's module
     ambig_ns:         [Namespace];
 
-    /// The binding this scope alone holds under `name`, or invalid.
+    /// The type or value this scope alone holds under `name`, the first where there
+    /// are both, or invalid.  An attribute is named only where one is asked for.
     find(&this, name: SymbolStr) -> SymbolID {
-        return match (this.symbol_index.get(&name.id)) {
-            Option::Some(idx) => { this.symbols[idx].sym }
-            Option::None      => { SymbolID::invalid() }
+        mut at: i64 = match (this.symbol_index.get(&name.id)) {
+            Option::Some(first) => { first }
+            Option::None        => { -1 }
         };
+        while (at >= 0 && this.symbols[at].namespace_ == Namespace::Attribute) { at = this.symbols[at].beside; }
+        return if (at >= 0) { this.symbols[at].sym } else { SymbolID::invalid() };
     }
 
-    /// Insert a DECLARATION into this scope (tier 2, or a local/param).
+    /// The index of the entry this scope alone holds for `name` in `ns`, or -1.
+    entry_in(&this, name: SymbolStr, ns: Namespace) -> i64 {
+        mut at: i64 = match (this.symbol_index.get(&name.id)) {
+            Option::Some(first) => { first }
+            Option::None        => { -1 }
+        };
+        while (at >= 0 && this.symbols[at].namespace_ != ns) { at = this.symbols[at].beside; }
+        return at;
+    }
+
+    /// Insert a DECLARATION into this scope (tier 2, or a local/param), in the
+    /// namespace `ns`.  What the scope binds under the name in another
+    /// namespace is untouched by it.
     ///
-    /// If the name already exists and allows_overload is true, adds to the
-    /// overload set instead.  A type and a function of one name are bound in
-    /// two namespaces, so neither displaces the other: the one declared
-    /// second joins the overload set too, whichever came first, and a
-    /// lookup chooses between them by namespace.  Returns false if the name
-    /// is a duplicate declaration in its namespace and overloading is not
-    /// allowed.
+    /// If the name already exists there and allows_overload is true, adds to
+    /// the overload set instead.  Returns false if the name is a duplicate
+    /// declaration and overloading is not allowed.
     ///
     /// A declaration arriving over an IMPORT takes the slot: the inner tier
     /// shadows the outer one, whichever line of the file came first.
-    insert(mut &this, name: SymbolStr, sym_id: SymbolID, allows_overload: boolean,
-           in_type_ns: boolean) -> boolean {
-        const existing: Option<i64> = this.symbol_index.get(&name.id);
-        if (existing.is_some()) {
-            const idx: i64 = existing.unwrap();
-            this.meetings.push(Pair::<SymbolID, SymbolID>::new(this.symbols[idx].sym, sym_id));
-            if (this.symbols[idx].is_import) {
-                // Tier 2 over tier 3.  The displaced import is dropped rather
-                // than demoted into the overload set: the inner tier SHADOWS
-                // the outer one, so the import is reachable only by a
-                // qualified path from here on.  Dropping it is also what
-                // makes the two source orders agree -- declaration-first
-                // already produced exactly this set, because `insert_import`
-                // never added itself as an overload.
-                this.symbols[idx].sym = sym_id;
-                this.symbols[idx].is_import = false;
-                this.symbols[idx].in_type_ns = in_type_ns;
-                // Any ambiguity recorded for this name was import-vs-import.
-                // A declaration shadows every import of the name, so the
-                // ambiguity is no longer reachable and must not be reported:
-                // ambiguity is confined to WITHIN a tier.
-                this.clear_ambiguity(name);
-                return true;
-            }
-            if (allows_overload || !this.binds_in(name, in_type_ns)) {
-                this.add_overload(name, sym_id, in_type_ns);
-                return true;
-            }
-            return false;
-        }
-
-        this.push_entry(name, sym_id, false, in_type_ns);
-        return true;
-    }
-
-    /// Whether a binding this scope holds under `name` is in the type
-    /// namespace (`in_type_ns`) or in the value namespace (not).
-    binds_in(&this, name: SymbolStr, in_type_ns: boolean) -> boolean {
-        match (this.symbol_index.get(&name.id)) {
-            Option::Some(idx) => {
-                if (this.symbols[idx].in_type_ns == in_type_ns) { return true; }
-            }
-            Option::None => { }
-        }
-        for (mut i: i64 = 0; i < this.overloads.length(); i++) {
-            if (this.overloads[i].first == name.id && this.overload_in_type_ns[i] == in_type_ns) { return true; }
-        }
-        return false;
-    }
-
-    /// Insert an IMPORT symbol (tier 3).
-    ///
-    /// If this scope's own module already DECLARES the name, the import is
-    /// shadowed and skipped silently -- explicitly not a diagnostic.  If the
-    /// name already exists as an import from a DIFFERENT module, mark it
-    /// ambiguous (the user must qualify); from the SAME module (re-import),
-    /// skip silently.  `ns` is the namespace the two imports tie in.
-    insert_import(mut &this, name: SymbolStr, sym_id: SymbolID,
-                  new_module: ModulePath, existing_module: ModulePath, ns: Namespace) -> boolean {
-        const existing: Option<i64> = this.symbol_index.get(&name.id);
-        if (existing.is_some()) {
-            const idx: i64 = existing.unwrap();
-            this.meetings.push(Pair::<SymbolID, SymbolID>::new(this.symbols[idx].sym, sym_id));
-            // A declaration owns the slot; the import is shadowed.  The two
-            // are in different tiers, so they never compete as ambiguous.
-            if (!this.symbols[idx].is_import) {
-                return true;
-            }
-            if (new_module == existing_module) {
-                return true;
-            }
-            // Different module: mark as ambiguous, keep the first import so
-            // lookups still find SOMETHING, but the ambiguity tells the
-            // resolver to emit an error.
-            this.ambig_name_ids.push(name.id);
-            this.ambig_module_a.push(existing_module);
-            this.ambig_module_b.push(new_module);
-            this.ambig_ns.push(ns);
+    insert(mut &this, name: SymbolStr, sym_id: SymbolID, allows_overload: boolean, ns: Namespace) -> boolean {
+        const at: i64 = this.entry_in(name, ns);
+        if (at < 0) {
+            this.push_entry(name, sym_id, false, ns);
             return true;
         }
-        this.push_entry(name, sym_id, true, ns == Namespace::Type);
-        return true;
+        this.meetings.push(Pair::<SymbolID, SymbolID>::new(this.symbols[at].sym, sym_id));
+        if (this.symbols[at].is_import) {
+            // Tier 2 over tier 3.  The displaced import is dropped rather
+            // than demoted into the overload set: it is reachable only by a
+            // qualified path from here on, as where the declaration came
+            // first and `insert_import` bound nothing.
+            this.symbols[at].sym = sym_id;
+            this.symbols[at].is_import = false;
+            // Any ambiguity recorded for this name was import-vs-import.
+            // A declaration shadows every import of the name, so the
+            // ambiguity is no longer reachable and must not be reported:
+            // ambiguity is confined to WITHIN a tier.
+            this.clear_ambiguity(name, ns);
+            return true;
+        }
+        if (allows_overload) { this.add_overload(name, sym_id); }
+        return allows_overload;
+    }
+
+    /// Insert an IMPORT symbol (tier 3), in the namespace `ns`.
+    ///
+    /// If this scope's own module already DECLARES the name there, the import is
+    /// shadowed and skipped silently -- explicitly not a diagnostic.  `rival` is
+    /// the module that an import bound there already is from, none where there is
+    /// none: from a DIFFERENT module, the name is marked ambiguous (the user
+    /// must qualify); from the SAME module (re-import), it is skipped silently.
+    insert_import(mut &this, name: SymbolStr, sym_id: SymbolID, new_module: ModulePath, rival: ModulePath, ns: Namespace) -> void {
+        const at: i64 = this.entry_in(name, ns);
+        if (at < 0) {
+            this.push_entry(name, sym_id, true, ns);
+            return;
+        }
+        this.meetings.push(Pair::<SymbolID, SymbolID>::new(this.symbols[at].sym, sym_id));
+        // A declaration owns the slot; the import is shadowed.  The two
+        // are in different tiers, so they never compete as ambiguous.
+        if (!this.symbols[at].is_import || new_module == rival) { return; }
+        // Different module: mark as ambiguous, keep the first import so
+        // lookups still find SOMETHING, but the ambiguity tells the
+        // resolver to emit an error.
+        this.ambig_name_ids.push(name.id);
+        this.ambig_module_a.push(rival);
+        this.ambig_module_b.push(new_module);
+        this.ambig_ns.push(ns);
     }
 
     /// Append a fresh binding and index it.  The ONLY place a `ScopeEntry` is
     /// created, so the tier and the index can never disagree with the array.
-    push_entry(mut &this, name: SymbolStr, sym_id: SymbolID,
-               is_import: boolean, in_type_ns: boolean) -> void {
-        const idx: i64 = this.symbols.length();
-        this.symbols.push(ScopeEntry::new(name, sym_id, is_import, in_type_ns));
-        this.symbol_index.insert(name.id, idx);
+    push_entry(mut &this, name: SymbolStr, sym_id: SymbolID, is_import: boolean, ns: Namespace) -> void {
+        const index: i64 = this.symbols.length();
+        this.symbols.push(ScopeEntry { name: name, sym: sym_id, is_import: is_import, namespace_: ns, beside: -1 });
+        match (this.symbol_index.get(&name.id)) {
+            Option::Some(first) => {
+                mut last: i64 = first;
+                while (this.symbols[last].beside >= 0) { last = this.symbols[last].beside; }
+                this.symbols[last].beside = index;
+            }
+            Option::None        => { this.symbol_index.insert(name.id, index); }
+        }
     }
 
-    /// Drop every ambiguity record for `name`: a declaration took the
+    /// Drop every ambiguity record for `name` in `ns`: a declaration took the
     /// name's slot, and both imports the record was between are shadowed.
-    clear_ambiguity(mut &this, name: SymbolStr) -> void {
+    clear_ambiguity(mut &this, name: SymbolStr, ns: Namespace) -> void {
         mut keep_names: [u32] = [];
         mut keep_a:     [ModulePath] = [];
         mut keep_b:     [ModulePath] = [];
         mut keep_ns:    [Namespace] = [];
         for (mut i: i64 = 0; i < this.ambig_name_ids.length(); i++) {
-            if (this.ambig_name_ids[i] == name.id) { continue; }
+            if (this.ambig_name_ids[i] == name.id && this.ambig_ns[i] == ns) { continue; }
             keep_names.push(this.ambig_name_ids[i]);
             keep_a.push(this.ambig_module_a[i]);
             keep_b.push(this.ambig_module_b[i]);
@@ -307,23 +292,24 @@ private:
     }
 
     /// Add a symbol to the overload set for the given name.
-    add_overload(mut &this, name: SymbolStr, sym_id: SymbolID, in_type_ns: boolean) -> void {
+    add_overload(mut &this, name: SymbolStr, sym_id: SymbolID) -> void {
         this.overloads.push(Pair::<u32, SymbolID>::new(name.id, sym_id));
-        this.overload_in_type_ns.push(in_type_ns);
     }
 
-    /// Every binding the scope holds under `name`: the primary one, then
-    /// the overloads.
+    /// Every binding the scope holds under `name`: the one of each namespace,
+    /// then the overloads.
     get_overloads(&this, name: SymbolStr) -> [SymbolID] {
         mut result: [SymbolID] = [];
-        const opt: Option<i64> = this.symbol_index.get(&name.id);
-        if (opt.is_some()) {
-            result.push(this.symbols[opt.unwrap()].sym);
+        mut at: i64 = match (this.symbol_index.get(&name.id)) {
+            Option::Some(first) => { first }
+            Option::None        => { return result; }
+        };
+        while (at >= 0) {
+            result.push(this.symbols[at].sym);
+            at = this.symbols[at].beside;
         }
         for (mut i: i64 = 0; i < this.overloads.length(); i++) {
-            if (this.overloads[i].first == name.id) {
-                result.push(this.overloads[i].second);
-            }
+            if (this.overloads[i].first == name.id) { result.push(this.overloads[i].second); }
         }
         return result;
     }
@@ -355,12 +341,9 @@ type struct Resolver {
     used_symbols:       HashMap<u64, boolean, GlobalAllocator, FnvHasher>;
     used_definitions:   HashMap<DefKey, boolean, GlobalAllocator, FnvHasher>;
 
-    // Cross-module exports: [Pair<SymbolID, ModulePath>] avoids [[T]] codegen
-    // paths.  [[SymbolID]] and HashMap<K, [SymbolID]>
-    // mishandle [T] as a generic type argument (inner array descriptor
-    // corrupted on store/load).  [Pair<A,B>] sidesteps generic-over-array
-    // codegen entirely.
     exports:              [Pair<SymbolID, ModulePath>];  // .first = exported symbol, .second = the module exporting it
+    /// What each module exports, in export order.
+    exports_of:           HashMap<ModuleKey, [SymbolID]>;
     // `exports` indexed by the exported name: each name's first and last
     // entry, and beside each entry the next one of its name (-1 for none),
     // in export order.  A name's entries are read without a walk over every
@@ -410,6 +393,10 @@ type struct Resolver {
     /// parameter is not bounded by does not answer it, however it is spelled.
     param_bounds:  [ParamBound];
 
+    /// The code whose names are declared, as it is read this time; null for code
+    /// that is there once.
+    reading:       RepeatedCode*;
+
     /// The declaration each import binding names, by the binding's key.  An
     /// import of a leaf binds every declaration the module offers under it,
     /// one binding each, so a type and a same-leaf function arrive as two
@@ -420,6 +407,16 @@ type struct Resolver {
     /// by binding.  A glob's bindings are not among them: a second explicit
     /// import of a name is refused against an explicit one only.
     explicit_imports: HashMap<SymbolKey, boolean, GlobalAllocator, FnvHasher>;
+
+    /// The names that a form may still declare, and what was asked of them.
+    open_names: mut OpenNames*;
+
+    /// Add `sym` to the arena, declared where the code read now has it.
+    private hold(mut &this, sym: Symbol) -> void {
+        mut held: Symbol = sym;
+        held.declaring_span = RepeatedCode::place(this.reading, sym.declaring_span);
+        this.symbols.push(held);
+    }
 
     /// Create a new Resolver with a global scope.
     /// Every pointer must outlive the Resolver (owned by CompilationContext).
@@ -443,14 +440,17 @@ type struct Resolver {
             used_symbols:         HashMap::<u64, boolean, GlobalAllocator, FnvHasher>::new(),
             used_definitions:     HashMap::<DefKey, boolean, GlobalAllocator, FnvHasher>::new(),
             exports:              [],
+            exports_of:           HashMap::<ModuleKey, [SymbolID]>::new(),
             export_first:         HashMap::<u32, i64, GlobalAllocator, FnvHasher>::new(),
             export_last:          HashMap::<u32, i64, GlobalAllocator, FnvHasher>::new(),
             export_next:          [],
+            reading:              null,
             current_module:       ModulePath::none(),
             prelude_modules:      [],
             module_scopes:        HashMap::<ModuleKey, u64, GlobalAllocator, FnvHasher>::new(),            param_bounds:         [],
             import_targets:       HashMap::<SymbolKey, SymbolID, GlobalAllocator, FnvHasher>::new(),
             explicit_imports:     HashMap::<SymbolKey, boolean, GlobalAllocator, FnvHasher>::new(),
+            open_names:           new OpenNames::new(),
         };
     }
 
@@ -513,7 +513,7 @@ type struct Resolver {
         const id: ScopeID = ScopeID::new(this.next_scope_id);
         this.next_scope_id += 1;
 
-        const scope: Scope = Scope::new(id, kind, parent, owner, span);
+        const scope: Scope = Scope::new(id, kind, parent, owner, RepeatedCode::place(this.reading, span));
         this.scopes.push(scope);
 
         // Register as child of parent (O(1) direct index)
@@ -555,8 +555,9 @@ type struct Resolver {
     /// The identity of a binding a pass SYNTHESIZED after name resolution ran.
     ///
     /// Such a binding is never looked up by name - the pass that made it holds
-    /// the declaration and every use it wrote - so it gets no scope entry and
-    /// no `Symbol`.  What it does need is to be DISTINCT: a later pass keeping
+    /// the declaration and every use it wrote - so it gets no scope entry, and
+    /// a symbol with no name and no scope: code made from a text declares
+    /// more after it, each at the slot its id names.  What it does need is to be DISTINCT: a later pass keeping
     /// per-binding state has to tell it from an unrelated binding that happens
     /// to share its spelling, and the spelling cannot do that (a synthesized
     /// state-machine local and a user local can spell the same thing, and two
@@ -565,7 +566,84 @@ type struct Resolver {
     /// Not a way to introduce a name.  A binding that a later reader must find
     /// BY NAME is declared, in a scope, through `declare_variable`.
     alloc_synthetic_binding(mut &this) -> SymbolID {
-        return this.alloc_symbol_id();
+        const id: SymbolID = this.alloc_symbol_id();
+        this.symbols.push(Symbol::variable(id, SymbolStr::empty(), ScopeID::invalid(), SourceSpan::none(), this.current_module, false, SymbolVisibility::Private));
+        return id;
+    }
+
+    /// The binding declared last; invalid before the first.
+    last_declared(&this) -> SymbolID {
+        return if (this.symbols.is_empty()) { SymbolID::invalid() } else { this.symbols[this.symbols.length() - 1].id };
+    }
+
+    /// Have the current scope bind each name that `from` and the scopes around it
+    /// bind, up to the first that is `around` or is around that; an inner name
+    /// hides an outer one.  Not a type parameter: that is one of an item whose
+    /// forms were decided there, which has its own where it is declared.
+    show_names(mut &this, from: ScopeID, around: ScopeID) -> void {
+        mut at: ScopeID = from;
+        while (!this.is_in(around, at)) {
+            for (mut i: i64 = 0; i < this.get_scope(at).binding_count(); i++) {
+                const shown: SymbolID = this.get_scope(at).binding_at(i);
+                const symbol: Symbol = this.get_symbol(shown);
+                if (symbol.kind == SymbolKind::GenericParam) { continue; }
+                this.scopes[this.current_scope.id - 1].insert(symbol.name, shown, false, this.namespace_of(this.declaration_of(shown)));
+            }
+            at = this.get_scope(at).parent_id;
+        }
+    }
+
+    /// Enter a scope that stands where `scope` does and binds what that binds, and
+    /// nothing that is declared in one of the two is in the other.
+    enter_again(mut &this, scope: ScopeID) -> void {
+        const seen: const Scope* = this.get_scope(scope);
+        const (kind, owner, span): (ScopeKind, string, SourceSpan) = (seen.kind, seen.owner_name, seen.span);
+        this.current_scope = seen.parent_id;
+        this.enter_scope(kind, owner, span);
+        for (mut i: i64 = 0; i < this.get_scope(scope).binding_count(); i++) {
+            const shown: SymbolID = this.get_scope(scope).binding_at(i);
+            this.scopes[this.current_scope.id - 1].insert(this.get_symbol(shown).name, shown, false, this.namespace_of(this.declaration_of(shown)));
+        }
+    }
+
+    /// Whether the scope `inner` is `outer`, or is inside it.
+    private is_in(&this, inner: ScopeID, outer: ScopeID) -> boolean {
+        mut at: ScopeID = inner;
+        while (at.is_valid()) {
+            if (at.id == outer.id) { return true; }
+            at = this.get_scope(at).parent_id;
+        }
+        return false;
+    }
+
+    /// Have the scope `into` hold each name that the current scope declared since
+    /// there were `before` symbols.
+    show_declared(mut &this, before: i64, into: &PlacedNames) -> void {
+        const (module_, declaring): (ModulePath, ScopeID) = (this.current_module, this.current_scope);
+        const count: i64 = this.symbols.length();
+        for (mut i: i64 = before; i < count; i++) {
+            const declared: Symbol = this.symbols[i];
+            if (declared.scope_id.id != declaring.id) { continue; }
+            this.restore_scope(into.module, into.scope);
+            this.declare_import(Symbol::import_sym(this.alloc_symbol_id(), declared.name, this.current_scope, declared.declaring_span, declared.source_module, declared.def),
+                declared.id, true, false);
+            this.restore_scope(module_, declaring.id);
+        }
+    }
+
+    /// Have the names of `put`, and of the code around it, hold `imported`, which the
+    /// current scope imports as the declaration `target`; as a module, where that is
+    /// invalid.
+    show_import(mut &this, imported: &Symbol, target: SymbolID, explicit: boolean, put: PutCode*) -> void {
+        const importing: ScopeID = this.current_scope;
+        mut code: PutCode* = put;
+        while (code != null) {
+            this.current_scope = ScopeID { id: code.names.scope };
+            const shown: Symbol = Symbol::import_sym(this.alloc_symbol_id(), imported.name, this.current_scope, imported.declaring_span, imported.source_module, imported.def);
+            if (target.is_valid()) { this.declare_import(shown, target, explicit, false); } else { this.declare(shown); }
+            code = code.around;
+        }
+        this.current_scope = importing;
     }
 
     /// Put a declaring symbol in the arena, stamped with the definition it is.
@@ -587,10 +665,14 @@ type struct Resolver {
                 "internal compiler error: symbol admitted at arena slot %lld, its id names slot %lld",
                 this.symbols.length(), at).into_raw(), intrinsics::location());
         }
-        this.symbols.push(sym);
+        this.hold(sym);
         if (!this.is_definition(&this.symbols[at])) { return; }
         const declared_in: DefId = this.declaring_module_def(&this.symbols[at]);
-        this.symbols[at].def = this.defs.register(declared_in, declared_in, this.symbols[at].name,
+        // An attribute is the type of what it holds, and a type may have its name.
+        const leaf: SymbolStr = if (this.symbols[at].kind == SymbolKind::Attribute) {
+            this.intern_table.intern(f"![{this.intern_table.resolve(this.symbols[at].name)}]".into_raw())
+        } else { this.symbols[at].name };
+        this.symbols[at].def = this.defs.register(declared_in, declared_in, leaf,
             this.def_kind_of(&this.symbols[at]), this.symbols[at].declaring_span);
     }
 
@@ -607,9 +689,8 @@ type struct Resolver {
     /// Whether a declaring symbol is a definition this arena registers: an
     /// item a path can name from outside the body that declares it.  A
     /// variable is one only at module scope, where it is a global.  A method
-    /// is a definition too, but its parent is its owner, which the symbol
-    /// does not hold: the name layer registers it and the symbol arrives
-    /// carrying the id (`declare_method`).
+    /// is a definition too, but no symbol: the name layer registers it under
+    /// its owner.
     is_definition(&this, sym: &Symbol) -> boolean {
         if (sym.kind == SymbolKind::Variable) {
             return this.scopes[(sym.scope_id.id - 1) as i64].kind == ScopeKind::Module;
@@ -617,6 +698,8 @@ type struct Resolver {
         return sym.kind == SymbolKind::Namespace
             || sym.kind == SymbolKind::Function
             || sym.kind == SymbolKind::Intrinsic
+            || sym.kind == SymbolKind::Macro
+            || sym.kind == SymbolKind::Attribute
             || sym.kind == SymbolKind::Type
             || sym.kind == SymbolKind::TypeAlias
             || sym.kind == SymbolKind::Constant;
@@ -630,6 +713,8 @@ type struct Resolver {
             SymbolKind::TypeAlias => { DefKind::Type }
             SymbolKind::Variable  => { DefKind::Value }
             SymbolKind::Constant  => { DefKind::Value }
+            SymbolKind::Macro     => { DefKind::Macro }
+            SymbolKind::Attribute => { DefKind::Attribute }
             _                     => { DefKind::Function }
         };
     }
@@ -644,9 +729,9 @@ type struct Resolver {
         this.admit(sym);
 
         // Insert into current scope (O(1) direct index)
-        const allows_overload: boolean = sym.kind.allows_overload();
+        const allows_overload: boolean = sym.kind.overloads_with(sym.kind);
         const inserted: boolean = this.scopes[this.current_scope.id - 1]
-            .insert(sym.name, id, allows_overload, Namespace::Type.accepts(sym.kind));
+            .insert(sym.name, id, allows_overload, Namespace::of(sym.kind));
 
         if (!inserted) {
             Log::debug(LogArea::Resolve, f"duplicate declaration '{this.intern_table.resolve(sym.name)}' in scope '{this.scopes[this.current_scope.id - 1].owner_name}' not indexed");
@@ -681,9 +766,9 @@ type struct Resolver {
         return Namespace::Value.accepts(kind) && kind != SymbolKind::Import && kind != SymbolKind::Refused;
     }
 
-    /// Every time the scope `scope` declared a constant or a variable under
-    /// the name of another value it declares, or a function under the name
-    /// of one: `.first` the earlier declaration, `.second` the later.
+    /// Every time the scope `scope` declared a value under the name of another
+    /// it declares, where the two are not overloads of each other, or an attribute
+    /// under that of another: `.first` the earlier declaration, `.second` the later.
     value_meetings_in(&this, scope: u64) -> [Pair<SymbolID, SymbolID>] {
         mut out: [Pair<SymbolID, SymbolID>] = [];
         if (scope == 0) { return out; }
@@ -691,9 +776,8 @@ type struct Resolver {
         for (mut i: i64 = 0; i < s.meetings.length(); i++) {
             const a: SymbolKind = this.symbols[this.symbol_ids.slot_of(s.meetings[i].first)].kind;
             const b: SymbolKind = this.symbols[this.symbol_ids.slot_of(s.meetings[i].second)].kind;
-            if (!Resolver::declares_value(a) || !Resolver::declares_value(b)) { continue; }
-            // Functions of one name are overloads.
-            if (!a.allows_overload() || !b.allows_overload()) { out.push(s.meetings[i]); }
+            const are_values: boolean = Resolver::declares_value(a) && Resolver::declares_value(b) && !a.overloads_with(b);
+            if (are_values || (a == SymbolKind::Attribute && b == SymbolKind::Attribute)) { out.push(s.meetings[i]); }
         }
         return out;
     }
@@ -732,51 +816,28 @@ type struct Resolver {
         const id: SymbolID = sym.id;
         const name: SymbolStr = sym.name;
         const new_module: ModulePath = sym.source_module;
-        this.symbols.push(sym);
+        this.hold(sym);
         this.import_targets.insert(id.table_key(), target);
 
-        // Get the existing symbol's module ID (if any) so the scope
-        // can detect cross-module name conflicts.
-        mut existing_module: ModulePath = ModulePath::none();
-        const existing_id: SymbolID = this.scopes[this.current_scope.id - 1].find(name);
-        if (existing_id.is_valid()) {
-            // Every binding the scope holds under the name answers both
-            // questions: whether an explicit entry already brought it in,
-            // and whether one of them already names `target`.
-            const all: [SymbolID] = this.scopes[this.current_scope.id - 1].get_overloads(name);
-            if (explicit && check_repeat) {
-                const first: SymbolID = this.binding_beside(&all, target, true);
-                if (first.is_valid()) { return first; }
+        const ns: Namespace = this.namespace_of(target);
+        const all: [SymbolID] = this.scopes[this.current_scope.id - 1].get_overloads(name);
+        if (explicit && check_repeat) {
+            const first: SymbolID = this.binding_beside(&all, target, true);
+            if (first.is_valid()) { return first; }
+        }
+        // The import this one competes with is the one in its namespace.
+        const rival: SymbolID = this.binding_beside(&all, target, false);
+        const rival_module: ModulePath = if (rival.is_valid()) { this.symbols[this.symbol_ids.slot_of(rival)].source_module } else { ModulePath::none() };
+        if (rival.is_valid() && rival_module == new_module) {
+            const bound: SymbolID = this.binding_to(&all, target);
+            if (!bound.is_valid()) { this.scopes[this.current_scope.id - 1].add_overload(name, id); }
+            if (explicit) {
+                this.explicit_imports.insert(if (bound.is_valid()) { bound.table_key() } else { id.table_key() }, true);
             }
-            // The import this one competes with is the one in its namespace;
-            // with none there, the name's first binding.
-            const ex: Symbol = this.symbols[this.symbol_ids.slot_of(existing_id)];
-            const rival: SymbolID = this.binding_beside(&all, target, false);
-            const peer: Symbol = if (rival.is_valid()) { this.symbols[this.symbol_ids.slot_of(rival)] } else { ex };
-            existing_module = peer.source_module;
-            if (ex.kind == SymbolKind::Import && existing_module == new_module) {
-                const bound: SymbolID = this.binding_to(&all, target);
-                if (!bound.is_valid()) {
-                    this.scopes[this.current_scope.id - 1].add_overload(name, id, this.namespace_of(target) == Namespace::Type);
-                }
-                if (explicit) {
-                    this.explicit_imports.insert(if (bound.is_valid()) { bound.table_key() } else { id.table_key() }, true);
-                }
-                return SymbolID::invalid();
-            }
-            // Another module's item of the leaf in the OTHER namespace - a
-            // function beside an imported type - is a second binding of the
-            // name, not a rival for it: a lookup chooses between them by
-            // namespace, as it does for one module's type and function.
-            if (ex.kind == SymbolKind::Import && !rival.is_valid()) {
-                this.scopes[this.current_scope.id - 1].add_overload(name, id, this.namespace_of(target) == Namespace::Type);
-                if (explicit) { this.explicit_imports.insert(id.table_key(), true); }
-                return SymbolID::invalid();
-            }
+            return SymbolID::invalid();
         }
 
-        this.scopes[this.current_scope.id - 1]
-            .insert_import(name, id, new_module, existing_module, this.namespace_of(target));
+        this.scopes[this.current_scope.id - 1].insert_import(name, id, new_module, rival_module, ns);
         if (explicit) { this.explicit_imports.insert(id.table_key(), true); }
         return SymbolID::invalid();
     }
@@ -793,11 +854,7 @@ type struct Resolver {
 
     /// The namespace the declaration `target` is bound in.
     namespace_of(&this, target: SymbolID) -> Namespace {
-        return if (Namespace::Type.accepts(this.symbols[this.symbol_ids.slot_of(target)].kind)) {
-            Namespace::Type
-        } else {
-            Namespace::Value
-        };
+        return Namespace::of(this.symbols[this.symbol_ids.slot_of(target)].kind);
     }
 
     /// Among one name's `bindings`, an import binding whose target is in the
@@ -887,6 +944,14 @@ type struct Resolver {
         return this.declare(sym);
     }
 
+    declare_macro(mut &this, name: SymbolStr, span: SourceSpan, visibility: SymbolVisibility) -> SymbolID {
+        return this.declare(Symbol::macro_sym(this.alloc_symbol_id(), name, this.current_scope, span, this.current_module, visibility));
+    }
+
+    declare_attribute(mut &this, name: SymbolStr, span: SourceSpan, visibility: SymbolVisibility) -> SymbolID {
+        return this.declare(Symbol::attribute_sym(this.alloc_symbol_id(), name, this.current_scope, span, this.current_module, visibility));
+    }
+
     declare_type(mut &this, name: SymbolStr, span: SourceSpan, visibility: SymbolVisibility) -> SymbolID {
         const id: SymbolID = this.alloc_symbol_id();
         const sym: Symbol = Symbol::type_sym(id, name, this.current_scope, span,
@@ -919,15 +984,6 @@ type struct Resolver {
         const id: SymbolID = this.alloc_symbol_id();
         const sym: Symbol = Symbol::enum_variant(id, name, this.current_scope, span,
                                                   this.current_module);
-        return this.declare(sym);
-    }
-
-    declare_method(mut &this, name: SymbolStr, span: SourceSpan, visibility: SymbolVisibility,
-                   def: DefId) -> SymbolID {
-        const id: SymbolID = this.alloc_symbol_id();
-        mut sym: Symbol = Symbol::method(id, name, this.current_scope, span,
-                                          this.current_module, visibility);
-        sym.def = def;
         return this.declare(sym);
     }
 
@@ -993,6 +1049,18 @@ type struct Resolver {
     /// alias - then the prelude's one answer.  What the binding is decides
     /// what the path means, so the caller reads its kind.
     type_binding(&this, name: SymbolStr, start: ScopeID) -> SymbolID {
+        const bound: SymbolID = this.type_bound(name, start);
+        this.note_open(name, AskedAs::Type, start, bound);
+        return bound;
+    }
+
+    /// The type parameter that `name` is from `start` outwards, or an invalid id.
+    type_parameter(&this, name: SymbolStr, start: ScopeID) -> SymbolID {
+        const bound: SymbolID = this.type_bound(name, start);
+        return if (bound.is_valid() && this.get_symbol(bound).kind == SymbolKind::GenericParam) { bound } else { SymbolID::invalid() };
+    }
+
+    private type_bound(&this, name: SymbolStr, start: ScopeID) -> SymbolID {
         mut scope_id: ScopeID = start;
         while (scope_id.is_valid()) {
             const scope: const Scope* = this.get_scope(scope_id);
@@ -1007,22 +1075,12 @@ type struct Resolver {
     }
 
     /// The binding the rib `scope` holds under `name` for a question asked
-    /// in `ns`: its first binding, unless that one is a declaration of the
-    /// other namespace and a second binding of the name is in `ns` - a type
-    /// declared after a function of its leaf, or a function after a type.
-    /// Invalid when the rib binds nothing under `name`.  Only the scope
-    /// doors ask it.
+    /// in `ns`: the one it has there, else its first in another namespace,
+    /// which says what the name is instead.  Invalid when the rib binds nothing
+    /// under `name`.  Only the scope doors ask it.
     rib_binding(&this, scope: const Scope*, name: SymbolStr, ns: Namespace) -> SymbolID {
-        const found: SymbolID = scope.find(name);
-        if (!found.is_valid()) { return found; }
-        const first: Symbol = this.get_symbol(found);
-        if (first.kind == SymbolKind::Import || ns.accepts(first.kind)) { return found; }
-        const all: [SymbolID] = scope.get_overloads(name);
-        for (mut i: i64 = 0; i < all.length(); i++) {
-            const s: Symbol = this.get_symbol(all[i]);
-            if (s.kind != SymbolKind::Import && ns.accepts(s.kind)) { return all[i]; }
-        }
-        return found;
+        const at: i64 = scope.entry_in(name, ns);
+        return if (at >= 0) { scope.symbols[at].sym } else { scope.find(name) };
     }
 
     /// A bare identifier in value position is written
@@ -1043,7 +1101,50 @@ type struct Resolver {
     /// last, in the value namespace.  The binding is returned as the rib
     /// holds it - an import, not its target - because an import's own
     /// record is what says whether it was ambiguous.
-    lookup_value(&this, name: SymbolStr, start: ScopeID) -> SymbolID {
+    lookup_value(&this, name: SymbolStr, start: ScopeID) -> SymbolID { return this.value_before(name, start, SymbolID::invalid()); }
+
+    /// `lookup_value`, asked where the binding `end` was still to be declared:
+    /// a local declared after it is not seen.  Every one is where `end` is
+    /// invalid.
+    value_before(&this, name: SymbolStr, start: ScopeID, end: SymbolID) -> SymbolID {
+        const bound: SymbolID = this.value_bound(name, start, end);
+        this.note_open(name, AskedAs::Value, start, bound);
+        return bound;
+    }
+
+    /// `value_before`, for a `name` that `$` makes, which sees what the scopes hold for
+    /// such names alone.
+    value_made(&this, name: SymbolStr, start: ScopeID, end: SymbolID) -> SymbolID {
+        mut from: ScopeID = start;
+        while (from.is_valid()) {
+            const scope: const Scope* = this.get_scope(from);
+            // What is declared nearer hides one, but for a local that is still to be
+            // declared.
+            const nearer: [SymbolID] = scope.get_overloads(name);
+            if (nearer.iter().any((each: SymbolID) -> boolean { return !end.is_valid() || scope.kind.is_module_level() || each.key() <= end.key(); })) { break; }
+            for (each in scope.for_made_names.iter()) { if (this.get_symbol(each).name == name) { return each; } }
+            from = scope.parent_id;
+        }
+        return this.value_before(name, start, end);
+    }
+
+    /// Have the scope stood in hold `binding`, which is declared elsewhere, for the names
+    /// that `$` makes alone.
+    show_to_made_names(mut &this, binding: SymbolID) -> void {
+        const scope: mut Scope* = &this.scopes[this.current_scope.id - 1];
+        scope.for_made_names.push(binding);
+    }
+
+    /// `lookup_value`, asked for a constant: what else `name` may be is no answer.
+    constant_binding(&this, name: SymbolStr, start: ScopeID) -> SymbolID {
+        const bound: SymbolID = this.value_bound(name, start, SymbolID::invalid());
+        this.note_open(name, AskedAs::Constant, start, bound);
+        return if (this.is_constant(bound)) { bound } else { SymbolID::invalid() };
+    }
+
+    private is_constant(&this, bound: SymbolID) -> boolean { return bound.is_valid() && this.get_symbol(this.value_target(bound)).kind == SymbolKind::Constant; }
+
+    private value_bound(&this, name: SymbolStr, start: ScopeID, end: SymbolID) -> SymbolID {
         mut scope_id: ScopeID = start;
         while (scope_id.is_valid()) {
             const scope: const Scope* = this.get_scope(scope_id);
@@ -1054,6 +1155,7 @@ type struct Resolver {
                     if (this.import_target(&sym, Namespace::Value).is_valid()) { return all[i]; }
                     continue;
                 }
+                if (end.is_valid() && !scope.kind.is_module_level() && all[i].key() > end.key()) { continue; }
                 if (Namespace::Value.accepts(sym.kind)) { return all[i]; }
             }
             scope_id = scope.parent_id;
@@ -1061,13 +1163,198 @@ type struct Resolver {
         return this.lookup_prelude(name, Option::Some(Namespace::Value));
     }
 
+    /// The name between `![` and `]` is written as text, and names an attribute that
+    /// a program declares: the binding a rib holds under `name` for one, walking
+    /// outward from `start`, then the prelude's; or an invalid id.  A refused import
+    /// stops the walk, and no type, function or macro of the name does.
+    attribute_binding(&this, name: SymbolStr, start: ScopeID) -> SymbolID {
+        const bound: SymbolID = this.attribute_bound(name, start);
+        this.note_open(name, AskedAs::Attribute, start, bound);
+        return bound;
+    }
+
+    private attribute_bound(&this, name: SymbolStr, start: ScopeID) -> SymbolID {
+        mut from: ScopeID = start;
+        while (from.is_valid()) {
+            const scope: const Scope* = this.get_scope(from);
+            for (each in scope.get_overloads(name).iter()) {
+                const symbol: Symbol = this.get_symbol(each);
+                const is_one: boolean = if (symbol.kind == SymbolKind::Import) { this.import_target(&symbol, Namespace::Attribute).is_valid() } else { Namespace::Attribute.accepts(symbol.kind) };
+                if (is_one) { return each; }
+            }
+            from = scope.parent_id;
+        }
+        return this.lookup_prelude(name, Option::Some(Namespace::Attribute));
+    }
+
+    /// Keep the question what `name` is, asked from `start` and answered with
+    /// `bound`, where a form may still declare it nearer, or beside that.
+    private note_open(&this, name: SymbolStr, asked_as: AskedAs, start: ScopeID, bound: SymbolID) -> void {
+        if (!this.open_names.is_tried || this.open_names.is_empty()) { return; }
+        // No declaration takes the name of a built-in type.
+        if (asked_as == AskedAs::Type && ResBase::is_primitive_spelling(this.intern_table.resolve(name))) { return; }
+        mut waits_on: [NameToCome] = [];
+        mut innermost: ScopeID = start;
+        mut from: ScopeID = start;
+        while (from.is_valid()) {
+            const scope: const Scope* = this.get_scope(from);
+            const is_here: boolean = bound.is_valid() && scope.get_overloads(name).contains(&bound);
+            const is_import: boolean = is_here && this.get_symbol(bound).kind == SymbolKind::Import;
+            // One that has the name alone is refused beside another.
+            if (!is_here || (is_import && !this.is_explicit_import(bound)) || this.has_others(bound)) { waits_on.append(&this.open_names.may_declare(from, name)); }
+            if (!is_here || is_import) { waits_on.append(&this.open_names.may_show(from, name)); }
+            if (is_here) { break; }
+            from = scope.parent_id;
+            if (waits_on.is_empty()) { innermost = from; }
+        }
+        this.keep_question(name, asked_as, innermost, ModulePath::none(), waits_on);
+    }
+
+    /// Whether `bound` may be one of several of its name.
+    private has_others(&this, bound: SymbolID) -> boolean {
+        const kind: SymbolKind = this.get_symbol(bound).kind;
+        return kind.overloads_with(kind);
+    }
+
+    private keep_question(&this, name: SymbolStr, asked_as: AskedAs, start: ScopeID, offered_by: ModulePath, waits_on: [NameToCome]) -> void {
+        if (waits_on.is_empty()) { return; }
+        mut asked: AskedName = AskedName {
+            name: name, asked_as: asked_as, written: this.open_names.written, module_: this.current_module, start: start, offered_by: offered_by, meant: [], waits_on: waits_on,
+        };
+        asked.meant = this.meaning_of(&asked);
+        this.open_names.asked.push(asked);
+    }
+
+    /// Keep the question what the attribute `name` of the module written `through` is,
+    /// asked in the file of `use_module`, where no such module is in view: a form may
+    /// still import one, under one of the names `segments`.
+    note_unseen_module(&this, segments: &[SymbolStr], through: string, name: SymbolStr, use_module: ModulePath) -> void {
+        if (!this.open_names.is_tried || this.open_names.is_empty()) { return; }
+        mut waits_on: [NameToCome] = [];
+        mut from: ScopeID = this.current_scope;
+        while (from.is_valid()) {
+            for (segment in segments.iter()) {
+                waits_on.append(&this.open_names.may_declare(from, segment));
+                waits_on.append(&this.open_names.may_show(from, segment));
+            }
+            const scope: const Scope* = this.get_scope(from);
+            from = scope.parent_id;
+        }
+        this.keep_question(name, AskedAs::AttributeOf(through), this.current_scope, use_module, waits_on);
+    }
+
+    /// The import that `asked` was answered with, and one of another module that gives
+    /// its name too; invalid ids where no two do.
+    tied_with(&this, asked: &AskedName) -> (SymbolID, SymbolID) {
+        const none: (SymbolID, SymbolID) = (SymbolID::invalid(), SymbolID::invalid());
+        const bound: SymbolID = match (asked.asked_as) {
+            AskedAs::Type      => { this.type_bound(asked.name, asked.start) }
+            AskedAs::Attribute => { this.attribute_bound(asked.name, asked.start) }
+            _                  => { this.value_bound(asked.name, asked.start, SymbolID::invalid()) }
+        };
+        if (!bound.is_valid()) { return none; }
+        const first: Symbol = this.get_symbol(bound);
+        const scope: const Scope* = this.get_scope(first.scope_id);
+        for (pair in scope.meetings.iterate_references()) {
+            const second: Symbol = this.get_symbol(pair.second);
+            if (pair.first == bound && second.kind == SymbolKind::Import && second.source_module != first.source_module) { return (bound, pair.second); }
+        }
+        return none;
+    }
+
+    /// The attribute `name` that the module `offered_by` offers; an invalid id for none.
+    attribute_offered(&this, offered_by: ModulePath, name: SymbolStr) -> SymbolID {
+        for (each in this.offered_under(offered_by, name).iter()) { if (Namespace::Attribute.accepts(this.get_symbol(each).kind)) { return each; } }
+        return SymbolID::invalid();
+    }
+
+    /// What the name `asked` means now: each declaration it may be, and an invalid
+    /// one beside them where two modules give it.  Asked in the module it was.
+    meaning_of(&this, asked: &AskedName) -> [SymbolID] {
+        if (asked.asked_as == AskedAs::Exported) { return this.offered_under(asked.offered_by, asked.name); }
+        const (ns, bound): (Namespace, SymbolID) = match (asked.asked_as) {
+            // The module it is of is in no view of its file yet.
+            AskedAs::AttributeOf(_) => { return []; }
+            AskedAs::Type      => { (Namespace::Type, this.type_bound(asked.name, asked.start)) }
+            AskedAs::Attribute => { (Namespace::Attribute, this.attribute_bound(asked.name, asked.start)) }
+            _                  => { (Namespace::Value, this.value_bound(asked.name, asked.start, SymbolID::invalid())) }
+        };
+        if (!bound.is_valid() || (asked.asked_as == AskedAs::Constant && !this.is_constant(bound))) { return []; }
+        const scope: ScopeID = this.get_symbol(bound).scope_id;
+        mut meant: [SymbolID] = [this.declaration_of(bound)];
+        if (!scope.is_valid()) { return meant; }
+        if (this.has_others(meant[0])) {
+            for (each in this.get_scope(scope).get_overloads(asked.name).iter()) {
+                const declared: SymbolID = this.declaration_of(each);
+                if (ns.accepts(this.get_symbol(declared).kind) && !meant.contains(&declared)) { meant.push(declared); }
+            }
+        }
+        if (this.get_scope(scope).is_ambiguous(asked.name, ns)) { meant.push(SymbolID::invalid()); }
+        return meant;
+    }
+
+    /// Whether what `asked` meant still stands beside whatever else it means now: one
+    /// more function of its name is no other meaning, since the call says which it is.
+    still_means(&this, asked: &AskedName, now: &[SymbolID]) -> boolean {
+        if (asked.meant.is_empty() || now.is_empty()) { return asked.meant.is_empty() && now.is_empty(); }
+        return asked.meant.iterate_references().all((each: &SymbolID) -> boolean { return now.contains(each); }) && now.contains(&SymbolID::invalid()) == asked.meant.contains(&SymbolID::invalid());
+    }
+
+    /// Whether `start` is in code made from a text, and `bound`, which `name` is
+    /// from there, is declared outside that code.
+    is_around_text(&this, name: SymbolStr, bound: SymbolID, start: ScopeID) -> boolean {
+        mut from: ScopeID = start;
+        while (from.is_valid()) {
+            const scope: const Scope* = this.get_scope(from);
+            if (scope.get_overloads(name).contains(&bound)) { return false; }
+            if (scope.kind == ScopeKind::Text) { return true; }
+            from = scope.parent_id;
+        }
+        return false;
+    }
+
+    /// Whether `start` is in code made from a text.
+    is_in_text(&this, start: ScopeID) -> boolean {
+        mut from: ScopeID = start;
+        while (from.is_valid()) {
+            const scope: const Scope* = this.get_scope(from);
+            if (scope.kind == ScopeKind::Text) { return true; }
+            from = scope.parent_id;
+        }
+        return false;
+    }
+
+    /// Each value binding of `name` seen from the scope `start` where the binding
+    /// `end` was still to be declared, the one `value_before` finds first and
+    /// each it hides after it.  In code made from a text only what that declares
+    /// is.
+    values_before(&this, name: SymbolStr, start: ScopeID, end: SymbolID) -> [SymbolID] {
+        mut found: [SymbolID] = [];
+        mut from: ScopeID = start;
+        while (from.is_valid()) {
+            const next: SymbolID = this.value_before(name, from, end);
+            if (!next.is_valid() || this.is_around_text(name, next, from)) { break; }
+            found.push(next);
+            while (from.is_valid()) {
+                const scope: const Scope* = this.get_scope(from);
+                from = scope.parent_id;
+                if (scope.get_overloads(name).contains(&next)) { break; }
+            }
+        }
+        return found;
+    }
+
     /// The declaration a value binding names: an import's target in the
     /// value namespace, any other binding itself.
-    value_target(&this, id: SymbolID) -> SymbolID {
+    value_target(&this, id: SymbolID) -> SymbolID { return this.target_in(id, Namespace::Value); }
+
+    /// The declaration the binding `id` names in `ns`: an import's target there,
+    /// any other binding itself.
+    target_in(&this, id: SymbolID, ns: Namespace) -> SymbolID {
         if (!id.is_valid()) { return id; }
         const sym: Symbol = this.get_symbol(id);
         if (sym.kind != SymbolKind::Import) { return id; }
-        const target: SymbolID = this.import_target(&sym, Namespace::Value);
+        const target: SymbolID = this.import_target(&sym, ns);
         if (target.is_valid()) { return target; }
         return id;
     }
@@ -1087,7 +1374,7 @@ type struct Resolver {
     /// property this subsystem exists to remove.
     ///
     /// Asked in a namespace, a module answers with its declaration in that
-    /// namespace.  Asked in none, a module offering several declarations
+    /// namespace.  Asked in none, for a type or a value, a module offering several
     /// under the leaf - a type and a function - is left unanswered for the
     /// same reason: which of them it lists first is declaration order.
     lookup_prelude(&this, name: SymbolStr, ns: Option<Namespace>) -> SymbolID {
@@ -1100,8 +1387,10 @@ type struct Resolver {
                 hit = this.export_in(this.prelude_modules[i], name, ns.unwrap());
                 if (!hit.is_valid()) { continue; }
             } else {
-                if (all.length() > 1) { return SymbolID::invalid(); }
-                hit = all[0];
+                const named: [SymbolID] = all.iter().filter((each: &SymbolID) -> boolean { return this.namespace_of(*each) != Namespace::Attribute; }).collect();
+                if (named.length() > 1) { return SymbolID::invalid(); }
+                if (named.is_empty()) { continue; }
+                hit = named[0];
             }
             if (found.is_valid()) { return SymbolID::invalid(); }
             found = hit;
@@ -1141,8 +1430,11 @@ type struct Resolver {
 
     /// Register a symbol as exported from the current module.
     export_symbol(mut &this, sym_id: SymbolID) -> void {
+        // What a piece of code declares is no module's until it is put in one.
+        if (!this.get_scope(this.current_scope).kind.is_module_level()) { return; }
         const index: i64 = this.exports.length();
         this.exports.push(Pair::<SymbolID, ModulePath>::new(sym_id, this.current_module));
+        this.exports_of.get_or_insert(this.current_module.table_key(), []).push(sym_id);
         this.export_next.push(-1);
         const name_id: u32 = this.get_symbol(sym_id).name.id;
         match (this.export_last.get(&name_id)) {
@@ -1154,13 +1446,10 @@ type struct Resolver {
 
     /// Get all exported symbols from a module.
     get_exports(&this, m: ModulePath) -> [SymbolID] {
-        mut result: [SymbolID] = [];
-        for (mut i: i64 = 0; i < this.exports.length(); i++) {
-            if (this.exports[i].second == m) {
-                result.push(this.exports[i].first);
-            }
-        }
-        return result;
+        return match (this.exports_of.get_reference(&m.table_key())) {
+            Option::Some(all) => { all.iter().collect() }
+            Option::None      => { [] }
+        };
     }
 
     /// The declaration `id` stands for: the one an import binding names, or
@@ -1192,6 +1481,26 @@ type struct Resolver {
     /// declaration order: a type and a function may share a leaf, and a
     /// reader that wants one of them chooses by kind.
     exports_named(&this, m: ModulePath, name: SymbolStr) -> [SymbolID] {
+        const offered: [SymbolID] = this.offered_under(m, name);
+        if (this.open_names.is_tried && !this.open_names.is_empty() && (offered.is_empty() || offered.iterate_references().any((each: &SymbolID) -> boolean { return this.has_others(*each); }))) {
+            const home: ScopeID = ScopeID { id: this.find_module_scope(m) };
+            this.keep_question(name, AskedAs::Exported, this.current_scope, m, this.open_names.may_declare(home, name));
+        }
+        return offered;
+    }
+
+    /// Whether any module offers a `name` to the one being resolved.
+    is_exported(&this, name: SymbolStr) -> boolean {
+        mut i: i64 = this.export_first.get(&name.id).unwrap_or(-1);
+        while (i >= 0) {
+            const sym: Symbol = this.get_symbol(this.exports[i].first);
+            if (this.offered_here(&sym)) { return true; }
+            i = this.export_next[i];
+        }
+        return false;
+    }
+
+    private offered_under(&this, m: ModulePath, name: SymbolStr) -> [SymbolID] {
         mut out: [SymbolID] = [];
         mut i: i64 = match (this.export_first.get(&name.id)) {
             Option::Some(first) => { first }
@@ -1250,6 +1559,20 @@ type struct Resolver {
         return out;
     }
 
+    /// The macros that the module of the macro `d` declares under its name, `d`
+    /// among them, in the order they are declared: a call by the name means
+    /// one of them.
+    macros_beside(&this, d: DefId) -> [DefId] {
+        mut beside: [DefId] = [];
+        const home: const Scope* = this.get_scope(ScopeID { id: this.find_module_scope(this.graph.declaring_module(d)) });
+        const all: [SymbolID] = home.get_overloads(this.defs.leaf_of(d).spelling());
+        for (mut i: i64 = 0; i < all.length(); i++) {
+            const declared: Symbol = this.get_symbol(all[i]);
+            if (declared.kind == SymbolKind::Macro) { beside.push(declared.def); }
+        }
+        return beside;
+    }
+
     /// The binding module `m`'s own scope holds under `name` - declared or
     /// imported, public or private - or invalid.  Neither the rib chain nor
     /// the module's exports are consulted.
@@ -1276,26 +1599,27 @@ type struct Resolver {
     /// the position (`line`, `col`): a function, block, arm or type body whose
     /// written span holds it, or the module's own scope when none does.
     /// Invalid for a module with no scope.  Where two scopes are siblings
-    /// holding the same position, the one entered first answers.
+    /// holding the same position, the one in which the narrower scope holds it
+    /// answers, for a form among the members of an item is resolved apart from
+    /// the item; and of two alike the one entered last: what is resolved again
+    /// leaves the scopes of each time before.
     scope_at(&this, m: ModulePath, line: u32, col: u32) -> ScopeID {
         const sid: u64 = this.find_module_scope(m);
-        if (sid == 0) { return ScopeID::invalid(); }
-        mut at: ScopeID = ScopeID { id: sid };
-        mut deeper: boolean = true;
-        while (deeper) {
-            deeper = false;
-            const scope: const Scope* = this.get_scope(at);
-            for (mut i: i64 = 0; i < scope.child_scope_ids.length(); i++) {
-                const child: ScopeID = scope.child_scope_ids[i];
-                const child_scope: const Scope* = this.get_scope(child);
-                if (Resolver::span_holds(&child_scope.span, line, col)) {
-                    at = child;
-                    deeper = true;
-                    break;
-                }
-            }
+        return if (sid == 0) { ScopeID::invalid() } else { this.innermost_at(ScopeID { id: sid }, line, col) };
+    }
+
+    /// The innermost scope around the position in `at`, which holds it; `at` itself
+    /// where none in it does.
+    private innermost_at(&this, at: ScopeID, line: u32, col: u32) -> ScopeID {
+        const scope: const Scope* = this.get_scope(at);
+        mut found: ScopeID = at;
+        for (child in scope.child_scope_ids.iter()) {
+            if (!Resolver::span_holds(&this.get_scope(child).span, line, col)) { continue; }
+            const inner: ScopeID = this.innermost_at(child, line, col);
+            const span: SourceSpan = this.get_scope(inner).span;
+            if (found.id == at.id || span.within(&this.get_scope(found).span)) { found = inner; }
         }
-        return at;
+        return found;
     }
 
     /// Whether `span` holds the position (`line`, `col`), ends inclusive.
@@ -1328,11 +1652,6 @@ type struct Resolver {
     /// Total number of symbols declared.
     symbol_count(&this) -> i64 {
         return this.symbols.length();
-    }
-
-    /// Total number of scopes created.
-    scope_count(&this) -> i64 {
-        return this.scopes.length();
     }
 
 
@@ -1569,7 +1888,7 @@ type struct Resolver {
         const sym: Symbol = Symbol::namespace_sym(
             id, name, this.global_scope, SourceSpan::none(), m);
         this.admit(sym);
-        this.scopes[g].insert(name, id, false, true);
+        this.scopes[g].insert(name, id, false, Namespace::Type);
     }
 
     /// Resume a scope captured earlier, under `name` as the current module.

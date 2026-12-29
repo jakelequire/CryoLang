@@ -8,48 +8,49 @@
 namespace compiler::declarations::types;
 
 import compiler::diag::{ DiagnosticSnapshot, ErrorCode };
+import compiler::declarations::{ DeclarationRefusals, DeclaredBefore };
 import compiler::typeck::{ CompilationContext };
-import compiler::hir::{ HirItem, HirItemKind, HirModule, HirProgram };
-import compiler::names::{ DefId, LangItem, SymbolStr };
+import compiler::hir::{ HirItem, HirItemGroup, HirItemKind, HirItemList, HirProgram, OwnerId };
+import compiler::names::{ DefId, DefKind, LangItem, SymbolStr };
 import compiler::types::{ TypeArena, TypeRef };
-import std::fmt;
+
 
 type struct TypeDeclarations {
-    /// Declare the types of every module of `program`, in the order the
-    /// declaration stages walk the modules; whether none was refused.
-    static run(ctx: mut CompilationContext*, program: &HirProgram) -> boolean {
+    /// Declare the types of `items`; whether none was refused.
+    static run(ctx: mut CompilationContext*, program: &HirProgram, items: &HirItemList) -> boolean {
         const snapshot: DiagnosticSnapshot = ctx.diagnostics.snapshot();
         ctx.names.install_prelude_modules();
-        const order: &[u32] = &ctx.module_graph.topo_order;
-        for (mut i: i64 = 0; i < order.length(); i++) {
-            match (program.module_at(order[i])) {
-                Option::Some(module_) => { TypeDeclarations::declare_module(ctx, program, module_); }
-                Option::None          => { }
-            }
+        for (mut i: i64 = 0; i < items.groups.length(); i++) {
+            TypeDeclarations::declare_group(ctx, program, &items.groups[i]);
             ctx.register_primitive_types();
         }
         return ctx.diagnostics.errors_since(snapshot) == 0;
     }
 
-    private static declare_module(ctx: mut CompilationContext*, program: &HirProgram, module_: &HirModule) -> void {
+    private static declare_group(ctx: mut CompilationContext*, program: &HirProgram, group: &HirItemGroup) -> void {
         // Two types under one leaf in one namespace (E0207): two
         // definitions whose parent - the module, or the alias module of a
         // C import - is the same.  The same leaf in different modules does
         // not collide.
-        mut seen: [u64] = [];
-        for (mut i: i64 = 0; i < module_.items.length(); i++) {
-            const item: &HirItem = &program.owner(module_.items[i]).item;
-            if (!TypeDeclarations::declares_type(item) || !item.definition.is_valid()) { continue; }
-            const parent: DefId = ctx.defs.parent_of(item.definition);
-            const at: i64 = if (parent.is_valid()) { ctx.defs.slot(parent) + 1 } else { 0 };
-            if (TypeDeclarations::repeats(&seen, at as u64, item.name)) {
-                ctx.emit_error_at(ErrorCode::E0207_REDEFINED_TYPE,
-                    fmt::format("type `%s` is defined multiple times", ctx.intern_table.shown(ctx.defs.path_of(item.definition))),
-                    item.span);
+        mut seen: DeclaredBefore = DeclaredBefore::none();
+        // Those an earlier list declared count.
+        const written: &[OwnerId] = &group.module_.items;
+        for (mut i: i64 = 0; i < written.length(); i++) {
+            const item: &HirItem = &program.owner(written[i]).item;
+            if (TypeDeclarations::declares_type(item) && ctx.decl_index.type_of_def(item.definition).is_valid() && !TypeDeclarations::is_attribute(ctx, item) && !item.is_former_type()) {
+                seen.add(item, TypeDeclarations::namespace_of(ctx, item));
             }
         }
-        for (mut i: i64 = 0; i < module_.items.length(); i++) {
-            const item: &HirItem = &program.owner(module_.items[i]).item;
+        for (mut i: i64 = 0; i < group.items.length(); i++) {
+            const item: &HirItem = &program.owner(group.items[i]).item;
+            if (!TypeDeclarations::declares_type(item) || !item.definition.is_valid() || TypeDeclarations::is_attribute(ctx, item) || item.is_former_type()) { continue; }
+            match (seen.add(item, TypeDeclarations::namespace_of(ctx, item))) {
+                Option::Some(before) => { DeclarationRefusals { ctx: ctx }.repeated_type(item, before); }
+                Option::None         => { }
+            }
+        }
+        for (mut i: i64 = 0; i < group.items.length(); i++) {
+            const item: &HirItem = &program.owner(group.items[i]).item;
             if (TypeDeclarations::declares_type(item) && item.definition.is_valid()) { TypeDeclarations::declare(ctx, item); }
         }
     }
@@ -59,7 +60,7 @@ type struct TypeDeclarations {
         const key: SymbolStr = ctx.defs.path_of(item.definition).spelling();
         match (&item.kind) {
             HirItemKind::Struct(declared) => {
-                const made: TypeRef = arena.create_struct(key, ctx.names.declaring_module(item.definition), item.span);
+                const made: TypeRef = arena.create_struct(key, ctx.names.declaring_module(item.definition));
                 ctx.decl_index.register_type(item.definition, made, declared.visibility);
                 // The arena learns which type is the slice template and
                 // which the thread scope where the type is made.
@@ -67,7 +68,7 @@ type struct TypeDeclarations {
                 if (item.definition == ctx.declared.wellknown(LangItem::ThreadScope)) { arena.set_thread_scope(made); }
             }
             HirItemKind::Union(declared) => {
-                const made: TypeRef = arena.create_union(key, ctx.names.declaring_module(item.definition), item.span);
+                const made: TypeRef = arena.create_union(key, ctx.names.declaring_module(item.definition));
                 ctx.decl_index.register_type(item.definition, made, declared.visibility);
             }
             HirItemKind::Enum(declared) => {
@@ -84,9 +85,9 @@ type struct TypeDeclarations {
                 if (!declared.generics.is_empty()) { arena.lookup(made).as_alias().is_generic = true; }
                 ctx.decl_index.register_type(item.definition, made, declared.visibility);
             }
-            HirItemKind::Function(_) | HirItemKind::Intrinsic(_) | HirItemKind::Implementation(_)
+            HirItemKind::Function(_) | HirItemKind::Intrinsic(_) | HirItemKind::Macro(_) | HirItemKind::Implementation(_)
             | HirItemKind::Global(_) | HirItemKind::Import(_) | HirItemKind::StaticAssertion(_, _)
-            | HirItemKind::Assembly(_) => { }
+            | HirItemKind::Assembly(_) | HirItemKind::Form(_) => { }
         }
     }
 
@@ -94,21 +95,22 @@ type struct TypeDeclarations {
         return match (&item.kind) {
             HirItemKind::Struct(_) | HirItemKind::Union(_) | HirItemKind::Enum(_)
             | HirItemKind::Trait(_) | HirItemKind::TypeAlias(_) => { true }
-            HirItemKind::Function(_) | HirItemKind::Intrinsic(_) | HirItemKind::Implementation(_)
+            HirItemKind::Function(_) | HirItemKind::Intrinsic(_) | HirItemKind::Macro(_) | HirItemKind::Implementation(_)
             | HirItemKind::Global(_) | HirItemKind::Import(_) | HirItemKind::StaticAssertion(_, _)
-            | HirItemKind::Assembly(_) => { false }
+            | HirItemKind::Assembly(_) | HirItemKind::Form(_) => { false }
         };
     }
 
-    /// Whether `leaf` was already declared in the namespace at position
-    /// `at` (the parent's slot after one, 0 for none), recording it in
-    /// `seen` if it was not.
-    static repeats(seen: mut [u64]*, at: u64, leaf: SymbolStr) -> boolean {
-        const key: u64 = (at << 32) | (leaf.id as u64);
-        for (mut k: i64 = 0; k < (*seen).length(); k++) {
-            if ((*seen)[k] == key) { return true; }
-        }
-        (*seen).push(key);
-        return false;
+    /// Whether `item`, a type, is what an attribute holds.  Attributes have names of
+    /// their own, and two of one name are refused where those are declared.
+    private static is_attribute(ctx: CompilationContext*, item: &HirItem) -> boolean {
+        return item.definition.is_valid() && ctx.defs.kind_of(item.definition) == DefKind::Attribute;
+    }
+
+    /// The position of the namespace `item` is declared in: its parent's slot
+    /// after one, 0 for none.
+    private static namespace_of(ctx: CompilationContext*, item: &HirItem) -> u64 {
+        const parent: DefId = ctx.defs.parent_of(item.definition);
+        return if (parent.is_valid()) { (ctx.defs.slot(parent) + 1) as u64 } else { 0 };
     }
 }

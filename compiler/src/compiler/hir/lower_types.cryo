@@ -7,16 +7,19 @@
 
 namespace compiler::hir::lower_types;
 
-import compiler::ast::{ ArrayAnnotation, DeclarationNode, ImplBlock, NamedAnnotation, TypeAnnotation, WrittenPath };
+import compiler::ast::{
+    ArrayAnnotation, CodePass, DeclarationNode, DeclKind, ExpressionNode, ExprKind, ImplBlock, ItemInPass, NamedAnnotation, PieceOfCode, TypeAnnotation, WrittenPath,
+};
 import compiler::diag::{ SourceSpan };
 import compiler::hir::{
-    HirArrayLength, HirLowering, HirOrigin, HirPath, HirProjection, HirSegment, HirTraitReference, HirType, HirTypeId, HirTypeKind, Mutability,
+    HirArrayLength, HirBound, HirEnvironmentId, HirExpressionId, HirExpressionKind, HirGenericParameter, HirGivenType, HirLowering, HirOrigin, HirPath, HirProjection, HirRun, HirSegment, HirTraitReference, HirType, HirTypeId, HirTypeKind, Mutability,
 };
-import compiler::names::{ DefId, Res, ResBase, ResSlot, SymbolStr };
+import compiler::names::{ DefId, LangItem, Res, ResBase, ResSlot, SymbolID, SymbolStr };
+
 
 implement struct HirLowering {
     add_type(mut &this, kind: HirTypeKind, span: SourceSpan, origin: HirOrigin) -> HirTypeId {
-        return this.nodes.add_type(HirType { kind: kind, span: span, origin: origin });
+        return this.nodes.add_type(HirType { kind: kind, span: this.here(span), origin: origin });
     }
 
     lower_types(mut &this, written: &[TypeAnnotation*]) -> [HirTypeId] {
@@ -40,16 +43,46 @@ implement struct HirLowering {
         };
     }
 
-    /// The segments of `path`, each with its own type arguments lowered.
-    segments_of(mut &this, path: &WrittenPath) -> [HirSegment] {
+    /// The segments of `path`, each with its own type arguments lowered; `is_given` says
+    /// that others are written after the whole.
+    segments_of(mut &this, path: &WrittenPath, is_given: boolean) -> [HirSegment] {
         mut segments: [HirSegment] = [];
-        for (mut i: i64 = 0; i < path.segments.length(); i++) {
-            segments.push(HirSegment {
-                name: path.segments[i].name, arguments: this.lower_types(&path.segments[i].type_args),
-                span: path.segments[i].span,
-            });
+        const inserted: ExpressionNode* = path.inserted_head(this.pass());
+        if (inserted != null) {
+            mut head: HirSegment = this.head_given(inserted, path.segments[0].span);
+            head.arguments = this.lower_types(&path.segments[0].type_args);
+            // Only the check knows whether the type takes them.
+            if (is_given || !head.arguments.is_empty()) { this.nodes.is_computed = true; }
+            segments.push(head);
+        }
+        for (mut i: i64 = segments.length(); i < path.segments.length(); i++) {
+            segments.push(HirSegment::written(path.segments[i].name.spelling(this.pass()), this.lower_types(&path.segments[i].type_args), this.here(path.segments[i].span)));
         }
         return segments;
+    }
+
+    /// The first segment of a path, the type that `inserted` gives at `span`: the
+    /// path names it by a type parameter that is that type here.
+    private head_given(mut &this, inserted: ExpressionNode*, span: SourceSpan) -> HirSegment {
+        const written: HirTypeId = this.lower_given_by(inserted, span);
+        if (!this.answers.table().refused(this.node(inserted.id))) {
+            const declared: SymbolID = this.answers.binding(this.node(inserted.id));
+            mut parameter: SymbolID = this.environments.parameter_of(this.place.environment, declared);
+            if (parameter == declared) {
+                parameter = this.ctx.resolver.alloc_synthetic_binding();
+                this.environments.paste_parameter(this.place.environment, declared, parameter);
+            }
+            this.nodes.given_types.push(HirGivenType { parameter: parameter, written: written });
+        }
+        return HirSegment::written(this.intern.intern(ExpressionNode::spell(inserted, this.intern)), [], this.here(span));
+    }
+
+    /// `base` as the code being lowered means it.
+    private base_here(&this, base: ResBase) -> ResBase {
+        return match (base) {
+            ResBase::GenericParam(declared) => { ResBase::GenericParam(this.environments.parameter_of(this.place.environment, declared)) }
+            _                               => { base }
+        };
     }
 
     /// The path `segments` make, answered `answer`: the resolved part's
@@ -62,9 +95,16 @@ implement struct HirLowering {
         mut left: i64 = 0;
         match (answer) {
             Res::Def(d)               => { base = ResBase::Def(d); }
-            Res::GenericParam(s)      => { base = ResBase::GenericParam(s); }
+            Res::GenericParam(s)      => {
+                if (this.refuse_type_parameter_elsewhere(s, segments[0].name, span)) { return Option::None; }
+                base = ResBase::GenericParam(s);
+            }
             Res::PrimTy(p)            => { base = ResBase::PrimTy(p); }
             Res::TypeRelative(b, n)   => {
+                match (b) {
+                    ResBase::GenericParam(s) if (this.refuse_type_parameter_elsewhere(s, segments[0].name, span)) => { return Option::None; }
+                    _                                                                                            => { }
+                }
                 base = b;
                 left = n as i64;
             }
@@ -78,8 +118,8 @@ implement struct HirLowering {
         mut relative: [HirSegment] = [];
         for (mut i: i64 = resolved; i < count; i++) { relative.push(segments[i].clone()); }
         return Option::Some(HirPath {
-            base: base, arguments: segments[resolved - 1].arguments.clone(), relative: relative, span: span,
-            name: segments[resolved - 1].name, name_span: segments[resolved - 1].span,
+            base: this.base_here(base), arguments: segments[resolved - 1].arguments.clone(), relative: relative, span: this.here(span),
+            name: segments[resolved - 1].name, name_span: segments[resolved - 1].span, inserted: segments[resolved - 1].inserted,
         });
     }
 
@@ -104,13 +144,14 @@ implement struct HirLowering {
         return match (*written) {
             TypeAnnotation::Primitive(p) => {
                 this.add_type(HirTypeKind::Path(HirPath {
-                    base: ResBase::PrimTy(p.name), arguments: [], relative: [], span: p.span, name: p.name, name_span: p.span,
+                    base: ResBase::PrimTy(p.name), arguments: [], relative: [], span: this.here(p.span), name: p.name, name_span: this.here(p.span),
                 }), p.span, HirOrigin::Written)
             }
+            TypeAnnotation::Named(n) if (n.inserted(this.pass()) != null) => { this.lower_given_by(n.inserted(this.pass()), n.span) }
             TypeAnnotation::Named(n)   => { this.lower_named(n, [], n.span, HirOrigin::Written) }
             TypeAnnotation::Generic(g) => {
                 const arguments: [HirTypeId] = this.lower_types(&g.args);
-                const refused: boolean = this.answers.refused(g.id);
+                const refused: boolean = this.answers.refused(this.node(g.id));
                 match (*g.base) {
                     TypeAnnotation::Named(n) => {
                         if (refused) {
@@ -129,9 +170,9 @@ implement struct HirLowering {
             }
             TypeAnnotation::Optional(o) => {
                 const inner: HirTypeId = this.lower_type(o.inner);
-                match (this.answer_of(this.answers.name(o.id), o.question)) {
+                match (this.answer_of(this.answers.name(this.node(o.id)), o.question)) {
                     Option::Some(Res::Def(option)) => {
-                        this.add_type(HirTypeKind::Path(HirPath::unwritten(ResBase::Def(option), [inner], [], o.question)), o.span,
+                        this.add_type(HirTypeKind::Path(HirPath::unwritten(ResBase::Def(option), [inner], [], this.here(o.question))), o.span,
                             HirOrigin::OptionalType)
                     }
                     _ => { this.add_type(HirTypeKind::Error([inner]), o.span, HirOrigin::OptionalType) }
@@ -150,8 +191,13 @@ implement struct HirLowering {
                 mut length: HirArrayLength = HirArrayLength::Fixed(a.size);
                 if (a.size_expr != null) {
                     length = HirArrayLength::Computed(this.lower_expression(a.size_expr));
+                    this.nodes.is_computed = true;
                 } else {
-                    if (a.size == ArrayAnnotation::heap_dynamic_size()) { length = HirArrayLength::Growable; }
+                    if (a.size == ArrayAnnotation::heap_dynamic_size()) {
+                        // Refused where it is written.
+                        if (!this.declared.wellknown(LangItem::Array).is_valid()) { return this.add_type(HirTypeKind::Error([element]), a.span, HirOrigin::Written); }
+                        length = HirArrayLength::Growable;
+                    }
                 }
                 this.add_type(HirTypeKind::Array(element, length), a.span, HirOrigin::Written)
             }
@@ -168,8 +214,28 @@ implement struct HirLowering {
                 const operand = this.lower_expression(t.operand);
                 this.add_type(HirTypeKind::TypeOf(operand), t.span, HirOrigin::Written)
             }
-            TypeAnnotation::ThisType(t)  => { this.add_type(HirTypeKind::ThisType, t.span, HirOrigin::Written) }
+            TypeAnnotation::ThisType(t)  => {
+                const answer: ResSlot = this.answers.name(this.node(t.id));
+                mut named: ResBase = ResBase::Def(DefId::invalid());
+                const is_named: boolean = ImplBlock::self_type_answered(answer, &named);
+                const arguments: [HirTypeId] = match (this.answers.table().item_meant(this.node(t.id))) {
+                    Option::Some(item) => { this.arguments_of_this(&item, t.span) }
+                    Option::None       => { [] }
+                };
+                this.add_type(match (answer) {
+                    ResSlot::Answered(_) if (is_named) => { HirTypeKind::Path(HirPath::unwritten(named, arguments, [], this.here(t.span))) }
+                    ResSlot::Answered(_)               => { HirTypeKind::Error([]) }
+                    _ if (this.refuse_this_elsewhere(t.span)) => { HirTypeKind::Error([]) }
+                    _                                  => { HirTypeKind::ThisType }
+                }, t.span, HirOrigin::Written)
+            }
             TypeAnnotation::Inferred(i)  => { this.add_type(HirTypeKind::Inferred, i.span, HirOrigin::Written) }
+            TypeAnnotation::Code(c)      => { this.add_type(HirTypeKind::Code(c.kind), c.span, HirOrigin::Written) }
+            TypeAnnotation::Several(s)   => {
+                this.fail("the type of several arguments", s.span);
+                this.add_type(HirTypeKind::Error([]), s.span, HirOrigin::Written)
+            }
+            TypeAnnotation::Pasted(p)    => { this.lower_given_by(p.inserted, p.span) }
             TypeAnnotation::ImplTrait(i) => {
                 const bounds: [HirTypeId] = this.lower_types(&i.bounds);
                 this.add_type(HirTypeKind::ImplementationOf(bounds), i.span, HirOrigin::Written)
@@ -177,22 +243,22 @@ implement struct HirLowering {
             TypeAnnotation::Projection(pj) => {
                 const base: HirTypeId = this.lower_type(pj.base);
                 mut declared_in: DefId = DefId::invalid();
-                match (this.answers.name(pj.id)) {
+                match (this.answers.name(this.node(pj.id))) {
                     ResSlot::Answered(Res::Def(t)) => { declared_in = t; }
                     _                              => { }
                 }
-                if (this.answers.refused(pj.id)) {
+                if (this.answers.refused(this.node(pj.id))) {
                     return this.add_type(HirTypeKind::Error([base]), pj.span, HirOrigin::Written);
                 }
                 const projection: HirProjection = HirProjection {
-                    base: base, member: HirSegment { name: pj.member, arguments: [], span: pj.span },
+                    base: base, member: HirSegment::written(pj.member.spelling(this.pass()), [], this.here(pj.span)),
                     declared_in: declared_in,
                 };
                 this.add_type(HirTypeKind::Projection(projection), pj.span, HirOrigin::Written)
             }
             TypeAnnotation::Object(o) => {
                 const trait_type: HirTypeId = this.lower_type(o.trait_annotation);
-                if (this.answers.refused(o.id)) {
+                if (this.answers.refused(this.node(o.id))) {
                     return this.add_type(HirTypeKind::Error([trait_type]), o.span, HirOrigin::Written);
                 }
                 this.add_type(HirTypeKind::Object(trait_type, o.form), o.span, HirOrigin::Written)
@@ -200,10 +266,52 @@ implement struct HirLowering {
         };
     }
 
+    /// The type that `inserted` gives at `span`: the one given to `$name`, meaning
+    /// what it means where it is written, or the one a value that is known while
+    /// compiling holds.
+    private lower_given_by(mut &this, inserted: ExpressionNode*, span: SourceSpan) -> HirTypeId {
+        match (inserted.kind) {
+            ExprKind::Typeof(of) => {
+                const operand: HirExpressionId = this.lower_expression(of.operand);
+                return this.add_type(HirTypeKind::TypeOf(operand), span, HirOrigin::Written);
+            }
+            _                    => { }
+        }
+        // The name layer does not count on what it answered there being read.
+        const outside: boolean = this.answers.defer(true);
+        const given: HirTypeId = this.type_given_by(inserted, span);
+        this.answers.defer(outside);
+        return given;
+    }
+
+    private type_given_by(mut &this, inserted: ExpressionNode*, span: SourceSpan) -> HirTypeId {
+        match (this.code_inserted(inserted)) {
+            Option::Some(pasted) => {
+                match (pasted.code.piece) {
+                    PieceOfCode::Type(given) => {
+                        // Only the check knows whether it is a type before it is given arguments.
+                        this.nodes.is_computed = true;
+                        return this.lower_given_type(&pasted.code, given, span, this.put_in_place_of(inserted.id, this.place.put_at));
+                    }
+                    _ => { }
+                }
+            }
+            Option::None if (!this.answers.refused(this.node(inserted.id)) && ExpressionNode::pasted_value(inserted) != null) => {
+                mut run: HirRun = this.run(ExpressionNode::pasted_value(inserted));
+                run.is_called = ExpressionNode::insertion_of(inserted) == null;
+                this.nodes.is_computed = true;
+                return this.add_type(HirTypeKind::Given(this.add_run(HirExpressionKind::Run(run), span, HirOrigin::Written)), span, HirOrigin::Written);
+            }
+            Option::None => { }
+        }
+        if (!this.answers.refused(this.node(inserted.id))) { this.fail("an insertion of what is no type", span); }
+        return this.add_type(HirTypeKind::Error([]), span, HirOrigin::Written);
+    }
+
     /// The written name `n`, with `arguments` written after it.
     lower_named(mut &this, n: NamedAnnotation*, arguments: [HirTypeId], span: SourceSpan, origin: HirOrigin) -> HirTypeId {
-        const segments: [HirSegment] = this.segments_of(&n.path);
-        match (this.answer_of(this.answers.name(n.id), n.span)) {
+        const segments: [HirSegment] = this.segments_of(&n.path, !arguments.is_empty());
+        match (this.answer_of(this.answers.name(this.node(n.id)), n.span)) {
             Option::Some(answer) => {
                 match (this.path_of(answer, segments, n.span)) {
                     Option::Some(path) => {
@@ -224,11 +332,13 @@ implement struct HirLowering {
         mut arguments: [HirTypeId] = [];
         mut named: NamedAnnotation* = null;
         mut refused: boolean = false;
+        const given: ExpressionNode* = TypeAnnotation::given_by(written, this.pass());
         match (*written) {
+            _ if (given != null)       => { refused = this.answers.refused(this.node(given.id)); }
             TypeAnnotation::Named(n)   => { named = n; }
             TypeAnnotation::Generic(g) => {
                 arguments = this.lower_types(&g.args);
-                refused = this.answers.refused(g.id);
+                refused = this.answers.refused(this.node(g.id));
                 match (*g.base) {
                     TypeAnnotation::Named(n) => { named = n; }
                     _                        => { }
@@ -237,26 +347,101 @@ implement struct HirLowering {
             _ => { }
         }
         if (named == null) {
-            this.fail("a trait written as a type that is no name", SourceSpan::none());
+            if (!refused) { this.fail("a trait written as a type that is no name", SourceSpan::none()); }
             return HirTraitReference { definition: DefId::invalid(), arguments: arguments, span: SourceSpan::none() };
         }
         mut definition: DefId = DefId::invalid();
-        match (this.answers.name(named.id)) {
+        match (this.answers.name(this.node(named.id))) {
             ResSlot::Answered(Res::Def(t)) => { if (!refused) { definition = t; } }
             _                              => { }
         }
         return HirTraitReference { definition: definition, arguments: arguments, span: named.span };
     }
 
+    /// The arguments of the type that `This`, written at `span`, is in
+    /// `declaration`: those the head of an implementation writes, or the
+    /// parameters of a type's own declaration.
+    arguments_of_this(mut &this, item: &ItemInPass, span: SourceSpan) -> [HirTypeId] {
+        const outside: HirEnvironmentId = this.place.environment;
+        // A form may have left what is lowered in the item, in a pass of its own.
+        if (!item.pass.is_same(&this.pass())) { this.place.environment = this.environments.open_over(outside, item.pass); }
+        const block: ImplBlock* = DeclarationNode::impl_of(item.declared);
+        const arguments: [HirTypeId] = if (block != null) { this.arguments_of_head(item.declared, block) } else { this.parameters_of_this(item.declared, span) };
+        this.place.environment = outside;
+        return arguments;
+    }
+
+    /// The arguments of the type that the head of `block`, the declaration `d`, names.
+    private arguments_of_head(mut &this, d: DeclarationNode*, block: ImplBlock*) -> [HirTypeId] {
+        const named: DefId = this.named_whole(d, block);
+        if (!named.is_valid()) { return this.lower_types(&block.target_args); }
+        const outside: HirEnvironmentId = this.enter_declaration(named);
+        const arguments: [HirTypeId] = this.parameters_of_this(this.declared.declaration_of(named), block.target_type_span);
+        this.place.environment = outside;
+        return arguments;
+    }
+
+    /// The type with parameters that the head of `block`, the declaration `d`, names
+    /// by what `$` inserts, without a word of them: the block is for each type that is
+    /// made of it, and has its parameters and their bounds.  Invalid for any other head.
+    private named_whole(&this, d: DeclarationNode*, block: ImplBlock*) -> DefId {
+        const is_whole: boolean = block.generic_params.is_empty() && block.target_args.is_empty() && block.target_type.inserted(CodePass::as_written()) != null;
+        if (!is_whole) { return DefId::invalid(); }
+        return match (this.answers.table().name(this.node(d.id))) {
+            ResSlot::Answered(Res::Def(named)) if (!DeclarationNode::type_parameters_of(this.declared.declaration_of(named)).is_empty()) => { named }
+            _                                                                                                                           => { DefId::invalid() }
+        };
+    }
+
+    /// Stand in the pass that declares `named`; the environment lowering stood in.
+    private enter_declaration(mut &this, named: DefId) -> HirEnvironmentId {
+        const outside: HirEnvironmentId = this.place.environment;
+        const pass: CodePass = this.declared.pass_of(named);
+        if (!pass.is_same(&this.pass())) { this.place.environment = this.environments.open_over(outside, pass); }
+        return outside;
+    }
+
+    /// The parameters of `block`, the declaration `d`, and what its bounds ask of them.
+    lower_head_parameters(mut &this, d: DeclarationNode*, block: ImplBlock*) -> ([HirGenericParameter], [HirBound]) {
+        const named: DefId = this.named_whole(d, block);
+        if (!named.is_valid()) { return (this.lower_generics(&block.generic_params), this.lower_bounds(&block.where_bounds)); }
+        const outside: HirEnvironmentId = this.enter_declaration(named);
+        const declared: DeclarationNode* = this.declared.declaration_of(named);
+        mut generics: [HirGenericParameter] = this.lower_generics(&DeclarationNode::type_parameters_of(declared));
+        // Only the type's own declaration says what one is that is left out.
+        for (mut i: i64 = 0; i < generics.length(); i++) { generics[i].default_type = Option::None; }
+        mut bounds: [HirBound] = match (declared.kind) {
+            DeclKind::Struct(written) => { this.lower_bounds(&written.where_bounds) }
+            DeclKind::Union(written)  => { this.lower_bounds(&written.where_bounds) }
+            DeclKind::Enum(written)   => { this.lower_bounds(&written.where_bounds) }
+            _                         => { [] }
+        };
+        this.place.environment = outside;
+        for (bound in this.lower_bounds(&block.where_bounds)) { bounds.push(bound); }
+        return (generics, bounds);
+    }
+
+    /// The type parameters of `declaration`, each as the type it stands for, where
+    /// `This` at `span` means that type.
+    private parameters_of_this(mut &this, declaration: DeclarationNode*, span: SourceSpan) -> [HirTypeId] {
+        mut arguments: [HirTypeId] = [];
+        for (declared in DeclarationNode::type_parameters_of(declaration).iter()) {
+            mut parameter: HirPath = HirPath::unwritten(this.base_here(ResBase::GenericParam(this.answers.table().binding(this.node(declared.id)))), [], [], this.here(span));
+            parameter.name = DeclarationNode::generic_param_of(declared).name.spelling(this.pass());
+            arguments.push(this.add_type(HirTypeKind::Path(parameter), span, HirOrigin::Written));
+        }
+        return arguments;
+    }
+
     /// What an implementation is for: the type its head names, with the
     /// arguments written on it, and a reference to it where the head writes
     /// `&`.
     lower_implementation_target(mut &this, d: DeclarationNode*, b: ImplBlock*) -> HirTypeId {
-        const arguments: [HirTypeId] = this.lower_types(&b.target_args);
-        const segments: [HirSegment] = [HirSegment { name: b.target_type, arguments: arguments.clone(), span: b.target_type_span }];
+        const arguments: [HirTypeId] = this.arguments_of_head(d, b);
+        const segments: [HirSegment] = [HirSegment::written(b.target_type.spelling(this.pass()), arguments.clone(), b.target_type_span)];
         mut target: HirTypeId = HirTypeId { index: 0 };
         mut lowered: boolean = false;
-        match (this.answer_of(this.answers.name(d.id), b.target_type_span)) {
+        match (this.answer_of(this.answers.name(this.node(d.id)), b.target_type_span)) {
             Option::Some(answer) => {
                 match (this.path_of(answer, segments, b.target_type_span)) {
                     Option::Some(path) => {

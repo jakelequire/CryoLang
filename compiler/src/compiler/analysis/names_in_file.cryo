@@ -1,0 +1,135 @@
+///! How a file writes what the program declares: by the name alone where that
+///! name means it there, and by its whole path, which needs no import, where it
+///! does not.
+
+namespace compiler::analysis::names_in_file;
+
+import compiler::ast::{ DeclarationNode };
+import compiler::names::{ DefId, DefKind, SymbolID, SymbolStr };
+import compiler::modules::{ ModulePath };
+import compiler::resolver::{ Namespace, Symbol, SymbolKind };
+import compiler::typeck::{ CompilationContext };
+import compiler::types::{ AssocProjectionType, ObjectType, Type, TypeArena, TypeKind, TypeRef };
+
+/// Where a path that begins with a type is written, which says how its arguments are.
+type enum PathPlace {
+    /// `Held::<i32>::new`.
+    Value;
+    /// `Option::Some`, with none.
+    Pattern;
+    /// `new Held<i32>`.
+    Placed;
+}
+
+type struct NamesInFile {
+    ctx:    CompilationContext*;
+    module: ModulePath;
+
+    /// The path of `d`, by which any file may name it.
+    path(&this, d: DefId) -> string {
+        if (this.ctx.defs.kind_of(d) != DefKind::Attribute) { return this.ctx.intern_table.shown(this.ctx.defs.path_of(d)); }
+        return f"{this.path(this.ctx.defs.parent_of(d))}::{this.ctx.intern_table.resolve(this.attribute_name(d))}".into_raw();
+    }
+
+    /// The name between the `![` and `]` of the attribute `d`.
+    private attribute_name(&this, d: DefId) -> SymbolStr {
+        return DeclarationNode::macro_of(this.ctx.declared.declaration_of(d)).name.spelling(this.ctx.declared.pass_of(d));
+    }
+
+    /// How the file names the attribute `d` between `![` and `]`.
+    private attribute(&this, d: DefId) -> string {
+        const name: SymbolStr = this.attribute_name(d);
+        const bound: SymbolID = this.ctx.resolver.target_in(this.ctx.resolver.attribute_binding(name, this.ctx.names.scope_of(this.module)), Namespace::Attribute);
+        return if (bound.is_valid() && this.ctx.resolver.get_symbol(bound).def == d) { this.ctx.intern_table.resolve(name) } else { this.path(d) };
+    }
+
+    /// How the file names `d`, a value or an attribute.
+    value(&this, d: DefId) -> string {
+        if (this.ctx.defs.kind_of(d) == DefKind::Attribute) { return this.attribute(d); }
+        const name: SymbolStr = this.name_of(d);
+        const bound: SymbolID = this.ctx.resolver.value_target(this.ctx.names.bound_in(name, this.module));
+        return this.short_or_path(d, bound);
+    }
+
+    /// How the file names `d`, a type or a trait.
+    declared_type(&this, d: DefId) -> string {
+        const found: SymbolID = this.ctx.resolver.type_binding(this.name_of(d), this.ctx.names.scope_of(this.module));
+        if (!found.is_valid()) { return this.path(d); }
+        const named: Symbol = this.ctx.resolver.get_symbol(found);
+        const bound: SymbolID = if (named.kind == SymbolKind::Import) { this.ctx.resolver.import_target(&named, Namespace::Type) } else { found };
+        return this.short_or_path(d, bound);
+    }
+
+    private name_of(&this, d: DefId) -> SymbolStr {
+        return this.ctx.intern_table.intern(this.ctx.intern_table.shown(this.ctx.defs.leaf_of(d)));
+    }
+
+    private short_or_path(&this, d: DefId, bound: SymbolID) -> string {
+        if (bound.is_valid() && this.ctx.resolver.get_symbol(bound).def == d) { return this.ctx.intern_table.shown(this.ctx.defs.leaf_of(d)); }
+        return this.path(d);
+    }
+
+    /// `ty` as the file writes it; none for one that has no name, a closure's
+    /// say.
+    type_text(&this, ty: TypeRef) -> Option<string> {
+        const arena: TypeArena* = this.ctx.type_arena;
+        const t: Type* = arena.lookup(ty);
+        if (t == null) { return Option::None; }
+        if (TypeArena::is_compound(t.kind)) {
+            mut parts: [string] = [];
+            for (mut i: i64 = 0; i < arena.part_count(ty); i++) { parts.push(this.type_text(arena.part_at(ty, i))?); }
+            return Option::Some(arena.compound_spelled(t, &parts));
+        }
+        match (t.kind) {
+            TypeKind::Object => {
+                const object: ObjectType* = t.as_object();
+                return Option::Some(object.form.spell(this.with_arguments(this.type_text(object.trait_type)?, &object.args)?));
+            }
+            TypeKind::AssocProjection => {
+                const projection: AssocProjectionType* = t.as_assoc_projection();
+                if (projection.resolved_type.is_valid()) { return this.type_text(projection.resolved_type); }
+                return Option::Some(f"{this.type_text(projection.base)?}::{this.ctx.intern_table.resolve(projection.member)}".into_raw());
+            }
+            _ => { }
+        }
+        const element: TypeRef = arena.default_array_element(ty);
+        if (element.is_valid()) { return Option::Some(f"[{this.type_text(element)?}]".into_raw()); }
+        const d: DefId = this.ctx.decl_index.def_of(ty, arena);
+        if (!d.is_valid() || this.ctx.defs.kind_of(d) != DefKind::Type) { return Option::Some(arena.resolve_display_name(ty)); }
+        if (this.ctx.declared.declaration_of(d) == null) { return Option::None; }
+        const base: TypeRef = arena.inst_generic_base(ty);
+        if (!base.is_valid()) { return Option::Some(this.declared_type(d)); }
+        return this.with_arguments(this.declared_type(d), &this.arguments_of(ty, base));
+    }
+
+    /// `ty` as the file writes it at the start of a path that is in `place`; none for
+    /// one that has no name.
+    path_head_text(&this, ty: TypeRef, place: PathPlace) -> Option<string> {
+        const arena: TypeArena* = this.ctx.type_arena;
+        const base: TypeRef = arena.inst_generic_base(ty);
+        if (!base.is_valid()) { return if (TypeArena::is_compound(arena.kind_of(ty))) { Option::None } else { this.type_text(ty) }; }
+        const name: string = this.declared_type(this.ctx.decl_index.def_of(ty, arena));
+        return match (place) {
+            PathPlace::Pattern => { Option::Some(name) }
+            PathPlace::Placed  => { this.with_arguments(name, &this.arguments_of(ty, base)) }
+            PathPlace::Value   => {
+                const arguments: [TypeRef] = this.arguments_of(ty, base);
+                this.with_arguments(if (arguments.is_empty()) { name } else { f"{name}::".into_raw() }, &arguments)
+            }
+        };
+    }
+
+    /// The arguments of `ty`, an instance of `base`, that are written.
+    private arguments_of(&this, ty: TypeRef, base: TypeRef) -> [TypeRef] {
+        mut arguments: [TypeRef] = [];
+        for (mut i: i64 = 0; i < this.ctx.type_resolver.arguments_shown(ty, base); i++) { arguments.push(this.ctx.type_arena.inst_type_arg_at(ty, i)); }
+        return arguments;
+    }
+
+    private with_arguments(&this, name: string, arguments: &[TypeRef]) -> Option<string> {
+        if (arguments.is_empty()) { return Option::Some(name); }
+        mut written: [string] = [];
+        for (mut i: i64 = 0; i < arguments.length(); i++) { written.push(this.type_text(arguments[i])?); }
+        return Option::Some(f"{name}<{written.join(", ")}>".into_raw());
+    }
+}

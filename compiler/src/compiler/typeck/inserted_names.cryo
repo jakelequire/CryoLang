@@ -1,0 +1,687 @@
+/// The names and types that `$` inserts from values known while compiling:
+/// `value.$field`, `Color::$variant`, `($field.name + "_count")` and `($field.type)`.
+///
+/// A piece of the program names itself, and not whatever is called the same:
+/// a field of one struct is never read from another that has a field of its
+/// name.  A text names what the name would where the `$` is written.
+
+namespace compiler::typeck::inserted_names;
+
+import compiler::ast::{ CodeKind, CodeQuestion, InsertedPart, ListKind };
+import compiler::diag::{ Diagnostic, ErrorCode, SourceSpan };
+import compiler::hir::{ HirChoiceId, HirExpressionId, HirExpressionKind, HirGivenCode, HirMethodCall, HirPath, HirRun, HirSegment, HirStanding, HirTypeId, HirTypeKind };
+import compiler::lex::{ Lexer, TokenType };
+import compiler::names::{ DefId, Res, ResBase, SymbolID, SymbolStr };
+import compiler::parser::{ Parser };
+import compiler::resolver::{ InsertedAs, NamedPiece, NameOwner };
+import compiler::typeck::{ BodyChecker, CodeAnswer, CodeQuestions, CodeValue, FunctionPiece, InsertedInPlace, InsertedRun, MethodHeads };
+import compiler::types::{ CompileTimeValue, FamilyOwner, GenericBinding, GenericParamType, OverloadId, StaticData, TypeArena, TypeKind, TypeRef };
+import compiler::utils::{ Keyword };
+import std::collections::string::{ String };
+
+implement struct BodyChecker {
+    // ---- What is inserted ----
+
+    /// Run `run`, which gives what `$` inserts: code, a type, a piece of the
+    /// program, whose name stands there, or a text that is a name.  `sought` says
+    /// where the name is looked up for the choice `choice`.  None where it is refused,
+    /// or nothing runs in this build.
+    inserted_in_place(mut &this, run: HirExpressionId, choice: HirChoiceId, sought: &NameOwner) -> Option<InsertedInPlace> {
+        const span: SourceSpan = this.owner.expression(run).span;
+        const running: &HirRun = this.owner.run_at(run)?;
+        const called: HirExpressionId = running.called;
+        const stands_as: InsertedAs = sought.stands_as();
+        const stands_alone: boolean = stands_as == InsertedAs::Value;
+        const among: Option<ListKind> = if (stands_alone) { this.ctx.pasting.lowering.list_put_in(choice) } else { Option::None };
+        const inserted: InsertedRun = this.inserted_run(run, running, stands_as, among, span)?;
+        match (inserted) {
+            InsertedRun::Piece         => {
+                match (sought) {
+                    // Where a type stands, what is none is refused as it is anywhere.
+                    NameOwner::InItems(InsertedPart::Type)        => { return Option::Some(InsertedInPlace::Other(HirStanding::Type)); }
+                    NameOwner::InItems(InsertedPart::Implemented) => { return this.implemented(this.type_inserted(run, called, &inserted), called, span); }
+                    _                                             => { }
+                }
+                const may_be_code: boolean = stands_alone || (match (sought) { NameOwner::InItems(InsertedPart::Variant) => { true } _ => { false } });
+                const piece: &CodeValue = this.piece_given(run)?;
+                match (piece) {
+                    CodeValue::Code(code) if (may_be_code) => { return Option::Some(InsertedInPlace::Other(HirStanding::Code(this.placed(&code)))); }
+                    given                                   => {
+                        match (among) {
+                            Option::Some(list) => {
+                                this.refuse_as_declaration(piece, called, list, span);
+                                return Option::None;
+                            }
+                            Option::None       => { }
+                        }
+                        const name: SymbolStr = this.name_of_piece(run, called, stands_alone, span)?;
+                        match (given) {
+                            CodeValue::Parameter(function_, position) if (stands_alone) => {
+                                return Option::Some(InsertedInPlace::Piece(NamedPiece::Parameter(this.ctx.pasting.lowering.parameter_at(choice, function_.definition, position)), name));
+                            }
+                            CodeValue::Function(function_) if (stands_alone) => { return Option::Some(InsertedInPlace::Piece(NamedPiece::Declaration(this.path_alone(&function_).unwrap()), name)); }
+                            CodeValue::Constant(definition) if (stands_alone) => { return Option::Some(InsertedInPlace::Piece(NamedPiece::Declaration(this.path_of_constant(definition)), name)); }
+                            _                                                           => { }
+                        }
+                        if (!this.is_name(&String::from(this.ctx.resolve_str(name)), sought, span)) { return Option::None; }
+                        return Option::Some(InsertedInPlace::Name(name));
+                    }
+                }
+            }
+            InsertedRun::Text(written) => {
+                if (!this.is_name(&written, sought, span)) { return Option::None; }
+                return Option::Some(InsertedInPlace::Name(this.ctx.intern_table.intern(written.as_str())));
+            }
+        }
+    }
+
+    /// What stands for the type `named`, which `called` gives at `span`, where
+    /// methods are implemented for it; none where no implementation is for it, and
+    /// where it is invalid.
+    private implemented(&this, named: TypeRef, called: HirExpressionId, span: SourceSpan) -> Option<InsertedInPlace> {
+        if (!named.is_valid()) { return Option::None; }
+        const primitive: SymbolStr = this.ctx.type_arena.primitive_key_of(named, this.ctx.intern_table);
+        if (primitive.is_valid()) { return Option::Some(InsertedInPlace::Name(primitive)); }
+        const definition: DefId = this.ctx.decl_index.registered_def(named);
+        const template: TypeRef = this.ctx.type_arena.inst_generic_base(named);
+        if (definition.is_valid() && !template.is_valid()) { return Option::Some(InsertedInPlace::Other(HirStanding::Implemented(definition))); }
+        const written: string = this.shown_run(called);
+        const refusal: Diagnostic = Diagnostic::error(ErrorCode::E0111_INVALID_SYNTAX, f"the name of a type stands here, and `{written}` is `{this.short_name(named)}`");
+        this.ctx.emit_diagnostic(if (template.is_valid()) {
+            const name: string = this.ctx.resolve_str(this.ctx.defs.leaf_of(this.ctx.decl_index.registered_def(template)).spelling());
+            refusal.at_with_label(span, "a type with arguments, not a name").help(f"write the name `{name}` here, and insert what its arguments are: `{name}<...>`")
+        } else {
+            refusal.at_with_label(span, "a type that has no name").help("methods are implemented for a struct, an enum, a union or a primitive type")
+        });
+        return Option::None;
+    }
+
+    /// The code that `run`, at `span`, gave by running `called`; none where what
+    /// it gave is refused: in a list of declarations, `list`, or for a value where
+    /// that is none.
+    code_given(mut &this, run: HirExpressionId, called: HirExpressionId, list: Option<ListKind>, span: SourceSpan) -> Option<HirGivenCode> {
+        const piece: &CodeValue = this.piece_given(run)?;
+        match (piece) {
+            CodeValue::Code(code) => { return Option::Some(this.placed(&code)); }
+            _                     => { }
+        }
+        const what: string = this.what_it_is(piece);
+        const (expected, stands): (string, string) = match (&list) {
+            Option::Some(held) => { (held.named(), "stand") }
+            Option::None       => { ("a value", "stands") }
+        };
+        mut refusal: Diagnostic = Diagnostic::error(ErrorCode::E0111_INVALID_SYNTAX, f"{expected} {stands} here, and `{this.shown_run(called)}` gives {what}");
+        this.ctx.emit_diagnostic(refusal.at_with_label(span, f"{what}, not {expected}"));
+        return Option::None;
+    }
+
+    /// What `run` gives, as the code around it that is looked at has it: the
+    /// code, or what is written there.  None where it is refused.
+    settled(mut &this, run: HirExpressionId) -> Option<HirStanding> {
+        const span: SourceSpan = this.owner.expression(run).span;
+        match (this.inserted_run(run, this.owner.run_at(run)?, InsertedAs::Value, Option::None, span)?) {
+            InsertedRun::Piece         => {
+                const number: u64 = this.piece_number(run)?;
+                return Option::Some(match (this.ctx.code_values.at(number)?) {
+                    CodeValue::Code(code)  => { HirStanding::Code(this.placed(&code)) }
+                    CodeValue::Type(named) => { HirStanding::Text(this.short_name(named)) }
+                    _                      => { HirStanding::Text(this.named_by(CodeQuestions { ctx: this.ctx }, number)) }
+                });
+            }
+            InsertedRun::Text(written) => { return Option::Some(HirStanding::Text(written.into_raw())); }
+        }
+    }
+
+    /// The type that `run` gives, inserted where a type stands; invalid where
+    /// it is refused, or nothing runs in this build.
+    inserted_type(mut &this, run: HirExpressionId) -> TypeRef {
+        const span: SourceSpan = this.owner.expression(run).span;
+        const running: &HirRun = match (this.owner.run_at(run)) {
+            Option::Some(found) => { found }
+            Option::None        => { return TypeRef::invalid(); }
+        };
+        return match (this.inserted_run(run, running, InsertedAs::Type, Option::None, span)) {
+            Option::Some(inserted) => { this.type_inserted(run, running.called, &inserted) }
+            Option::None           => { TypeRef::invalid() }
+        };
+    }
+
+    /// The type that `inserted` is, which `run` gave by running `called`; invalid,
+    /// and refused, for what is none.
+    private type_inserted(mut &this, run: HirExpressionId, called: HirExpressionId, inserted: &InsertedRun) -> TypeRef {
+        const span: SourceSpan = this.owner.expression(run).span;
+        const what: string = match (inserted) {
+            InsertedRun::Text(_) => { "a text" }
+            InsertedRun::Piece   => {
+                match (this.piece_given(run)) {
+                    Option::Some(CodeValue::Type(named))        => { return this.type_in_force(this.in_version(named), run, called); }
+                    // It is named as it is declared, whatever it is given here.
+                    Option::Some(CodeValue::Declared(named, _)) => { return this.type_in_force(CodeQuestions { ctx: this.ctx }.declared(named), run, called); }
+                    Option::Some(piece)                  => { this.what_it_is(piece) }
+                    Option::None                         => { return TypeRef::invalid(); }
+                }
+            }
+        };
+        const written: string = this.shown_run(called);
+        const is_called: boolean = this.is_called(run);
+        mut refusal: Diagnostic = Diagnostic::error(ErrorCode::E0200_TYPE_MISMATCH, f"a type stands here, and `{written}` {if (is_called) { "gives" } else { "is" }} {what}");
+        refusal = refusal.at_with_label(span, f"{what}, not a type");
+        this.ctx.emit_diagnostic(match (this.piece_given(run)) {
+            Option::Some(CodeValue::Code(code)) if (is_called && code.given.taken.kind == CodeKind::Expression) => { refusal.help(f"for the type of the value it puts, write `typeof(#{written})`") }
+            _ if (is_called) => { refusal }
+            Option::Some(CodeValue::Field(_, _)) | Option::Some(CodeValue::Parameter(_, _)) | Option::Some(CodeValue::Constant(_)) => { refusal.help(f"its type is `(${written}.type)`") }
+            Option::Some(CodeValue::Code(code)) if (code.given.taken.kind == CodeKind::Expression) => { refusal.help(f"the type of the value it gives is `(${written}.type)`") }
+            // Among a file's items a text would name one.
+            Option::None => { refusal.help(f"take the type itself, as `#type`, in place of its name") }
+            _            => { refusal }
+        });
+        return TypeRef::invalid();
+    }
+
+    /// Refuse the type written at `id`, the type of a value, where it is a generic type that
+    /// takes arguments, given by what `$` inserts, and none are written.
+    refuse_arguments_left_out(&this, id: HirTypeId) -> void {
+        match (&this.owner.type_at(id).kind) {
+            HirTypeKind::Given(_)   => { }
+            HirTypeKind::Path(path) if (path.arguments.is_empty() && path.relative.is_empty()) => { }
+            _                       => { return; }
+        }
+        const named: TypeRef = this.written_type(id);
+        if (!named.is_valid() || !this.ctx.generic_registry.is_template(named)) { return; }
+        const (least, most): (i64, i64) = this.ctx.type_resolver.arguments_taken(this.program, named);
+        if (least == 0) { return; }
+        this.ctx.const_table.refuse_type(this.owner.id, id);
+        const span: SourceSpan = this.owner.type_at(id).span;
+        const inserted: string = this.ctx.source_text(span);
+        const shown: string = this.ctx.type_resolver.message_display(named);
+        const what: String = if (inserted.equals(shown)) { f"`{shown}` has" } else { f"`{inserted}` is `{shown}` here, which has" };
+        const refusal: Diagnostic = Diagnostic::error(ErrorCode::E0307_CANNOT_INFER_TYPE_ARG,
+            f"{what} {most} type parameter{if (most == 1) { "" } else { "s" }}, and no type arguments are written");
+        const is_own: boolean = this.ctx.type_arena.inst_generic_base(this.scope.this_type) == named;
+        this.ctx.emit_diagnostic(refusal.at_with_label(span, "a generic type without its type arguments").help(if (is_own) { String::from("write `This`, which is the type with its own type parameters") } else {
+            f"write them after it, as in `{inserted}<i32{if (least > 1) { ", ..." } else { "" }}>`"
+        }));
+    }
+
+    /// Refuse the type arguments that `path`, written at `span`, gives `named`, which `$` inserts at
+    /// its start, where that does not take them.
+    refuse_arguments_given(&this, path: &HirPath, named: TypeRef, span: SourceSpan) -> void {
+        const inserted: string = this.ctx.source_text(path.name_span);
+        const shown: string = this.ctx.type_resolver.message_display(named);
+        const generic: TypeRef = this.generic_given(path);
+        const count: i64 = path.arguments.length();
+        const written: string = f"{count} type argument{if (count == 1) { " is" } else { "s are" }} written".into_raw();
+        if (!generic.is_valid()) {
+            const is_given: boolean = this.ctx.type_arena.inst_generic_base(named).is_valid();
+            const refusal: Diagnostic = Diagnostic::error(ErrorCode::E0307_CANNOT_INFER_TYPE_ARG, if (is_given) { f"`{inserted}` is `{shown}` here, which has its type arguments already" }
+                else { f"`{inserted}` is `{shown}` here, which has no type parameters, and {written}" });
+            this.ctx.emit_diagnostic(refusal.at_with_label(span, if (is_given) { "given type arguments a second time" } else { "too many type arguments" })
+                .help(f"write `{inserted}` alone for the type itself"));
+            return;
+        }
+        const (least, most): (i64, i64) = this.ctx.type_resolver.arguments_taken(this.program, generic);
+        if (count >= least && count <= most) { return; }
+        const refusal: Diagnostic = Diagnostic::error(ErrorCode::E0307_CANNOT_INFER_TYPE_ARG,
+            f"`{inserted}` is `{shown}` here, which has {most} type parameter{if (most == 1) { "" } else { "s" }}, and {written}");
+        this.ctx.emit_diagnostic(refusal.at_with_label(span, if (count > most) { "too many type arguments" } else { "too few type arguments" }));
+    }
+
+    /// `named`, which `run` inserts and `called` gives; invalid, and refused, where it is
+    /// written with a type parameter that is not in force here, or is the trait that
+    /// declares a method.
+    private type_in_force(&this, named: TypeRef, run: HirExpressionId, called: HirExpressionId) -> TypeRef {
+        if (this.ctx.type_arena.kind_of(named) == TypeKind::Trait) {
+            const given: string = this.shown_run(called);
+            this.ctx.emit_diagnostic(Diagnostic::error(ErrorCode::E0313_TRAIT_AS_TYPE, f"`{given}` is `{this.ctx.type_resolver.message_display(named)}`, which is a trait and not a type")
+                .at_with_label(this.owner.expression(run).span, "a trait inserted as a type")
+                .help("a method that a trait declares belongs to the trait, and to no type"));
+            return TypeRef::invalid();
+        }
+        const unknown: SymbolStr = match (this.parameter_elsewhere(named, &this.scope.in_force())) {
+            Option::Some(found) => { found }
+            Option::None        => { return named; }
+        };
+        const name: string = this.ctx.resolve_str(unknown);
+        const written: string = this.shown_run(called);
+        const shown: string = this.ctx.type_arena.resolve_display_name(named);
+        const what: string = if (shown == name) { f"`{written}` is `{name}`".into_raw() } else { f"`{written}` is `{shown}`, written with `{name}`".into_raw() };
+        this.ctx.emit_diagnostic(Diagnostic::error(ErrorCode::E0203_UNDEFINED_TYPE, f"{what}, a type parameter that is not declared here")
+            .at_with_label(this.owner.expression(run).span, f"`{name}` is no type here")
+            .help(f"`{name}` stands for a type only in what declares it"));
+        return TypeRef::invalid();
+    }
+
+    /// The name of a type parameter that `named` is written with and that is none of
+    /// `in_force`.
+    private parameter_elsewhere(&this, named: TypeRef, in_force: &[GenericBinding]) -> Option<SymbolStr> {
+        const parameter: GenericParamType* = this.ctx.type_arena.generic_param_or_null(named);
+        if (parameter != null) {
+            const is_known: boolean = !parameter.param_sym.is_valid() || in_force.iterate_references().any((each: &GenericBinding) -> boolean {
+                const given: GenericParamType* = this.ctx.type_arena.generic_param_or_null(each.ty);
+                return each.sym == parameter.param_sym || (given != null && given.param_sym == parameter.param_sym);
+            });
+            return if (is_known) { Option::None } else { Option::Some(parameter.param_name) };
+        }
+        for (mut i: i64 = 0; i < this.ctx.type_arena.part_count(named); i++) {
+            const found: Option<SymbolStr> = this.parameter_elsewhere(this.ctx.type_arena.part_at(named, i), in_force);
+            if (found.is_some()) { return found; }
+        }
+        return Option::None;
+    }
+
+    /// Whether a `#` runs `run`, and not a `$` that inserts what it gives.
+    is_called(&this, run: HirExpressionId) -> boolean {
+        return match (&this.owner.expression(run).kind) {
+            HirExpressionKind::Run(run) => { run.is_called }
+            _                           => { false }
+        };
+    }
+
+    /// Say that `shown`, which `#` runs at `span` where a type stands, gives a
+    /// value of type `given`.
+    refuse_no_type(&this, given: TypeRef, shown: string, span: SourceSpan) -> void {
+        const held: string = this.ctx.type_arena.resolve_display_name(given);
+        const refusal: Diagnostic = Diagnostic::error(ErrorCode::E0200_TYPE_MISMATCH, f"a type stands here, and `{shown}` gives a value of type `{held}`");
+        this.ctx.emit_diagnostic(refusal.at_with_label(span, f"a value of type `{held}`, not a type").help("a function called here returns `#type`"));
+    }
+
+    /// The piece of the program that `run` gave; none where it gave none.
+    private piece_given(&this, run: HirExpressionId) -> Option<&CodeValue> { return this.ctx.code_values.at(this.piece_number(run)?); }
+
+    /// How the program writes the `#constant` that `run` gave; none where it gave another
+    /// piece, or none.
+    constant_given(&this, run: HirExpressionId) -> Option<string> {
+        return match (this.piece_given(run)?) {
+            CodeValue::Constant(_) => { Option::Some(this.ctx.source_text(this.owner.expression(this.owner.run_at(run)?.called).span)) }
+            _                      => { Option::None }
+        };
+    }
+
+    /// The number of that piece among those of this program, whichever program
+    /// the run asked about.
+    private piece_number(&this, run: HirExpressionId) -> Option<u64> {
+        const number: u64 = match (this.ctx.const_table.given_by(this.owner.id, run)?.value) {
+            CompileTimeValue::Integer(held) => { held.bits as u64 }
+            _                               => { return Option::None; }
+        };
+        return match (this.ctx.asked_program) {
+            Option::Some(other) => { other.piece_here(number, this.owner.expression(run).span) }
+            Option::None        => { Option::Some(number) }
+        };
+    }
+
+    /// What `function_` is where it is named by itself: the function, or the method of a
+    /// type that is called on no value.  None for a method that is called on one, and for
+    /// one of a type with arguments, which are written.
+    private path_alone(&this, function_: &FunctionPiece) -> Option<Res> {
+        if (!function_.entry.is_valid()) { return Option::None; }
+        if (!function_.owner.is_valid()) { return Option::Some(Res::Def(function_.definition)); }
+        if (!MethodHeads::new(this.ctx, this.program).owner_defining(function_.definition)?.item.signature()?.is_static) { return Option::None; }
+        return this.member_of(function_.owner);
+    }
+
+    /// What a member of the type `owner` is, named after it; none for a type with arguments.
+    private member_of(&this, owner: TypeRef) -> Option<Res> {
+        const primitive: SymbolStr = this.ctx.type_arena.primitive_key_of(owner, this.ctx.intern_table);
+        if (primitive.is_valid()) { return Option::Some(Res::TypeRelative(ResBase::PrimTy(primitive), 1)); }
+        const declared: DefId = this.ctx.decl_index.registered_def(owner);
+        if (!declared.is_valid() || this.ctx.type_arena.inst_generic_base(owner).is_valid()) { return Option::None; }
+        return Option::Some(Res::TypeRelative(ResBase::Def(declared), 1));
+    }
+
+    /// The type whose constant `definition` is; invalid for one of a module.
+    private type_with(&this, definition: DefId) -> TypeRef { return this.ctx.decl_index.type_of_def(this.ctx.defs.parent_of(definition)); }
+
+    /// What the constant `definition` is where it is named by itself.  No type with
+    /// arguments declares one.
+    private path_of_constant(&this, definition: DefId) -> Res {
+        const owner: TypeRef = this.type_with(definition);
+        return if (owner.is_valid()) { this.member_of(owner).unwrap() } else { Res::Def(definition) };
+    }
+
+    /// The name of the piece of the program that `called` is, which `run`
+    /// gives.
+    private name_of_piece(mut &this, run: HirExpressionId, called: HirExpressionId, stands_alone: boolean, span: SourceSpan) -> Option<SymbolStr> {
+        const piece: &CodeValue = this.piece_given(run)?;
+        const written: string = this.shown_run(called);
+        const inserted: string = this.ctx.source_text(span);
+        const help: string = match (piece) {
+            CodeValue::Type(_) if (stands_alone)        => {
+                f"to give the type to a function that runs while compiling, or to ask it something, leave out the `$`: `{written}`, `{written}.text()`".into_raw()
+            }
+            CodeValue::Declared(_, _) if (stands_alone) => {
+                f"to give the type to a function that runs while compiling, write `#type {inserted}`; to ask the declaration something, leave out the `$`: `{written}.name`".into_raw()
+            }
+            CodeValue::Type(_) | CodeValue::Row(_)     => { "" }
+            CodeValue::Code(_)                         => { f"the name that code is, is its text: `(${written}.text())`".into_raw() }
+            CodeValue::Field(_, _) if (stands_alone)    => {
+                f"a field is read from a value: `value.{inserted}`; to ask the field something, leave out the `$`: `{written}.name`".into_raw()
+            }
+            CodeValue::Function(function_) if (stands_alone && this.path_alone(&function_).is_none()) => {
+                const is_of_instance: boolean = function_.owner.is_valid() && this.ctx.type_arena.inst_generic_base(function_.owner).is_valid();
+                const by_path: string = if (is_of_instance) { f", or named after its type: `{this.short_name(function_.owner)}::{inserted}`".into_raw() } else { "" };
+                f"a method is called on a value: `value.{inserted}()`{by_path}; to ask the method something, leave out the `$`: `{written}.name`".into_raw()
+            }
+            CodeValue::Variant(owner, _) if (stands_alone) => {
+                f"a variant is written after its enum: `{this.short_name(owner)}::{inserted}`; to ask the variant something, leave out the `$`: `{written}.name`".into_raw()
+            }
+            _                                          => {
+                const name: string = this.named_by(CodeQuestions { ctx: this.ctx }, this.piece_number(run)?);
+                return if (name == "") { Option::None } else { Option::Some(this.ctx.intern_table.intern(name)) };
+            }
+        };
+        const place: string = if (stands_alone) { "a value" } else { "a name" };
+        mut refusal: Diagnostic = Diagnostic::error(ErrorCode::E0111_INVALID_SYNTAX, f"{place} stands here, and `{written}` is {this.what_it_is(piece)}");
+        refusal = refusal.at_with_label(span, f"{this.what_it_is(piece)}, not {place}");
+        this.ctx.emit_diagnostic(if (help == "") { refusal } else { refusal.help(help) });
+        return Option::None;
+    }
+
+    /// Refuse `piece`, which `called` gives and `$` inserts at `span` alone in `list`:
+    /// it is no code.
+    private refuse_as_declaration(&this, piece: &CodeValue, called: HirExpressionId, list: ListKind, span: SourceSpan) -> void {
+        const written: string = this.shown_run(called);
+        const what: string = this.what_it_is(piece);
+        const refusal: Diagnostic = Diagnostic::error(ErrorCode::E0111_INVALID_SYNTAX, f"{list.named()} stand here, and `{written}` is {what}")
+            .at_with_label(span, f"{what}, not code");
+        this.ctx.emit_diagnostic(match (piece) {
+            CodeValue::Field(_, _) if (list.is_members()) => {
+                refusal.help(f"to put the field here as it is written, take its declaration: `(${written}.declaration);`; to declare one like it, write its parts: `${written}: (${written}.type);`")
+            }
+            _                                             => { refusal }
+        });
+    }
+
+    private what_it_is(&this, piece: &CodeValue) -> string {
+        return match (piece) {
+            CodeValue::Type(_)            => { "a type" }
+            CodeValue::Declared(declared, _) => { CodeQuestions { ctx: this.ctx }.kind_declared(declared).named_as_one() }
+            CodeValue::Field(_, _)        => { "a field" }
+            CodeValue::Variant(_, _)      => { "a variant" }
+            CodeValue::Function(function_) => { if (function_.owner.is_valid() || !function_.entry.is_valid()) { "a method" } else { "a function" } }
+            CodeValue::Parameter(_, _)    => { "a parameter" }
+            CodeValue::Constant(definition) => { f"a {CodeQuestions { ctx: this.ctx }.word_for(definition)}".into_raw() }
+            CodeValue::Code(code)         => { code.given.taken.kind.named_as_one() }
+            CodeValue::Row(_)             => { "a list" }
+        };
+    }
+
+    /// The name of the piece `number` of the program `asked` is about; "" for one
+    /// with none.
+    private named_by(&this, asked: CodeQuestions, number: u64) -> string {
+        return match (asked.answer(CodeQuestion::Name, number, 0, SourceSpan::none())) {
+            CodeAnswer::Text(name) => { name }
+            _                      => { "" }
+        };
+    }
+
+    /// `value`, of type `held`, as a message writes it; "" where it is no name,
+    /// text, character or number, or too long a text.
+    shown_value(&this, value: &StaticData, held: TypeRef) -> string {
+        const longest: u64 = 40;
+        const arena: TypeArena* = this.ctx.type_arena;
+        match (value) {
+            StaticData::Integer(number) if (arena.holds_code(held)) => {
+                const piece: u64 = number.bits as u64;
+                const asked: CodeQuestions = CodeQuestions::asked_in(this.ctx);
+                const written: string = match (asked.ctx.code_values.at(piece)) {
+                    Option::Some(CodeValue::Type(named)) => { asked.ctx.type_resolver.message_display(named) }
+                    Option::Some(CodeValue::Row(_))      => { "" }
+                    Option::Some(CodeValue::Code(code))  => {
+                        const text: String = CodeQuestions::text_of(&code);
+                        const is_short: boolean = text.length() as u64 <= longest && !text.contains("\n");
+                        return if (is_short) { f"`{text}`".into_raw() } else { "" };
+                    }
+                    Option::Some(_)                      => { this.named_by(asked, piece) }
+                    Option::None                         => { "" }
+                };
+                return if (written == "") { "" } else { f"`{written}`".into_raw() };
+            }
+            StaticData::Integer(number) => {
+                return match (arena.kind_of(held)) {
+                    TypeKind::Int if (number.negative) => { f"{number.bits as i64}".into_raw() }
+                    TypeKind::Int                      => { f"{number.bits as u64}".into_raw() }
+                    TypeKind::Bool if (number.bits != 0) => { "true" }
+                    TypeKind::Bool                     => { "false" }
+                    TypeKind::Char                     => { f"{number.bits as u32 as char:?}".into_raw() }
+                    _                                  => { "" }
+                };
+            }
+            StaticData::Real(number)    => { return f"{number}".into_raw(); }
+            _                           => { }
+        }
+        const text: Option<String> = match (value) {
+            StaticData::Bytes(view) if (this.ctx.is_view(held))      => { this.ctx.const_table.text_viewed(&view) }
+            _ if (arena.kind_of(held) == TypeKind::String)           => { this.ctx.const_table.text_of(value) }
+            _                                                        => { Option::None }
+        };
+        return match (text) {
+            Option::Some(shown) if (shown.length() <= longest) => { f"{shown.as_str():?}".into_raw() }
+            _                                                  => { "" }
+        };
+    }
+
+    private short_name(&this, ty: TypeRef) -> string { return this.ctx.type_resolver.message_display(ty); }
+
+    /// Whether `text` is spelled as a name is.
+    private static is_spelled_as_name(text: Str) -> boolean {
+        if (text.is_empty() || !Lexer::is_identifier_start(text.byte_at(0).unwrap() as char)) { return false; }
+        for (mut i: i64 = 1; i < text.length(); i++) { if (!Lexer::is_identifier_continue(text.byte_at(i).unwrap() as char)) { return false; } }
+        return true;
+    }
+
+    /// Whether `text`, which `$` at `span` inserts as a name, can be one that is
+    /// looked up as `sought` says; refused where it cannot.
+    private is_name(&this, text: &String, sought: &NameOwner, span: SourceSpan) -> boolean {
+        const written: string = text.as_c_string();
+        const fits: boolean = BodyChecker::is_spelled_as_name(text.as_str());
+        // What a word of the language may name is what it may where it is written.
+        const word: TokenType = if (fits) { TokenType::from_keyword(Keyword::new(written)) } else { TokenType::Unknown };
+        const is_word: boolean = word != TokenType::Unknown && match (sought) {
+            NameOwner::InItems(part)                  => { !Parser::names(word, part) }
+            NameOwner::AroundIt(_)                    => { !Parser::names(word, InsertedPart::Value) }
+            NameOwner::BeforeIt | NameOwner::Module(_) => { false }
+        };
+        if (fits && !is_word) { return true; }
+        mut refusal: Diagnostic = Diagnostic::error(ErrorCode::E0111_INVALID_SYNTAX,
+            if (written.length() == 0) { String::from("`$` makes a name here, and the text is empty") }
+            else { if (is_word) { f"`$` makes a name here, and `{written}` is a word of the language" } else { f"`$` makes a name here, and `{written}` is not one" } });
+        refusal = refusal.at_with_label(span, "the name is made here");
+        const opens: Option<i64> = text.as_str().find(Str::new("{"));
+        const is_unread: boolean = opens.is_some() && text.as_str().find(Str::new("}")).unwrap_or(-1) > opens.unwrap_or(0);
+        mut help: String = if (is_word) { f"make another name here, such as `{written}_`" } else {
+            if (is_unread) { f"what is in the braces is put into a text that has an `f` before its quotes: `f\"{written}\"`" } else {
+                String::from("a name is made of letters, digits and `_`, and does not start with a digit")
+            }
+        };
+        const inserted: Str = Str::new(this.ctx.source_text(span));
+        const constant: Str = inserted.strip_prefix("$").unwrap_or(inserted);
+        const is_value: boolean = match (sought) {
+            NameOwner::AroundIt(_) => { true }
+            _                      => { false }
+        };
+        if (is_value && BodyChecker::is_spelled_as_name(constant)) { help.append(f"; where the text itself is meant, write `{constant}` without the `$`"); }
+        this.ctx.emit_diagnostic(refusal.help(help));
+        return false;
+    }
+
+    // ---- What it names ----
+
+    /// The piece of the program that `name` names; none for a name that is
+    /// spelled, or made from a text.
+    private piece_named(&this, name: &HirSegment) -> Option<&CodeValue> { return this.piece_given(name.inserted?); }
+
+    /// The method that `name` names by itself; none where the methods of the
+    /// name are all meant, or those that `trait_named` gives.
+    method_named(&this, name: &HirSegment) -> Option<OverloadId> {
+        return if (this.trait_named(name).is_valid()) { Option::None } else { this.function_given(name.inserted?) };
+    }
+
+    /// Record where `name`, a method of a value of type `value`, names one by itself
+    /// that its spelling alone may not: `value` may have another of the name.
+    note_named_alone(mut &this, name: &HirSegment, value: TypeRef) -> void {
+        if (name.inserted.is_none()) { return; }
+        const entry: OverloadId = match (this.function_given(name.inserted.unwrap())) {
+            Option::Some(found) => { found }
+            Option::None        => { return; }
+        };
+        const required: DefId = this.trait_named(name);
+        const given_by: DefId = if (required.is_valid()) { required } else { this.ctx.decl_index.entry_trait(entry) };
+        mut is_among: boolean = false;
+        for (other in this.ctx.decl_index.lookup_family_entries(FamilyOwner::Type(this.method_owner(value)), name.name).iter()) {
+            const other_trait: DefId = this.ctx.decl_index.entry_trait(other);
+            if (if (required.is_valid()) { other_trait == required } else { other == entry }) {
+                is_among = true;
+            } else if (given_by.is_valid() || !other_trait.is_valid()) {
+                // A type's own method is the one that is meant before those of its traits.
+                this.results.named_alone.push(name.span);
+                return;
+            }
+        }
+        if (!is_among && required.is_valid() && this.has_another_of_trait(name.name, value, required)) { this.results.named_alone.push(name.span); }
+    }
+
+    /// Whether a trait other than `required`, by a bound on `value`, by the trait it is
+    /// an object of or by an implementation for every type, declares the method `name`.
+    private has_another_of_trait(&this, name: SymbolStr, value: TypeRef, required: DefId) -> boolean {
+        mut traits: [DefId] = [];
+        for (bound in this.results.bounds.iterate_references()) { if (bound.subject == value) { traits.push(bound.definition); } }
+        if (this.ctx.type_arena.kind_of(value) == TypeKind::Object) { traits.push(this.ctx.type_arena.lookup(value).as_object().trait_def); }
+        for (head in this.ctx.generic_registry.blanket_heads.iterate_references()) { traits.push(head.trait_id); }
+        for (each in traits.iter()) {
+            for (declared in this.methods_of_trait(each, name, DefId::invalid()).iterate_references()) { if (declared.declared_in != required) { return true; } }
+        }
+        return false;
+    }
+
+    /// The trait whose method `name` names by itself, as the trait declares it: the
+    /// method a type has by that trait is meant.  Invalid for any other name.
+    trait_named(&this, name: &HirSegment) -> DefId {
+        return match (this.piece_named(name)) {
+            Option::Some(CodeValue::Function(function_)) => { this.trait_declaring(&function_) }
+            _                                            => { DefId::invalid() }
+        };
+    }
+
+    /// The trait `call` is of a method of, whatever else has the name: the one its
+    /// receiver has to have, or the one whose method `$` names.
+    trait_called(&this, call: &HirMethodCall) -> DefId {
+        return if (call.required_trait.is_valid()) { call.required_trait } else { this.trait_named(&call.method) };
+    }
+
+    /// The trait that declares `function_`; invalid for a function of anything else.
+    private trait_declaring(&this, function_: &FunctionPiece) -> DefId {
+        return this.as_trait(this.ctx.defs.parent_of(function_.definition));
+    }
+
+    /// The function or the method that `run` gives; none where it gives anything else.
+    function_given(&this, run: HirExpressionId) -> Option<OverloadId> {
+        return match (this.piece_given(run)?) {
+            CodeValue::Function(function_) => { Option::Some(function_.entry) }
+            _                              => { Option::None }
+        };
+    }
+
+    /// Whether `name` names a field by itself, which is then read wherever it
+    /// is known.
+    names_field(&this, name: &HirSegment) -> boolean {
+        return match (this.piece_named(name)) {
+            Option::Some(CodeValue::Field(_, _)) => { true }
+            _                                    => { false }
+        };
+    }
+
+    /// Whether `run` gives what an attribute is written on.
+    private gives_target(&this, run: HirExpressionId) -> boolean {
+        return match (this.piece_given(run)) {
+            Option::Some(CodeValue::Declared(_, _))      => { true }
+            Option::Some(CodeValue::Function(function_)) => { function_.is_target }
+            _                                            => { false }
+        };
+    }
+
+    /// Whether `path` names what an attribute is written on, or a member of that by it.
+    /// Whoever wrote the attribute there let its code reach that, private or not.
+    is_by_target(&this, path: &HirPath) -> boolean {
+        const last: Option<HirExpressionId> = if (path.relative.is_empty()) { path.inserted } else { path.relative[path.relative.length() - 1].inserted };
+        if (last.is_some() && this.gives_target(last.unwrap())) { return true; }
+        const head: HirTypeId = match (this.owner.type_given(path)) {
+            Option::Some(written) => { written }
+            Option::None          => { return false; }
+        };
+        return match (&this.owner.type_at(head).kind) {
+            HirTypeKind::Given(run) => { this.gives_target(run) }
+            _                       => { false }
+        };
+    }
+
+    /// `is_by_target` of what the expression `id` calls, or names as a value.
+    calls_by_target(&this, id: HirExpressionId) -> boolean {
+        return match (&this.owner.expression(id).kind) {
+            HirExpressionKind::MethodCall(call) => { call.method.inserted.is_some() && this.gives_target(call.method.inserted.unwrap()) }
+            HirExpressionKind::Call(callee, _)  => { this.calls_by_target(callee) }
+            HirExpressionKind::Path(path)       => { this.is_by_target(&path) }
+            _                                   => { false }
+        };
+    }
+
+    /// Refuse `path` where the last name in it is a piece of the program that is
+    /// none of the type before it; whether it was refused.
+    refuse_piece_in_path(&this, path: &HirPath) -> boolean {
+        if (path.relative.length() != 1 || path.relative[0].inserted.is_none()) { return false; }
+        return this.refuse_piece(&path.relative[0], this.declared_by(path), this.head_text(path), true);
+    }
+
+    /// Refuse `name`, written after a value of type `owner`, where it is a piece
+    /// of the program that is none of that type; whether it was refused.
+    refuse_piece_of_value(&this, name: &HirSegment, owner: TypeRef) -> boolean {
+        return name.inserted.is_some() && this.refuse_piece(name, owner, this.short_name(owner), false);
+    }
+
+    private refuse_piece(&this, name: &HirSegment, owner: TypeRef, owner_shown: string, by_path: boolean) -> boolean {
+        const piece: &CodeValue = match (this.piece_named(name)) {
+            Option::Some(found) => { found }
+            Option::None        => { return false; }
+        };
+        const written: string = this.ctx.resolve_str(name.name);
+        const inserted: string = this.ctx.source_text(name.span);
+        const what: string = this.what_it_is(piece);
+        mut code: ErrorCode = ErrorCode::E0204_UNDEFINED_FIELD;
+        mut declared_in: TypeRef = TypeRef::invalid();
+        mut help: string = "";
+        match (piece) {
+            CodeValue::Field(declaring, _)    => {
+                declared_in = declaring;
+                if (by_path) { help = f"a field is read from a value: `value.{inserted}`".into_raw(); }
+            }
+            CodeValue::Variant(declaring, _)  => {
+                code = ErrorCode::E0640_INVALID_ENUM_VARIANT_ACCESS;
+                declared_in = declaring;
+                if (!by_path) { help = f"a variant is written after its enum: `{this.short_name(declaring)}::{inserted}`".into_raw(); }
+            }
+            // Whether a type has a trait's method is what it implements.
+            CodeValue::Function(function_) if (this.trait_declaring(&function_).is_valid()) => { return false; }
+            CodeValue::Function(function_)    => {
+                code = ErrorCode::E0358_UNDEFINED_METHOD_IMPL;
+                declared_in = function_.owner;
+            }
+            CodeValue::Constant(definition)   => {
+                declared_in = this.type_with(definition);
+                help = if (!declared_in.is_valid()) { f"it is named by itself: `{inserted}`".into_raw() }
+                    else if (by_path) { "" } else { f"a constant is written after its type: `{this.short_name(declared_in)}::{inserted}`".into_raw() };
+            }
+            _                                 => { help = "a member is named by a field, a method, a variant or a constant"; }
+        }
+        const is_of_owner: boolean = declared_in.is_valid() && owner.is_valid()
+            && (this.checker.is_same_type(declared_in, owner) || by_path && this.template_or_own(declared_in) == this.template_or_own(owner));
+        if (is_of_owner && help == "") { return false; }
+        const headline: String = if (!declared_in.is_valid()) { f"`{written}` is {what}, not a member of `{owner_shown}`" } else {
+            if (is_of_owner) { f"`{written}` is {what} of `{owner_shown}`, and is not named this way" }
+            else { f"`{written}` is {what} of `{this.short_name(declared_in)}`, not of `{owner_shown}`" }
+        };
+        mut refusal: Diagnostic = Diagnostic::error(code, headline);
+        refusal = refusal.at_with_label(name.span, if (declared_in.is_valid()) { f"{what} of `{this.short_name(declared_in)}`" } else { String::from(what) });
+        this.ctx.emit_diagnostic(if (help == "") { refusal } else { refusal.help(help) });
+        return true;
+    }
+}

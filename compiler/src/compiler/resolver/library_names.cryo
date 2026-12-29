@@ -1,0 +1,317 @@
+///! What the standard library offers, for the refusal of a name whose import is
+///! missing: a program holds only the modules it imports, so nothing it holds can
+///! say where another one is.  The library's sources are read, as they are
+///! written, once such a name is refused, and never by a build without an error.
+
+namespace compiler::resolver::library_names;
+
+import compiler::ast::{ CodePass, DeclarationNode, DeclKind, ExternBlock, ImportDecl, ModuleDecl, ProgramNode, Visibility };
+import compiler::ast::node_arena::{ cryo_alloc_arena_is_active, cryo_alloc_arena_set_active, cryo_ast_arena_current, cryo_ast_arena_retract, cryo_ast_arena_set_current };
+import compiler::modules::{ SourceContext };
+import compiler::names::{ InternTable, SymbolStr };
+import compiler::options::{ BuildOptions, CompileMode };
+import compiler::parser::{ SourceTree };
+import compiler::project::{ ContentHasher };
+import compiler::project::source_texts::{ DirectoryListing };
+import std::alloc::arena::{ Arena };
+import std::collections::str::{ Str };
+import std::collections::string::{ String };
+import std::core::option::{ Option };
+import std::fs::{ Path, PathBuf };
+
+/// What a name of the library is.
+type enum LibraryNameKind with [Eq] {
+    Type;
+    Trait;
+    Function;
+    Macro;
+    Constant;
+}
+
+implement trait Copy for enum LibraryNameKind { }
+
+implement enum LibraryNameKind {
+    /// How a message calls one.
+    noun(&this) -> string {
+        return match (this) {
+            LibraryNameKind::Type     => { "type" }
+            LibraryNameKind::Trait    => { "trait" }
+            LibraryNameKind::Function => { "function" }
+            LibraryNameKind::Macro    => { "macro" }
+            LibraryNameKind::Constant => { "constant" }
+        };
+    }
+}
+
+/// A public name that a module declares.
+type struct LibraryName {
+    name: String;
+    kind: LibraryNameKind;
+}
+
+/// A name that a module offers for another module: `name` of `from`, under
+/// `offered`.
+type struct LibraryExport {
+    name:    String;
+    from:    String;
+    offered: String;
+}
+
+/// A module of the library, by its full path.
+type struct LibraryModule {
+    path:     String;
+    declared: [LibraryName];
+    exported: [LibraryExport];
+}
+
+/// A name found in the library: what it is, the module that declares it, and the
+/// one with the shortest path that offers it.
+type struct LibraryOffer {
+    kind:        LibraryNameKind;
+    declared_in: string;
+    through:     string;
+}
+
+/// What was read last, for the next check of a process that makes many, as the
+/// editor's does; null before.
+private mut g_library: mut LibraryNames* = null;
+
+/// The public modules of the library a program is built with.
+type struct LibraryNames {
+    private modules: [LibraryModule];
+    /// Where its sources lie, and what tells them from the same ones changed.
+    private root:  String;
+    private stamp: u128;
+
+    /// Those whose sources lie below `root`, read again only where a file there has
+    /// changed.  What was read before stays, since another check may still use it.
+    static of(root: string, target_triple: string) -> LibraryNames* {
+        mut hasher: ContentHasher = ContentHasher::new();
+        LibraryNames::fold_files(Path::from(root), &hasher);
+        const stamp: u128 = hasher.finish128();
+        if (g_library == null || g_library.stamp != stamp || g_library.root.as_str() != root) {
+            const was_active: boolean = cryo_alloc_arena_is_active();
+            cryo_alloc_arena_set_active(false);
+            g_library = new LibraryNames::read(root, target_triple);
+            g_library.stamp = stamp;
+            cryo_alloc_arena_set_active(was_active);
+        }
+        return g_library;
+    }
+
+    /// Fold into `hasher` the name, length and time of every file below `directory`
+    /// that `SourceTree` reads.
+    private static fold_files(directory: Path, hasher: mut &ContentHasher) -> void {
+        const listing: DirectoryListing = DirectoryListing::of(directory);
+        for (mut i: i64 = 0; i < listing.entries.length(); i++) {
+            const name: Str = listing.entries[i].as_str();
+            const path: PathBuf = directory.join(name);
+            if (listing.is_directory(i, path.as_path())) {
+                if (!name.starts_with(".")) { LibraryNames::fold_files(path.as_path(), hasher); }
+            } else if (name.ends_with(".cryo")) {
+                match (path.as_path().metadata()) {
+                    Result::Ok(found) => {
+                        hasher.fold_text(path.as_path().as_str());
+                        hasher.fold(found.length());
+                        hasher.fold(found.modified_seconds());
+                    }
+                    Result::Err(_)    => { }
+                }
+            }
+        }
+    }
+
+    /// Those whose sources lie below `root`; none where they cannot be read.  The names
+    /// outlive the check that asks for them, so they are on the ordinary heap, and the
+    /// trees they are read from are in an arena that goes with them.
+    private static read(root: string, target_triple: string) -> LibraryNames {
+        const arena_before: mut Arena* = cryo_ast_arena_current();
+        const was_active: boolean = cryo_alloc_arena_is_active();
+        mut trees: Arena = Arena::with_chunk_size(8 * 1024 * 1024);
+        cryo_ast_arena_set_current(&trees);
+        const names: LibraryNames = LibraryNames::read_in_arena(root, target_triple);
+        cryo_ast_arena_retract(&trees);
+        cryo_ast_arena_set_current(arena_before);
+        cryo_alloc_arena_set_active(was_active);
+        return names;
+    }
+
+    /// `read`, with the trees in the arena that is current.
+    private static read_in_arena(root: string, target_triple: string) -> LibraryNames {
+        cryo_alloc_arena_set_active(true);
+        mut context: SourceContext = SourceContext::new(BuildOptions::defaults(CompileMode::SingleFile, target_triple), "<library>");
+        const parsed: Result<SourceTree, String> = SourceTree::parse(Path::from(root), &context);
+        cryo_alloc_arena_set_active(false);
+        mut names: LibraryNames = LibraryNames { modules: [], root: String::from_string(root), stamp: 0 };
+        const tree: SourceTree = match (parsed) {
+            Result::Ok(tree) => { tree }
+            Result::Err(_)   => { return names; }
+        };
+        mut hidden: [String] = [];
+        for (program in tree.programs) { names.add(program, context.intern_table, &hidden); }
+        names.modules.retain((module_: &LibraryModule) -> boolean { return !LibraryNames::is_hidden(module_.path.as_str(), &hidden); });
+        return names;
+    }
+
+    /// Whether the module `path` is one of `hidden` or lies below one.
+    private static is_hidden(path: Str, hidden: &[String]) -> boolean {
+        for (each in hidden.iterate_references()) {
+            if (path == each.as_str() || path.starts_with(f"{each}::".as_str())) { return true; }
+        }
+        return false;
+    }
+
+    /// Add what the file `program` declares for every module, and to `hidden` the
+    /// modules that it keeps for the library.
+    private add(mut &this, program: ProgramNode*, intern: InternTable*, hidden: mut &[String]) -> void {
+        mut module_: LibraryModule = LibraryModule { path: String::from_string(program.namespace_name), declared: [], exported: [] };
+        for (written in program.statements.iter()) {
+            // A form declares what it is decided to, which is not known here.
+            const declaration: DeclarationNode* = written.as_decl();
+            if (declaration == null || LibraryNames::is_gated(declaration)) { continue; }
+            const line: ModuleDecl* = DeclarationNode::module_of(declaration);
+            if (line != null) {
+                if (!line.is_namespace && line.visibility != Visibility::Public) { hidden.push(f"{LibraryNames::package_of(module_.path.as_str())}::{line.path}"); }
+                continue;
+            }
+            const given_on: ImportDecl* = DeclarationNode::import_of(declaration);
+            if (given_on != null) {
+                if (given_on.is_export) { LibraryNames::add_exported(&module_, given_on, intern); }
+                continue;
+            }
+            const external: ExternBlock* = DeclarationNode::extern_of(declaration);
+            if (external != null) {
+                for (function_ in external.functions.iterate_references()) { LibraryNames::add_declared(&module_, function_.as_written(), intern); }
+                continue;
+            }
+            LibraryNames::add_declared(&module_, declaration, intern);
+        }
+        this.modules.push(module_);
+    }
+
+    /// The first name of `path`: a `module` line is written from there.
+    private static package_of(path: Str) -> Str {
+        return match (path.split_once("::")) {
+            Option::Some(halves) => { halves.first }
+            Option::None         => { path }
+        };
+    }
+
+    /// Whether `declaration` is there for some targets only.
+    private static is_gated(declaration: DeclarationNode*) -> boolean {
+        for (directive in declaration.attached_directives.iter()) { if (directive.names_gate()) { return true; } }
+        return false;
+    }
+
+    private static add_exported(module_: mut &LibraryModule, line: ImportDecl*, intern: InternTable*) -> void {
+        for (mut i: i64 = 0; i < line.specific_imports.length(); i++) {
+            const name: SymbolStr = line.specific_imports[i];
+            const alias: SymbolStr = line.specific_aliases[i];
+            module_.exported.push(LibraryExport {
+                name: String::from(intern.resolve(name)), from: String::from(intern.resolve(line.module_path)),
+                offered: String::from(intern.resolve(if (alias.is_empty()) { name } else { alias })),
+            });
+        }
+    }
+
+    private static add_declared(module_: mut &LibraryModule, declaration: DeclarationNode*, intern: InternTable*) -> void {
+        const (kind, visibility): (LibraryNameKind, Visibility) = match (LibraryNames::kind_of(declaration)) {
+            Option::Some(known) => { known }
+            Option::None        => { return; }
+        };
+        if (visibility != Visibility::Public) { return; }
+        match (DeclarationNode::name_of(declaration)) {
+            Option::Some(name) => {
+                match (name.known(CodePass::as_written())) {
+                    Option::Some(known) => { module_.declared.push(LibraryName { name: String::from(intern.resolve(known)), kind: kind }); }
+                    Option::None        => { }
+                }
+            }
+            Option::None       => { }
+        }
+    }
+
+    /// What `declaration` declares and how far it reaches; none for what has no name
+    /// that a module offers.
+    private static kind_of(declaration: DeclarationNode*) -> Option<(LibraryNameKind, Visibility)> {
+        return match (declaration.kind) {
+            DeclKind::Struct(declared)    => { Option::Some((LibraryNameKind::Type, declared.visibility)) }
+            DeclKind::Union(declared)     => { Option::Some((LibraryNameKind::Type, declared.visibility)) }
+            DeclKind::Enum(declared)      => { Option::Some((LibraryNameKind::Type, declared.visibility)) }
+            DeclKind::TypeAlias(declared) => { Option::Some((LibraryNameKind::Type, declared.visibility)) }
+            DeclKind::Trait(declared)     => { Option::Some((LibraryNameKind::Trait, declared.visibility)) }
+            DeclKind::Function(declared)  => { Option::Some((LibraryNameKind::Function, declared.visibility)) }
+            DeclKind::Macro(declared)     => { Option::Some((LibraryNameKind::Macro, declared.visibility)) }
+            DeclKind::Variable(declared) if (declared.owner == null) => { Option::Some((LibraryNameKind::Constant, declared.visibility)) }
+            _                             => { Option::None }
+        };
+    }
+
+    /// Every declaration called `name` of one of the kinds `wanted`, each once.
+    offers(&this, name: Str, wanted: &[LibraryNameKind]) -> [LibraryOffer] {
+        mut found: [LibraryOffer] = [];
+        for (module_ in this.modules.iterate_references()) {
+            for (declared in module_.declared.iterate_references()) {
+                if (declared.name.as_str() != name || !wanted.contains(&declared.kind)) { continue; }
+                // Functions of one name in one module are imported together.
+                if (!found.is_empty() && module_.path.as_str() == found[found.length() - 1].declared_in && found[found.length() - 1].kind == declared.kind) { continue; }
+                found.push(LibraryOffer { kind: declared.kind, declared_in: module_.path.clone().into_raw(), through: this.shortest(name, module_.path.as_str()) });
+            }
+        }
+        return found;
+    }
+
+    /// Whether any module declares something called `name`.
+    declares(&this, name: Str) -> boolean {
+        return this.modules.iterate_references().any((module_: &LibraryModule) -> boolean {
+            return module_.declared.iterate_references().any((each: &LibraryName) -> boolean { return each.name.as_str() == name; });
+        });
+    }
+
+    /// The module with the shortest path that offers `name` of the module `owner`, by
+    /// that name: `owner` or one that exports it.
+    private shortest(&this, name: Str, owner: Str) -> string {
+        mut best: String = String::from_str(owner);
+        for (module_ in this.modules.iterate_references()) {
+            for (each in module_.exported.iterate_references()) {
+                if (each.offered.as_str() != name || each.name.as_str() != name || each.from.as_str() != owner) { continue; }
+                const path: Str = module_.path.as_str();
+                if (path.length() < best.length() || (path.length() == best.length() && path < best.as_str())) { best = String::from_str(path); }
+            }
+        }
+        return best.into_raw();
+    }
+
+    /// The modules a path that begins with `written` may mean: `fmt` and `std::fmt`
+    /// are both `std::fmt`.
+    modules_spelled(&this, written: Str) -> [string] {
+        mut found: [string] = [];
+        for (module_ in this.modules.iterate_references()) {
+            const path: Str = module_.path.as_str();
+            if (path == written || path.ends_with(f"::{written}".as_str())) { found.push(module_.path.clone().into_raw()); }
+        }
+        return found;
+    }
+
+    /// Whether the module `path` offers something called `name`.
+    has(&this, path: Str, name: Str) -> boolean {
+        for (module_ in this.modules.iterate_references()) {
+            if (module_.path.as_str() != path) { continue; }
+            for (each in module_.declared.iterate_references()) { if (each.name.as_str() == name) { return true; } }
+            for (each in module_.exported.iterate_references()) { if (each.offered.as_str() == name) { return true; } }
+        }
+        return false;
+    }
+
+    /// The modules of `offers` as a message lists them: at most three by name.
+    static listed(offers: &[LibraryOffer]) -> String {
+        const shown: i64 = if (offers.length() > 3) { 3 } else { offers.length() };
+        mut text: String = String::new();
+        for (mut i: i64 = 0; i < shown; i++) {
+            if (i > 0) { text.append(if (i + 1 == offers.length()) { " and " } else { ", " }); }
+            text.append(f"`{(*offers)[i].through}`");
+        }
+        if (offers.length() > shown) { text.append(f" and {offers.length() - shown} more"); }
+        return text;
+    }
+}

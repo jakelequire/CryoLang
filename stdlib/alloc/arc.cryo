@@ -2,7 +2,7 @@
 ///!
 ///! `Arc<T, A>` is the thread-safe sibling of `Rc<T, A>`: it shares
 ///! ownership of a heap-allocated value among many holders, but the
-///! reference counts are `Atomic<u64>`, so multiple threads can clone
+///! reference counts are atomic, so multiple threads can clone
 ///! and drop `Arc`/`Weak` handles concurrently without a data race.  `A`
 ///! defaults to `GlobalAllocator`, matching `Rc`.
 ///!
@@ -12,8 +12,8 @@
 ///! explicit `implement` block.  `Rc` is rejected by an explicit
 ///! deny-list keyed on its leaf name; `Arc` is not.
 ///!
-///! The memory-ordering pattern below - `fetch_add(Relaxed)` for clone,
-///! `fetch_subtract(Release)` + `fence(Acquire)` on the last-decrement path
+///! The memory-ordering pattern below - a `Relaxed` add for clone,
+///! a `Release` subtract + `fence(Acquire)` on the last-decrement path
 ///! - is the canonical reference-count implementation.  Relaxed is correct
 ///! for the clone bump because the new reference is observed only by
 ///! callers who already share the count with the cloning thread; the
@@ -40,6 +40,13 @@
 ///! decision through the one atomic counter is what makes the race between
 ///! "last `Arc` drops" and "a `Weak` drops" safe: there is never a moment
 ///! where two threads read two separate counters and both decide to free.
+///!
+///! ## Constants
+///!
+///! A handle made while the program is compiled may be a constant.  Nothing
+///! can write to the counts of its block then, so they are marked as never
+///! released: each handle to it, `clone`s included, leaves them alone, and the
+///! value is never dropped.
 
 namespace std::alloc::arc;
 
@@ -48,29 +55,102 @@ import std::core::pointer;
 import std::core::pointer::{ NonNull };
 import std::core::result::{ Result };
 import std::core::option::{ Option };
+import std::core::clone::{ Clone };
+import std::core::constant::{ Constant };
 import std::core::drop::{ Drop };
 import std::core::ops::{ Deref };
 import std::alloc::layout::{ Layout };
 import std::alloc::allocator::{ AllocationError, Allocator, GlobalAllocator };
-import std::sync::atomic::{ Atomic, MemoryOrder };
+import std::sync::atomic::{ MemoryOrder };
 import std::core::mem;
 import std::math;
+
+/// How many handles hold a block, or that nothing ever releases it: the block
+/// of a constant lies in memory that is never written.  Every access is
+/// atomic.  It is no `Atomic<u64>`, which a constant cannot hold: that can be
+/// written by anyone who reads it, and this only where it counts.
+private type struct HolderCount {
+    private held: u64;
+
+    /// What stands for a count that is never written.  No count gets there.
+    private const NEVER_RELEASED: u64 = 0xFFFFFFFFFFFFFFFF;
+
+    /// The count, the greatest `u64` for one that is never written.
+    ![inline]
+    count(&this, order: MemoryOrder) -> u64 {
+        return intrinsics::atomic_load_u64(&this.held, MemoryOrder::to_u32(order));
+    }
+
+    /// Whether nothing ever releases the block.  It is marked before the
+    /// program runs, so no order is asked for.
+    ![inline]
+    private is_never_released(&this) -> boolean { return this.count(MemoryOrder::Relaxed) == HolderCount::NEVER_RELEASED; }
+
+    /// Count one handle more.  `Relaxed` is enough: whoever is given it shares
+    /// a happens-before edge with the one who gives it.
+    ![inline]
+    add(mut &this) -> void {
+        if (this.is_never_released()) { return; }
+        intrinsics::atomic_add_u64(&this.held, 1, MemoryOrder::to_u32(MemoryOrder::Relaxed));
+    }
+
+    /// Count one handle more unless there is none, and say whether there was.
+    /// `Acquire` pairs with the release of a handle that last touched the
+    /// value.
+    add_if_held(mut &this) -> boolean {
+        mut held: u64 = this.count(MemoryOrder::Relaxed);
+        while (held != 0 && held != HolderCount::NEVER_RELEASED) {
+            mut is_added: boolean = false;
+            held = intrinsics::atomic_cmpxchg_u64(&this.held, held, held + 1,
+                MemoryOrder::to_u32(MemoryOrder::Acquire), MemoryOrder::to_u32(MemoryOrder::Relaxed), &is_added);
+            if (is_added) { return true; }
+        }
+        return held != 0;
+    }
+
+    /// Count one handle less, with `Release`, and say whether it was the last.
+    ![inline]
+    release(mut &this) -> boolean {
+        if (this.is_never_released()) { return false; }
+        return intrinsics::atomic_sub_u64(&this.held, 1, MemoryOrder::to_u32(MemoryOrder::Release)) == 1;
+    }
+
+    never_release(mut &this) -> void { this.held = HolderCount::NEVER_RELEASED; }
+
+    /// The number of `Weak` handles, where this is the count they share with
+    /// the one unit of the strong handles.
+    weak_handles(&this) -> u64 {
+        const held: u64 = this.count(MemoryOrder::SeqCst);
+        return if (held == HolderCount::NEVER_RELEASED) { 0 } else { held - 1 };
+    }
+}
 
 /// Heap-resident header shared by every `Arc<T, A>` and `Weak<T, A>` for one
 /// value.  The allocator instance lives here, not in the handles, so all of
 /// them agree on who frees the inner when the last reference drops.  Both
-/// counts are `Atomic<u64>` for lock-free increments and decrements; see the
+/// counts are changed atomically, without a lock; see the
 /// module docs for what `strong` and `weak` mean.  `Arc::value_offset` depends
 /// on the counts coming first and `value` directly after them.  `block` is the
 /// header's own writable address, stored when it is allocated: a value pointer
 /// handed back to the raw API only locates the header, and every write goes
 /// through `block`.
 private type struct ArcInner<T, A> {
-    private strong: Atomic<u64>;
-    private weak:   Atomic<u64>;
+    private strong: HolderCount;
+    private weak:   HolderCount;
     private value:  T;
     private alloc:  A;
     private block:  mut ArcInner<T, A>*;
+
+    /// Take the block out of counting, for a constant.
+    never_release(mut &this) -> void {
+        this.strong.never_release();
+        this.weak.never_release();
+    }
+}
+
+/// `block` leads back to the header itself.
+implement<T, A> trait Constant for struct ArcInner<T, A> {
+    prepare_constant(mut &this) -> void { }
 }
 
 /// Free the header through its own stored allocator, after the value has
@@ -92,8 +172,7 @@ where A: Allocator {
 /// order the free after every prior weak release from any thread.
 private function release_weak<T, A>(inner_ptr: mut ArcInner<T, A>*) -> void
 where A: Allocator {
-    const prev: u64 = inner_ptr.weak.fetch_subtract(1, MemoryOrder::Release);
-    if (prev == 1) {
+    if (inner_ptr.weak.release()) {
         atomic::fence(MemoryOrder::Acquire);
         free_arc_inner::<T, A>(inner_ptr);
     }
@@ -150,8 +229,8 @@ public type struct Arc<T, A = GlobalAllocator> where A: Allocator {
         const raw: NonNull<u8> = alloc.allocate(header)?;
         const typed: NonNull<ArcInner<T, GlobalAllocator>> = raw.cast::<ArcInner<T, GlobalAllocator>>();
         const inner_ptr: mut ArcInner<T, GlobalAllocator>* = typed.as_pointer();
-        inner_ptr.strong = Atomic::<u64>::new(1);
-        inner_ptr.weak   = Atomic::<u64>::new(1);
+        inner_ptr.strong = HolderCount { held: 1 };
+        inner_ptr.weak   = HolderCount { held: 1 };
         inner_ptr.value  = value;
         inner_ptr.alloc  = alloc;
         inner_ptr.block  = inner_ptr;
@@ -167,24 +246,12 @@ public type struct Arc<T, A = GlobalAllocator> where A: Allocator {
         const raw: NonNull<u8> = a.allocate(header)?;
         const typed: NonNull<ArcInner<T, A>> = raw.cast::<ArcInner<T, A>>();
         const inner_ptr: mut ArcInner<T, A>* = typed.as_pointer();
-        inner_ptr.strong = Atomic::<u64>::new(1);
-        inner_ptr.weak   = Atomic::<u64>::new(1);
+        inner_ptr.strong = HolderCount { held: 1 };
+        inner_ptr.weak   = HolderCount { held: 1 };
         inner_ptr.value  = value;
         inner_ptr.alloc  = a;
         inner_ptr.block  = inner_ptr;
         return Result::Ok(Arc::<T, A> { inner: inner_ptr });
-    }
-
-    /// Produce another `Arc` pointing at the same value.  The two
-    /// handles are interchangeable; the strong count is incremented
-    /// atomically with `Relaxed` ordering - the canonical reference-count
-    /// pattern: the new owner already shares a happens-before with
-    /// the cloning thread, so no further synchronization is needed at
-    /// clone time.
-    public clone(&this) -> Arc<T, A> {
-        const inner_ptr: mut ArcInner<T, A>* = this.inner;
-        inner_ptr.strong.fetch_add(1, MemoryOrder::Relaxed);
-        return Arc::<T, A> { inner: this.inner };
     }
 
     /// A non-owning `Weak` handle to the same value.  Bumps the weak count
@@ -192,21 +259,23 @@ public type struct Arc<T, A = GlobalAllocator> where A: Allocator {
     /// thread already) but not the strong count.
     public downgrade(&this) -> Weak<T, A> {
         const inner_ptr: mut ArcInner<T, A>* = this.inner;
-        inner_ptr.weak.fetch_add(1, MemoryOrder::Relaxed);
+        inner_ptr.weak.add();
         return Weak::<T, A> { inner: this.inner };
     }
 
     /// Current strong-reference count.  Reads the atomic with
     /// `SeqCst`; treat this as advisory - by the time the caller
-    /// uses the value another thread may have changed it.
+    /// uses the value another thread may have changed it.  The greatest `u64`
+    /// for a constant, which nobody has alone.
     public strong_count(&this) -> u64 {
-        return this.inner.strong.load(MemoryOrder::SeqCst);
+        return this.inner.strong.count(MemoryOrder::SeqCst);
     }
 
     /// Number of live `Weak` handles (advisory).  The strong group's shared
-    /// unit is excluded, so this is 0 when no `Weak` has been created.
+    /// unit is excluded, so this is 0 when no `Weak` has been created, and for
+    /// a constant, which counts none.
     public weak_count(&this) -> u64 {
-        return this.inner.weak.load(MemoryOrder::SeqCst) - 1;
+        return this.inner.weak.weak_handles();
     }
 
     /// Raw pointer to the shared value.  Valid for as long as *any*
@@ -230,8 +299,8 @@ public type struct Arc<T, A = GlobalAllocator> where A: Allocator {
     /// holds an `Arc` to clone or downgrade from, so once both counts read 1
     /// the access is exclusive; otherwise `None`.
     public get_mutable(mut &this) -> Option<mut &T> {
-        if (this.inner.strong.load(MemoryOrder::Acquire) == 1
-                && this.inner.weak.load(MemoryOrder::Acquire) == 1) {
+        if (this.inner.strong.count(MemoryOrder::Acquire) == 1
+                && this.inner.weak.count(MemoryOrder::Acquire) == 1) {
             return Option::Some(&this.inner.value);
         }
         return Option::None;
@@ -265,7 +334,7 @@ public type struct Arc<T, A = GlobalAllocator> where A: Allocator {
     /// `decrement_strong_count`.  `Relaxed` matches `clone`: the new owner
     /// already shares a happens-before edge with the caller.
     public static increment_strong_count(value: T*) -> void {
-        Arc::<T, A>::block_of(value).strong.fetch_add(1, MemoryOrder::Relaxed);
+        Arc::<T, A>::block_of(value).strong.add();
     }
 
     /// Remove one strong reference from a value held only as a raw pointer,
@@ -284,8 +353,8 @@ public type struct Arc<T, A = GlobalAllocator> where A: Allocator {
     /// alignment, so an over-aligned `T` sits further in than the counts'
     /// size alone.
     private static value_offset() -> u64 {
-        const weak_offset: u64 = math::align_up(sizeof(Atomic<u64>), alignof(Atomic<u64>));
-        return math::align_up(weak_offset + sizeof(Atomic<u64>), alignof(T));
+        const weak_offset: u64 = math::align_up(sizeof(HolderCount), alignof(HolderCount));
+        return math::align_up(weak_offset + sizeof(HolderCount), alignof(T));
     }
 
     /// The shared block whose value `value` points at.  The value pointer only
@@ -323,37 +392,63 @@ public type struct Weak<T, A = GlobalAllocator> {
     public upgrade(&this) -> Option<Arc<T, A>> {
         if (this.inner == null) { return Option::None; }
         const inner_ptr: mut ArcInner<T, A>* = this.inner;
-        mut n: u64 = inner_ptr.strong.load(MemoryOrder::Relaxed);
-        loop {
-            if (n == 0) { return Option::None; }
-            match (inner_ptr.strong.compare_exchange(
-                       n, n + 1, MemoryOrder::Acquire, MemoryOrder::Relaxed)) {
-                Result::Ok(_)       => { return Option::Some(Arc::<T, A> { inner: inner_ptr }); }
-                Result::Err(actual) => { n = actual; }
-            }
-        }
-    }
-
-    /// Another `Weak` to the same value.  Bumps the weak count.
-    public clone(&this) -> Weak<T, A> {
-        if (this.inner != null) {
-            const inner_ptr: mut ArcInner<T, A>* = this.inner;
-            inner_ptr.weak.fetch_add(1, MemoryOrder::Relaxed);
-        }
-        return Weak::<T, A> { inner: this.inner };
+        if (!inner_ptr.strong.add_if_held()) { return Option::None; }
+        return Option::Some(Arc::<T, A> { inner: inner_ptr });
     }
 
     /// Live strong count, or 0 for a dangling `Weak`.  Advisory.
     public strong_count(&this) -> u64 {
         if (this.inner == null) { return 0; }
-        return this.inner.strong.load(MemoryOrder::SeqCst);
+        return this.inner.strong.count(MemoryOrder::SeqCst);
+    }
+}
+
+/// Another handle to the same value.  The two are interchangeable, and the
+/// value is not copied.  The strong count is incremented atomically with
+/// `Relaxed` ordering: the new owner already shares a happens-before edge with
+/// the cloning thread, so clone time needs no further synchronization.
+implement<T, A> trait Clone for struct Arc<T, A>
+where A: Allocator {
+    clone(&this) -> Arc<T, A> {
+        const inner_ptr: mut ArcInner<T, A>* = this.inner;
+        inner_ptr.strong.add();
+        return Arc::<T, A> { inner: this.inner };
+    }
+}
+
+/// Another `Weak` to the same value.  Bumps the weak count.
+implement<T, A> trait Clone for struct Weak<T, A>
+where A: Allocator {
+    clone(&this) -> Weak<T, A> {
+        if (this.inner != null) {
+            const inner_ptr: mut ArcInner<T, A>* = this.inner;
+            inner_ptr.weak.add();
+        }
+        return Weak::<T, A> { inner: this.inner };
+    }
+}
+
+/// A constant is never written, so its counts count no more: every handle to
+/// it, and every copy of one, leaves them as they are.
+implement<T, A> trait Constant for struct Arc<T, A>
+where A: Allocator {
+    prepare_constant(mut &this) -> void { this.inner.never_release(); }
+}
+
+/// A `Weak` to a value that is gone upgrades to nothing, as one that never led
+/// anywhere.  Any other keeps its value in the program with it.
+implement<T, A> trait Constant for struct Weak<T, A>
+where A: Allocator {
+    prepare_constant(mut &this) -> void {
+        if (this.inner == null) { return; }
+        if (this.inner.strong.count(MemoryOrder::Acquire) == 0) { this.inner = null; } else { this.inner.never_release(); }
     }
 }
 
 /// Decrement the strong count atomically.  When it reaches zero, release
 /// the shared value in place (`pointer::drop_in_place`) and release the strong group's shared
 /// weak unit; freeing the header falls to whichever weak release is last.
-/// The `Release` on `fetch_subtract` plus the `Acquire` fence on the
+/// The `Release` of the count plus the `Acquire` fence on the
 /// last-strong path establishes the happens-before edge that synchronizes
 /// the final destructor with every prior write from a thread that already
 /// dropped its own handle.
@@ -365,10 +460,7 @@ where A: Allocator {
     drop(mut &this) -> void {
         if (this.inner == null) { return; }
         const inner_ptr: mut ArcInner<T, A>* = this.inner;
-        // `fetch_subtract` returns the value BEFORE the decrement, so the
-        // last owner is the one that observes `1` here.
-        const prev: u64 = inner_ptr.strong.fetch_subtract(1, MemoryOrder::Release);
-        if (prev == 1) {
+        if (inner_ptr.strong.release()) {
             // We are the last strong owner.  Acquire-fence to pair with the
             // Release decrements of every prior thread, run the destructor,
             // then release the strong group's shared weak unit (which frees

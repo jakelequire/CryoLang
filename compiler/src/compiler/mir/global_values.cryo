@@ -10,11 +10,9 @@ import compiler::typeck::{ CompilationContext, TypeckResults };
 import compiler::hir::{ HirArray, HirExpressionId, HirExpressionKind, HirFieldValue, HirItemKind, HirOwner, HirProgram, OwnerId };
 import compiler::mir::{ MirInstances };
 import compiler::names::{ DefId };
-import compiler::types::{ ArrayType, HirConstants, OverloadId, StaticData, StaticForm, StructType, Type, TypeKind, TypeRef };
+import compiler::types::{ ArrayType, CompileTimeValue, HirConstants, OverloadId, StaticBlockId, StaticData, StaticForm, StructType, Type, TypeKind, TypeRef };
 import compiler::thir::{ BodyOwner, ThirBuilder };
-import std::alloc::allocator::{ GlobalAllocator };
 import std::collections::hashmap::{ HashMap };
-import std::core::hash::{ FnvHasher };
 import std::fmt;
 
 type struct GlobalValues {
@@ -25,22 +23,18 @@ type struct GlobalValues {
     /// The functions of the program; null while no static data is made but
     /// asked about.
     functions: mut MirInstances*;
-    /// What was decided about each owner with a value or a body, by its
-    /// number, where static data is made.
-    decided:   HashMap<u32, &TypeckResults, GlobalAllocator, FnvHasher>;
 
-    /// Refuse each global `checked` holds the check of that must start from
-    /// static data and does not.
-    static check(ctx: mut CompilationContext*, program: &HirProgram, checked: &[TypeckResults]) -> void {
+    /// Refuse each global that must start from static data and does not, once
+    /// every value is checked.
+    static check(ctx: mut CompilationContext*, program: &HirProgram) -> void {
         const values: GlobalValues = GlobalValues::of(ctx, program);
-        for (mut i: i64 = 0; i < checked.length(); i++) { values.global(&checked[i]); }
+        for (mut i: i64 = 0; i < ctx.checked_bodies.count(); i++) { values.global(ctx.checked_bodies.at(i)); }
     }
 
     private static of(ctx: mut CompilationContext*, program: &HirProgram) -> GlobalValues {
         const instances: InstanceTypes = InstanceTypes { ctx: ctx };
         return GlobalValues {
             ctx: ctx, program: program, instances: instances, functions: null,
-            decided: HashMap::<u32, &TypeckResults, GlobalAllocator, FnvHasher>::new(),
             constants: HirConstants::new(program, ctx.const_table, ctx.intern_table).with_layouts(instances),
         };
     }
@@ -49,10 +43,8 @@ type struct GlobalValues {
     /// they are: a module's after those of the modules it depends on, and
     /// each module's as declared.  A standard library one's is computed when
     /// it is first reached: nothing a program sees tells the two apart.
-    static started(ctx: mut CompilationContext*, program: &HirProgram, checked: &[TypeckResults]) -> [DefId] {
+    static started(ctx: mut CompilationContext*, program: &HirProgram) -> [DefId] {
         const values: GlobalValues = GlobalValues::of(ctx, program);
-        mut by_owner: HashMap<u32, i64> = HashMap::<u32, i64>::new();
-        for (mut i: i64 = 0; i < checked.length(); i++) { by_owner.insert(checked[i].owner.index, i); }
         mut started: [DefId] = [];
         const order: &[u32] = &ctx.module_graph.topo_order;
         for (mut i: i64 = 0; i < order.length(); i++) {
@@ -62,9 +54,9 @@ type struct GlobalValues {
                 Option::None          => { continue; }
             };
             for (mut k: i64 = 0; k < items.length(); k++) {
-                match (by_owner.get(&items[k].index)) {
-                    Option::Some(position) if (!values.starts_static(&checked[position])) => { started.push(program.owner(items[k]).item.definition); }
-                    _                                                                    => { }
+                match (ctx.checked_bodies.of(items[k])) {
+                    Option::Some(results) if (!values.starts_static(results)) => { started.push(program.owner(items[k]).item.definition); }
+                    _                                                         => { }
                 }
             }
         }
@@ -73,16 +65,16 @@ type struct GlobalValues {
 
     /// What each global that starts from static data starts from, by the
     /// number of its owner, the functions named in it being `functions`.
-    static starting(ctx: mut CompilationContext*, program: &HirProgram, checked: &[TypeckResults], functions: mut MirInstances*) -> HashMap<u32, StaticData> {
+    static starting(ctx: mut CompilationContext*, program: &HirProgram, functions: mut MirInstances*) -> HashMap<u32, StaticData> {
         mut values: GlobalValues = GlobalValues::of(ctx, program);
         values.functions = functions;
-        for (mut i: i64 = 0; i < checked.length(); i++) { values.decided.insert(checked[i].owner.index, &checked[i]); }
         mut starting: HashMap<u32, StaticData> = HashMap::<u32, StaticData>::new();
-        for (mut i: i64 = 0; i < checked.length(); i++) {
-            match (values.initializer_of(&checked[i])) {
+        for (mut i: i64 = 0; i < ctx.checked_bodies.count(); i++) {
+            const results: &TypeckResults = ctx.checked_bodies.at(i);
+            match (values.initializer_of(results)) {
                 Option::Some(initializer) => {
-                    match (values.static_data(&checked[i], initializer)) {
-                        Option::Some(data) => { starting.insert(checked[i].owner.index, data); }
+                    match (values.static_data(results, initializer)) {
+                        Option::Some(data) => { starting.insert(results.owner.index, data); }
                         Option::None       => { }
                     }
                 }
@@ -101,6 +93,19 @@ type struct GlobalValues {
         };
     }
 
+    /// Whether `owner` has code that runs while compiling, in a build that
+    /// runs none: what it gives, and so where it lies, is not known.
+    private awaits_run(&this, owner: &HirOwner) -> boolean {
+        if (this.ctx.options.mode.runs_code()) { return false; }
+        for (mut i: i64 = 0; i < owner.expressions.length(); i++) {
+            match (&owner.expressions[i].kind) {
+                HirExpressionKind::Run(_) => { return true; }
+                _                         => { }
+            }
+        }
+        return false;
+    }
+
     private initializer_of(&this, results: &TypeckResults) -> Option<HirExpressionId> {
         return match (&this.program.owner(results.owner).item.kind) {
             HirItemKind::Global(declared) => { declared.initializer }
@@ -112,6 +117,13 @@ type struct GlobalValues {
         const owner: &HirOwner = this.program.owner(results.owner);
         const recorded: TypeRef = this.ctx.decl_index.global_entry_of_def(owner.item.definition).type_ref;
         const held: TypeRef = if (recorded.is_valid()) { recorded } else { results.type_of(initializer) };
+        // A `mut` global changes and gives back what it owns, which what lies in
+        // the program cannot be.
+        const is_changed: boolean = match (&owner.item.kind) {
+            HirItemKind::Global(declared) => { declared.mutable }
+            _                             => { false }
+        };
+        if (is_changed && this.ctx.needs_release(held)) { return Option::None; }
         const initial: StaticValue = StaticValue { values: &this, owner: owner, results: results };
         return initial.of(initializer, held);
     }
@@ -152,7 +164,7 @@ type struct GlobalValues {
                     Option::Some(effects) => { effects.thread_local }
                     Option::None          => { false }
                 };
-                if ((!is_thread_local && !this.ctx.options.freestanding()) || this.starts_static(results)) { return; }
+                if ((!is_thread_local && !this.ctx.options.freestanding()) || this.starts_static(results) || this.awaits_run(owner)) { return; }
                 GlobalValues::refuse_computed(this.ctx, this.ctx.resolve_str(owner.item.name), is_thread_local,
                     owner.expression(initializer).span);
             }
@@ -175,10 +187,27 @@ type struct StaticValue {
             HirExpressionKind::Cast(inner, _) if (this.is_literal(inner)) => { inner }
             _                                                             => { id }
         };
-        return this.part(value, ty);
+        // The image has one form for a whole global, so a value that lies in
+        // memory is not a part of a written one.
+        return match (this.block_given(value)) {
+            Option::Some(block) if (StaticForm::of(ty, this.values.ctx.type_arena) != StaticForm::Pointer) => { Option::Some(StaticData::Contents(block)) }
+            _                                                                                             => { this.part(value, ty) }
+        };
     }
 
-    private kind(&this, id: HirExpressionId) -> &HirExpressionKind { return &this.owner.expression(id).kind; }
+    /// What `id` is, or what `#if` chose for it.
+    private kind(&this, id: HirExpressionId) -> &HirExpressionKind {
+        const written: &HirExpressionKind = &this.owner.expression(id).kind;
+        return match (written) {
+            HirExpressionKind::Choice(_) => {
+                match (this.results.pasted.get_reference(&id.index)) {
+                    Option::Some(chosen) => { this.kind(chosen.root) }
+                    Option::None         => { written }
+                }
+            }
+            _ => { written }
+        };
+    }
 
     private is_literal(&this, id: HirExpressionId) -> boolean {
         return match (this.kind(id)) {
@@ -212,6 +241,20 @@ type struct StaticValue {
         };
     }
 
+    /// Where what `id`, which ran while compiling, gave lies; none for a
+    /// number, which is folded as any other.
+    private block_given(&this, id: HirExpressionId) -> Option<StaticBlockId> {
+        return match (this.kind(id)) {
+            HirExpressionKind::Run(_) => {
+                match (this.values.ctx.const_table.given_by(this.owner.id, id)?.value) {
+                    CompileTimeValue::Stored(block) => { Option::Some(block) }
+                    _                               => { Option::None }
+                }
+            }
+            _ => { Option::None }
+        };
+    }
+
     /// The address `id` is, where it is `null`, a string literal or a
     /// function's name, one cast around it looked through.
     private address(&this, id: HirExpressionId) -> Option<StaticData> {
@@ -219,6 +262,10 @@ type struct StaticValue {
             HirExpressionKind::Cast(inner, _) => { inner }
             _                                 => { id }
         };
+        match (this.block_given(value)) {
+            Option::Some(block) => { return Option::Some(StaticData::AddressIn(block)); }
+            Option::None        => { }
+        }
         return match (this.kind(value)) {
             HirExpressionKind::Literal(literal) => { StaticData::address_of_literal(literal.kind, literal.text, literal.byte_length) }
             HirExpressionKind::Path(_) if (this.results.functions.contains_key(&value.index)) => { Option::Some(StaticData::Function(this.function_named(value))) }
@@ -229,7 +276,7 @@ type struct StaticValue {
     private function_named(&this, id: HirExpressionId) -> OverloadId {
         if (this.values.functions == null) { return OverloadId::invalid(); }
         const ctx: mut CompilationContext* = this.values.ctx;
-        const naming: ThirBuilder = ThirBuilder::new(ctx, this.values.program, &this.values.decided, this.owner, this.results,
+        const naming: ThirBuilder = ThirBuilder::new(ctx, this.values.program, this.owner, this.results,
             BodyOwner::Global(this.owner.item.definition), ctx.type_arena.get_void(), this.owner.item.span);
         return this.values.functions.entry_at(&naming.function_named(id));
     }

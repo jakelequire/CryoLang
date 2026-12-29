@@ -14,11 +14,12 @@
 namespace compiler::declarations::contents;
 
 import compiler::declarations::{ VariantTags };
-import compiler::diag::{ ErrorCode, SourceSpan };
+import compiler::diag::{ Diagnostic, DiagnosticSnapshot, ErrorCode, SourceSpan };
 
 import compiler::typeck::{ CompilationContext };
 import compiler::hir::{
-    HirEnum, HirExpressionId, HirExpressionKind, HirField, HirGlobal, HirItemKind, HirModule, HirOwner, HirProgram, HirStruct, HirTypeId, HirVariant, OwnerId,
+    HirEnum, HirExpressionId, HirExpressionKind, HirField, HirGlobal, HirItemGroup, HirItemKind, HirItemList, HirOwner, HirProgram, HirStruct, HirTypeId,
+    HirVariant, OwnerId,
 };
 import compiler::names::{ DefId, DefKind, SymbolStr };
 import compiler::types::{ EnumType, EnumVariantInfo, FieldInfo, HirConstants, ResolutionContext, Type, TypeKind, TypeRef };
@@ -31,23 +32,30 @@ type struct ContentDeclarations {
     /// The fields, payloads and values left for a later stage.
     waiting: i64;
 
-    /// Record what every type of `program` holds and the type of every
+    /// Record what every type of `items` holds and the type of every
     /// value.  `waiting` counts what is left for a later stage.
-    static run(ctx: mut CompilationContext*, program: &HirProgram, waiting: mut i64*) -> void {
+    static run(ctx: mut CompilationContext*, program: &HirProgram, items: &HirItemList, waiting: mut i64*) -> void {
         mut stage: ContentDeclarations = ContentDeclarations { ctx: ctx, program: program, waiting: 0 };
-        const order: &[u32] = &ctx.module_graph.topo_order;
-        for (mut i: i64 = 0; i < order.length(); i++) {
-            match (program.module_at(order[i])) {
-                Option::Some(module_) => { stage.module_contents(module_); }
-                Option::None          => { }
-            }
-        }
+        for (mut i: i64 = 0; i < items.groups.length(); i++) { stage.group_contents(&items.groups[i]); }
         *waiting = *waiting + stage.waiting;
     }
 
-    private module_contents(mut &this, module_: &HirModule) -> void {
-        for (mut i: i64 = 0; i < module_.items.length(); i++) {
-            const owner: &HirOwner = this.program.owner(module_.items[i]);
+    /// Record what the types `given` hold, which waited for it.
+    static give(ctx: mut CompilationContext*, program: &HirProgram, given: &[OwnerId]) -> void {
+        mut stage: ContentDeclarations = ContentDeclarations { ctx: ctx, program: program, waiting: 0 };
+        for (id in given.iter()) {
+            const owner: &HirOwner = program.owner(id);
+            match (&owner.item.kind) {
+                HirItemKind::Struct(declared) | HirItemKind::Union(declared) => { stage.fields(owner, &declared); }
+                HirItemKind::Enum(declared)                                  => { stage.variants(owner, &declared); }
+                _                                                            => { }
+            }
+        }
+    }
+
+    private group_contents(mut &this, group: &HirItemGroup) -> void {
+        for (mut i: i64 = 0; i < group.items.length(); i++) {
+            const owner: &HirOwner = this.program.owner(group.items[i]);
             match (&owner.item.kind) {
                 HirItemKind::Struct(declared) | HirItemKind::Union(declared) => {
                     this.fields(owner, &declared);
@@ -73,6 +81,7 @@ type struct ContentDeclarations {
         }
         const resolved: TypeRef = this.ctx.type_resolver.resolve_written(this.program, owner, id, scope);
         if (resolved.is_valid()) { return Option::Some(resolved); }
+        this.ctx.defs.record_refused(owner.item.definition);
         if (!this.ctx.type_resolver.written_refused(this.program, owner, id)) {
             this.ctx.emit_error_at(ErrorCode::E0203_UNDEFINED_TYPE, message, span);
         }
@@ -81,16 +90,23 @@ type struct ContentDeclarations {
 
     /// The fields of a struct or a union.  A field whose type does not
     /// resolve is left out: the build stops on its refusal before a layout
-    /// is computed from the fields, and a use of the field waits.  A template's are read here with its
-    /// parameters standing for themselves, so what is refused in one is
-    /// refused where it is written, and recorded on the template in those
-    /// parameters: what an instance is made of is those with its
-    /// arguments put in.
+    /// is computed from the fields, and a use of the field waits.  A
+    /// template's are read here with its parameters standing for themselves,
+    /// so what is refused in one is refused where it is written, and recorded
+    /// on the template in those parameters: what an instance is made of is
+    /// those with its arguments put in.
     private fields(mut &this, owner: &HirOwner, declared: &HirStruct) -> void {
-        const recorded: Type* = this.ctx.type_arena.lookup(this.ctx.decl_index.type_of_def(owner.item.definition));
+        const made: TypeRef = this.ctx.decl_index.type_of_def(owner.item.definition);
+        const recorded: Type* = this.ctx.type_arena.lookup(made);
         if (recorded == null || recorded.kind != TypeKind::Struct) { return; }
-        mut scope: ResolutionContext = ResolutionContext::new();
-        this.ctx.type_resolver.bind_written_generics(&declared.generics, &scope);
+        if (this.waits(owner, made)) { return; }
+        // The fields of a union say how it is laid out.
+        const is_union: boolean = match (&owner.item.kind) {
+            HirItemKind::Union(_) => { true }
+            _                     => { false }
+        };
+        if (is_union && declared.fields.is_empty() && owner.item.original_of.is_none()) { this.refuse_empty(owner, ErrorCode::E0054_NULL_FIELD, "union", "fields"); }
+        const scope: ResolutionContext = this.ctx.type_resolver.written_owner_scope(&declared.generics, made);
         mut fields: [FieldInfo] = [];
         for (mut i: i64 = 0; i < declared.fields.length(); i++) {
             const field: &HirField = &declared.fields[i];
@@ -112,24 +128,38 @@ type struct ContentDeclarations {
         this.ctx.generic_registry.record_template_fields(owner.item.definition, fields);
     }
 
+    /// Whether `owner`, which declares the type `made`, waits for an attribute to give it
+    /// what it holds, which is noted.
+    private waits(&this, owner: &HirOwner, made: TypeRef) -> boolean {
+        if (owner.is_body_left) { this.ctx.generic_registry.contents.await(made); } else { this.ctx.generic_registry.contents.settle(made); }
+        return owner.is_body_left;
+    }
+
     /// The variants of an enum, a template's parameters standing for
     /// themselves in their payloads, each with its tag, and the type the
     /// tags are stored in where the enum declares one.
     private variants(mut &this, owner: &HirOwner, declared: &HirEnum) -> void {
-        const recorded: Type* = this.ctx.type_arena.lookup(this.ctx.decl_index.type_of_def(owner.item.definition));
-        if (recorded == null || recorded.kind != TypeKind::Enum) { return; }
+        const made: TypeRef = this.ctx.decl_index.type_of_def(owner.item.definition);
+        const recorded: Type* = this.ctx.type_arena.lookup(made);
+        if (recorded == null || recorded.kind != TypeKind::Enum || this.waits(owner, made)) { return; }
         const enumeration: mut EnumType* = recorded.as_enum();
-        mut scope: ResolutionContext = ResolutionContext::new();
-        this.ctx.type_resolver.bind_written_generics(&declared.generics, &scope);
+        if (declared.variants.is_empty() && owner.item.original_of.is_none()) { this.refuse_empty(owner, ErrorCode::E0057_EMPTY_ENUM_VARIANTS, "enum", "variants"); }
+        const scope: ResolutionContext = this.ctx.type_resolver.written_owner_scope(&declared.generics, made);
         mut base: TypeRef = TypeRef::invalid();
         match (declared.discriminant_type) {
             Option::Some(written) => {
                 base = this.ctx.type_resolver.resolve_written(this.program, owner, written, &scope);
-                if (base.is_valid()) { enumeration.set_discriminant_type(base); }
+                if (base.is_valid() && !VariantTags::holds_tags(this.ctx, base)) {
+                    VariantTags::refuse_base(this.ctx, owner.item.name, base, owner.type_at(written).span);
+                    base = TypeRef::invalid();
+                }
+                if (base.is_valid()) { enumeration.set_discriminant_type(base); } else { this.ctx.defs.record_refused(owner.item.definition); }
             }
             Option::None => { }
         }
+        const before: DiagnosticSnapshot = this.ctx.diagnostics.snapshot();
         const tags: [i64] = this.tags(owner, declared, base);
+        if (this.ctx.diagnostics.errors_since(before) > 0) { this.ctx.defs.record_refused(owner.item.definition); }
         for (mut i: i64 = 0; i < declared.variants.length(); i++) {
             const variant: &HirVariant = &declared.variants[i];
             mut payload: [TypeRef] = [];
@@ -145,6 +175,22 @@ type struct ContentDeclarations {
         }
     }
 
+    /// Refuse, as `code`, the type that `owner` declares, a `kind`, which has none of its
+    /// `parts` once every attribute on it has given it what it holds.
+    private refuse_empty(&this, owner: &HirOwner, code: ErrorCode, kind: string, parts: string) -> void {
+        const definition: DefId = owner.item.definition;
+        this.ctx.defs.record_refused(definition);
+        // What an attribute gives it may be known in part alone.
+        if (this.ctx.names.unreplaced.contains(&this.ctx.defs.table_key(definition))) { return; }
+        const name: string = this.ctx.resolve_str(owner.item.name);
+        const refusal: Diagnostic = Diagnostic::error(code, f"{kind} `{name}` has no {parts}")
+            .at_with_label(owner.item.name_span, "no value of it can be made");
+        this.ctx.emit_diagnostic(match (this.ctx.pasting.lowering.emptied_by(definition)) {
+            Option::Some(attribute) => { refusal.with_note_at(f"this attribute changes what `{name}` holds, and leaves it none", attribute) }
+            Option::None            => { refusal.help(f"write its {parts} between the braces, or declare a struct where it holds nothing") }
+        });
+    }
+
     /// The tag of each variant of `declared`, by position, as its 64-bit
     /// pattern, stored in `base`.
     private tags(&this, owner: &HirOwner, declared: &HirEnum, base: TypeRef) -> [i64] {
@@ -156,8 +202,21 @@ type struct ContentDeclarations {
             match (variant.discriminant) {
                 Option::Some(written) => {
                     const span: SourceSpan = owner.expression(written).span;
-                    const misread: Option<SymbolStr> = this.misread_variant(owner, declared, written);
-                    if (!tags.admits(variant.name, span, constants.discriminant(owner, declared, i), misread)) { continue; }
+                    match (constants.without_constant(owner, written)) {
+                        Option::Some(run) => {
+                            this.ctx.type_resolver.refuse_early_run(this.program, run, "the value of this variant", span);
+                            tags.skip();
+                            continue;
+                        }
+                        Option::None      => { }
+                    }
+                    match (constants.discriminant(owner, declared, i)) {
+                        Option::Some(value) => { if (!tags.admits(span, &value)) { continue; } }
+                        Option::None        => {
+                            tags.refuse(variant.name, span, this.misread_variant(owner, declared, written), constants.lacks(owner, written));
+                            continue;
+                        }
+                    }
                     at = Option::Some(span);
                 }
                 Option::None => { }
@@ -203,6 +262,12 @@ type struct ContentDeclarations {
             Option::Some(id) => { id }
             Option::None     => { return; }
         };
+        // An attribute whose own declaration waits for what was refused holds nothing that
+        // is known, and that was said.
+        if (declared.is_attribute && this.ctx.diagnostics.has_errors() && !this.ctx.type_resolver.resolve_written(this.program, owner, written, &scope).is_valid()) {
+            this.ctx.defs.record_refused(definition);
+            return;
+        }
         match (this.written_type(owner, written, &scope, owner.item.span,
                 fmt::format("cannot resolve type for `%s`", this.ctx.resolve_str(owner.item.name)))) {
             Option::Some(value_type) => {

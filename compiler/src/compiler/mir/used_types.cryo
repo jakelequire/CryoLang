@@ -6,7 +6,8 @@
 namespace compiler::mir::used_types;
 
 import compiler::declarations::{ InstanceTypes, TypeBounds };
-import compiler::mir::{ INSTANTIATION_DEPTH_LIMIT, MetInstance, MirInstance, MirInstances, MirLocalId };
+import compiler::typeck::{ INSTANTIATION_DEPTH_LIMIT, ReachedInstances };
+import compiler::mir::{ MetInstance, MirInstance, MirInstances, MirLocalId };
 import compiler::names::{ DefId };
 import compiler::types::{ TypeArena, TypeLayouts, TypeRef };
 import compiler::utils::{ BitSet };
@@ -15,13 +16,13 @@ type struct ReachedType {
     reached:  TypeRef;
     /// How many instances lead to it, each holding the next.
     depth:    i64;
-    /// The declaration of the last of them; invalid where there is none.
-    asked_by: DefId;
+    /// The last of them, by its position among those reached; -1 where there is none.
+    asked_by: i64;
 }
 
 implement struct MirInstances {
     /// Judge the types of the values of `instance` and of the lambdas written
-    /// in it; whether none is refused.
+    /// in it, and those it measures; whether none is refused.
     judge_types(mut &this, instance: &MirInstance) -> boolean {
         mut accepted: boolean = true;
         const used: BitSet = instance.locals_used();
@@ -32,6 +33,8 @@ implement struct MirInstances {
             if (!used.contains(i) || this.ctx.type_arena.pointee_of(held).is_valid()) { continue; }
             accepted = this.judge_type(held) && accepted;
         }
+        const measured: [TypeRef] = instance.measured();
+        for (mut i: i64 = 0; i < measured.length(); i++) { accepted = this.judge_type(measured[i]) && accepted; }
         for (mut i: i64 = 0; i < instance.lambda_count(); i++) { accepted = this.judge_types(instance.lambda(i)) && accepted; }
         return accepted;
     }
@@ -40,18 +43,30 @@ implement struct MirInstances {
     /// judged before; whether none is refused.
     judge_type(mut &this, used: TypeRef) -> boolean {
         const arena: mut TypeArena* = this.ctx.type_arena;
-        mut reached: [ReachedType] = [ReachedType { reached: used, depth: 0, asked_by: DefId::invalid() }];
+        mut reached: [ReachedType] = [ReachedType { reached: used, depth: 0, asked_by: -1 }];
+        // Those to judge before the next of them.
+        mut followed: [ReachedType] = [];
+        mut instances: ReachedInstances = ReachedInstances::new();
         mut accepted: boolean = !this.unusable.contains(&arena.concrete(used).key());
-        for (mut i: i64 = 0; i < reached.length(); i++) {
-            const written: TypeRef = reached[i].reached;
+        mut next: i64 = 0;
+        while (next < reached.length() || !followed.is_empty()) {
+            const { reached: written, depth: before, asked_by }: ReachedType = match (followed.pop()) {
+                Option::Some(first) => { first }
+                Option::None        => { next++; reached[next - 1] }
+            };
             if (!written.is_valid() || arena.contains_generic_param(written)) { continue; }
             InstanceTypes { ctx: this.ctx }.settle(written);
             const judged: TypeRef = arena.concrete(written);
             if (!this.judged.insert(judged.key())) { continue; }
             const declared: DefId = this.ctx.decl_index.registered_def(arena.inst_generic_base(judged));
-            const depth: i64 = reached[i].depth + if (declared.is_valid()) { 1 } else { 0 };
-            if (depth > INSTANTIATION_DEPTH_LIMIT) {
-                this.refuse_endless_chain(reached[i].asked_by, declared);
+            const depth: i64 = before + if (declared.is_valid()) { 1 } else { 0 };
+            const is_large: boolean = declared.is_valid() && asked_by >= 0 && this.is_too_large(judged);
+            const position: i64 = if (declared.is_valid()) { instances.add(declared, arena.term_size(judged), asked_by) } else { asked_by };
+            const is_followed: boolean = instances.is_followed(position);
+            // One that is followed may be led to in fewer steps as well.
+            if (is_large || if (is_followed) { instances.is_endless(position) } else { depth > INSTANTIATION_DEPTH_LIMIT }) {
+                const (asking, asked): (DefId, DefId) = instances.grown_by(position);
+                this.refuse_endless_chain(asking, if (is_large) { asking } else { asked }, is_large);
                 return false;
             }
             if (!this.is_usable(judged)) {
@@ -60,10 +75,10 @@ implement struct MirInstances {
                 continue;
             }
             if (declared.is_valid()) { this.met.push(MetInstance { held: judged, depth: this.depth }); }
-            const asked_by: DefId = if (declared.is_valid()) { declared } else { reached[i].asked_by };
-            for (mut k: i64 = 0; k < arena.part_count(judged); k++) { reached.push(ReachedType { reached: arena.part_at(judged, k), depth: depth, asked_by: asked_by }); }
-            const held: [TypeRef] = InstanceTypes::held_by(arena.lookup(judged));
-            for (mut k: i64 = 0; k < held.length(); k++) { reached.push(ReachedType { reached: held[k], depth: depth, asked_by: asked_by }); }
+            const after: mut &[ReachedType] = if (is_followed) { &followed } else { &reached };
+            for (mut k: i64 = 0; k < arena.part_count(judged); k++) { after.push(ReachedType { reached: arena.part_at(judged, k), depth: depth, asked_by: position }); }
+            const held: [TypeRef] = TypeLayouts::held_by(arena.lookup(judged));
+            for (mut k: i64 = 0; k < held.length(); k++) { after.push(ReachedType { reached: held[k], depth: depth, asked_by: position }); }
         }
         return accepted;
     }
@@ -78,6 +93,6 @@ implement struct MirInstances {
             }
             Option::None => { }
         }
-        return !TypeLayouts::refuse_endless(this.ctx, this.ctx.type_arena.lookup(judged));
+        return !TypeLayouts::refuse_endless(this.ctx, judged);
     }
 }

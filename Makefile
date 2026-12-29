@@ -217,7 +217,7 @@ EXT_ID        := cryolang.cryo-analyzer
 EXT_VSIX      := $(EXT_DIR)/cryo-analyzer.vsix
 
 .DEFAULT_GOAL := help
-.PHONY: help cryo cryoc cryo-exe selfhost-check test test-list test-census verify roster-check verify-selftest incremental-instance-check incremental-runtime-check check-fast layers-check lsp-check tool-check cross-check vendor-check deps-flow registry-flow api-index api-index-check doc-coverage-check doc-coverage-update doc-snippets-check examples examples-golden valgrind-check verify-freestanding warnings-check runtime-abi-check pin \
+.PHONY: help cryo cryoc cryo-exe selfhost-check test test-list test-census verify roster-check verify-selftest incremental-instance-check incremental-runtime-check file-order-check check-fast layers-check lsp-check tool-check cross-check vendor-check deps-flow registry-flow api-index api-index-check doc-coverage-check doc-coverage-update doc-snippets-check examples examples-golden valgrind-check verify-freestanding warnings-check runtime-abi-check pin \
         pin-impl pin-linux-impl pin-windows-impl _pin-windows-do verify-pin verify-pin-clean incremental-check \
         install uninstall clean lsp install-lsp cryogate cryosmith cryosmith-selftest smith-corpus-pin smith-coverage release release-linux release-windows release-extension install-check
 
@@ -334,8 +334,8 @@ Tests and gates
                          build-logs/); DELETES the host's prebuilt stdlib
                          archives first (into build-logs/).
   make cross-check       runtime (each configuration), stdlib, compiler,
-                         the tool, CryoLSP, CryoGate and CryoSmith for the
-                         other OS's triple,
+                         the tool, CryoLSP, CryoGate, CryoSmith and a program
+                         whose macros run code for the other OS's triple,
                          objects only
                          (ARGS=--triple=...).
   make examples          Build every examples/ project.
@@ -352,6 +352,8 @@ Tests and gates
   make incremental-runtime-check  A program is linked again when its runtime
                          is rebuilt with nothing else changed; writes
                          .verify/incremental-runtime.
+  make file-order-check  A program is the same in whichever order its files
+                         are read; writes .verify/file-order.
   make vendor-check      Every constant shape survives `cryo vendor`.
   make deps-flow         A library and a program made by `cryo init`, then
                          fetch, run, test, a kept pin, update and an offline
@@ -1039,6 +1041,11 @@ incremental-instance-check: cryo $(CRYOGATE)
 # is rebuilt with nothing else changed (tests/fixtures/incremental-runtime-change).
 incremental-runtime-check: cryo $(CRYOGATE)
 	@$(CRYOGATE_COMMAND) incr --runtime --cryo "$(STAGE2_FILE)"
+
+# A program is compiled to the same objects in whichever order its files are
+# read (tests/fixtures/files-in-either-order).
+file-order-check: cryo $(CRYOGATE)
+	@$(CRYOGATE_COMMAND) incr --order --cryo "$(STAGE2_FILE)"
 
 # cryogate's own checks (the judges behind verify's declarations and
 # selfhost's stage-archive comparison, the roster merge, the census and

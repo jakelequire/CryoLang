@@ -1,6 +1,7 @@
 /// The implementations a type's `with [...]` clause generates: each entry
 /// names the standard trait its spelling was read as, and every field, or
-/// every variant's payload, has the trait the implementation is of (E0318).
+/// every variant's payload, has the trait the implementation is of (E0318),
+/// which `Described` alone does not ask of them.
 /// `DerivationRules` judges and words it from resolved types alone, so every
 /// reading of the declarations refuses the same thing with the same words;
 /// `DerivationChecks` asks it of each derived implementation in HIR.
@@ -10,7 +11,9 @@ namespace compiler::declarations::derivations;
 import compiler::diag::{ Diagnostic, DiagnosticSnapshot, ErrorCode, SourceSpan };
 import compiler::typeck::{ CompilationContext };
 import compiler::ast::{ Directive, JsonFieldOptions };
-import compiler::hir::{ HirDerivation, HirGenericParameter, HirImplementation, HirItemKind, HirModule, HirOwner, HirProgram, HirTraitReference, HirTypeId };
+import compiler::hir::{
+    HirDerivation, HirGenericParameter, HirImplementation, HirItemGroup, HirItemKind, HirItemList, HirOwner, HirProgram, HirTraitReference, HirTypeId,
+};
 import compiler::names::{ DefId, LangItem };
 import compiler::types::{ ResolutionContext, TraitChecker, Type, TypeKind, TypeRef };
 import std::collections::string::{ String };
@@ -98,7 +101,7 @@ type struct DerivationRules {
     private part(&this, part: TypeRef, part_shown: &String, span: SourceSpan) -> boolean {
         const t: Type* = this.ctx.type_arena.lookup(part);
         if (t == null || t.kind == TypeKind::GenericParam) { return true; }
-        if (this.has(part, this.ctx.declared.wellknown(this.implemented))) { return true; }
+        if (this.has(part, this.ctx.declared.wellknown(this.implemented)) || this.ctx.may_be_given_later(part)) { return true; }
         const owner_name: string = this.owner_name;
         const shown_part: string = this.ctx.type_resolver.message_display(part);
         const trait_name: string = this.implemented.derived_spelling();
@@ -129,7 +132,7 @@ type struct DerivationRules {
     private has_default(&this, name: string, part: TypeRef, option: string, span: SourceSpan) -> boolean {
         const t: Type* = this.ctx.type_arena.lookup(part);
         const default_trait: DefId = this.ctx.declared.wellknown(LangItem::Default);
-        if (t == null || !default_trait.is_valid()) { return true; }
+        if (t == null || !default_trait.is_valid() || this.ctx.may_be_given_later(part)) { return true; }
         const is_parameter: boolean = t.kind == TypeKind::GenericParam;
         if (!is_parameter && this.has(part, default_trait)) { return true; }
         const owner_name: string = this.owner_name;
@@ -158,24 +161,28 @@ type struct DerivationChecks {
     ctx:     mut CompilationContext*;
     program: &HirProgram;
 
-    /// Check each derived implementation of `program`; whether none was
+    /// Check each derived implementation of `items`; whether none was
     /// refused.
-    static run(ctx: mut CompilationContext*, program: &HirProgram) -> boolean {
+    static run(ctx: mut CompilationContext*, program: &HirProgram, items: &HirItemList) -> boolean {
         const before: DiagnosticSnapshot = ctx.diagnostics.snapshot();
         const checks: DerivationChecks = DerivationChecks { ctx: ctx, program: program };
-        const order: &[u32] = &ctx.module_graph.topo_order;
-        for (mut i: i64 = 0; i < order.length(); i++) {
-            match (program.module_at(order[i])) {
-                Option::Some(module_) => { checks.module(module_); }
-                Option::None          => { }
-            }
-        }
+        for (mut i: i64 = 0; i < items.groups.length(); i++) { checks.group(&items.groups[i]); }
         return ctx.diagnostics.errors_since(before) == 0;
     }
 
-    private module(&this, module_: &HirModule) -> void {
-        for (mut i: i64 = 0; i < module_.items.length(); i++) {
-            const owner: &HirOwner = this.program.owner(module_.items[i]);
+    /// Whether what `holder`, an instance of the type that `derivation` is for,
+    /// holds has the trait that asks of its parts.
+    static are_met(ctx: mut CompilationContext*, program: &HirProgram, derivation: &HirDerivation, holder: &HirOwner) -> boolean {
+        if (derivation.implemented == LangItem::Described) { return true; }
+        const before: DiagnosticSnapshot = ctx.diagnostics.snapshot();
+        const rules: DerivationRules = DerivationRules::of(ctx, derivation.asked, derivation.implemented, ctx.resolve_str(holder.item.name));
+        DerivationChecks { ctx: ctx, program: program }.parts(holder, &rules);
+        return ctx.diagnostics.errors_since(before) == 0;
+    }
+
+    private group(&this, group: &HirItemGroup) -> void {
+        for (mut i: i64 = 0; i < group.items.length(); i++) {
+            const owner: &HirOwner = this.program.owner(group.items[i]);
             match (&owner.item.kind) {
                 HirItemKind::Implementation(declared) => {
                     match (&declared.derived) {
@@ -200,7 +207,7 @@ type struct DerivationChecks {
                         const owner: &HirOwner = this.program.owner(id);
                         const rules: DerivationRules = DerivationRules::of(this.ctx, derivation.asked, derivation.implemented,
                             this.ctx.resolve_str(owner.item.name));
-                        if (rules.names_standard(entry.definition, implemented.definition, entry.span)) { this.parts(owner, &rules); }
+                        if (rules.names_standard(entry.definition, implemented.definition, entry.span) && derivation.implemented != LangItem::Described) { this.parts(owner, &rules); }
                     }
                     Option::None => { }
                 }

@@ -8,16 +8,16 @@
 
 namespace compiler::typeck::calls;
 
-import compiler::ast::{ LiteralKind };
+import compiler::ast::{ LiteralKind, Visibility };
 import compiler::diag::{ DiagnosticSnapshot, ErrorCode, SourceSpan };
 import compiler::hir::{
     HirExpression, HirExpressionId, HirExpressionKind, HirItemKind, HirOrigin, HirOwner, HirPath, HirPatternKind, HirSignature, HirStatementKind,
 };
-import compiler::types::{ DeclarationIndex, FunctionType, OverloadId, RefMutability, Type, TypeArena, TypeKind, TypeRef };
+import compiler::types::{ AssociatedType, DeclarationIndex, FunctionType, OverloadId, RefMutability, Type, TypeArena, TypeKind, TypeRef };
 import compiler::names::{ DefId, LangItem, ResBase };
 import compiler::typeck::{
-    Adjustment, AdjustmentStep, ArgumentFit, BodyChecker, BorrowOrigin, CalledFunction, CallRefusals, Coercion, ConstantReading, FormatArgument, FormatCheck,
-    FormCalled, GenericFunction, PlaceAccess, ReadOnlyCause, SignatureRules, TypeArguments, WrittenCall,
+    Adjustment, AdjustmentStep, ArgumentFit, ArgumentPlace, BodyChecker, BorrowOrigin, CalledFunction, CallRefusals, Coercion, ConstantReading, FormatArgument,
+    FormatCheck, FormCalled, GenericFunction, PlaceAccess, ReadOnlyCause, SignatureRules, TypeArguments, WrittenCall,
 };
 import std::collections::string::{ String };
 import std::fmt;
@@ -44,8 +44,10 @@ implement struct BodyChecker {
         };
         const declared: DeclarationIndex* = this.ctx.decl_index;
         if (!path.relative.is_empty() || !declared.func_type_of_def(definition).is_valid()) { return Option::None; }
+        // One that `$` inserts is that one, whatever others have its name.
+        const only: Option<OverloadId> = match (path.inserted) { Option::Some(run) => { this.function_given(run) } Option::None => { Option::None } };
         mut named: NamedFunction = NamedFunction {
-            definition: definition, entries: declared.family_entries_of_def(definition), signatures: [],
+            definition: definition, entries: match (only) { Option::Some(entry) => { [entry] } Option::None => { declared.family_entries_of_def(definition) } }, signatures: [],
             is_generic: !path.arguments.is_empty(),
         };
         for (mut i: i64 = 0; i < named.entries.length(); i++) {
@@ -80,11 +82,29 @@ implement struct BodyChecker {
     }
 
     /// Refuse the function `named`, written at `id`, where it is not visible
-    /// here.  A generic body is checked for what its copies share, and who
-    /// may name a function is not asked there.
+    /// here.  Of several that share the name the one that is chosen is asked,
+    /// once it is (`refuse_hidden_overload`).
     private refuse_hidden(&this, id: HirExpressionId, named: &NamedFunction, span: SourceSpan) -> void {
-        if (this.is_open || this.owner.expression(id).origin != HirOrigin::Written) { return; }
-        this.calls().hidden(named.definition, this.ctx.source.unit_module, span);
+        if (named.entries.length() == 1 && this.may_be_hidden(id, named.definition)) {
+            this.calls().hidden(named.definition, this.ctx.names.module_of_file(span.file), span, Option::None);
+        }
+    }
+
+    /// Refuse `chosen`, declared at `declared`, which `id` means of the
+    /// several functions `named`, where it is not visible here.
+    refuse_hidden_overload(&this, id: HirExpressionId, named: &NamedFunction, chosen: DefId, declared: SourceSpan, span: SourceSpan) -> void {
+        if (named.entries.length() > 1 && this.may_be_hidden(id, chosen)) {
+            this.calls().hidden(chosen, this.ctx.names.module_of_file(span.file), span, Option::Some(declared));
+        }
+    }
+
+    /// Whether `id`, which names the function `definition`, has to be asked
+    /// whether that is visible.  A generic body is checked for what its
+    /// copies share, and who may name a function is not asked there.
+    private may_be_hidden(&this, id: HirExpressionId, definition: DefId) -> boolean {
+        // Finding the module of a place is a lookup by its file's path.
+        return !this.is_open && this.owner.expression(id).origin == HirOrigin::Written
+            && this.ctx.names.declared_visibility(definition) != Visibility::Public && !this.calls_by_target(id);
     }
 
     // ---- A function as a value ----
@@ -122,7 +142,9 @@ implement struct BodyChecker {
         if (differ && !expected.is_valid()) {
             return this.refuse_undecided(id, path, &named.entries, named.signatures[0]);
         }
+        this.refuse_hidden_overload(id, named, this.ctx.decl_index.entry_definition(chosen), this.ctx.decl_index.entry_span(chosen), span);
         if (this.refuse_located(chosen, span)) { return TypeRef::invalid(); }
+        if (!expected.is_valid()) { this.results.only_ones.insert(id.index); }
         this.results.functions.insert(id.index, CalledFunction::Declared(chosen));
         return this.ctx.decl_index.entry_signature(chosen);
     }
@@ -174,7 +196,10 @@ implement struct BodyChecker {
         if (fitting.is_empty()) { return this.wait(id, "path"); }
         if (fitting.length() > 1) { return this.refuse_undecided(id, path, &fitting, example); }
         return match (&generic[chosen]) {
-            Option::Some(function_) => { this.generic_value(id, path, &function_, expected) }
+            Option::Some(function_) => {
+                this.refuse_hidden_overload(id, named, function_.definition, function_.declared, span);
+                this.generic_value(id, path, &function_, expected)
+            }
             Option::None            => { this.plain_value(id, path, named, expected) }
         };
     }
@@ -196,12 +221,19 @@ implement struct BodyChecker {
         return is_located;
     }
 
+    /// The type or the module that `path` begins with: as the program writes it, or
+    /// what `$` inserts there.
+    head_text(&this, path: &HirPath) -> string {
+        const given: TypeRef = if (this.owner.type_given(path).is_none()) { TypeRef::invalid() } else {
+            this.ctx.type_resolver.resolve_written_base(this.program, this.owner, path, &this.scope)
+        };
+        return if (given.is_valid()) { this.ctx.type_resolver.message_display(given) } else { this.ctx.resolve_str(path.name) };
+    }
+
     /// `path` as the program writes it last: the name of what it names,
     /// after its type's for a member of one.
     path_text(&this, path: &HirPath) -> string {
-        if (path.relative.length() == 1) {
-            return fmt::format("%s::%s", this.ctx.resolve_str(path.name), this.ctx.resolve_str(path.relative[0].name)).into_raw();
-        }
+        if (path.relative.length() == 1) { return f"{this.head_text(path)}::{this.ctx.resolve_str(path.relative[0].name)}".into_raw(); }
         return match (path.base) {
             ResBase::Def(named) => { this.ctx.intern_table.shown(this.ctx.defs.leaf_of(named)) }
             _                   => { "" }
@@ -247,6 +279,10 @@ implement struct BodyChecker {
                     }
                     _ => { }
                 }
+                if (this.refuse_piece_in_path(&path)) {
+                    for (mut i: i64 = 0; i < arguments.length(); i++) { this.expression(arguments[i], TypeRef::invalid()); }
+                    return TypeRef::invalid();
+                }
                 const meant: Option<NamedFunction> = if (this.pieces.contains(&id)) { this.pieces_builder(&path) } else { this.named_function(&path) };
                 match (meant) {
                     Option::Some(named) => {
@@ -260,13 +296,13 @@ implement struct BodyChecker {
                     }
                     Option::None        => { }
                 }
-                match (this.named_variant(&path)) {
-                    Option::Some(named) => { return this.variant_call(id, callee, &path, &named, arguments, expected); }
+                match (this.named_variant(&path, expected)) {
+                    Option::Some(named) => { return this.variant_call(id, callee, &path, &named, arguments); }
                     Option::None        => { }
                 }
                 const through: DefId = this.trait_of_path(&path);
                 if (through.is_valid()) { return this.trait_call(id, callee, &path, through, arguments, expected); }
-                if (!path.relative.is_empty() && !BodyChecker::type_constant(this.ctx, &path).is_valid()) { return this.static_call(id, callee, &path, arguments, expected); }
+                if (!path.relative.is_empty() && !this.constant_named(&path).is_valid()) { return this.static_call(id, callee, &path, arguments, expected); }
                 called = fmt::format("`%s`", this.path_text(&path)).into_raw();
             }
             HirExpressionKind::Local(local) => {
@@ -327,7 +363,7 @@ implement struct BodyChecker {
     written_call(&this, id: HirExpressionId, arguments: &[HirExpressionId]) -> WrittenCall {
         mut spans: [SourceSpan] = [];
         for (mut i: i64 = 0; i < arguments.length(); i++) { spans.push(this.owner.expression(arguments[i]).span); }
-        return WrittenCall { span: this.owner.expression(id).span, arguments: spans };
+        return WrittenCall { span: this.owner.expression(id).span, arguments: spans, is_chosen: this.chosen.contains(&id) };
     }
 
     /// Check the call `id` by `callee` of the function `named`, some of whose
@@ -347,7 +383,7 @@ implement struct BodyChecker {
                 Option::Some(function_) => {
                     has_generic = true;
                     if (function_.waits) { return Option::Some(this.wait(id, "call")); }
-                    if (function_.parameters.length() == arguments.length()) { generic.push(function_); }
+                    if (SignatureRules::takes_count(signature, arguments.length())) { generic.push(function_); }
                 }
                 Option::None => {
                     if (this.ctx.type_arena.contains_generic_param(named.signatures[i])) { return Option::Some(this.wait(id, "call")); }
@@ -374,9 +410,10 @@ implement struct BodyChecker {
         }
         if (generic.is_empty()) { return if (path.arguments.is_empty()) { Option::None } else { Option::Some(this.wait(id, "call")) }; }
         if (generic.length() == 1 && (plain.is_empty() || !path.arguments.is_empty())) {
+            this.refuse_hidden_overload(callee, named, generic[0].definition, generic[0].declared, span);
             return Option::Some(this.call_of_generic(id, callee, path, &generic[0], arguments, expected));
         }
-        return this.call_among_generic(id, callee, path, &named.signatures, &generic, &plain, &plain_spans, arguments, expected);
+        return this.call_among_generic(id, callee, path, named, &generic, &plain, &plain_spans, arguments, expected);
     }
 
     /// Check the call `id` of the function `named` by `callee`.  The one
@@ -412,9 +449,11 @@ implement struct BodyChecker {
         }
         const selected: i64 = rules.selected(&named.signatures, &this.called_types(&given));
         if (selected < 0) {
-            this.calls().no_overload(&call, name, &named.signatures, &given, this.any_literal(arguments));
+            this.calls().no_overload(&call, name, &named.signatures, &given, &this.are_literals(arguments));
             return TypeRef::invalid();
         }
+        this.refuse_hidden_overload(callee, named, declared.entry_definition(named.entries[selected]), declared.entry_span(named.entries[selected]),
+            this.owner.expression(id).span);
         const chosen: FunctionType* = rules.function(named.signatures[selected]);
         const form: FormCalled = this.form_called(named, selected, name, arguments, &given);
         this.convert_arguments(arguments, &given, &this.parameters_of(form, &chosen.param_types, &given));
@@ -440,15 +479,33 @@ implement struct BodyChecker {
         return this.signature_rules().function(signature).return_type;
     }
 
-    /// Whether a number's literal is among `arguments`.
-    any_literal(&this, arguments: &[HirExpressionId]) -> boolean {
+    /// Whether each of `arguments` is a number's literal.
+    are_literals(&this, arguments: &[HirExpressionId]) -> [boolean] {
+        mut literals: [boolean] = [];
         for (mut i: i64 = 0; i < arguments.length(); i++) {
-            match (this.constant_of(arguments[i])) {
-                Option::Some(constant) => { if (constant.read_as_literal().is_literal()) { return true; } }
-                Option::None           => { }
-            }
+            literals.push(match (this.constant_of(arguments[i])) {
+                Option::Some(constant) => { constant.read_as_literal().is_literal() }
+                Option::None           => { false }
+            });
         }
-        return false;
+        return literals;
+    }
+
+    /// Why the argument `id` for `place`, of type `given`, is refused where that
+    /// is simply another type than `wanted`.
+    unlike_reason(&this, place: &ArgumentPlace, id: HirExpressionId, given: TypeRef, wanted: TypeRef) -> string {
+        const dereferences: DefId = this.ctx.declared.wellknown(LangItem::Deref);
+        match (place) {
+            ArgumentPlace::CalledOn(name, _) if (dereferences.is_valid() && this.ctx.type_arena.kind_of(wanted) == TypeKind::Reference) => {
+                const held: TypeRef = this.ctx.type_resolver.recorded_member(given, AssociatedType { declared_in: dereferences, slot: 0 }, &[]);
+                if (held.is_valid() && held == this.checker.behind_indirections(wanted)) {
+                    const value: string = this.ctx.source_text(this.owner.expression(id).span);
+                    return f"a macro is called on the value that is written, not on what it leads to: write `(*{value}).{name}!(...)`".into_raw();
+                }
+            }
+            _ => { }
+        }
+        return place.not_as_declared();
     }
 
     /// Check the format of a call of `callee`, where that is a function
@@ -513,10 +570,7 @@ implement struct BodyChecker {
             Option::None => { this.expression(id, if (this.is_typed_by_parameter(id, wanted)) { wanted } else { nothing }) }
         };
         if (this.ctx.diagnostics.errors_since(before) > 0) { return nothing; }
-        if (this.ctx.type_arena.kind_of(given) != TypeKind::Void || !given.is_valid()) { return given; }
-        this.refusals.no_value(&this.written_value(id));
-        this.results.expressions[id.index as i64] = nothing;
-        return nothing;
+        return if (this.refuse_no_value(id, given)) { nothing } else { given };
     }
 
     /// Whether `id` is an f-string passed for a `fmt::Arguments`, which
@@ -588,14 +642,15 @@ implement struct BodyChecker {
         const is_function: boolean = arena.kind_of(wanted) == TypeKind::Function;
         return match (&this.owner.expression(id).kind) {
             HirExpressionKind::Array(_) | HirExpressionKind::Tuple(_) | HirExpressionKind::Struct(_, _) | HirExpressionKind::Call(_, _)
-            | HirExpressionKind::MethodCall(_) | HirExpressionKind::QualifiedPath(_, _) | HirExpressionKind::Match(_, _) => { true }
+            | HirExpressionKind::MethodCall(_) | HirExpressionKind::QualifiedPath(_, _) | HirExpressionKind::Match(_, _)
+            | HirExpressionKind::Site(_) | HirExpressionKind::Choice(_) | HirExpressionKind::Run(_) => { true }
             HirExpressionKind::If(_, _, otherwise) => { otherwise.is_some() }
             HirExpressionKind::Path(path)          => { is_function || this.named_function(&path).is_none() }
             HirExpressionKind::Literal(literal)    => { is_function && literal.kind == LiteralKind::Null }
             HirExpressionKind::Borrow(place)       => {
                 match (&this.owner.expression(place).kind) {
                     HirExpressionKind::Array(_)   => { true }
-                    HirExpressionKind::Literal(_) => { arena.kind_of(wanted) == TypeKind::Reference }
+                    HirExpressionKind::Literal(_) | HirExpressionKind::Choice(_) => { arena.kind_of(wanted) == TypeKind::Reference }
                     _                             => {
                         arena.kind_of(wanted) == TypeKind::Reference && this.is_typed_by_parameter(place, arena.pointee_of(wanted))
                     }
@@ -611,7 +666,7 @@ implement struct BodyChecker {
     /// Hold each argument, of the type `given`, to the parameter it is
     /// passed for.
     give_arguments(mut &this, arguments: &[HirExpressionId], given: &[TypeRef], wanted: &[TypeRef]) -> void {
-        for (mut i: i64 = 0; i < wanted.length(); i++) { this.give_argument(i, arguments[i], given[i], wanted[i]); }
+        for (mut i: i64 = 0; i < wanted.length(); i++) { this.give_argument(&ArgumentPlace::InOrder(i), arguments[i], given[i], wanted[i]); }
     }
 
     /// Make each argument, of the type `given`, what the parameter that is
@@ -620,7 +675,7 @@ implement struct BodyChecker {
         for (mut i: i64 = 0; i < wanted.length(); i++) {
             if (!given[i].is_valid()) { continue; }
             const passed: TypeRef = this.borrowed_as(arguments[i], given[i], wanted[i]);
-            if (passed.is_valid() && passed != wanted[i]) { this.settle(arguments[i], &this.taken_as(i, arguments[i], passed, wanted[i])); }
+            if (passed.is_valid() && passed != wanted[i]) { this.settle(arguments[i], &this.taken_as(&ArgumentPlace::InOrder(i), arguments[i], passed, wanted[i])); }
         }
     }
 
@@ -633,43 +688,43 @@ implement struct BodyChecker {
         };
     }
 
-    /// Make the argument `id` at `position`, of type `own`, one of the type
-    /// `wanted` its parameter has, or refuse it.
-    private give_argument(mut &this, position: i64, id: HirExpressionId, own: TypeRef, wanted: TypeRef) -> void {
+    /// Make the argument `id`, given for `place` and of type `own`, one of the
+    /// type `wanted` its parameter has, or refuse it.
+    give_argument(mut &this, place: &ArgumentPlace, id: HirExpressionId, own: TypeRef, wanted: TypeRef) -> void {
         if (!own.is_valid() || !wanted.is_valid()) { return; }
         const given: TypeRef = this.borrowed_as(id, own, wanted);
-        if (given.is_valid() && given != wanted) { this.settle(id, &this.argument_coercion(position, id, given, wanted)); }
+        if (given.is_valid() && given != wanted) { this.settle(id, &this.argument_coercion(place, id, given, wanted)); }
     }
 
-    /// How the argument `id` at `position`, of type `own`, becomes one of
-    /// the type `declared` its parameter has.  One that does not is refused.
-    argument_coercion(mut &this, position: i64, id: HirExpressionId, own: TypeRef, declared: TypeRef) -> Coercion {
+    /// How the argument `id`, given for `place` and of type `own`, becomes one
+    /// of the type `declared` its parameter has.  One that does not is refused.
+    argument_coercion(mut &this, place: &ArgumentPlace, id: HirExpressionId, own: TypeRef, declared: TypeRef) -> Coercion {
         const given: TypeRef = this.as_bounds_give(own);
         const wanted: TypeRef = this.as_bounds_give(declared);
         if (given == wanted) { return Coercion::Made([]); }
         // A value passed for a pointer to its own type is judged whatever
         // the type is: no copy of the body gives the value an address.
         if (!this.checker.value_for_pointer(given, wanted) && (!this.is_judged(given) || !this.is_judged(wanted))) { return Coercion::Left; }
-        const reason: string = match (this.calls().argument_fit(position, given, wanted, this.is_held(id, wanted))) {
+        const reason: string = match (this.calls().argument_fit(place, given, wanted, this.is_held(id, wanted))) {
             ArgumentFit::Refused(by)                => { by }
             ArgumentFit::Taken | ArgumentFit::Unlike => {
-                match (this.taken_as(position, id, given, wanted)) {
+                match (this.taken_as(place, id, given, wanted)) {
                     Coercion::Mismatch => { }
                     made               => { return made; }
                 }
-                CallRefusals::not_as_declared(position)
+                this.unlike_reason(place, id, own, declared)
             }
         };
         this.refusals.mismatch(ErrorCode::E0214_ARGUMENT_MISMATCH, this.owner.expression(id).span, declared,
-            this.ctx.type_resolver.message_display(declared), own, reason, SourceSpan::none(), &Option::Some(this.written_value(id)));
+            this.ctx.type_resolver.message_display(declared), own, reason, place.declared(), &Option::Some(this.written_value(id)));
         return Coercion::Left;
     }
 
-    /// How the argument `id` at `position`, of type `given`, becomes one of
+    /// How the argument `id` for `place`, of type `given`, becomes one of
     /// the type `wanted`: as it is, through a trait, as the same address
     /// written another way, or by a function registered for the two.
-    private taken_as(mut &this, position: i64, id: HirExpressionId, given: TypeRef, wanted: TypeRef) -> Coercion {
-        match (this.calls().argument_fit(position, given, wanted, this.is_held(id, wanted))) {
+    private taken_as(mut &this, place: &ArgumentPlace, id: HirExpressionId, given: TypeRef, wanted: TypeRef) -> Coercion {
+        match (this.calls().argument_fit(place, given, wanted, this.is_held(id, wanted))) {
             ArgumentFit::Taken => { return this.passed_as(id, given, wanted); }
             _                  => { }
         }

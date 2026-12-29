@@ -13,13 +13,14 @@ namespace compiler::analysis::analysis;
 
 import compiler::analysis::{ CheckedAnswers, Target };
 import compiler::ast::{
-    BinaryExpr, DeclarationNode, DeclKind, DestructureBinding, ExpressionNode, ExprKind, ForInStmt, FunctionDecl, ImplBlock, NamedAnnotation, NodeId,
-    OptionalAnnotation, Pattern, PatternBinding, PatternKind, StructExpr, TypeAnnotation,
+    BinaryExpr, CodePass, DeclarationNode, DeclKind, DestructureBinding, ExpressionNode, ExprKind, ForInStmt, FunctionDecl, ImplBlock, Listed, MacroDecl, NamedAnnotation, NodeId,
+    NodeInPass, OptionalAnnotation, Pattern, PatternBinding, PatternKind, TypeAnnotation, WrittenName,
 };
+import compiler::hir::{ HirEnvironments, HirItem, HirItemKind, HirLowering, HirMemberCode };
 import compiler::typeck::{ CompilationContext };
 import compiler::modules::{ ModulePath };
 import compiler::types::{ FamilyOwner, OverloadId, TypeRef };
-import compiler::names::{ DefId, Res, ResBase, ResSlot, SymbolStr };
+import compiler::names::{ DefId, Res, ResBase, ResSlot, SymbolID, SymbolStr };
 import compiler::resolver::{ Reading };
 import compiler::types;
 import compiler::types::type_base;
@@ -30,6 +31,12 @@ type struct ImportedName {
     /// definitions has one `ImportedName` for each.
     entry:  i64;
     target: Target;
+}
+
+/// A field or a variant of a type, and the pass it is in.
+type struct WrittenMember {
+    declaration: DeclarationNode*;
+    pass:        CodePass;
 }
 
 type struct Analysis {
@@ -47,12 +54,28 @@ type struct Analysis {
     }
 
     /// What the name an expression starts with names: an identifier, the
-    /// type of a `new` or of a struct literal, or a path's scope.
-    name_target(&this, e: ExpressionNode*) -> Target {
+    /// type of a `new` or of a struct literal, a path's scope, or the
+    /// parameter an argument is given to by name.  `call` is the call `e` is
+    /// the callee or an argument of, or null: of several macros of one name,
+    /// the types of what it gives say which it is.  It is the struct literal for
+    /// a field that a form among its fields gives.
+    name_target(&this, e: ExpressionNode*, call: ExpressionNode*) -> Target {
         return match (e.kind) {
-            ExprKind::Identifier(_)      => { this.named(e.id) }
+            ExprKind::Identifier(_)      => {
+                match (this.checked().macro_called(call)) {
+                    Option::Some(called) => { Target::of_def(called.definition) }
+                    Option::None         => { this.named(e.id) }
+                }
+            }
             ExprKind::New(_)             => { this.named(e.id) }
             ExprKind::Struct(_)          => { this.named(e.id) }
+            ExprKind::NamedArgument(given) if (ExpressionNode::struct_of(call) != null) => { this.initialized_field(call, &given.name, given.value) }
+            ExprKind::NamedArgument(_)   => {
+                match (this.ctx.resolutions.parameter_given(CodePass::as_written().of(e.id))) {
+                    Option::Some(parameter) => { this.bound(parameter) }
+                    Option::None            => { this.checked().parameter_given(e, call) }
+                }
+            }
             ExprKind::ScopeResolution(_) => {
                 match (this.reading(e.id)) {
                     Option::Some(Reading::ThisType(owner, _)) => { Analysis::base_target(owner) }
@@ -78,24 +101,26 @@ type struct Analysis {
     /// the call `e` is the callee of, or null.
     member_target(&this, e: ExpressionNode*, call: ExpressionNode*) -> Target {
         return match (e.kind) {
-            ExprKind::ScopeResolution(_) => { this.path_member(e) }
+            ExprKind::ScopeResolution(_) => {
+                match (this.checked().macro_called(call)) {
+                    Option::Some(called) => { Target::of_def(called.definition) }
+                    Option::None         => { this.path_member(e) }
+                }
+            }
             ExprKind::MemberAccess(_)    => { this.checked().accessed_member(e, call) }
             _                            => { Target::Nothing }
         };
     }
 
     private path_member(&this, e: ExpressionNode*) -> Target {
-        const declared: DefId = this.ctx.resolutions.member(e.id);
+        const declared: DefId = this.ctx.resolutions.member(CodePass::as_written().of(e.id));
         if (declared.is_valid()) { return Target::Def(declared); }
         return this.checked().path_member(e);
     }
 
-    /// The field entry `index` of the struct literal `e` gives a value.
-    initialized_field(&this, e: ExpressionNode*, index: i64) -> Target {
-        const literal: StructExpr* = ExpressionNode::struct_of(e);
-        if (literal == null) { return Target::Nothing; }
-        return this.checked().initialized_field(e, index);
-    }
+    /// The field `name` that the struct literal `e` gives `value`, which is written in it
+    /// or in a form among its fields.
+    initialized_field(&this, e: ExpressionNode*, name: &WrittenName, value: ExpressionNode*) -> Target { return this.checked().initialized_field(e, name, value); }
 
     // -- Written types --
 
@@ -114,12 +139,12 @@ type struct Analysis {
             PatternKind::Binding(_) => {
                 match (this.reading(p.id)) {
                     Option::Some(Reading::ConstantPattern(constant)) => { Analysis::answer_target(constant) }
-                    _ => { this.bound(p.id) }
+                    _ => { this.bound(CodePass::as_written().of(p.id)) }
                 }
             }
             PatternKind::Enum(n) => {
                 match (this.reading(p.id)) {
-                    Option::Some(Reading::ConstantPath(_)) => { this.name_target(n.written_path) }
+                    Option::Some(Reading::ConstantPath(_)) => { this.name_target(n.written_path, null) }
                     _ => { this.named(p.id) }
                 }
             }
@@ -148,7 +173,7 @@ type struct Analysis {
     pattern_type(&this, p: Pattern*) -> TypeRef {
         match (p.kind) {
             PatternKind::Binding(_) => {
-                return this.checked().binding_type(this.ctx.resolutions.binding(p.id));
+                return this.checked().binding_type(this.ctx.resolutions.binding(CodePass::as_written().of(p.id)));
             }
             _ => { return TypeRef::invalid(); }
         }
@@ -159,40 +184,44 @@ type struct Analysis {
     element_target(&this, element: PatternBinding*) -> Target {
         return match (this.reading(element.id)) {
             Option::Some(Reading::ConstantElement(constant)) => { Analysis::answer_target(constant) }
-            _                                                => { this.bound(element.id) }
+            _                                                => { this.bound(CodePass::as_written().of(element.id)) }
         };
     }
 
     element_type(&this, element: PatternBinding*) -> TypeRef {
-        return this.checked().binding_type(this.ctx.resolutions.binding(element.id));
+        return this.checked().binding_type(this.ctx.resolutions.binding(CodePass::as_written().of(element.id)));
     }
 
     /// The binding a destructuring declares for one part.
-    destructured_target(&this, part: &DestructureBinding) -> Target { return this.bound(part.id); }
+    destructured_target(&this, part: &DestructureBinding) -> Target { return this.bound(CodePass::as_written().of(part.id)); }
 
     /// The binding a `for` loop declares for each item by a name; nothing
     /// for a loop that takes the item apart.
     loop_target(&this, loop_: ForInStmt*) -> Target {
         if (loop_.pattern != null) { return Target::Nothing; }
-        return this.bound(loop_.binding);
+        return this.bound(CodePass::as_written().of(loop_.binding));
     }
 
     loop_type(&this, loop_: ForInStmt*) -> TypeRef {
-        return this.checked().binding_type(this.ctx.resolutions.binding(loop_.binding));
+        return this.checked().binding_type(this.ctx.resolutions.binding(CodePass::as_written().of(loop_.binding)));
     }
 
     destructured_type(&this, part: &DestructureBinding) -> TypeRef {
-        return this.checked().binding_type(this.ctx.resolutions.binding(part.id));
+        return this.checked().binding_type(this.ctx.resolutions.binding(CodePass::as_written().of(part.id)));
     }
 
     // -- Declarations --
+
+    /// The type of the local, the parameter or the pattern's name `binding`;
+    /// invalid when the compiler gave it none.
+    binding_type(&this, binding: SymbolID) -> TypeRef { return this.checked().binding_type(binding); }
 
     /// What `d` declares.
     declared_target(&this, d: DeclarationNode*) -> Target {
         if (d == null) { return Target::Nothing; }
         match (d.kind) {
             DeclKind::Variable(n) => {
-                if (!n.is_global) { return this.bound(d.id); }
+                if (!n.is_global) { return this.bound(CodePass::as_written().of(d.id)); }
             }
             _ => { }
         }
@@ -203,18 +232,19 @@ type struct Analysis {
     declared_def(&this, d: DeclarationNode*) -> DefId {
         if (d == null) { return DefId::invalid(); }
         return match (d.kind) {
-            DeclKind::Function(_)  => { this.ctx.resolutions.definition(d.id) }
+            DeclKind::Function(_)  => { this.ctx.resolutions.definition(CodePass::as_written().of(d.id)) }
             DeclKind::Method(n)    => { this.declared_def(n.func) }
-            DeclKind::Intrinsic(_) => { this.ctx.resolutions.definition(d.id) }
-            DeclKind::TypeAlias(_) => { this.ctx.resolutions.definition(d.id) }
-            DeclKind::Enum(_)      => { this.ctx.resolutions.definition(d.id) }
-            DeclKind::Trait(_)     => { this.ctx.resolutions.definition(d.id) }
-            DeclKind::Union(_)     => { this.ctx.resolutions.definition(d.id) }
-            DeclKind::Struct(_)    => { this.ctx.resolutions.definition(d.id) }
-            DeclKind::Variable(_)  => { this.ctx.resolutions.definition(d.id) }
+            DeclKind::Intrinsic(_) => { this.ctx.resolutions.definition(CodePass::as_written().of(d.id)) }
+            DeclKind::Macro(_)     => { this.ctx.resolutions.definition(CodePass::as_written().of(d.id)) }
+            DeclKind::TypeAlias(_) => { this.ctx.resolutions.definition(CodePass::as_written().of(d.id)) }
+            DeclKind::Enum(_)      => { this.ctx.resolutions.definition(CodePass::as_written().of(d.id)) }
+            DeclKind::Trait(_)     => { this.ctx.resolutions.definition(CodePass::as_written().of(d.id)) }
+            DeclKind::Union(_)     => { this.ctx.resolutions.definition(CodePass::as_written().of(d.id)) }
+            DeclKind::Struct(_)    => { this.ctx.resolutions.definition(CodePass::as_written().of(d.id)) }
+            DeclKind::Variable(_)  => { this.ctx.resolutions.definition(CodePass::as_written().of(d.id)) }
             DeclKind::Import(_) | DeclKind::Module(_) | DeclKind::Variant(_)
             | DeclKind::Extern(_) | DeclKind::Destructure(_) | DeclKind::Field(_)
-            | DeclKind::GenericParam(_) | DeclKind::Impl(_) => { DefId::invalid() }
+            | DeclKind::GenericParam(_) | DeclKind::Impl(_) | DeclKind::Form(_) => { DefId::invalid() }
         };
     }
 
@@ -223,6 +253,9 @@ type struct Analysis {
         if (d == null) { return TypeRef::invalid(); }
         return this.checked().declared_type(d);
     }
+
+    /// The type of the field at `position` in the struct or the union `owner`.
+    field_type(&this, owner: DefId, position: i64) -> TypeRef { return this.checked().type_of_field(owner, position); }
 
     /// The type the function or the intrinsic `d` returns.
     return_type(&this, d: DeclarationNode*) -> TypeRef {
@@ -266,7 +299,7 @@ type struct Analysis {
     }
 
     /// The module the path of the import `declaration` names, or none.
-    imported_module(&this, declaration: DeclarationNode*) -> ModulePath { return this.ctx.resolutions.imported_from(declaration.id); }
+    imported_module(&this, declaration: DeclarationNode*) -> ModulePath { return this.ctx.resolutions.imported_from(CodePass::as_written().of(declaration.id)); }
 
     /// The definition of module `m`; nothing when `m` is none.
     module_target(&this, m: ModulePath) -> Target {
@@ -277,7 +310,7 @@ type struct Analysis {
     /// Each definition the brace entries of the import `d` bound.
     imported_names(&this, d: DeclarationNode*) -> [ImportedName] {
         mut out: [ImportedName] = [];
-        match (this.ctx.resolutions.imported(d.id)) {
+        match (this.ctx.resolutions.imported(CodePass::as_written().of(d.id))) {
             Option::Some(names) => {
                 for (mut i: i64 = 0; i < names.definitions.length(); i++) {
                     out.push(ImportedName { entry: names.entries[i], target: Target::of_def(names.definitions[i]) });
@@ -350,17 +383,20 @@ type struct Analysis {
 
     /// How the name layer had `node` read, when it left that to a name.
     private reading(&this, node: NodeId) -> Option<Reading> {
-        return match (this.ctx.resolutions.reading(node)) {
+        return match (this.ctx.resolutions.reading(CodePass::as_written().of(node))) {
             Option::Some(reading) => { Option::Some(*reading) }
             Option::None          => { Option::None }
         };
     }
 
     /// What the name layer had the name `node` writes name.
-    private named(&this, node: NodeId) -> Target { return this.resolved(&this.ctx.resolutions.name(node)); }
+    private named(&this, node: NodeId) -> Target { return this.resolved(&this.ctx.resolutions.name(CodePass::as_written().of(node))); }
 
-    /// The local the binding `node` declares.
-    private bound(&this, node: NodeId) -> Target { return Target::Local(this.ctx.resolutions.binding(node)); }
+    /// The local the binding `node` declares; nothing where it declares none.
+    private bound(&this, node: NodeInPass) -> Target {
+        const symbol: SymbolID = this.ctx.resolutions.binding(node);
+        return if (symbol.is_valid()) { Target::Local(symbol) } else { Target::Nothing };
+    }
 
     private checked(&this) -> CheckedAnswers {
         return CheckedAnswers { analysis: Analysis::of(this.ctx), checked: this.ctx.checked_program };
@@ -370,10 +406,107 @@ type struct Analysis {
         return if (owner.is_valid()) { Target::Variant(owner, ordinal) } else { Target::Nothing };
     }
 
+    /// The fields or the variants of the type `owner`, each at its position: those an
+    /// attribute gave it, where one did.
+    members_of(&this, owner: DefId) -> [WrittenMember] {
+        mut members: [WrittenMember] = [];
+        if (!owner.is_valid()) { return members; }
+        const given: Option<&HirItem> = this.given_contents(owner);
+        if (given.is_some()) {
+            const environments: &HirEnvironments = &this.ctx.pasting.lowering.environments;
+            match (&given.unwrap().kind) {
+                HirItemKind::Struct(held) | HirItemKind::Union(held) => {
+                    for (field in held.fields.iterate_references()) {
+                        const code: HirMemberCode = field.code.unwrap();
+                        members.push(WrittenMember { declaration: code.declaration, pass: environments.pass_over(code.environment) });
+                    }
+                }
+                HirItemKind::Enum(held)   => {
+                    for (variant in held.variants.iterate_references()) { members.push(WrittenMember { declaration: variant.code.declaration, pass: environments.pass_over(variant.code.environment) }); }
+                }
+                _                         => { }
+            }
+            return members;
+        }
+        const written: DeclarationNode* = this.ctx.declared.declaration_of(owner);
+        const pass: CodePass = this.ctx.declared.pass_of(owner);
+        const listed: &[Listed<DeclarationNode>] = match (Analysis::contents_written(written)) { Option::Some(held) => { held } Option::None => { return members; } };
+        for (each in listed.iterate_references()) {
+            const (declaration, within): (DeclarationNode*, CodePass) = each.at(pass);
+            members.push(WrittenMember { declaration: declaration, pass: within });
+        }
+        return members;
+    }
+
+    /// The type `owner` where an attribute gave it what it holds, or left it as it was.
+    private given_contents(&this, owner: DefId) -> Option<&HirItem> {
+        const item: &HirItem = &this.ctx.program.owner(this.ctx.program.owner_of(this.ctx.defs.table_key(owner))?).item;
+        return if (item.original.is_some() && item.signature().is_none()) { Option::Some(item) } else { Option::None };
+    }
+
+    /// The fields or the variants that `d` is written with; none for what is no type.
+    private static contents_written(d: DeclarationNode*) -> Option<&[Listed<DeclarationNode>]> {
+        if (d == null) { return Option::None; }
+        return match (d.kind) {
+            DeclKind::Struct(held) => { Option::Some(&held.fields) }
+            DeclKind::Union(held)  => { Option::Some(&held.fields) }
+            DeclKind::Enum(held)   => { Option::Some(&held.variants) }
+            _                      => { Option::None }
+        };
+    }
+
+    /// The field or the variant `member`, which is written in `holder`: a type, or what an
+    /// attribute gives the types it is on, of which it is that of the first.
+    member_target(&this, holder: DeclarationNode*, member: DeclarationNode*) -> Target {
+        if (!HirLowering::gives_contents(holder)) { return this.member_in(this.declared_def(holder), member); }
+        for (owner in this.ctx.program.written_owners().iter()) {
+            const item: &HirItem = &this.ctx.program.owner(owner).item;
+            if (item.original.is_none() || item.signature().is_some()) { continue; }
+            const found: Target = this.member_in(item.definition, member);
+            if (!found.is_nothing()) { return found; }
+        }
+        return Target::Nothing;
+    }
+
+    /// The member of the type `owner` that `member` is, where it is one.
+    private member_in(&this, owner: DefId, member: DeclarationNode*) -> Target {
+        if (!owner.is_valid()) { return Target::Nothing; }
+        const position: Option<i64> = if (this.given_contents(owner).is_some()) {
+            this.members_of(owner).iterate_references().position((each: &WrittenMember) -> boolean { return each.declaration == member; })
+        } else {
+            match (Analysis::contents_written(this.ctx.declared.declaration_of(owner))) {
+                Option::Some(held) => { held.iterate_references().position((each: &Listed<DeclarationNode>) -> boolean { return each.in_any() == member; }) }
+                Option::None       => { Option::None }
+            }
+        };
+        const at: i64 = match (position) {
+            Option::Some(found) => { found }
+            Option::None        => { return Target::Nothing; }
+        };
+        return if (DeclarationNode::variant_of(member) != null) { Target::Variant(owner, at) } else { Target::Field(owner, at) };
+    }
+
+    /// Whether `a` and `b` name one thing: a field that an attribute gives several types
+    /// is one, written in the attribute.
+    are_one(&this, a: &Target, b: &Target) -> boolean {
+        if (a.same(b)) { return true; }
+        const (of, at, other, other_at): (DefId, i64, DefId, i64) = match (a) {
+            Target::Field(owner, index)   => { match (b) { Target::Field(second, position) => { (owner, index, second, position) } _ => { return false; } } }
+            Target::Variant(owner, index) => { match (b) { Target::Variant(second, position) => { (owner, index, second, position) } _ => { return false; } } }
+            _                             => { return false; }
+        };
+        if (of == other || this.given_contents(of).is_none() || this.given_contents(other).is_none()) { return false; }
+        const (first, second): ([WrittenMember], [WrittenMember]) = (this.members_of(of), this.members_of(other));
+        return at < first.length() && other_at < second.length() && first[at].declaration == second[other_at].declaration;
+    }
+
     /// Field `index` of the type `ty` carries.
     field_target(&this, ty: TypeRef, index: i64) -> Target {
         const owner: DefId = this.carried_def(ty);
         if (!owner.is_valid()) { return Target::Nothing; }
+        const attribute: MacroDecl* = DeclarationNode::macro_of(this.ctx.declared.declaration_of(owner));
+        // What an attribute holds is named by its parameters.
+        if (attribute != null) { return this.bound(this.ctx.declared.pass_of(owner).of(attribute.parameters[index].id)); }
         return Target::Field(owner, index);
     }
 

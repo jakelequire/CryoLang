@@ -6,32 +6,35 @@
 namespace compiler::mir::instances;
 
 import compiler::mir::{
-    ArrayMethod, Coroutine, InstanceOwner, InstanceRefusals, INSTANTIATION_DEPTH_LIMIT, InstantiationDepth, MetInstance, MirBodies, MirInstance, MirPart,
-    UsedCallee,
+    ArrayMethod, Coroutine, InstanceEntries, InstanceOwner, InstanceRefusals, MetInstance, MirBodies, MirInstance, MirPart,
+    SharedMir, UsedCallee,
 };
 import compiler::ast::{ Directive, ReceiverForm };
-import compiler::declarations::{ InstanceTypes, LinkNames, NamedDefinition, TypeBounds, UnmetClause };
+import compiler::declarations::{ InstanceTypes, ItemScope, LinkNames, NamedDefinition, TypeBounds, UnmetClause };
 import compiler::diag::{ SourceSpan };
-import compiler::typeck::{ CalledFunction, CompilationContext };
-import compiler::hir::{ HirItem, HirItemKind, HirProgram, HirSignature, OwnerId };
+import compiler::typeck::{ CalledFunction, CompilationContext, INSTANTIATION_DEPTH_LIMIT, InstantiationDepth };
+import compiler::hir::{ HirItem, HirItemKind, HirOwner, HirProgram, HirSignature, OwnerId };
 import compiler::modules::{ ModulePath };
 import compiler::types::{
-    AsyncFuture, DeclarationIndex, EntryCopy, MethodRegistration, OverloadId, ReceiverKind, RefMutability, TypeArena, TypeKey, TypeKind, TypeRef,
-    TypeSubstitution,
+    AsyncFuture, DeclarationIndex, EntryCopy, MethodRegistration, OverloadId, ReceiverKind, RefMutability, ResolutionContext, TypeArena, TypeKind,
+    TypeRef, TypeSubstitution,
 };
-import compiler::names::{ DefId, DefKind, InternTable, LangItem, SymbolStr };
+import compiler::names::{ DefId, DefKey, DefKind, InternTable, LangItem, SymbolStr };
 import compiler::thir::{
-    BodyInstance, FunctionInstance, FunctionInstances, GivenImplementation, ThirBody, ThirBuilder, ThirFunctionUse, ThirProgram, UsedFunction,
+    WhileCompiling,
+    BodyInstance, BodyOwner, FunctionInstance, FunctionInstances, GivenImplementation, ThirBody, ThirBuilder, ThirFunctionUse, ThirProgram, UsedFunction,
 };
+import std::alloc::allocator::{ GlobalAllocator };
+import std::core::hash::{ FnvHasher };
 import std::collections::hashmap::{ HashMap };
 import std::collections::hashset::{ HashSet };
 import std::collections::str::{ Str };
 import std::core::intrinsics;
 
-/// The function `entry`: a body built from `source`, where its type parameters stand
-/// for what `bindings` says.
+/// The function or the global `owner`: a body built from `source`, where its
+/// type parameters stand for what `bindings` says.
 type struct InstanceOfWritten {
-    entry:    OverloadId;
+    owner:    BodyOwner;
     source:   ThirBody*;
     /// Which of the bodies built from it.
     part:     MirPart;
@@ -115,13 +118,14 @@ type struct InstanceSignature {
 type struct MirInstances {
     ctx:       mut CompilationContext*;
     program:   mut ThirProgram*;
+    entries:   mut InstanceEntries*;
     bodies:    mut MirBodies*;
     functions: FunctionInstances;
     /// The depth of the instance being built; 0 for a body that is none.
     depth:     i64;
     /// The types judged so far, and those of them refused.
-    judged:    HashSet<u64>;
-    unusable:  HashSet<u64>;
+    judged:    HashSet<u64, GlobalAllocator, FnvHasher>;
+    unusable:  HashSet<u64, GlobalAllocator, FnvHasher>;
     /// The instances of generic types among those that are not, and how many
     /// of them have had every method asked for.
     met:       [MetInstance];
@@ -129,31 +133,45 @@ type struct MirInstances {
     /// Every function and every table asked for, in the order they were.
     placed:    [PlacedFunction];
     tables:    [PlacedTable];
+    /// Whether something asked for has no body though it is written with one:
+    /// it was refused, or its check has not ended.
+    lacks_body: boolean;
 private:
-    /// The entry of each instance, by its function and the types it is at.
-    entries:   HashMap<u64, OverloadId>;
+    /// Whether each function that runs as it is written, and each global, is
+    /// asked for where it is met: the program is of what it is asked for and
+    /// not of everything written.
+    takes_written: boolean;
+    /// The instances met so far, by what tells each from another, and the
+    /// closures and the futures whose calls and polls were.
+    begun:     HashSet<u64, GlobalAllocator, FnvHasher>;
+    called:    HashSet<u64, GlobalAllocator, FnvHasher>;
+    polled:    HashSet<u64, GlobalAllocator, FnvHasher>;
+    /// The globals met so far, where they are asked for.
+    read:      HashSet<DefKey, GlobalAllocator, FnvHasher>;
     waiting:   [WaitingInstance];
     /// The instances whose types do not meet a where-clause.
-    unmet:     HashSet<u64>;
+    unmet:     HashSet<u64, GlobalAllocator, FnvHasher>;
     refused:   boolean;
-    /// The definition of what a call of each closure runs, by the type
-    /// declaring what the closure holds.
-    calls:     HashMap<TypeKey, DefId>;
-    /// The `poll` of each future placed so far.
-    polls:     HashMap<TypeKey, OverloadId>;
+    /// What each chain with no end was refused at: no other copy of it is made, or one
+    /// that asks for two would be built at every depth up to the limit.
+    endless:   HashSet<DefKey, GlobalAllocator, FnvHasher>;
+    /// Where each table is among them, by its symbol.
+    table_positions: HashMap<u32, i64, GlobalAllocator, FnvHasher>;
     /// The types released and the trait objects made so far.
-    asked:     HashSet<u64>;
+    asked:     HashSet<u64, GlobalAllocator, FnvHasher>;
     /// The copies linked under a name written for them.
     named:     [NamedDefinition];
-    /// The functions of the library archive met so far.
-    reached:   HashSet<OverloadId>;
+    /// The functions that run as they are written met so far, where they are
+    /// asked for: every one, or those of the library archive.
+    reached:   HashSet<OverloadId, GlobalAllocator, FnvHasher>;
 
 public:
-    static new(ctx: mut CompilationContext*, program: mut ThirProgram*, bodies: mut MirBodies*) -> MirInstances {
+    static new(ctx: mut CompilationContext*, shared: mut SharedMir*, bodies: mut MirBodies*, takes_written: boolean) -> MirInstances {
         return MirInstances {
-            ctx: ctx, program: program, bodies: bodies, functions: FunctionInstances::new(ctx), depth: 0,
-            entries: HashMap::<u64, OverloadId>::new(), waiting: [], unmet: HashSet::<u64>::new(), refused: false, calls: HashMap::<TypeKey, DefId>::new(), polls: HashMap::<TypeKey, OverloadId>::new(), asked: HashSet::<u64>::new(),
-            judged: HashSet::<u64>::new(), unusable: HashSet::<u64>::new(), met: [], completed: 0, placed: [], tables: [], named: [], reached: HashSet::<OverloadId>::new(),
+            ctx: ctx, program: &shared.thir, entries: &shared.entries, bodies: bodies, functions: FunctionInstances::new(ctx), depth: 0,
+            takes_written: takes_written, begun: HashSet::<u64, GlobalAllocator, FnvHasher>::new(), called: HashSet::<u64, GlobalAllocator, FnvHasher>::new(), polled: HashSet::<u64, GlobalAllocator, FnvHasher>::new(), read: HashSet::<DefKey, GlobalAllocator, FnvHasher>::new(),
+            waiting: [], unmet: HashSet::<u64, GlobalAllocator, FnvHasher>::new(), refused: false, endless: HashSet::<DefKey, GlobalAllocator, FnvHasher>::new(), asked: HashSet::<u64, GlobalAllocator, FnvHasher>::new(),
+            judged: HashSet::<u64, GlobalAllocator, FnvHasher>::new(), unusable: HashSet::<u64, GlobalAllocator, FnvHasher>::new(), met: [], completed: 0, placed: [], tables: [], lacks_body: false, table_positions: HashMap::<u32, i64, GlobalAllocator, FnvHasher>::new(), named: [], reached: HashSet::<OverloadId, GlobalAllocator, FnvHasher>::new(),
         };
     }
 
@@ -173,7 +191,7 @@ public:
             _                                                                                       => { }
         }
         return match (this.functions.chosen(used.called, used.owner, &used.trait_arguments, &used.arguments, &used.lent)) {
-            Option::Some(UsedFunction::Function(found))  => { this.entry_of(&found) }
+            Option::Some(UsedFunction::Function(found))  => { this.entry_of(&found, SourceSpan::none()) }
             Option::Some(UsedFunction::OfFuture(future)) => { this.entry_of_poll(future) }
             _                                            => { panic("a function nothing gives at the types it is used at", intrinsics::location()) }
         };
@@ -194,9 +212,9 @@ public:
             Option::Some(UsedFunction::OfTable(declaring, slot)) => { return UsedCallee::OfTable(declaring, slot); }
             Option::Some(UsedFunction::Function(found))          => {
                 this.judge_bounds(&found, span);
-                this.entry_of(&found)
+                this.entry_of(&found, span)
             }
-            Option::Some(UsedFunction::OfElements(found, array)) => { this.entry_of_array(&found, array) }
+            Option::Some(UsedFunction::OfElements(found, array)) => { this.entry_of_array(&found, array, span) }
             Option::Some(UsedFunction::OfFuture(future))         => { this.entry_of_poll(future) }
             Option::None                                         => {
                 this.ctx.ice_at("a function nothing gives at the types it is used at", span);
@@ -225,9 +243,9 @@ public:
         };
     }
 
-    /// The entry of `found`: made, with its body left to build, the first
-    /// time.
-    entry_of(mut &this, found: &FunctionInstance) -> OverloadId {
+    /// The entry of `found`, which something at `asked` uses: made, with its body
+    /// left to build, the first time.
+    entry_of(mut &this, found: &FunctionInstance, asked: SourceSpan) -> OverloadId {
         const definition: DefId = this.program.program.owner(found.function).item.definition;
         const is_written: boolean = found.arguments.is_empty();
         const declared: OverloadId = this.ctx.decl_index.entry_of_def(definition);
@@ -237,34 +255,43 @@ public:
             return declared;
         }
         const key: u64 = this.key_of(found);
-        match (this.entries.get(&key)) {
-            Option::Some(entry) => { return entry; }
-            Option::None        => { }
-        }
+        if (!this.begun.insert(key)) { return this.entries.functions.get(&key).unwrap(); }
         // A type with no type parameters has an entry for each method it takes
         // from its traits as they are written.
         mut given: OverloadId = if (is_whole) { declared } else { OverloadId::invalid() };
         if (is_written && !declared.is_valid()) { given = this.copy_on(found, definition); }
         const is_shared: boolean = !given.is_valid() || this.is_made_where_used(given) || this.ctx.type_arena.is_whole_instance(found.owner);
-        const body: ThirBody* = this.program.instance_body(found);
+        const body: ThirBody* = this.program.instance_body(found, asked);
+        const entry: OverloadId = match (this.entries.functions.get(&key)) {
+            Option::Some(known)                   => { known }
+            Option::None if (given.is_valid())    => { given }
+            Option::None if (body == null)        => { this.register(found, &this.declared_signature(found)) }
+            Option::None                          => {
+                mut types: BodyInstance = BodyInstance::at(this.ctx, body, &found.bindings);
+                this.register(found, &MirInstances::signature_of(&types, this.ctx.decl_index.is_caller_located(definition)))
+            }
+        };
+        this.entries.functions.insert(key, entry);
+        if (this.takes_written) { this.entries.ran.insert(entry, UsedFunction::Function(found.same())); }
+        this.take_name(entry);
         if (body == null) {
-            const entry: OverloadId = if (given.is_valid()) { given } else { this.register(found, &this.declared_signature(found)) };
-            this.entries.insert(key, entry);
             // One whose body the check left waiting is defined all the same.
-            if (this.program.program.owner(found.function).body.is_some()) { this.place(found, entry, is_shared); }
+            if (this.program.program.owner(found.function).body.is_some()) {
+                this.lacks_body = true;
+                this.place(found, entry, is_shared);
+            }
             return entry;
         }
-        mut types: BodyInstance = BodyInstance::at(this.ctx, body, &found.bindings);
-        const entry: OverloadId = if (given.is_valid()) { given } else { this.register(found, &MirInstances::signature_of(&types, this.ctx.decl_index.is_caller_located(definition))) };
-        this.entries.insert(key, entry);
         // A method of a type that is refused has nothing to run on, and the
         // body of one refused itself relies on what its types do not have.
+        if (!this.takes_written) { WhileCompiling::judge_version(this.ctx, this.program, body, asked); }
         if (this.unmet.contains(&key) || (found.owner.is_valid() && !this.judge_type(found.owner))) { return entry; }
         this.place(found, entry, is_shared);
         const waiting: InstanceOfWritten = InstanceOfWritten {
-            entry: entry, source: body, part: MirPart::Own, bindings: TypeSubstitution::from_params(&found.bindings.params, &found.bindings.replacements),
+            owner: BodyOwner::Function(entry), source: body, part: MirPart::Own, bindings: TypeSubstitution::from_params(&found.bindings.params,
+            &found.bindings.replacements),
         };
-        this.wait(InstanceSource::Written(waiting), this.module_of(found), definition);
+        this.wait(InstanceSource::Written(waiting), this.module_of(found), definition, &found.bindings.replacements);
         return entry;
     }
 
@@ -274,30 +301,12 @@ public:
         const ctx: mut CompilationContext* = this.ctx;
         const owner: TypeRef = ctx.type_arena.concrete(closure);
         const known: OverloadId = ctx.closure_call(owner);
-        if (known.is_valid()) { return known; }
+        if (!this.called.insert(owner.key())) { return known; }
         mut types: BodyInstance = BodyInstance::of_closure(ctx, this.program, owner).unwrap();
         const definition: DefId = this.definition_of_call(owner);
         const span: SourceSpan = types.body.scopes[0].span;
         const is_instance: boolean = ctx.type_arena.is_whole_instance(owner);
-        const signature: InstanceSignature = MirInstances::signature_of(&types, false);
-        mut taken: [TypeRef] = [];
-        for (mut i: i64 = 1; i < signature.parameters.length(); i++) { taken.push(signature.parameters[i]); }
-        const entry: OverloadId = ctx.decl_index.register_method(owner, ctx.defs.path_of(InstanceTypes { ctx: ctx }.definition_of(owner, DefId::invalid())).spelling(), MethodRegistration {
-            definition:   if (is_instance) { DefId::invalid() } else { definition },
-            copy_of:      if (is_instance) { definition } else { DefId::invalid() },
-            name:         ctx.defs.leaf_of(definition).spelling(),
-            signature:    ctx.type_arena.get_function(signature.result, signature.parameters, false),
-            returned:     signature.result,
-            owner_return: signature.result,
-            receiver:     ReceiverKind::ImmutRef,
-            parameters:   taken,
-            is_variadic:  false,
-            origin_trait: DefId::invalid(),
-            link_symbol:  "",
-            spec_args:    [],
-            span:         span,
-            is_made:      false,
-        }, &[], ctx.intern_table, ctx.type_arena);
+        const entry: OverloadId = if (known.is_valid()) { known } else { this.register_call(owner, definition, &MirInstances::signature_of(&types, false), span) };
         mut among: InstanceOwner = InstanceOwner::new();
         for (mut i: i64 = 0; i < ctx.type_arena.inst_type_arg_count(owner); i++) { among.consider_type(ctx, ctx.type_arena.inst_type_arg_at(owner, i), 0); }
         among.consider(ctx.module_graph, ctx.names.declaring_module(definition));
@@ -309,10 +318,37 @@ public:
         // It is built at the depth of the body that makes the closure, which
         // it is a part of.
         this.waiting.push(WaitingInstance {
-            source: InstanceSource::Written(InstanceOfWritten { entry: entry, source: types.body, part: MirPart::Own, bindings: types.bindings }),
+            source: InstanceSource::Written(InstanceOfWritten { owner: BodyOwner::Function(entry), source: types.body, part: MirPart::Own, bindings: types.bindings }),
             emitted_in: emitted_in, depth: this.depth,
         });
         return entry;
+    }
+
+    /// Register what a call of the closure `owner`, written at `span` and
+    /// defined as `definition`, runs.
+    private register_call(mut &this, owner: TypeRef, definition: DefId, signature: &InstanceSignature, span: SourceSpan) -> OverloadId {
+        const ctx: mut CompilationContext* = this.ctx;
+        const is_instance: boolean = ctx.type_arena.is_whole_instance(owner);
+        mut parameters: [TypeRef] = [];
+        parameters.append(&signature.parameters);
+        mut taken: [TypeRef] = [];
+        for (mut i: i64 = 1; i < parameters.length(); i++) { taken.push(parameters[i]); }
+        return ctx.decl_index.register_method(owner, ctx.defs.path_of(InstanceTypes { ctx: ctx }.definition_of(owner, DefId::invalid())).spelling(), MethodRegistration {
+            definition:   if (is_instance) { DefId::invalid() } else { definition },
+            copy_of:      if (is_instance) { definition } else { DefId::invalid() },
+            name:         ctx.defs.leaf_of(definition).spelling(),
+            signature:    ctx.type_arena.get_function(signature.result, parameters, false),
+            returned:     signature.result,
+            owner_return: signature.result,
+            receiver:     ReceiverKind::ImmutRef,
+            parameters:   taken,
+            is_variadic:  false,
+            origin_trait: DefId::invalid(),
+            link_symbol:  "",
+            spec_args:    [],
+            span:         span,
+            is_made:      false,
+        }, &[], ctx.intern_table, ctx.type_arena);
     }
 
     /// The entry of the `poll` of the future `future`: placed, with its body
@@ -320,30 +356,35 @@ public:
     entry_of_poll(mut &this, future: TypeRef) -> OverloadId {
         const ctx: mut CompilationContext* = this.ctx;
         const owner: TypeRef = ctx.type_arena.concrete(future);
-        match (this.polls.get(&owner.table_key())) {
-            Option::Some(entry) => {
-                this.reach_poll(owner, entry);
-                return entry;
-            }
-            Option::None        => { }
+        if (this.polled.contains(&owner.key())) {
+            const known: OverloadId = this.entries.polls.get(&owner.table_key()).unwrap();
+            this.reach_poll(owner, known);
+            return known;
         }
         const made: &AsyncFuture = match (ctx.generic_registry.futures.declaring(ctx.type_arena, owner)) {
             Option::Some(declaring) => { declaring }
             Option::None            => { panic("a poll of what is no future of an `async` function", intrinsics::location()) }
         };
         const entry: OverloadId = this.place_poll(made, owner);
-        const source: ThirBody* = this.program.body_of(made.function);
+        const source: ThirBody* = this.program.future_body(made, owner, SourceSpan::none());
         // One whose body was refused before this has none.
-        if (source == null) { return entry; }
-        const waiting: InstanceOfWritten = InstanceOfWritten { entry: entry, source: source, part: MirPart::Poll, bindings: made.bindings_at(ctx, owner) };
-        this.wait(InstanceSource::Written(waiting), this.module_of_poll(made, owner), this.program.program.owner(made.function).item.definition);
+        if (source == null) {
+            this.lacks_body = true;
+            return entry;
+        }
+        const waiting: InstanceOfWritten = InstanceOfWritten {
+            owner: BodyOwner::Function(entry), source: source, part: MirPart::Poll, bindings: made.bindings_at(ctx, owner),
+        };
+        this.wait(InstanceSource::Written(waiting), this.module_of_poll(made, owner), this.program.program.owner(made.function).item.definition, &[owner]);
         return entry;
     }
 
     /// Leave the body of the `poll` `entry` of the library future `owner` to
     /// be built, the first time it is asked for, where a module may be given
-    /// a copy.
+    /// a copy.  A program that takes what it meets had it built when the
+    /// `poll` was placed.
     private reach_poll(mut &this, owner: TypeRef, entry: OverloadId) -> void {
+        if (this.takes_written) { return; }
         const made: &AsyncFuture = match (this.ctx.generic_registry.futures.declaring(this.ctx.type_arena, owner)) {
             Option::Some(declaring) => { declaring }
             Option::None            => { return; }
@@ -351,32 +392,37 @@ public:
         if (this.is_shared_first(made.function, entry)) { this.wait_written(made.function, entry, MirPart::Poll); }
     }
 
-    /// Whether `entry`, written as `function_`, is a function of the library
-    /// archive met for the first time, and one whose body a module that calls
-    /// it has a use for.
+    /// Whether `entry`, written as `function_`, is met for the first time and
+    /// has a body this program is to build: any, where it takes those that run
+    /// as they are written, else one of the library archive that a module that
+    /// calls it has a use for.
     private is_shared_first(mut &this, function_: OwnerId, entry: OverloadId) -> boolean {
+        if (this.takes_written) { return this.program.program.owner(function_).body.is_some() && this.reached.insert(entry); }
         return this.ctx.is_archived_function(this.program.program.owner(function_)) && this.reached.insert(entry)
             && this.ctx.prebuilt_stdlib.shares(Str::new(this.ctx.resolve_str(this.ctx.decl_index.entry_symbol(entry).spelling())));
     }
 
-    /// Leave the `part` of what is built from the body of `function_`, a
-    /// function of the library archive that `entry` runs as it is written, to
-    /// be built.  It is an instance of nothing, so it starts a chain of them.
+    /// Leave the `part` of what is built from the body of `function_`, which
+    /// `entry` runs as it is written, to be built.  It is an instance of
+    /// nothing, so it starts a chain of them.
     private wait_written(mut &this, function_: OwnerId, entry: OverloadId, part: MirPart) -> void {
         const source: ThirBody* = this.program.body_of(function_);
-        if (source == null) { return; }
+        if (source == null) {
+            this.lacks_body = true;
+            return;
+        }
         this.waiting.push(WaitingInstance {
-            source: InstanceSource::Written(InstanceOfWritten { entry: entry, source: source, part: part, bindings: TypeSubstitution::empty() }),
+            source: InstanceSource::Written(InstanceOfWritten { owner: BodyOwner::Function(entry), source: source, part: part, bindings: TypeSubstitution::empty() }),
             emitted_in: this.ctx.names.declaring_module(this.program.program.owner(function_).item.definition), depth: 0,
         });
     }
 
-    /// Meet `entry`, which runs as it is written.  The body of a function of
-    /// the library archive that a module may be given a copy of is left to be
-    /// built, the first time.  Whether `entry` is instead the copy a type has
-    /// of such a method of a trait, which is made as any copy is.
+    /// Meet `entry`, which runs as it is written.  One whose body this program
+    /// is to build is left to be built, the first time.  Whether `entry` is
+    /// instead the copy a type has of such a method of a trait, which is made
+    /// as any copy is.
     is_copy_reached(mut &this, entry: OverloadId) -> boolean {
-        if (this.ctx.prebuilt_stdlib == null) { return false; }
+        if (this.ctx.prebuilt_stdlib == null && !this.takes_written) { return false; }
         const program: &HirProgram = this.program.program;
         const written: OwnerId = match (program.owner_of(this.ctx.defs.table_key(this.ctx.decl_index.entry_definition(entry)))) {
             Option::Some(owner) => { owner }
@@ -386,6 +432,33 @@ public:
         if (this.functions.trait_declaring(written).is_some()) { return true; }
         this.wait_written(written, entry, MirPart::Own);
         return false;
+    }
+
+    /// Meet `entry`, which a body names by its declaration, or a constant it
+    /// reads leads to: made, where it is an instance only code that ran named.
+    reach_declared(mut &this, entry: OverloadId) -> void {
+        match (this.entries.made_for_run(entry)) {
+            Option::Some(UsedFunction::Function(found))          => { this.entry_of(&found, SourceSpan::none()); }
+            Option::Some(UsedFunction::OfElements(found, array)) => { this.entry_of_array(&found, array, SourceSpan::none()); }
+            _                                                    => { if (this.takes_written) { this.is_copy_reached(entry); } }
+        }
+    }
+
+    /// Meet the global `definition`: the body that gives it the value it starts
+    /// with is left to be built, the first time, where this program takes what
+    /// it meets.
+    reach_global(mut &this, definition: DefId) -> void {
+        const key: DefKey = this.ctx.defs.table_key(definition);
+        if (!this.takes_written || !this.read.insert(key)) { return; }
+        const source: ThirBody* = this.program.value_of(definition);
+        if (source == null) {
+            this.lacks_body = this.lacks_body || this.program.has_value(definition);
+            return;
+        }
+        this.waiting.push(WaitingInstance {
+            source: InstanceSource::Written(InstanceOfWritten { owner: source.owner, source: source, part: MirPart::Own, bindings: TypeSubstitution::empty() }),
+            emitted_in: this.ctx.names.declaring_module(definition), depth: 0,
+        });
     }
 
     /// Meet the functions the code the compiler writes around `main` calls.
@@ -401,8 +474,13 @@ public:
         const ctx: mut CompilationContext* = this.ctx;
         const is_instance: boolean = ctx.type_arena.is_whole_instance(owner);
         const method: DefId = ctx.declared.wellknown(LangItem::FuturePoll);
-        const entry: OverloadId = if (is_instance) { this.register_poll(made, owner, method) } else { ctx.decl_index.method_entry_on(owner, method) };
-        this.polls.insert(owner.table_key(), entry);
+        this.polled.insert(owner.key());
+        const entry: OverloadId = match (this.entries.polls.get(&owner.table_key())) {
+            Option::Some(known)              => { known }
+            Option::None if (is_instance)    => { this.register_poll(made, owner, method) }
+            Option::None                     => { ctx.decl_index.method_entry_on(owner, method) }
+        };
+        this.entries.polls.insert(owner.table_key(), entry);
         this.placed.push(PlacedFunction {
             entry: entry, written: PlacedBody::Poll(made.function),
             module_index: ctx.module_graph.find_module_index(this.module_of_poll(made, owner)), is_shared: is_instance,
@@ -414,7 +492,7 @@ public:
     /// instance `owner` of the future `made`.
     private register_poll(mut &this, made: &AsyncFuture, owner: TypeRef, method: DefId) -> OverloadId {
         const ctx: mut CompilationContext* = this.ctx;
-        const source: ThirBody* = this.program.body_of(made.function);
+        const source: ThirBody* = this.program.future_body(made, owner, SourceSpan::none());
         if (source == null) { return OverloadId::invalid(); }
         const types: BodyInstance = BodyInstance::at(ctx, source, &made.bindings_at(ctx, owner));
         const result: TypeRef = Coroutine::poll_result(ctx, types.result());
@@ -450,27 +528,25 @@ public:
     /// The definition of what a call of a closure of type `closure` runs.
     private definition_of_call(mut &this, closure: TypeRef) -> DefId {
         const declaring: TypeRef = this.program.declaring(closure);
-        match (this.calls.get(&declaring.table_key())) {
+        match (this.entries.calls.get(&declaring.table_key())) {
             Option::Some(known) => { return known; }
             Option::None        => { }
         }
         const of_type: DefId = this.ctx.decl_index.registered_def(declaring);
         const made: DefId = this.ctx.defs.register(of_type, this.ctx.defs.module_of(of_type), this.ctx.closure_call_name(), DefKind::Method, this.ctx.defs.span_of(of_type));
-        this.calls.insert(declaring.table_key(), made);
+        this.entries.calls.insert(declaring.table_key(), made);
         return made;
     }
 
     /// The entry of the method `found` of the slice over the elements of
-    /// `array` as the array has it, beside the slice's own.
-    entry_of_array(mut &this, found: &FunctionInstance, array: TypeRef) -> OverloadId {
+    /// `array` as the array has it, beside the slice's own, where something at
+    /// `asked` uses it.
+    entry_of_array(mut &this, found: &FunctionInstance, array: TypeRef, asked: SourceSpan) -> OverloadId {
         const key: u64 = this.key_at(found, [array]);
-        match (this.entries.get(&key)) {
-            Option::Some(entry) => { return entry; }
-            Option::None        => { }
-        }
+        if (!this.begun.insert(key)) { return this.entries.functions.get(&key).unwrap(); }
         const arena: mut TypeArena* = this.ctx.type_arena;
-        const of_slice: OverloadId = this.entry_of(found);
-        mut types: BodyInstance = BodyInstance::at(this.ctx, this.program.body_of(found.function), &found.bindings);
+        const of_slice: OverloadId = this.entry_of(found, asked);
+        mut types: BodyInstance = BodyInstance::at(this.ctx, this.program.instance_body(found, asked), &found.bindings);
         const slices: InstanceSignature = MirInstances::signature_of(&types, false);
         mut taken: [TypeRef] = [];
         for (mut i: i64 = 0; i < slices.parameters.length(); i++) {
@@ -485,15 +561,20 @@ public:
         for (mut i: i64 = 0; i < found.trait_arguments.length(); i++) { on_array.trait_arguments.push(if (found.trait_arguments[i] == found.owner) { array } else { found.trait_arguments[i] }); }
         mut written: [TypeRef] = [];
         written.append(&slices.written);
-        const entry: OverloadId = this.register(&on_array, &InstanceSignature { written: written, parameters: taken, result: slices.result });
-        this.entries.insert(key, entry);
+        const entry: OverloadId = match (this.entries.functions.get(&key)) {
+            Option::Some(known) => { known }
+            Option::None        => { this.register(&on_array, &InstanceSignature { written: written, parameters: taken, result: slices.result }) }
+        };
+        this.entries.functions.insert(key, entry);
+        if (this.takes_written) { this.entries.ran.insert(entry, UsedFunction::OfElements(found.same(), array)); }
+        this.take_name(entry);
         const lending: FunctionInstance = match (this.functions.chosen(CalledFunction::Declared(ThirBuilder::slice_constructor(this.ctx, false)), found.owner, &[], &[], &[])) {
             Option::Some(UsedFunction::Function(constructor)) => { constructor }
             _                                                 => { panic("the slice item has no constructor for its elements", intrinsics::location()) }
         };
-        const source: ArrayMethod = ArrayMethod { entry: entry, of_slice: of_slice, lending: this.entry_of(&lending), array: array };
+        const source: ArrayMethod = ArrayMethod { entry: entry, of_slice: of_slice, lending: this.entry_of(&lending, asked), array: array };
         this.place(found, entry, true);
-        this.wait(InstanceSource::OfArray(source), this.module_of(found), this.program.program.owner(found.function).item.definition);
+        this.wait(InstanceSource::OfArray(source), this.module_of(found), this.program.program.owner(found.function).item.definition, &[array]);
         return entry;
     }
 
@@ -516,14 +597,37 @@ public:
         return OverloadId::invalid();
     }
 
-    /// Refuse (E0323) the copy of `asked` that one of `asking` asks for, one
-    /// past the limit.  The first is reported; those after it follow from it.
-    refuse_endless_chain(mut &this, asking: DefId, asked: DefId) -> void {
+    /// Whether a chain of instances was refused for having no end.
+    is_endless(&this) -> boolean { return this.refused; }
+
+    /// Whether everything asked for so far was built and nothing of it was
+    /// refused.
+    is_whole(&this) -> boolean {
+        return !this.refused && !this.lacks_body && this.waiting.is_empty() && this.unusable.is_empty() && this.unmet.is_empty();
+    }
+
+    /// Where the table linked under `symbol` is among `tables`; none for one
+    /// nothing asked for.
+    position_of_table(&this, symbol: SymbolStr) -> Option<i64> { return this.table_positions.get(&symbol.id); }
+
+    /// Whether `ty` is written with more types than a copy may be given.
+    is_too_large(&this, ty: TypeRef) -> boolean { return InstantiationDepth::is_too_large(this.ctx.type_arena, ty); }
+
+    /// Refuse (E0323) the copy of `asked` that one of `asking` asks for, past the
+    /// limit on the size of its types where `is_large`, else one past the limit on
+    /// the chain.  The first is reported; those after it follow from it.
+    refuse_endless_chain(mut &this, asking: DefId, asked: DefId, is_large: boolean) -> void {
+        this.endless.insert(this.ctx.defs.table_key(asked));
         if (this.refused) { return; }
         this.refused = true;
+        // The check of a body for some types may meet the same chain: it is said once.
+        if (this.ctx.versions.is_endless()) { return; }
+        this.ctx.versions.end_chain();
         const names: InternTable* = this.ctx.intern_table;
-        this.ctx.diagnostics.emit(InstantiationDepth::past_limit(
-            names.shown(this.ctx.defs.path_of(asking)), names.shown(this.ctx.defs.path_of(asked)), this.ctx.defs.span_of(asking)));
+        const asks: string = names.shown(this.ctx.defs.path_of(asking));
+        const one: string = names.shown(this.ctx.defs.path_of(asked));
+        const at: SourceSpan = this.ctx.defs.span_of(asking);
+        this.ctx.diagnostics.emit(if (is_large) { InstantiationDepth::past_size(one, at) } else { InstantiationDepth::past_limit(asks, one, at) });
     }
 
     /// Keep `table`, of the values of type `table.owner` whose implementation
@@ -531,6 +635,7 @@ public:
     place_table(mut &this, table: ObjectTable, by: &GivenImplementation) -> void {
         mut among: InstanceOwner = InstanceOwner::new();
         const placed_in: ModulePath = this.module_of_implementation(among, table.owner, by.for_every_type, by.written_as, table.trait_);
+        this.table_positions.insert(table.symbol.id, this.tables.length());
         this.tables.push(PlacedTable { module_index: this.ctx.module_graph.find_module_index(placed_in), table: table });
     }
 
@@ -542,14 +647,16 @@ private:
         });
     }
 
-    /// Leave `source` to be built, unless it ends a chain of instances each
-    /// asking for the next that is taken to have no end.
-    wait(mut &this, source: InstanceSource, emitted_in: ModulePath, definition: DefId) -> void {
-        if (this.depth < INSTANTIATION_DEPTH_LIMIT) {
+    /// Leave `source`, a copy at the types `given`, to be built, unless it ends a
+    /// chain of instances each asking for the next that is taken to have no end.
+    wait(mut &this, source: InstanceSource, emitted_in: ModulePath, definition: DefId, given: &[TypeRef]) -> void {
+        if (this.endless.contains(&this.ctx.defs.table_key(definition))) { return; }
+        const is_large: boolean = given.iter().any((ty: TypeRef) -> boolean { return this.is_too_large(ty); });
+        if (this.depth < INSTANTIATION_DEPTH_LIMIT && !is_large) {
             this.waiting.push(WaitingInstance { source: source, emitted_in: emitted_in, depth: this.depth + 1 });
             return;
         }
-        this.refuse_endless_chain(definition, definition);
+        this.refuse_endless_chain(definition, definition, is_large);
     }
 
     /// Refuse the use at `span` of `found` where its types do not meet its
@@ -558,7 +665,7 @@ private:
     judge_bounds(mut &this, found: &FunctionInstance, span: SourceSpan) -> void {
         if (found.bindings.params.is_empty()) { return; }
         const key: u64 = this.key_of(found);
-        if (this.entries.contains_key(&key)) { return; }
+        if (this.begun.contains(&key)) { return; }
         const program: &HirProgram = this.program.program;
         const bounds: TypeBounds = TypeBounds::of(this.ctx, program);
         mut unmet: Option<UnmetClause> = bounds.unmet_of(found.function, &found.bindings);
@@ -617,16 +724,42 @@ private:
         return InstanceSignature { written: written, parameters: parameters, result: result };
     }
 
-    /// The signature of a function with no body.
-    declared_signature(&this, found: &FunctionInstance) -> InstanceSignature {
+    /// The signature of a function whose body is not there: one that is only
+    /// declared, or one that is made for each type it is used with, where no
+    /// code runs while compiling.
+    private declared_signature(&this, found: &FunctionInstance) -> InstanceSignature {
         const declared: OverloadId = this.ctx.decl_index.entry_of_def(this.program.program.owner(found.function).item.definition);
-        const as_written: TypeRef = this.ctx.decl_index.entry_signature(declared);
+        const as_written: TypeRef = if (declared.is_valid()) { this.ctx.decl_index.entry_signature(declared) } else { this.signature_in_trait(found.function) };
         const signature: TypeRef = this.ctx.type_resolver.apply_reduced(&found.bindings, as_written);
         mut written: [TypeRef] = [];
         written.append(&this.ctx.type_arena.lookup(as_written).as_function().param_types);
         mut parameters: [TypeRef] = [];
         parameters.append(&this.ctx.type_arena.lookup(signature).as_function().param_types);
         return InstanceSignature { written: written, parameters: parameters, result: this.ctx.type_arena.lookup(signature).as_function().return_type };
+    }
+
+    /// The signature of the method `method` as its trait writes it, which has no
+    /// entry of its own.
+    private signature_in_trait(&this, method: OwnerId) -> TypeRef {
+        const program: &HirProgram = this.program.program;
+        const owner: &HirOwner = program.owner(method);
+        const written: &HirSignature = match (&owner.item.kind) {
+            HirItemKind::Function(signature) => { &signature }
+            _                                => { return TypeRef::invalid(); }
+        };
+        const scope: ResolutionContext = ItemScope::of(this.ctx, program, method);
+        mut parameters: [TypeRef] = [];
+        for (parameter in written.parameters.iterate_references()) {
+            parameters.push(match (parameter.parameter_type) {
+                Option::Some(type_) => { this.ctx.type_resolver.resolve_written(program, owner, type_, &scope) }
+                Option::None        => { scope.this_type }
+            });
+        }
+        const result: TypeRef = match (written.result) {
+            Option::Some(type_) => { this.ctx.type_resolver.resolve_written(program, owner, type_, &scope) }
+            Option::None        => { this.ctx.type_arena.get_void() }
+        };
+        return this.ctx.type_arena.get_function(result, parameters, written.is_variadic);
     }
 
     // ---- Entries ----
@@ -684,7 +817,7 @@ private:
         // at by its signature alone.
         mut given: [TypeRef] = [];
         if (found.for_every_type || !declared.is_valid() || !ctx.decl_index.is_of_generic(declared, ctx.type_arena)) { given.append(&found.trait_arguments); }
-        const entry: OverloadId = ctx.decl_index.register_method(owner, ctx.defs.path_of(InstanceTypes { ctx: ctx }.definition_of(owner, found.implemented)).spelling(), MethodRegistration {
+        const entry: OverloadId = ctx.decl_index.register_method(owner, InstanceTypes { ctx: ctx }.methods_under(owner, found.implemented), MethodRegistration {
             definition:   DefId::invalid(),
             copy_of:      if (has_own) { DefId::invalid() } else { item.definition },
             name:         item.name,
@@ -702,7 +835,7 @@ private:
         }, &given, ctx.intern_table, ctx.type_arena);
         ctx.decl_index.record_copy(entry, item.definition, EntryCopy { name: name, arguments: named_with, is_function: false, leaves_out: has_own && !in_symbol });
         if (linked_as.length() > 0) {
-            this.named.push(NamedDefinition {
+            this.entries.named.insert(entry, NamedDefinition {
                 link_name: linked_as, name: ctx.resolve_str(item.name), entry: entry, span: if (item.name_span.has_location()) { item.name_span } else { item.span },
                 module_index: ctx.module_graph.find_module_index(this.module_of(found)) as u32, instance: true,
                 weak: match (ctx.decl_index.function_effects(item.definition)) {
@@ -713,6 +846,14 @@ private:
         }
         ctx.decl_index.mark_intrinsic(entry, ctx.decl_index.entry_intrinsic_kind(declared));
         return entry;
+    }
+
+    /// This program has the copy `entry`, with the name written for it, if any.
+    take_name(mut &this, entry: OverloadId) -> void {
+        match (this.entries.named.get(&entry)) {
+            Option::Some(written) => { this.named.push(written); }
+            Option::None          => { }
+        }
     }
 
     /// Whether the type of a parameter of `found`, from the one at `first`
@@ -758,7 +899,7 @@ private:
         const owner: TypeRef = arena.concrete(implementing);
         if (!for_every_type) {
             for (mut i: i64 = 0; i < arena.inst_type_arg_count(owner); i++) { among.consider_type(ctx, arena.inst_type_arg_at(owner, i), 0); }
-            among.consider(ctx.module_graph, ctx.names.module_of_file(this.program.program.owner(written_as).item.span.file));
+            among.consider(ctx.module_graph, ctx.names.declaring_module(this.program.program.module_at(this.program.program.owner(written_as).module_index).unwrap().definition));
         }
         const is_declared: boolean = arena.kind_of(owner) == TypeKind::Struct || arena.kind_of(owner) == TypeKind::Enum;
         among.consider(ctx.module_graph, if (is_declared) { arena.declared_in(arena.lookup(owner)) } else { ctx.names.declaring_module(implemented) });

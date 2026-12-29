@@ -8,14 +8,15 @@ namespace compiler::ast::dumper;
 
 import compiler::diag::{ SourceSpan };
 import compiler::ast::{
-    AlignofExpr, ArrayAccessExpr, ArrayExpr, AsmBlockStmt, AsmOperand, AwaitExpr, BinaryExpr, BindingPattern, BlockStmt, CallExpr, CastExpr, CoalesceExpr,
-    DeclarationNode, DeclStmt, DeleteExpr, DestructureBinding, DestructureDecl, DirectiveArg, DirectiveNode, DoWhileStmt, EnumDecl, EnumPattern, EnumVariant,
-    ExpressionNode, ExprStmt, ExternBlock, FieldDecl, FieldInit, ForInStmt, FormatPiece, FormatStringExpr, ForStmt, FunctionDecl, GenericParamDecl,
-    IdentifierExpr, IfExpr, IfStmt, ImplBlock, ImportDecl, IntrinsicDecl, LambdaExpr, LiteralExpr, LiteralKind, LiteralPattern, LoopStmt, MatchArmNode,
-    MatchExpr, MatchStmt, MemberAccessExpr, MethodDecl, ModuleDecl, NewExpr, Node, ObjectForm, PathSegment, Pattern, PipeExpr, ProgramNode, RangeExpr,
-    RangePattern, ReturnStmt, ScopeResolutionExpr, SizeofExpr, StaticMatchArmNode, StaticMatchExpr, StaticMatchStmt, Stmt, StructDecl, StructExpr, TernaryExpr,
-    ThreeWayComparisonExpr, TraitDecl, TryExpr, TupleExpr, TuplePattern, TypeAliasDecl, TypeAnnotation, TypeofExpr, UnaryExpr, UnionDecl, UnsafeBlockStmt,
-    VarDecl, Visibility, Walk, WhileStmt, YieldExpr,
+    AlignofExpr, ArrayAccessExpr, ArrayExpr, AsmBlockStmt, AsmOperand, AssociatedTypeBinding, AssocTypeDeclNode, AwaitExpr, BinaryExpr, BindingPattern,
+    BlockStmt, CallExpr, CastExpr, CoalesceExpr, CodeExpr, CodePass, CompileTimeForm, CompileTimeFunction, DeclarationNode, DeclStmt, DeleteExpr,
+    DestructureBinding, DestructureDecl, DirectiveArg, DirectiveNode, DoWhileStmt, EnumDecl, EnumPattern, EnumVariant, ExpressionNode, ExprStmt, ExternBlock,
+    FieldDecl, FieldInit, ForInStmt, FormatPiece, FormatStringExpr, FormEntries, ForStmt, FunctionDecl, GenericParamDecl, IdentifierExpr, IfExpr, IfStmt,
+    ImplBlock, ImportDecl, InsertionExpr, IntrinsicDecl, LambdaExpr, LiteralExpr, LiteralKind, LiteralPattern, LoopStmt, MacroDecl, MatchArmNode, MatchExpr,
+    MatchStmt, MemberAccessExpr, MethodDecl, ModuleDecl, NamedArgumentExpr, NewExpr, Node, ObjectForm, PathSegment, Pattern, PatternElement, PieceOfCode,
+    PipeExpr, ProgramNode, RangeExpr, RangePattern, ReturnStmt, RunExpr, ScopeResolutionExpr, SizeofExpr, StaticAssertItem, StaticMatchArmNode,
+    StaticMatchExpr, StaticMatchStmt, Stmt, StructDecl, StructExpr, TernaryExpr, ThreeWayComparisonExpr, TraitDecl, TryExpr, TupleExpr, TuplePattern,
+    TypeAliasDecl, TypeAnnotation, TypeofExpr, UnaryExpr, UnionDecl, UnsafeBlockStmt, VarDecl, Visibility, Walk, WhileStmt, YieldExpr,
 };
 import std::fmt;
 import std::collections::string::{ String };
@@ -107,7 +108,7 @@ type struct ASTDumper {
         if (ann == null) { this.put(fmt::format("<unresolved>")); return; }
         match (*ann) {
             TypeAnnotation::Primitive(p) => { this.put(fmt::format("%s", this.resolve(p.name))); }
-            TypeAnnotation::Named(n) => { this.put(fmt::format("%s", n.path.text(this.intern_table))); }
+            TypeAnnotation::Named(n) => { this.put(fmt::format("%s", n.path.text(this.intern_table, CodePass::as_written()))); }
             TypeAnnotation::Pointer(p) => {
                 this.print_type_annotation(p.inner);
                 this.put(fmt::format("*"));
@@ -182,13 +183,39 @@ type struct ASTDumper {
             }
             TypeAnnotation::Projection(proj) => {
                 this.print_type_annotation(proj.base);
-                this.put(fmt::format("::%s", this.resolve(proj.member)));
+                this.put(fmt::format("::%s", proj.member.text(this.intern_table, CodePass::as_written())));
             }
             TypeAnnotation::Optional(o) => {
                 this.print_type_annotation(o.inner);
                 this.put(fmt::format("?"));
             }
+            TypeAnnotation::Code(c) => {
+                this.put(fmt::format("#%s", c.kind.word()));
+                if (c.lists_parameters) {
+                    this.put(fmt::format("("));
+                    for (mut i: i64 = 0; i < c.parameters.length(); i++) {
+                        if (i > 0) { this.put(fmt::format(", ")); }
+                        this.print_type_annotation(c.parameters[i]);
+                    }
+                    this.put(fmt::format(")"));
+                }
+            }
+            TypeAnnotation::Several(s) => {
+                this.print_type_annotation(s.each);
+                this.put(fmt::format("..."));
+            }
+            TypeAnnotation::Pasted(_) => { this.put(String::from_string(TypeAnnotation::spell(ann, this.intern_table))); }
         }
+    }
+
+    /// The type arguments `written` on a name or a call.
+    print_type_arguments(mut &this, written: &[TypeAnnotation*]) -> void {
+        this.put(fmt::format(" \x1b[1;36m<"));
+        for (mut i: i64 = 0; i < written.length(); i++) {
+            if (i > 0) { this.put(fmt::format(", ")); }
+            this.print_type_annotation(written[i]);
+        }
+        this.put(fmt::format(">\x1b[0m"));
     }
 
     /// Resolve a SymbolStr to its string representation.
@@ -216,6 +243,23 @@ type struct ASTDumper {
         this.pop_level();
     }
 
+    /// What an enum or tuple pattern's line ends with, the names its
+    /// `elements` bind, and then the patterns nested among them.
+    print_elements(mut &this, elements: &[PatternElement]) -> void {
+        mut nested: [Node] = [];
+        for (mut i: i64 = 0; i < elements.length(); i++) {
+            match (elements[i]) {
+                PatternElement::Binding(b) => {
+                    this.put(fmt::format("%s%s", if (b.written_mut) { " mut " } else { " " }, b.name.text(this.intern_table, CodePass::as_written())));
+                }
+                PatternElement::Sub(s) => { nested.push(Node::Pattern(s.pattern)); }
+                _                      => { }
+            }
+        }
+        this.put(fmt::format("\n"));
+        for (mut i: i64 = 0; i < nested.length(); i++) { this.dump_child(nested[i], i == nested.length() - 1); }
+    }
+
     /// A leaf pattern's line: its kind's label, then `value` and a range's
     /// `high` bound where the kind has them.
     print_pattern(mut &this, p: Pattern*, label: string, value: SymbolStr, high: SymbolStr) -> void {
@@ -230,6 +274,23 @@ type struct ASTDumper {
             this.put(fmt::format("..'%s'", this.resolve(high)));
         }
         this.put(fmt::format("\n"));
+    }
+
+    /// What a pair of a form's braces hold, below a line that says which
+    /// pair it is.
+    dump_entries(mut &this, which: string, held: &FormEntries, is_last: boolean) -> void {
+        this.push_level(is_last);
+        this.print_prefix();
+        this.put(fmt::format("\x1b[1;34m%s\x1b[0m%s\n", which, if (held.ends_in_value) { " ends in a value" } else { "" }));
+        for (mut i: i64 = 0; i < held.entries.length(); i++) { this.dump_child(held.entries[i], i == held.entries.length() - 1); }
+        this.pop_level();
+    }
+
+    /// The form that stands in place of the arm at `span`, below the arm.
+    dump_form_of_arm(mut &this, span: SourceSpan, form: CompileTimeForm*) -> void {
+        this.push_level(true);
+        this.walk_form(span, form);
+        this.pop_level();
     }
 }
 
@@ -446,14 +507,9 @@ implement trait Walk for struct ASTDumper {
         this.print_prefix();
         this.put(fmt::format("\x1b[1;32mCallExpr\x1b[0m"));
         this.print_location(e.span);
-        if (node.generic_args.length() > 0) {
-            this.put(fmt::format(" \x1b[1;36m<"));
-            for (mut i: i64 = 0; i < node.generic_args.length(); i++) {
-                if (i > 0) { this.put(fmt::format(", ")); }
-                this.print_type_annotation(node.generic_args[i]);
-            }
-            this.put(fmt::format(">\x1b[0m"));
-        }
+        if (node.calls_macro()) { this.put(fmt::format(" of a macro")); }
+        if (node.generic_args.length() > 0) { this.print_type_arguments(&node.generic_args); }
+        if (node.trailing_comma.has_location()) { this.put(fmt::format(" trailing comma")); }
         this.put(fmt::format("\n"));
 
         const arg_count: int = node.arguments.length() as int;
@@ -468,7 +524,7 @@ implement trait Walk for struct ASTDumper {
         this.print_prefix();
         this.put(fmt::format("\x1b[1;32mNewExpr\x1b[0m"));
         this.print_location(e.span);
-        this.put(fmt::format(" \x1b[1;37m'%s'\x1b[0m", node.type_path.text(this.intern_table)));
+        this.put(fmt::format(" \x1b[1;37m'%s'\x1b[0m", node.type_path.text(this.intern_table, CodePass::as_written())));
         this.put(fmt::format("\n"));
 
         if (node.has_value()) {
@@ -518,17 +574,21 @@ implement trait Walk for struct ASTDumper {
         this.print_prefix();
         this.put(fmt::format("\x1b[1;32mStructLiteral\x1b[0m"));
         this.print_location(e.span);
-        this.put(fmt::format(" \x1b[1;37m'%s'\x1b[0m", node.type_path.text(this.intern_table)));
+        this.put(fmt::format(" \x1b[1;37m'%s'\x1b[0m", node.type_path.text(this.intern_table, CodePass::as_written())));
         this.put(fmt::format("\n"));
 
         // A field initializer is not a node; its line is printed here.
         for (mut i: i64 = 0; i < node.field_inits.length(); i++) {
             const is_last: boolean = (i == node.field_inits.length() - 1);
             const init: FieldInit = node.field_inits[i];
+            if (init.is_form()) {
+                this.dump_child(Node::Expr(init.value), is_last);
+                continue;
+            }
 
             this.push_level(is_last);
             this.print_prefix();
-            this.put(fmt::format("\x1b[1;32mFieldInit\x1b[0m \x1b[1;37m'%s'\x1b[0m", this.resolve(init.field_name)));
+            this.put(fmt::format("\x1b[1;32mFieldInit\x1b[0m \x1b[1;37m'%s'\x1b[0m", init.field_name.text(this.intern_table, CodePass::as_written())));
             this.put(fmt::format("\n"));
             if (init.value != null) {
                 this.dump_child(Node::Expr(init.value), true);
@@ -586,11 +646,50 @@ implement trait Walk for struct ASTDumper {
         this.dump_child(Node::Expr(node.index), true);
     }
 
+    walk_insertion(mut &this, e: ExpressionNode*, node: InsertionExpr*) -> void {
+        this.print_prefix();
+        this.put(fmt::format("\x1b[1;32mInsertionExpr\x1b[0m"));
+        this.print_location(e.span);
+        if (node.parenthesized) { this.put(fmt::format(" parenthesized")); }
+        if (node.generic_args.length() > 0) { this.print_type_arguments(&node.generic_args); }
+        this.put(fmt::format("\n"));
+        this.dump_child(Node::Expr(node.value), true);
+    }
+
+    walk_named_argument(mut &this, e: ExpressionNode*, node: NamedArgumentExpr*) -> void {
+        this.print_prefix();
+        this.put(fmt::format("\x1b[1;32mNamedArgumentExpr\x1b[0m"));
+        this.print_location(e.span);
+        this.put(fmt::format(" \x1b[1;37m'%s'\x1b[0m\n", node.name.text(this.intern_table, CodePass::as_written())));
+        this.dump_child(Node::Expr(node.value), true);
+    }
+
+    walk_code(mut &this, e: ExpressionNode*, node: CodeExpr*) -> void {
+        this.print_prefix();
+        this.put(fmt::format("\x1b[1;32mCodeExpr\x1b[0m"));
+        this.print_location(e.span);
+        if (node.names_kind) { this.put(fmt::format(" kind written")); }
+        if (node.lists_parameters) { this.put(fmt::format(" (%lld parameters)", node.parameters.length())); }
+        mut children: [Node] = [];
+        for (mut i: i64 = 0; i < node.parameters.length(); i++) { children.push(Node::Decl(node.parameters[i])); }
+        match (node.code) {
+            PieceOfCode::Block(block) => { children.push(Node::Stmt(block)); }
+            PieceOfCode::Expression(value) => { children.push(Node::Expr(value)); }
+            PieceOfCode::Type(annotation) => {
+                this.put(fmt::format(" \x1b[1;31m'"));
+                this.print_type_annotation(annotation);
+                this.put(fmt::format("'\x1b[0m"));
+            }
+        }
+        this.put(fmt::format("\n"));
+        for (mut i: i64 = 0; i < children.length(); i++) { this.dump_child(children[i], i == children.length() - 1); }
+    }
+
     walk_member_access(mut &this, e: ExpressionNode*, node: MemberAccessExpr*) -> void {
         this.print_prefix();
         this.put(fmt::format("\x1b[1;32mMemberAccessExpr\x1b[0m"));
         this.print_location(e.span);
-        this.put(fmt::format(" \x1b[1;37m.%s\x1b[0m", this.resolve(node.member)));
+        this.put(fmt::format(" \x1b[1;37m.%s\x1b[0m", node.member.text(this.intern_table, CodePass::as_written())));
         this.put(fmt::format("\n"));
 
         this.dump_child(Node::Expr(node.object), true);
@@ -610,7 +709,7 @@ implement trait Walk for struct ASTDumper {
         for (mut s: i64 = 0; s < node.scope.length(); s++) {
             const segment: PathSegment* = &node.scope.segments[s];
             if (s > 0) { this.put(fmt::format("::")); }
-            this.put(f"{this.resolve(segment.name)}");
+            this.put(f"{segment.name.text(this.intern_table, CodePass::as_written())}");
             if (segment.type_args.length() > 0) {
                 this.put(fmt::format("<"));
                 for (mut i: i64 = 0; i < segment.type_args.length(); i++) {
@@ -620,7 +719,7 @@ implement trait Walk for struct ASTDumper {
                 this.put(fmt::format(">"));
             }
         }
-        this.put(f"'::'{this.resolve(node.member_name)}'\x1b[0m");
+        this.put(f"'::'{node.member_name.text(this.intern_table, CodePass::as_written())}'\x1b[0m");
         this.put(fmt::format("\n"));
     }
 
@@ -683,12 +782,15 @@ implement trait Walk for struct ASTDumper {
         this.print_prefix();
         this.put(fmt::format("\x1b[1;34mCompoundStmt\x1b[0m"));
         this.print_location(s.span);
+        if (node.ends_in_value) { this.put(fmt::format(" gives its last")); }
         this.put(fmt::format("\n"));
 
         for (mut i: i64 = 0; i < node.statements.length(); i++) {
             const is_last: boolean = (i == node.statements.length() - 1);
             this.dump_child(Node::Stmt(node.statements[i]), is_last);
         }
+        // Statements that a file may hold too are only shown as those.
+        if (node.items != null && node.items.declares()) { this.dump_entries("items", &node.items.list, true); }
     }
 
     walk_unsafe_block(mut &this, s: Stmt*, node: UnsafeBlockStmt*) -> void {
@@ -844,7 +946,7 @@ implement trait Walk for struct ASTDumper {
         this.put(fmt::format("\x1b[1;34mForInStmt\x1b[0m"));
         this.print_location(s.span);
         if (node.pattern == null) {
-            this.put(fmt::format(" \x1b[1;37m'%s'\x1b[0m", this.resolve(node.binding_name)));
+            this.put(fmt::format(" \x1b[1;37m'%s'\x1b[0m", node.binding_name.text(this.intern_table, CodePass::as_written())));
         }
         this.put(fmt::format("\n"));
 
@@ -873,7 +975,7 @@ implement trait Walk for struct ASTDumper {
         this.print_prefix();
         this.put(fmt::format("\x1b[1;35mVarDecl\x1b[0m"));
         this.print_location(d.span);
-        this.put(fmt::format(" \x1b[1;37m'%s'\x1b[0m", this.resolve(node.name)));
+        this.put(fmt::format(" \x1b[1;37m'%s'\x1b[0m", node.name.text(this.intern_table, CodePass::as_written())));
         const var_ann: TypeAnnotation* = node.type_annotation;
         if (var_ann != null) {
             this.put(fmt::format(" \x1b[1;31m'"));
@@ -898,13 +1000,13 @@ implement trait Walk for struct ASTDumper {
             const b: DestructureBinding = node.bindings[i];
             if (i > 0) { this.put(fmt::format(", ")); }
             if (b.is_mutable) { this.put(fmt::format("mut ")); }
-            const src: string = this.resolve(b.source_field);
-            const loc: string = if (b.discards) { "_" } else { this.resolve(b.local_name) };
+            const src: string = b.source_field.text(this.intern_table, CodePass::as_written());
+            const loc: string = if (b.discards) { "_" } else { b.local_name.text(this.intern_table, CodePass::as_written()) };
             if (node.is_tuple()) {
                 const path: [i64] = node.element_path(i);
                 for (mut p: i64 = 0; p < path.length(); p++) { this.put(fmt::format(".%lld", path[p])); }
                 this.put(fmt::format(": %s", loc));
-            } else if (b.source_field.id == b.local_name.id) {
+            } else if (!b.renamed) {
                 this.put(fmt::format("%s", src));
             } else {
                 this.put(fmt::format("%s: %s", src, loc));
@@ -925,11 +1027,110 @@ implement trait Walk for struct ASTDumper {
         }
     }
 
+    walk_macro(mut &this, d: DeclarationNode*, node: MacroDecl*) -> void {
+        this.print_prefix();
+        this.put(fmt::format("\x1b[1;35mMacroDecl\x1b[0m"));
+        this.print_location(d.span);
+        this.put(fmt::format(" \x1b[1;37m'%s'\x1b[0m%s\n", node.name.text(this.intern_table, CodePass::as_written()), if (node.is_attribute) { " attribute" } else { "" }));
+
+        mut children: [Node] = [];
+        for (mut i: i64 = 0; i < node.generic_params.length(); i++) { children.push(Node::Decl(node.generic_params[i])); }
+        for (mut i: i64 = 0; i < node.parameters.length(); i++) { children.push(Node::Decl(node.parameters[i])); }
+        if (node.target != null) { children.push(Node::Decl(node.target)); }
+        if (node.body != null) { children.push(Node::Stmt(node.body)); }
+        for (mut i: i64 = 0; i < children.length(); i++) { this.dump_child(children[i], i == children.length() - 1); }
+    }
+
+    walk_form(mut &this, span: SourceSpan, node: CompileTimeForm*) -> void {
+        const kind: string = match (*node) {
+            CompileTimeForm::Code(_, _) => { "code" }
+            CompileTimeForm::If(_)      => { "#if" }
+            CompileTimeForm::For(_)     => { "#for" }
+            CompileTimeForm::Const(_)   => { "#const" }
+            CompileTimeForm::Return(_)  => { "#return" }
+            CompileTimeForm::Replace(_) => { "#replace" }
+            CompileTimeForm::Named(_)   => { "named" }
+            CompileTimeForm::Member(_)  => { "member" }
+        };
+        this.print_prefix();
+        this.put(fmt::format("\x1b[1;35mCompileTimeForm\x1b[0m"));
+        this.print_location(span);
+        this.put(fmt::format(" \x1b[1;37m'%s'\x1b[0m\n", kind));
+        match (*node) {
+            CompileTimeForm::Code(code, _)      => { this.dump_child(Node::Expr(code), true); }
+            CompileTimeForm::If(choice)         => {
+                this.dump_child(Node::Expr(choice.condition), false);
+                this.dump_entries("then", &choice.chosen, !choice.has_otherwise);
+                if (choice.has_otherwise) { this.dump_entries("else", &choice.otherwise, true); }
+            }
+            CompileTimeForm::For(repeated)      => {
+                this.dump_child(Node::Decl(repeated.binding), false);
+                this.dump_child(Node::Expr(repeated.collection), false);
+                this.dump_entries("body", &repeated.body, true);
+            }
+            CompileTimeForm::Const(declaration) => { this.dump_child(Node::Decl(declaration), true); }
+            CompileTimeForm::Return(value)      => { if (value != null) { this.dump_child(Node::Expr(value), true); } }
+            CompileTimeForm::Replace(replacement) => {
+                this.dump_child(Node::Expr(replacement.target), false);
+                this.dump_entries("body", &replacement.body, true);
+            }
+            CompileTimeForm::Named(items) => { this.dump_entries("items", items, true); }
+            CompileTimeForm::Member(made) => { this.dump_entries("member", &made.entries, true); }
+        }
+    }
+
+    walk_run(mut &this, e: ExpressionNode*, node: RunExpr*) -> void {
+        this.print_prefix();
+        this.put(fmt::format("\x1b[1;32mRunExpr\x1b[0m"));
+        this.print_location(e.span);
+        this.put(fmt::format("\n"));
+        this.dump_child(Node::Expr(node.code), true);
+    }
+
+    walk_compile_time_function(mut &this, e: ExpressionNode*, node: CompileTimeFunction*) -> void {
+        this.print_prefix();
+        this.put(fmt::format("\x1b[1;32mCompileTimeFunction\x1b[0m"));
+        this.print_location(e.span);
+        this.put(fmt::format(" \x1b[1;37m'%s'\x1b[0m\n", ExpressionNode::spell(e, this.intern_table)));
+    }
+
+    walk_original(mut &this, e: ExpressionNode*) -> void {
+        this.print_prefix();
+        this.put(fmt::format("\x1b[1;32mOriginal\x1b[0m"));
+        this.print_location(e.span);
+        this.put(fmt::format("\n"));
+    }
+
+    walk_associated_type(mut &this, node: AssocTypeDeclNode*) -> void {
+        this.print_prefix();
+        this.put(fmt::format("\x1b[1;35mAssociatedType\x1b[0m"));
+        this.print_location(node.span);
+        this.put(fmt::format(" \x1b[1;37m'%s'\x1b[0m\n", node.name.text(this.intern_table, CodePass::as_written())));
+    }
+
+    walk_associated_type_binding(mut &this, node: AssociatedTypeBinding*) -> void {
+        this.print_prefix();
+        this.put(fmt::format("\x1b[1;35mAssociatedTypeBinding\x1b[0m"));
+        this.print_location(node.span);
+        this.put(fmt::format(" \x1b[1;37m'%s'\x1b[0m = ", node.name.text(this.intern_table, CodePass::as_written())));
+        this.print_type_annotation(node.annotation);
+        this.put(fmt::format("\n"));
+    }
+
+    walk_static_assertion(mut &this, node: StaticAssertItem*) -> void {
+        for (directive in node.attached_directives.iter()) { this.walk_directive(directive); }
+        this.print_prefix();
+        this.put(fmt::format("\x1b[1;35mStaticAssertion\x1b[0m"));
+        this.print_location(node.span);
+        this.put(fmt::format("\n"));
+        this.dump_child(Node::Expr(node.cond), true);
+    }
+
     walk_function(mut &this, node_decl: DeclarationNode*, node: FunctionDecl*) -> void {
         this.print_prefix();
         this.put(fmt::format("\x1b[1;35mFunctionDecl\x1b[0m"));
         this.print_location(node_decl.span);
-        this.put(fmt::format(" \x1b[1;37m'%s'\x1b[0m", this.resolve(node.name)));
+        this.put(fmt::format(" \x1b[1;37m'%s'\x1b[0m", node.name.text(this.intern_table, CodePass::as_written())));
 
         // Print function signature: '(param_types...) -> return_type'
         this.put(fmt::format(" \x1b[1;31m'("));
@@ -980,7 +1181,7 @@ implement trait Walk for struct ASTDumper {
         this.print_location(node_decl.span);
 
         if (node.func != null) {
-            this.put(fmt::format(" \x1b[1;37m'%s'\x1b[0m", this.resolve(DeclarationNode::fn_of(node.func).name)));
+            this.put(fmt::format(" \x1b[1;37m'%s'\x1b[0m", DeclarationNode::fn_of(node.func).name.text(this.intern_table, CodePass::as_written())));
 
             // Print method signature
             const fn_decl: DeclarationNode* = node.func;
@@ -1048,7 +1249,7 @@ implement trait Walk for struct ASTDumper {
             this.put(fmt::format("\x1b[1;35mImportDecl\x1b[0m"));
         }
         this.print_location(d.span);
-        this.put(fmt::format(" \x1b[1;37m'%s'\x1b[0m", this.intern_table.resolve(node.module_path)));
+        this.put(fmt::format(" \x1b[1;37m'%s'\x1b[0m", node.written_path(this.intern_table).into_raw()));
         if (node.has_alias()) {
             this.put(fmt::format(" as \x1b[1;37m'%s'\x1b[0m", this.intern_table.resolve(node.alias)));
         }
@@ -1073,7 +1274,7 @@ implement trait Walk for struct ASTDumper {
         this.print_prefix();
         this.put(fmt::format("\x1b[1;35mStructDecl\x1b[0m"));
         this.print_location(d.span);
-        this.put(fmt::format(" \x1b[1;37m'%s'\x1b[0m", this.resolve(node.name)));
+        this.put(fmt::format(" \x1b[1;37m'%s'\x1b[0m", node.name.text(this.intern_table, CodePass::as_written())));
         if (node.is_generic()) { this.put(fmt::format(" generic")); }
         this.put(fmt::format("\n"));
 
@@ -1087,13 +1288,13 @@ implement trait Walk for struct ASTDumper {
         // Fields: each dumped through its own declaration hook
         for (mut i: i64 = 0; i < node.fields.length(); i++) {
             const is_last: boolean = (i == node.fields.length() - 1) && (node.methods.length() == 0);
-            this.dump_child(Node::Decl(node.fields[i]), is_last);
+            this.dump_child(Node::Decl(node.fields[i].as_written()), is_last);
         }
 
         // Methods: dispatched through visitor (MethodDecl has its own visit)
         for (mut i: i64 = 0; i < node.methods.length(); i++) {
             const is_last: boolean = (i == node.methods.length() - 1);
-            this.dump_child(Node::Decl(node.methods[i]), is_last);
+            this.dump_child(Node::Decl(node.methods[i].as_written()), is_last);
         }
     }
 
@@ -1101,7 +1302,7 @@ implement trait Walk for struct ASTDumper {
         this.print_prefix();
         this.put(fmt::format("\x1b[1;35mUnionDecl\x1b[0m"));
         this.print_location(d.span);
-        this.put(fmt::format(" \x1b[1;37m'%s'\x1b[0m", this.resolve(node.name)));
+        this.put(fmt::format(" \x1b[1;37m'%s'\x1b[0m", node.name.text(this.intern_table, CodePass::as_written())));
         if (node.is_generic()) { this.put(fmt::format(" generic")); }
         this.put(fmt::format("\n"));
 
@@ -1115,13 +1316,13 @@ implement trait Walk for struct ASTDumper {
         // Fields: each dumped through its own declaration hook
         for (mut i: i64 = 0; i < node.fields.length(); i++) {
             const is_last: boolean = (i == node.fields.length() - 1) && (node.methods.length() == 0);
-            this.dump_child(Node::Decl(node.fields[i]), is_last);
+            this.dump_child(Node::Decl(node.fields[i].as_written()), is_last);
         }
 
         // Methods: dispatched through visitor (MethodDecl has its own visit)
         for (mut i: i64 = 0; i < node.methods.length(); i++) {
             const is_last: boolean = (i == node.methods.length() - 1);
-            this.dump_child(Node::Decl(node.methods[i]), is_last);
+            this.dump_child(Node::Decl(node.methods[i].as_written()), is_last);
         }
     }
 
@@ -1129,7 +1330,7 @@ implement trait Walk for struct ASTDumper {
         this.print_prefix();
         this.put(fmt::format("\x1b[1;35mEnumDecl\x1b[0m"));
         this.print_location(d.span);
-        this.put(fmt::format(" \x1b[1;37m'%s'\x1b[0m", this.resolve(node.name)));
+        this.put(fmt::format(" \x1b[1;37m'%s'\x1b[0m", node.name.text(this.intern_table, CodePass::as_written())));
         if (node.is_generic()) { this.put(fmt::format(" generic")); }
         this.put(fmt::format("\n"));
 
@@ -1142,7 +1343,7 @@ implement trait Walk for struct ASTDumper {
         // Variants: dispatched through the walker's declaration shape
         for (mut i: i64 = 0; i < node.variants.length(); i++) {
             const is_last: boolean = (i == node.variants.length() - 1);
-            this.dump_child(Node::Decl(node.variants[i]), is_last);
+            this.dump_child(Node::Decl(node.variants[i].as_written()), is_last);
         }
     }
 
@@ -1150,7 +1351,7 @@ implement trait Walk for struct ASTDumper {
         this.print_prefix();
         this.put(fmt::format("\x1b[1;35mEnumVariant\x1b[0m"));
         this.print_location(d.span);
-        this.put(fmt::format(" \x1b[1;37m'%s'\x1b[0m", this.resolve(node.name)));
+        this.put(fmt::format(" \x1b[1;37m'%s'\x1b[0m", node.name.text(this.intern_table, CodePass::as_written())));
         if (node.associated_types.length() > 0) {
             this.put(fmt::format(" ("));
             for (mut i: i64 = 0; i < node.associated_types.length(); i++) {
@@ -1169,7 +1370,7 @@ implement trait Walk for struct ASTDumper {
         this.print_prefix();
         this.put(fmt::format("\x1b[1;35mTraitDecl\x1b[0m"));
         this.print_location(d.span);
-        this.put(fmt::format(" \x1b[1;37m'%s'\x1b[0m", this.resolve(node.name)));
+        this.put(fmt::format(" \x1b[1;37m'%s'\x1b[0m", node.name.text(this.intern_table, CodePass::as_written())));
         if (node.is_generic()) { this.put(fmt::format(" generic")); }
         this.put(fmt::format("\n"));
 
@@ -1181,7 +1382,7 @@ implement trait Walk for struct ASTDumper {
 
         for (mut i: i64 = 0; i < node.methods.length(); i++) {
             const is_last: boolean = (i == node.methods.length() - 1);
-            this.dump_child(Node::Decl(node.methods[i]), is_last);
+            this.dump_child(Node::Decl(node.methods[i].as_written()), is_last);
         }
     }
 
@@ -1189,7 +1390,7 @@ implement trait Walk for struct ASTDumper {
         this.print_prefix();
         this.put(fmt::format("\x1b[1;35mTypeAliasDecl\x1b[0m"));
         this.print_location(d.span);
-        this.put(fmt::format(" \x1b[1;37m'%s'\x1b[0m", this.resolve(node.alias_name)));
+        this.put(fmt::format(" \x1b[1;37m'%s'\x1b[0m", node.alias_name.text(this.intern_table, CodePass::as_written())));
         if (node.is_generic()) {
             this.put(fmt::format(" \x1b[95mgeneric\x1b[0m"));
         }
@@ -1211,7 +1412,7 @@ implement trait Walk for struct ASTDumper {
         this.print_prefix();
         this.put(fmt::format("\x1b[1;35mImplementBlock\x1b[0m"));
         this.print_location(d.span);
-        this.put(fmt::format(" \x1b[1;37m'%s'\x1b[0m", this.resolve(node.target_type)));
+        this.put(fmt::format(" \x1b[1;37m'%s'\x1b[0m", node.target_type.text(this.intern_table, CodePass::as_written())));
         if (node.is_trait_impl()) {
             this.put(fmt::format(" trait="));
             this.print_type_annotation(node.trait_annotation);
@@ -1230,7 +1431,7 @@ implement trait Walk for struct ASTDumper {
 
         for (mut i: i64 = 0; i < node.methods.length(); i++) {
             const is_last: boolean = (i == node.methods.length() - 1);
-            this.dump_child(Node::Decl(node.methods[i]), is_last);
+            this.dump_child(Node::Decl(node.methods[i].as_written()), is_last);
         }
     }
 
@@ -1252,7 +1453,7 @@ implement trait Walk for struct ASTDumper {
 
         for (mut i: i64 = 0; i < node.functions.length(); i++) {
             const is_last: boolean = (i == node.functions.length() - 1);
-            this.dump_child(Node::Decl(node.functions[i]), is_last);
+            this.dump_child(Node::Decl(node.functions[i].as_written()), is_last);
         }
     }
 
@@ -1260,7 +1461,7 @@ implement trait Walk for struct ASTDumper {
         this.print_prefix();
         this.put(fmt::format("\x1b[1;35mFieldDecl\x1b[0m"));
         this.print_location(d.span);
-        const resolved_name: string = this.resolve(node.name);
+        const resolved_name: string = node.name.text(this.intern_table, CodePass::as_written());
 
         this.put(fmt::format(" \x1b[1;37m'%s'\x1b[0m", resolved_name));
         if (node.has_type_annotation()) {
@@ -1280,7 +1481,7 @@ implement trait Walk for struct ASTDumper {
         this.print_prefix();
         this.put(fmt::format("\x1b[95mGenericParam\x1b[0m"));
         this.print_location(d.span);
-        this.put(fmt::format(" \x1b[1;37m'%s'\x1b[0m", this.resolve(node.name)));
+        this.put(fmt::format(" \x1b[1;37m'%s'\x1b[0m", node.name.text(this.intern_table, CodePass::as_written())));
         if (node.default_annotation != null) {
             this.put(fmt::format(" = "));
             this.print_type_annotation(node.default_annotation);
@@ -1304,13 +1505,14 @@ implement trait Walk for struct ASTDumper {
         if (node.body != null) {
             this.dump_child(Node::Stmt(node.body), true);
         }
+        if (node.form != null) { this.dump_form_of_arm(node.span, node.form); }
     }
 
     walk_static_match_arm(mut &this, node: StaticMatchArmNode*) -> void {
         this.print_prefix();
         this.put(fmt::format("\x1b[1;34mStaticMatchArm\x1b[0m "));
         if (node.type_patterns.length() == 0) {
-            this.put(fmt::format("_"));
+            if (node.form == null) { this.put(fmt::format("_")); }
         } else {
             for (mut i: i64 = 0; i < node.type_patterns.length(); i++) {
                 if (i > 0) { this.put(fmt::format(" | ")); }
@@ -1323,6 +1525,7 @@ implement trait Walk for struct ASTDumper {
         if (node.body != null) {
             this.dump_child(Node::Stmt(node.body), true);
         }
+        if (node.form != null) { this.dump_form_of_arm(node.span, node.form); }
     }
 
     walk_wildcard_pattern(mut &this, p: Pattern*) -> void {
@@ -1339,22 +1542,28 @@ implement trait Walk for struct ASTDumper {
 
     walk_binding_pattern(mut &this, p: Pattern*, n: BindingPattern*) -> void {
         this.print_pattern(p, "identifier", SymbolStr::empty(), SymbolStr::empty());
+        const inserted: ExpressionNode* = n.name.inserted(CodePass::as_written());
+        if (inserted != null) { this.dump_child(Node::Expr(inserted), true); }
     }
 
     walk_enum_pattern(mut &this, p: Pattern*, n: EnumPattern*) -> void {
         this.print_prefix();
         this.put(fmt::format("\x1b[1;36mEnumPattern\x1b[0m"));
         this.print_location(p.span);
-        this.put(fmt::format(" \x1b[1;37m'%s'::'%s'\x1b[0m", n.enum_path.text(this.intern_table), this.resolve(n.variant_name)));
-        this.put(fmt::format("\n"));
+        this.put(fmt::format(" \x1b[1;37m'%s'::'%s'\x1b[0m", n.enum_path.text(this.intern_table, CodePass::as_written()), n.variant_name.text(this.intern_table, CodePass::as_written())));
+        this.print_elements(&n.elements);
     }
 
     walk_tuple_pattern(mut &this, p: Pattern*, n: TuplePattern*) -> void {
         this.print_prefix();
         this.put(fmt::format("\x1b[1;36mTuplePattern\x1b[0m"));
         this.print_location(p.span);
-        this.put(fmt::format(" (%lld elements)\n", n.elements.length()));
+        this.put(fmt::format(" (%lld elements)", n.elements.length()));
+        this.print_elements(&n.elements);
     }
+
+    /// The line of a declaration has no place for what is written above it.
+    walk_directive_on(mut &this, d: DeclarationNode*, node: DirectiveNode*) -> void { }
 
     walk_directive(mut &this, node: DirectiveNode*) -> void {
         this.print_prefix();
@@ -1372,5 +1581,8 @@ implement trait Walk for struct ASTDumper {
             this.put(fmt::format(")"));
         }
         this.put(fmt::format("\n"));
+        if (node.used == null) { return; }
+        const count: i64 = node.used.arguments.length();
+        for (mut i: i64 = 0; i < count; i++) { this.dump_child(Node::Expr(node.used.arguments[i]), i == count - 1); }
     }
 }

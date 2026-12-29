@@ -31,6 +31,13 @@
 ///! the header is freed.  This split is what lets a `Weak` safely outlive
 ///! the value: the header (and the `strong` flag it reads on `upgrade`)
 ///! stays mapped until no handle of either kind remains.
+///!
+///! ## Constants
+///!
+///! A handle made while the program is compiled may be a constant.  Nothing
+///! can write to the counts of its block then, so they are marked as never
+///! released: each handle to it, `clone`s included, leaves them alone, and the
+///! value is never dropped.
 
 namespace std::alloc::rc;
 
@@ -39,10 +46,47 @@ import std::core::pointer;
 import std::core::pointer::{ NonNull };
 import std::core::result::{ Result };
 import std::core::option::{ Option };
+import std::core::clone::{ Clone };
+import std::core::constant::{ Constant };
 import std::core::drop::{ Drop };
 import std::core::ops::{ Deref };
 import std::alloc::layout::{ Layout };
 import std::alloc::allocator::{ AllocationError, Allocator, GlobalAllocator };
+
+/// How many handles hold a block, or that nothing ever releases it: the block
+/// of a constant lies in memory that is never written.
+private type struct HolderCount {
+    private held: u64;
+
+    /// What stands for a count that is never written.  No count gets there.
+    private const NEVER_RELEASED: u64 = 0xFFFFFFFFFFFFFFFF;
+
+    /// The count, the greatest `u64` for one that is never written.
+    ![inline]
+    count(&this) -> u64 { return this.held; }
+
+    /// Count one handle more.
+    ![inline]
+    add(mut &this) -> void {
+        if (this.held != HolderCount::NEVER_RELEASED) { this.held = this.held + 1; }
+    }
+
+    /// Count one handle less, and say whether it was the last.
+    ![inline]
+    release(mut &this) -> boolean {
+        if (this.held == HolderCount::NEVER_RELEASED) { return false; }
+        this.held = this.held - 1;
+        return this.held == 0;
+    }
+
+    never_release(mut &this) -> void { this.held = HolderCount::NEVER_RELEASED; }
+
+    /// The number of `Weak` handles, where this is the count they share with
+    /// the one unit of the strong handles.
+    weak_handles(&this) -> u64 {
+        return if (this.held == HolderCount::NEVER_RELEASED) { 0 } else { this.held - 1 };
+    }
+}
 
 /// Heap-resident header shared by every `Rc<T, A>` and `Weak<T, A>` for one
 /// value.  The allocator instance lives here, not in the handles, so all of
@@ -53,10 +97,16 @@ import std::alloc::allocator::{ AllocationError, Allocator, GlobalAllocator };
 /// below 1 while any `Rc` exists, which is exactly what keeps `strong`
 /// readable (for `upgrade`) after the value itself has been destroyed.
 private type struct RcInner<T, A> {
-    private strong: u64;
-    private weak:   u64;
+    private strong: HolderCount;
+    private weak:   HolderCount;
     private value:  T;
     private alloc:  A;
+
+    /// Take the block out of counting, for a constant.
+    never_release(mut &this) -> void {
+        this.strong.never_release();
+        this.weak.never_release();
+    }
 }
 
 /// Free the header through its own stored allocator.  Called only once the
@@ -126,8 +176,8 @@ public type struct Rc<T, A = GlobalAllocator> where A: Allocator {
         const raw: NonNull<u8> = alloc.allocate(header)?;
         const typed: NonNull<RcInner<T, GlobalAllocator>> = raw.cast::<RcInner<T, GlobalAllocator>>();
         const inner_ptr: mut RcInner<T, GlobalAllocator>* = typed.as_pointer();
-        inner_ptr.strong = 1;
-        inner_ptr.weak   = 1;
+        inner_ptr.strong = HolderCount { held: 1 };
+        inner_ptr.weak   = HolderCount { held: 1 };
         inner_ptr.value  = value;
         inner_ptr.alloc  = alloc;
         return Result::Ok(Rc::<T, GlobalAllocator> { inner: inner_ptr });
@@ -142,41 +192,34 @@ public type struct Rc<T, A = GlobalAllocator> where A: Allocator {
         const raw: NonNull<u8> = a.allocate(header)?;
         const typed: NonNull<RcInner<T, A>> = raw.cast::<RcInner<T, A>>();
         const inner_ptr: mut RcInner<T, A>* = typed.as_pointer();
-        inner_ptr.strong = 1;
-        inner_ptr.weak   = 1;
+        inner_ptr.strong = HolderCount { held: 1 };
+        inner_ptr.weak   = HolderCount { held: 1 };
         inner_ptr.value  = value;
         inner_ptr.alloc  = a;
         return Result::Ok(Rc::<T, A> { inner: inner_ptr });
-    }
-
-    /// Produce another `Rc` pointing at the same value.  Increments the
-    /// strong count; the two handles are interchangeable.  Allocator
-    /// is shared through the inner pointer; no copy needed.
-    public clone(&this) -> Rc<T, A> {
-        const inner_ptr: mut RcInner<T, A>* = this.inner;
-        inner_ptr.strong = inner_ptr.strong + 1;
-        return Rc::<T, A> { inner: this.inner };
     }
 
     /// A non-owning `Weak` handle to the same value.  Bumps the weak count
     /// but not the strong count, so it will not keep the value alive.
     public downgrade(&this) -> Weak<T, A> {
         const inner_ptr: mut RcInner<T, A>* = this.inner;
-        inner_ptr.weak = inner_ptr.weak + 1;
+        inner_ptr.weak.add();
         return Weak::<T, A> { inner: this.inner };
     }
 
     /// Current strong-reference count.  Primarily useful for tests and
     /// assertions; acting on this value in a running program is rarely
-    /// the right move.
+    /// the right move.  The greatest `u64` for a constant, which nobody has
+    /// alone.
     public strong_count(&this) -> u64 {
-        return this.inner.strong;
+        return this.inner.strong.count();
     }
 
     /// Number of live `Weak` handles.  The strong group's shared unit is
-    /// excluded, so this is 0 when no `Weak` has been created.
+    /// excluded, so this is 0 when no `Weak` has been created, and for a
+    /// constant, which counts none.
     public weak_count(&this) -> u64 {
-        return this.inner.weak - 1;
+        return this.inner.weak.weak_handles();
     }
 
     /// Raw pointer to the shared value.  Valid for as long as *any* strong
@@ -200,7 +243,7 @@ public type struct Rc<T, A = GlobalAllocator> where A: Allocator {
     /// Otherwise `None`. This is the sound way to mutate an `Rc`-managed
     /// value.
     public get_mutable(mut &this) -> Option<mut &T> {
-        if (this.inner.strong == 1 && this.inner.weak == 1) {
+        if (this.inner.strong.count() == 1 && this.inner.weak.count() == 1) {
             return Option::Some(&this.inner.value);
         }
         return Option::None;
@@ -230,24 +273,55 @@ public type struct Weak<T, A = GlobalAllocator> {
     public upgrade(&this) -> Option<Rc<T, A>> {
         if (this.inner == null) { return Option::None; }
         const inner_ptr: mut RcInner<T, A>* = this.inner;
-        if (inner_ptr.strong == 0) { return Option::None; }
-        inner_ptr.strong = inner_ptr.strong + 1;
+        if (inner_ptr.strong.count() == 0) { return Option::None; }
+        inner_ptr.strong.add();
         return Option::Some(Rc::<T, A> { inner: inner_ptr });
-    }
-
-    /// Another `Weak` to the same value.  Bumps the weak count.
-    public clone(&this) -> Weak<T, A> {
-        if (this.inner != null) {
-            const inner_ptr: mut RcInner<T, A>* = this.inner;
-            inner_ptr.weak = inner_ptr.weak + 1;
-        }
-        return Weak::<T, A> { inner: this.inner };
     }
 
     /// Live strong count, or 0 for a dangling `Weak`.  Advisory.
     public strong_count(&this) -> u64 {
         if (this.inner == null) { return 0; }
-        return this.inner.strong;
+        return this.inner.strong.count();
+    }
+}
+
+/// Another handle to the same value.  Increments the strong count; the two
+/// handles are interchangeable, and the value is not copied.
+implement<T, A> trait Clone for struct Rc<T, A>
+where A: Allocator {
+    clone(&this) -> Rc<T, A> {
+        const inner_ptr: mut RcInner<T, A>* = this.inner;
+        inner_ptr.strong.add();
+        return Rc::<T, A> { inner: this.inner };
+    }
+}
+
+/// Another `Weak` to the same value.  Bumps the weak count.
+implement<T, A> trait Clone for struct Weak<T, A>
+where A: Allocator {
+    clone(&this) -> Weak<T, A> {
+        if (this.inner != null) {
+            const inner_ptr: mut RcInner<T, A>* = this.inner;
+            inner_ptr.weak.add();
+        }
+        return Weak::<T, A> { inner: this.inner };
+    }
+}
+
+/// A constant is never written, so its counts count no more: every handle to
+/// it, and every copy of one, leaves them as they are.
+implement<T, A> trait Constant for struct Rc<T, A>
+where A: Allocator {
+    prepare_constant(mut &this) -> void { this.inner.never_release(); }
+}
+
+/// A `Weak` to a value that is gone upgrades to nothing, as one that never led
+/// anywhere.  Any other keeps its value in the program with it.
+implement<T, A> trait Constant for struct Weak<T, A>
+where A: Allocator {
+    prepare_constant(mut &this) -> void {
+        if (this.inner == null) { return; }
+        if (this.inner.strong.count() == 0) { this.inner = null; } else { this.inner.never_release(); }
     }
 }
 
@@ -266,14 +340,12 @@ where A: Allocator {
         // freed header). Other live clones keep their own non-null inner.
         if (this.inner == null) { return; }
         const inner_ptr: mut RcInner<T, A>* = this.inner;
-        inner_ptr.strong = inner_ptr.strong - 1;
-        if (inner_ptr.strong == 0) {
+        if (inner_ptr.strong.release()) {
             // Last strong owner: drop the shared value, then release the
             // strong group's shared weak unit. If no `Weak` outlives us,
             // that unit was the last weak reference - free the header now.
             pointer::drop_in_place::<T>(&inner_ptr.value);
-            inner_ptr.weak = inner_ptr.weak - 1;
-            if (inner_ptr.weak == 0) {
+            if (inner_ptr.weak.release()) {
                 free_rc_inner::<T, A>(inner_ptr);
             }
         }
@@ -300,8 +372,7 @@ where A: Allocator {
     drop(mut &this) -> void {
         if (this.inner == null) { return; }
         const inner_ptr: mut RcInner<T, A>* = this.inner;
-        inner_ptr.weak = inner_ptr.weak - 1;
-        if (inner_ptr.weak == 0) {
+        if (inner_ptr.weak.release()) {
             // Strong is already 0 here: while any `Rc` lived, its shared
             // unit kept `weak >= 1`. The value was dropped on that
             // `strong -> 0` transition; we only reclaim the header.

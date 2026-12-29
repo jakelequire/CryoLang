@@ -15,7 +15,7 @@
 namespace compiler::interpret::threads;
 
 import compiler::diag::{ SourceSpan };
-import compiler::interpret::{ Address, CallStack, Machine, Scalar, Stop, hold_signals };
+import compiler::interpret::{ Address, CallStack, HostProcess, Machine, Scalar, Stop, hold_signals };
 import compiler::names::{ DefKey };
 import std::alloc::box::{ Box };
 import std::core::{ Pair };
@@ -24,6 +24,7 @@ import std::collections::deque::{ Deque };
 import std::collections::hashmap::{ HashMap };
 import std::sync::condition_variable::{ ConditionVariable };
 import std::sync::mutex::{ Mutex, MutexGuard };
+import std::ffi::libc;
 import std::thread::{ JoinHandle };
 import std::sync::atomic::{ Atomic, MemoryOrder };
 import std::time::clock::{ Instant, SystemTime };
@@ -143,9 +144,9 @@ type struct Threads {
     waiting: [mut ProgramThread*];
     /// Held by the thread that runs, which is what keeps the others from it.
     turn:    Mutex<()>;
-    /// Whether the program has ended, and how; `over` is told.
+    /// Whether the program has ended, and with what or why; `over` is told.
     ended:   boolean;
-    ending:  Option<Result<i32, Stop>>;
+    ending:  Option<Result<Option<Scalar>, Stop>>;
     over:    ConditionVariable;
     /// How often the turn was left free, and when it last was.
     freed:      u64;
@@ -158,6 +159,8 @@ type struct Threads {
     /// Whether a thread of C's may call the program at any time: one has,
     /// or the host was given a function to call when something happens.
     may_be_called: boolean;
+    /// Whether this process is one that the program made with `fork`: its own.
+    is_forked: boolean;
     /// The nanoseconds gone at once while every thread waited.
     skipped: i64;
     /// The time of day the run's clock is at when it is at zero.
@@ -166,7 +169,7 @@ type struct Threads {
     static new() -> Threads {
         mut made: Threads = Threads {
             run: RUNS.fetch_add(1, MemoryOrder::Relaxed) + 1, over: ConditionVariable::new(), freed: 0, free_since: Instant::now(), keeper: Option::None,
-            noticed: ConditionVariable::new(), is_idle: false, may_be_called: false,
+            noticed: ConditionVariable::new(), is_idle: false, may_be_called: false, is_forked: false,
             all: [], current: null, line: Deque::<mut ProgramThread*>::new(), waiting: [], turn: Mutex::new(()), ended: false, ending: Option::None,
             skipped: Threads::START, epoch: SystemTime::now().duration_since_epoch().as_nanoseconds() as i64 - Threads::START,
         };
@@ -212,6 +215,7 @@ type struct Threads {
         }
         this.is_idle = false;
         this.may_be_called = false;
+        this.is_forked = true;
     }
 
     /// The host's thread calling this runs `thread`.
@@ -230,13 +234,7 @@ type struct Threads {
     }
 
     /// Whether what happens in C may give the program something to do.
-    private may_hear_of_c(&this) -> boolean {
-        if (this.may_be_called) { return true; }
-        for (mut i: i64 = 0; i < this.all.length(); i++) {
-            if (this.all[i].is_in_c()) { return true; }
-        }
-        return false;
-    }
+    private may_hear_of_c(&this) -> boolean { return this.may_be_called || this.outlive_the_run(); }
 
     /// Where in `waiting` the thread is that is woken first by the time
     /// alone, and when that is.
@@ -311,8 +309,10 @@ type struct Threads {
     }
 
     /// The program ends as `ending` says, on the thread that has the turn.
-    end_program(mut &this, ending: Result<i32, Stop>) -> void {
+    /// In a process of its own none waits for that, and the process ends.
+    end_program(mut &this, ending: Result<Option<Scalar>, Stop>) -> void {
         if (this.ended) { return; }
+        if (this.is_forked) { libc::exit(HostProcess::ends_as(&ending)); }
         this.ending = Option::Some(ending);
         this.ended = true;
         this.over.notify_one();
@@ -321,7 +321,7 @@ type struct Threads {
     /// Wait for the program's end, and for each thread to stop where it
     /// stands: how the program ended.  A thread in a call of C is not waited
     /// for, since the call may never end.
-    close(mut &this) -> Result<i32, Stop> {
+    close(mut &this) -> Result<Option<Scalar>, Stop> {
         mut left: [JoinHandle<()>] = [];
         {
             mut held: MutexGuard<(), GlobalAllocator> = this.turn.lock();
@@ -345,7 +345,12 @@ type struct Threads {
 
     /// Whether C may still call the program, or go on with what it was
     /// given, after the program's end.
-    outlive_the_run(&this) -> boolean { return this.may_hear_of_c(); }
+    outlive_the_run(&this) -> boolean {
+        for (mut i: i64 = 0; i < this.all.length(); i++) {
+            if (this.all[i].is_in_c()) { return true; }
+        }
+        return false;
+    }
 }
 
 implement struct Machine {

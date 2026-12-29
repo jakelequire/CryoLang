@@ -14,32 +14,40 @@ module {
     Statement;
     Declaration;
     Pattern;
+    CompileTime;
+    CodeQuestions;
     Walk;
     Dumper;
     NodeLocator;
     NodeArena;
     NodeId;
+    WrittenName;
     Directive;
 }
 
+export compiler::ast::code_questions::{ AskedOfCode, CodeAnswerKind, CodeFunction, CodeQuestion, CodeQuestionForm };
+export compiler::ast::compile_time::{
+    AssociatedTypeBinding, AwaitedImplementation, CodeAnnotation, CodeExpr, CodeKind, CodeShape, CompileTimeFor, CompileTimeForm, CompileTimeFunction, CompileTimeIf, DecidesCode, DerivedTrait, FormEntries, ImplementationToCome, InsertedInItems, InsertedPart, InsertionExpr,
+    ItemsOfCode, ListKind, MacroDecl, MadeMember, MembersOfList, NamedArgumentExpr, NamesToCome, PastedAnnotation, PieceOfCode, Replacement, ReportedAs, RunExpr, SeveralAnnotation,
+};
 export compiler::ast::declaration::{
     AssocTypeDeclNode, BindingAccessor, DeclarationNode, DeclKind, DestructureBinding, DestructureDecl, DestructureTuple, EnumDecl, EnumVariant, ExternBlock,
-    FieldDecl, FunctionDecl, GenericParamDecl, ImplBlock, ImportDecl, IntrinsicDecl, KindKeyword, MethodDecl, ModuleDecl, ReceiverForm, StructDecl, TraitDecl,
+    FieldDecl, FunctionDecl, GenericParamDecl, HeldMember, ImplBlock, ImportDecl, InsertedInLine, ItemInPass, IntrinsicDecl, KindKeyword, MethodDecl, ModuleDecl, NameInLine, ReceiverForm, StructDecl, TraitDecl,
     TypeAliasDecl, UnionDecl, VarDecl,
 };
 export compiler::ast::directive::{ Directive, DirectiveArgument, DirectiveArgumentKind, DirectiveValue, JsonFieldOptions };
 export compiler::ast::dumper::{ ASTDumper };
 export compiler::ast::expression::{
     AlignofExpr, ArrayAccessExpr, ArrayExpr, AwaitExpr, BinaryExpr, CallExpr, CastExpr, CoalesceExpr, DeleteExpr, ExpressionNode, ExprKind, FieldInit,
-    FormatPiece, FormatStringExpr, IdentifierExpr, IfExpr, LambdaExpr, LiteralExpr, MatchExpr, MemberAccessExpr, NewExpr, PipeExpr, RangeExpr,
+    FormatPiece, FormatStringExpr, IdentifierExpr, IfExpr, LambdaExpr, LiteralExpr, MatchExpr, MemberAccessExpr, NewExpr, Parentheses, PipeExpr, RangeExpr,
     ScopeResolutionExpr, SizeofExpr, StaticMatchExpr, StructExpr, TernaryExpr, ThreeWayComparisonExpr, TryExpr, TupleExpr, TypeofExpr, UnaryExpr, YieldExpr,
 };
 export compiler::ast::node::{ Expansion, Node, ProgramNode, StaticAssertItem };
 export compiler::ast::node_arena::{ cryo_alloc_arena_is_active, cryo_alloc_arena_set_active, cryo_ast_arena_alloc };
-export compiler::ast::node_id::{ NodeId, NodeNumbering };
-export compiler::ast::node_locator::{ annotation_span, NodeLocator };
+export compiler::ast::node_id::{ CodePass, Listed, NameOfPass, NodeId, NodeInPass, NodeNumbering, NodeRun };
+export compiler::ast::node_locator::{ annotation_span, NamesSpelled, NodeLocator };
 export compiler::ast::pattern::{
-    BindingPattern, DirectiveArg, DirectiveArgKind, DirectiveNode, EnumPattern, LiteralPattern, MatchArmNode, Pattern, PatternKind, RangePattern,
+    AppliedAttribute, AttributeUse, BindingPattern, DirectiveArg, DirectiveArgKind, DirectiveNode, EnumPattern, LiteralPattern, MatchArmNode, Pattern, PatternKind, RangePattern,
     StaticMatchArmNode, TuplePattern,
 };
 export compiler::ast::statement::{
@@ -47,8 +55,10 @@ export compiler::ast::statement::{
     LoopStmt, MatchStmt, ReturnStmt, StaticMatchStmt, Stmt, StmtKind, UnsafeBlockStmt, WhileStmt,
 };
 export compiler::ast::walk::{ Walk };
+export compiler::ast::written_name::{ NameInPass, WrittenName };
 
 import compiler::diag::{ SourceSpan };
+import compiler::lex::{ TokenType };
 import compiler::names::{ InternTable, LangItem, SymbolStr };
 import std::fmt;
 
@@ -56,7 +66,7 @@ import std::fmt;
 /// How far a declaration reaches: `Private` its own module, `Internal`
 /// every module of its package (one cryoconfig project), `Public` every
 /// module.  Each reaches everything the one before it does.
-type enum Visibility {
+type enum Visibility with [Eq] {
     Public;
     Internal;
     Private;
@@ -150,10 +160,67 @@ type enum TypeAnnotation {
     /// position is inferred, as an unwritten list's arguments are.  See
     /// InferredAnnotation.
     Inferred(InferredAnnotation*);
+    /// `#block`, `#expression`: a piece of code.  See CodeAnnotation.
+    Code(CodeAnnotation*);
+    /// `T...` on a macro's parameter.  See SeveralAnnotation.
+    Several(SeveralAnnotation*);
+    /// `#name(...)`: the type the expression gives.  See PastedAnnotation.
+    Pasted(PastedAnnotation*);
 }
 
 
 implement enum TypeAnnotation {
+    /// The name a type spelling is written with - `Shape`, or the base of
+    /// `Conv<i64>`, in which case `out_generic` is set - or null for any
+    /// other shape.
+    static spelled_name(ann: TypeAnnotation*, out_generic: mut boolean*) -> NamedAnnotation* {
+        *out_generic = false;
+        if (ann == null) { return null; }
+        return match (*ann) {
+            TypeAnnotation::Named(n)   => { n }
+            TypeAnnotation::Generic(g) => {
+                *out_generic = true;
+                match (*g.base) {
+                    TypeAnnotation::Named(bn) => { bn }
+                    _                         => { null }
+                }
+            }
+            _ => { null }
+        };
+    }
+
+    /// The types and the expressions written in `ann`, each handed to its
+    /// hook.
+    static walk_children<V>(ann: TypeAnnotation*, v: mut &V) -> void where V: Walk {
+        match (*ann) {
+            TypeAnnotation::Pointer(p)   => { v.walk_annotation(p.inner); }
+            TypeAnnotation::Reference(r) => { v.walk_annotation(r.inner); }
+            TypeAnnotation::Object(o)    => { v.walk_annotation(o.trait_annotation); }
+            TypeAnnotation::Array(a) => {
+                v.walk_annotation(a.element);
+                v.walk_expr(a.size_expr);
+            }
+            TypeAnnotation::Function(f) => {
+                v.walk_annotations(&f.parameters);
+                v.walk_annotation(f.return_type);
+            }
+            TypeAnnotation::Tuple(t) => { v.walk_annotations(&t.elements); }
+            TypeAnnotation::Generic(g) => {
+                v.walk_annotation(g.base);
+                v.walk_annotations(&g.args);
+            }
+            TypeAnnotation::Optional(o)   => { v.walk_annotation(o.inner); }
+            TypeAnnotation::Typeof(t)     => { v.walk_expr(t.operand); }
+            TypeAnnotation::ImplTrait(it) => { v.walk_annotations(&it.bounds); }
+            TypeAnnotation::Projection(p) => { v.walk_annotation(p.base); }
+            TypeAnnotation::Code(c)       => { v.walk_annotations(&c.parameters); }
+            TypeAnnotation::Several(s)    => { v.walk_annotation(s.each); }
+            TypeAnnotation::Pasted(p)     => { v.walk_expr(p.inserted); }
+            TypeAnnotation::Named(n)      => { WrittenPath::walk_children(&n.path, v); }
+            TypeAnnotation::Primitive(_) | TypeAnnotation::ThisType(_) | TypeAnnotation::Inferred(_) => { }
+        }
+    }
+
     /// The annotation node a head's NAME lives on, peeled through the
     /// wrappers a written reference may carry.
     static head_base(ann: TypeAnnotation*) -> TypeAnnotation* {
@@ -204,7 +271,7 @@ implement enum TypeAnnotation {
     static spell(ann: TypeAnnotation*, intern: InternTable*) -> string {
         if (ann == null) { return ".."; }
         return match (*ann) {
-            TypeAnnotation::Named(n)      => { n.path.text(intern) }
+            TypeAnnotation::Named(n)      => { n.path.text(intern, CodePass::as_written()) }
             TypeAnnotation::Primitive(pr) => { intern.resolve(pr.name) }
             TypeAnnotation::Pointer(pt)   => {
                 fmt::format("%s*", TypeAnnotation::spell(pt.inner, intern)).into_raw()
@@ -212,22 +279,40 @@ implement enum TypeAnnotation {
             TypeAnnotation::Reference(rf) => {
                 fmt::format("&%s", TypeAnnotation::spell(rf.inner, intern)).into_raw()
             }
-            TypeAnnotation::Generic(g)    => {
-                mut out: string = TypeAnnotation::spell(g.base, intern);
-                out = out + "<";
-                for (mut i: i64 = 0; i < g.args.length(); i++) {
-                    if (i > 0) { out = out + ", "; }
-                    out = out + TypeAnnotation::spell(g.args[i], intern);
-                }
-                out + ">"
+            TypeAnnotation::Generic(g)    => { TypeAnnotation::spell(g.base, intern) + "<" + TypeAnnotation::spell_list(&g.args, intern) + ">" }
+            TypeAnnotation::Array(a)      => {
+                const element: string = TypeAnnotation::spell(a.element, intern);
+                if (a.size == ArrayAnnotation::heap_dynamic_size()) { return f"[{element}]".into_raw(); }
+                if (a.size_expr != null) { return f"[{element}; {ExpressionNode::spell(a.size_expr, intern)}]".into_raw(); }
+                f"[{element}; {a.size}]".into_raw()
+            }
+            TypeAnnotation::Tuple(t)      => { "(" + TypeAnnotation::spell_list(&t.elements, intern) + ")" }
+            TypeAnnotation::Function(f)   => {
+                "(" + TypeAnnotation::spell_list(&f.parameters, intern) + ") -> " + TypeAnnotation::spell(f.return_type, intern)
             }
             TypeAnnotation::Object(o)     => { o.form.spell(TypeAnnotation::spell(o.trait_annotation, intern)) }
             TypeAnnotation::Optional(o)   => {
                 fmt::format("%s?", TypeAnnotation::spell(o.inner, intern)).into_raw()
             }
             TypeAnnotation::Inferred(_)   => { "_" }
+            TypeAnnotation::Code(c)       => {
+                const word: string = "#" + c.kind.word();
+                if (!c.lists_parameters) { return word; }
+                word + "(" + TypeAnnotation::spell_list(&c.parameters, intern) + ")"
+            }
+            TypeAnnotation::Several(s)    => { TypeAnnotation::spell(s.each, intern) + "..." }
+            TypeAnnotation::Pasted(p)     => { ExpressionNode::spell(p.inserted, intern) }
             _ => { ".." }
         };
+    }
+
+    private static spell_list(anns: &[TypeAnnotation*], intern: InternTable*) -> string {
+        mut out: string = "";
+        for (mut i: i64 = 0; i < anns.length(); i++) {
+            if (i > 0) { out = out + ", "; }
+            out = out + TypeAnnotation::spell(anns[i], intern);
+        }
+        return out;
     }
 
     /// Deep-copy this type annotation tree, allocating fresh nodes: a copy
@@ -336,7 +421,7 @@ implement enum TypeAnnotation {
                 new TypeAnnotation::Typeof(t)
             }
             TypeAnnotation::ThisType(t) => {
-                const tt: ThisTypeAnnotation* = new ThisTypeAnnotation { span: t.span };
+                const tt: ThisTypeAnnotation* = new ThisTypeAnnotation { id: NodeNumbering::take(), span: t.span };
                 new TypeAnnotation::ThisType(tt)
             }
             TypeAnnotation::Inferred(placeholder) => {
@@ -362,6 +447,21 @@ implement enum TypeAnnotation {
                 };
                 new TypeAnnotation::Projection(pj)
             }
+            TypeAnnotation::Code(code) => {
+                new TypeAnnotation::Code(new CodeAnnotation {
+                    kind:             code.kind,
+                    parameters:       TypeAnnotation::clone_list(&code.parameters),
+                    lists_parameters: code.lists_parameters,
+                    span:             code.span,
+                })
+            }
+            TypeAnnotation::Several(several) => {
+                new TypeAnnotation::Several(new SeveralAnnotation { each: TypeAnnotation::clone_ptr(several.each), span: several.span })
+            }
+            TypeAnnotation::Pasted(pasted) => {
+                // What it inserts is shared, not cloned: it is only read.
+                new TypeAnnotation::Pasted(new PastedAnnotation { inserted: pasted.inserted, span: pasted.span })
+            }
         };
     }
 
@@ -380,15 +480,92 @@ implement enum TypeAnnotation {
         return result;
     }
 
-    /// A one-segment type named `name` at `span`, as the parser builds one
-    /// for the name layer to resolve.
-    static written(name: SymbolStr, span: SourceSpan) -> mut TypeAnnotation* {
+    /// The type `name` is at `span`: a one-segment type for the name layer
+    /// to resolve.
+    static written(name: WrittenName, span: SourceSpan) -> mut TypeAnnotation* {
         return new TypeAnnotation::Named(new NamedAnnotation {
             id: NodeNumbering::take(),
             path: WrittenPath::single(name, span),
             span: span,
             language_item: Option::None,
         });
+    }
+
+    /// Whether `ann`, which is null where none is written, is what a function gives that
+    /// returns nothing.
+    static is_void(ann: TypeAnnotation*, intern: InternTable*) -> boolean {
+        if (ann == null) { return true; }
+        return match (*ann) {
+            TypeAnnotation::Primitive(p) => { intern.resolve(p.name) == "void" }
+            _                            => { false }
+        };
+    }
+
+    /// The expression that gives the type `ann` in `pass`; null for a type that
+    /// is written there, or whose name the pass says.
+    static given_by(ann: TypeAnnotation*, pass: CodePass) -> ExpressionNode* {
+        return match (*ann) {
+            TypeAnnotation::Named(n)      => { n.inserted(pass) }
+            TypeAnnotation::Pasted(given) => { given.inserted }
+            _                             => { null }
+        };
+    }
+
+    /// The type `value` spells, an argument read before it is known that a
+    /// type is wanted there; null where it is spelled as no type is.  A name
+    /// in it keeps its node, so what it names is asked of the same one.
+    static spelled_by(value: ExpressionNode*) -> TypeAnnotation* {
+        return match (value.kind) {
+            ExprKind::Identifier(name) if (name.is_this_type_keyword) => {
+                new TypeAnnotation::ThisType(new ThisTypeAnnotation { id: value.id, span: value.span })
+            }
+            ExprKind::Identifier(name) if (name.generic_args.is_empty()) => {
+                new TypeAnnotation::Named(new NamedAnnotation {
+                    id: value.id, path: WrittenPath::single(WrittenName::spelled(name.name), value.span), span: value.span,
+                    language_item: Option::None,
+                })
+            }
+            ExprKind::ScopeResolution(path) if (path.scope_is_this_type && path.generic_args.is_empty()) => {
+                new TypeAnnotation::Projection(new ProjectionAnnotation {
+                    id: value.id, base: new TypeAnnotation::ThisType(new ThisTypeAnnotation { id: NodeNumbering::take(), span: path.scope.span() }),
+                    member: path.member_name, span: value.span,
+                })
+            }
+            ExprKind::ScopeResolution(path) if (path.generic_args.is_empty() && path.impl_trait == null) => {
+                mut whole: WrittenPath = path.scope.copy();
+                whole.push(path.member_name, path.member_span, []);
+                new TypeAnnotation::Named(new NamedAnnotation { id: value.id, path: whole, span: value.span, language_item: Option::None })
+            }
+            ExprKind::Array(array) if (array.elements.length() == 1) => {
+                const element: TypeAnnotation* = TypeAnnotation::spelled_by(array.elements[0]);
+                if (element == null) { return null; }
+                const size: i64 = if (array.repeat_count_expr == null) { ArrayAnnotation::heap_dynamic_size() }
+                    else { ArrayAnnotation::fixed_pending_size() };
+                new TypeAnnotation::Array(new ArrayAnnotation { element: element, size: size, size_expr: array.repeat_count_expr, span: value.span })
+            }
+            ExprKind::Tuple(parts) => {
+                mut elements: [TypeAnnotation*] = [];
+                for (mut i: i64 = 0; i < parts.elements.length(); i++) {
+                    const element: TypeAnnotation* = TypeAnnotation::spelled_by(parts.elements[i]);
+                    if (element == null) { return null; }
+                    elements.push(element);
+                }
+                new TypeAnnotation::Tuple(new TupleAnnotation { elements: elements, span: value.span })
+            }
+            ExprKind::Unary(reference) if (reference.op.kind == TokenType::Amp && !reference.is_postfix) => {
+                const inner: TypeAnnotation* = TypeAnnotation::spelled_by(reference.operand);
+                if (inner == null) { return null; }
+                new TypeAnnotation::Reference(new ReferenceAnnotation { inner: inner, is_mutable: false, span: value.span })
+            }
+            ExprKind::Try(tried) => {
+                const inner: TypeAnnotation* = TypeAnnotation::spelled_by(tried.operand);
+                if (inner == null) { return null; }
+                new TypeAnnotation::Optional(new OptionalAnnotation { id: value.id, inner: inner, span: value.span, question: tried.question })
+            }
+            ExprKind::Typeof(asked) => { new TypeAnnotation::Typeof(new TypeofAnnotation { operand: asked.operand, span: value.span }) }
+            ExprKind::Insertion(_)  => { new TypeAnnotation::Pasted(new PastedAnnotation { inserted: value, span: value.span }) }
+            _                       => { null }
+        };
     }
 
     /// Whether `ann` is the placeholder `_`, a type argument left to
@@ -426,6 +603,12 @@ type struct NamedAnnotation {
     /// scope answers; the name layer answers it by the identity of the
     /// declaration claiming it.
     language_item: Option<LangItem>;
+
+    /// What `$` inserts where the whole type stands; null for a name that is
+    /// spelled, or that `pass` says.
+    inserted(&this, pass: CodePass) -> ExpressionNode* {
+        return if (this.path.length() == 1) { this.path.segments[0].name.inserted(pass) } else { null };
+    }
 }
 
 type struct PointerAnnotation {
@@ -578,8 +761,10 @@ type struct TypeofAnnotation {
 }
 
 /// `This`. Carries no name: the implementing type is the enclosing trait's or
-/// impl's to say.
+/// impl's to say.  It is answered as a name is only in what decides a form
+/// among the members of an implementation, which no body encloses.
 type struct ThisTypeAnnotation {
+    id:   NodeId;
     span: SourceSpan;
 }
 
@@ -590,7 +775,7 @@ type struct ProjectionAnnotation {
     /// The node's identity in its module's tree (`NodeNumbering`).
     id: NodeId;
     base:         TypeAnnotation*;
-    member:       SymbolStr;
+    member:       WrittenName;
     span:         SourceSpan;
 }
 
@@ -605,7 +790,7 @@ type struct ImplTraitAnnotation {
 /// One segment of a path as written: its name, where it is written, and the
 /// type arguments written on it (`Pair::<i32>` in `Pair::<i32>::new`).
 type struct PathSegment {
-    name:      SymbolStr;
+    name:      WrittenName;
     span:      SourceSpan;
     type_args: [TypeAnnotation*];
 }
@@ -622,7 +807,7 @@ type struct WrittenPath {
     }
 
     /// The one-segment path `name` at `span`.
-    static single(name: SymbolStr, span: SourceSpan) -> WrittenPath {
+    static single(name: WrittenName, span: SourceSpan) -> WrittenPath {
         mut p: WrittenPath = WrittenPath::empty();
         p.push(name, span, []);
         return p;
@@ -648,7 +833,7 @@ type struct WrittenPath {
     }
 
     /// Add the segment `name` at `span`, with the type arguments written on it.
-    push(mut &this, name: SymbolStr, span: SourceSpan, type_args: [TypeAnnotation*]) -> void {
+    push(mut &this, name: WrittenName, span: SourceSpan, type_args: [TypeAnnotation*]) -> void {
         this.segments.push(PathSegment { name: name, span: span, type_args: type_args });
     }
 
@@ -660,16 +845,20 @@ type struct WrittenPath {
         return this.segments.length() == 0;
     }
 
-    /// The first segment's name: what the writer's scope is asked for.
-    head(&this) -> SymbolStr {
+    /// What `$` inserts as the type the path begins with; null for one that is
+    /// spelled, or that `pass` says.
+    inserted_head(&this, pass: CodePass) -> ExpressionNode* { return if (this.is_empty()) { null } else { this.segments[0].name.inserted(pass) }; }
+
+    /// The first segment's name in `pass`: what the writer's scope is asked for.
+    head(&this, pass: CodePass) -> SymbolStr {
         if (this.segments.length() == 0) { return SymbolStr::empty(); }
-        return this.segments[0].name;
+        return this.segments[0].name.spelling(pass);
     }
 
-    /// The last segment's name.
-    leaf(&this) -> SymbolStr {
+    /// The last segment's name in `pass`.
+    leaf(&this, pass: CodePass) -> SymbolStr {
         if (this.segments.length() == 0) { return SymbolStr::empty(); }
-        return this.segments[this.segments.length() - 1].name;
+        return this.segments[this.segments.length() - 1].name.spelling(pass);
     }
 
     /// How many type arguments are written on the last segment.
@@ -686,34 +875,37 @@ type struct WrittenPath {
 
     /// The first `count` segments' names joined by `::`, the spelling a
     /// lookup keyed by a whole written path is asked with.
-    spelling_of(&this, count: i64, intern: mut InternTable*) -> SymbolStr {
+    spelling_of(&this, count: i64, intern: mut InternTable*, pass: CodePass) -> SymbolStr {
         if (count <= 0) { return SymbolStr::empty(); }
-        if (count == 1) { return this.segments[0].name; }
-        return intern.intern(this.text_of(count, intern));
+        if (count == 1) { return this.segments[0].name.spelling(pass); }
+        return intern.intern(this.text_of(count, intern, pass));
     }
 
     /// Every segment's name joined by `::`.
-    spelling(&this, intern: mut InternTable*) -> SymbolStr {
-        return this.spelling_of(this.segments.length(), intern);
+    spelling(&this, intern: mut InternTable*, pass: CodePass) -> SymbolStr {
+        return this.spelling_of(this.segments.length(), intern, pass);
     }
 
     /// The first `count` segments' names joined by `::`, as text to show.
-    text_of(&this, count: i64, intern: InternTable*) -> string {
+    text_of(&this, count: i64, intern: InternTable*, pass: CodePass) -> string {
         if (count <= 0) { return ""; }
-        mut text: string = intern.resolve(this.segments[0].name);
+        mut text: string = this.segments[0].name.text(intern, pass);
         for (mut i: i64 = 1; i < count && i < this.segments.length(); i++) {
-            text = fmt::format("%s::%s", text, intern.resolve(this.segments[i].name)).into_raw();
+            text = fmt::format("%s::%s", text, this.segments[i].name.text(intern, pass)).into_raw();
         }
         return text;
     }
 
     /// Every segment's name joined by `::`, as text to show.
-    text(&this, intern: InternTable*) -> string {
-        return this.text_of(this.segments.length(), intern);
+    text(&this, intern: InternTable*, pass: CodePass) -> string {
+        return this.text_of(this.segments.length(), intern, pass);
     }
 
     static walk_children<V>(p: WrittenPath*, v: mut &V) -> void where V: Walk {
-        for (mut i: i64 = 0; i < p.segments.length(); i++) { v.walk_annotations(&p.segments[i].type_args); }
+        for (mut i: i64 = 0; i < p.segments.length(); i++) {
+            v.walk_name(&p.segments[i].name);
+            v.walk_annotations(&p.segments[i].type_args);
+        }
     }
 }
 
@@ -798,7 +990,7 @@ type enum PatternElement {
 type struct PatternBinding {
     /// The node's identity in its module's tree (`NodeNumbering`).
     id: NodeId;
-    name: SymbolStr;
+    name: WrittenName;
     span: SourceSpan;
     /// Whether the source wrote `mut` before the name.  The binding's
     /// mutability follows the matched value's, so nothing reads this but the check that an arm's alternatives

@@ -1,0 +1,277 @@
+///! Checks of the code a project runs while it is compiled: that the server
+///! runs none until the user allows it, and what it shows of a run.
+///!
+///! Each text saved is one program.  The diagnostics published after a save
+///! are waited for by what they say, since the analysis's come first and the
+///! run's after them.
+
+namespace cryogate::lsp::run::code_runs;
+
+import std::collections::array::{ Array };
+import std::collections::str::{ Str };
+import std::collections::string::{ String };
+import std::core::option::{ Option };
+import std::core::result::{ Result };
+import std::encoding::value::{ Value };
+import std::env;
+import std::fs::file::{ File };
+import std::fs::path::{ Path, PathBuf };
+import std::time::clock::{ Instant };
+
+import cryogate::core::tree::{ Tree };
+import cryogate::lsp::reading::{ Reading };
+import cryogate::lsp::run::server::{ Server };
+import cryogate::lsp::run::smoke::{ Smoke, Tally };
+import cryogate::lsp::wire::{ Frames, Locations };
+
+/// One program under no cryoconfig, saved with one text after another.
+public type struct CodeRunChecks {
+    private path: PathBuf;
+    private uri: String;
+    private folder: String;
+    private label: String;
+    private version: i64;
+
+    public static new(directory: Path, label: Str) -> CodeRunChecks {
+        const path: PathBuf = directory.join(Str::new("runs.cryo"));
+        return CodeRunChecks {
+            path:    path,
+            uri:     Locations::uri_for(directory.join(Str::new("runs.cryo")).as_path().as_str()),
+            folder:  Locations::uri_for(directory.as_str()),
+            label:   String::from_str(label),
+            version: 1,
+        };
+    }
+
+    /// An editor that asks the user.
+    public asked(mut &this, server: mut &Server, tally: mut &Tally) -> void {
+        const warned: Str = Str::new("\nfunction main() -> i32 {\n    #warning(\"said by a run\");\n    const idle: i32 = 1;\n    return 0;\n}\n");
+        this.open(server, warned);
+        const opened: i64 = Smoke::wait_published(server, this.uri.as_str(), Smoke::COLD_SECONDS).unwrap_or(-1);
+        tally.check(!this.shows(server, opened, Str::new("said by a run")), this.named("nothing runs when a file is opened").as_str(), Str::new(""));
+
+        this.save(server, warned);
+        tally.check(this.wait_question(server), this.named("the first save asks whether code may run").as_str(), Str::new("no cryo/asksToRunCode"));
+        this.answer(server, true);
+        const ran: Option<i64> = this.wait_saying(server, 0, Str::new("said by a run"));
+        tally.check(ran.is_some(), this.named("allowed, the code saved runs").as_str(), Str::new("nothing published says 'said by a run'"));
+        tally.check(this.times_said(server, ran, Str::new("unused variable")) == 1, this.named("what the analysis says as well is shown once").as_str(), Str::new(""));
+
+        const moved: Str = Str::new("\n// a line typed above\nfunction main() -> i32 {\n    #warning(\"said by a run\");\n    const idle: i32 = 1;\n    return 0;\n}\n");
+        const before: i64 = server.notifications.length();
+        this.version++;
+        Smoke::change(server, this.uri.as_str(), this.version, moved, false);
+        const typed: Option<i64> = this.wait_saying_at(server, before, Str::new("said by a run"), 3);
+        tally.check(typed.is_some(), this.named("what a run found moves with its line while typing").as_str(), this.last_published(server).as_str());
+
+        this.save(server, Str::new("\nfunction chosen() -> i32 { #if (1 == 1) { return \"text\"; } #else { return 1; } }\nfunction main() -> i32 { return chosen(); }\n"));
+        this.expect(server, tally, "a mistake in the code an #if chooses is shown", Str::new("mismatched types"));
+
+        this.save(server, Str::new("\ntype struct Pair { left: i32; right: i32; }\nmacro sum_of<T>(value: T) {\n    mut sum: i32 = 0;\n    #for (field in fields_of(T)) { sum += value.$field; }\n    sum\n}\nfunction main() -> i32 { return sum_of!(Pair { left: 1, right: 2 }) - 3; }\n"));
+        const call: String = f"{{\"textDocument\":{{\"uri\":{Frames::quoted(this.uri.as_str()).as_str()}}},\"position\":{{\"line\":7,\"character\":33}}}}";
+        const filled: String = Smoke::shown(&server.request(Str::new("cryo/filledCall"), call.as_str(), Smoke::COLD_SECONDS));
+        tally.check(filled.as_str().contains("sum += value.left;") && filled.as_str().contains("sum += value.right;"), this.named("a call whose macro has a #for is filled in by running code").as_str(), filled.as_str());
+
+        this.save(server, Str::new("\nfunction at(index: i32) -> i32 { const parts: [i32; 2] = [1, 2]; return parts[index]; }\nconst BAD: i32 = #at(9);\nfunction main() -> i32 { return BAD; }\n"));
+        this.expect(server, tally, "a run that panics is shown", Str::new("panicked while it ran in the compiler"));
+
+        this.save(server, Str::new("\nfunction calls() -> #block { return #block::parse(f\"const n: i32 = {1};\\nshwo(n);\"); }\nfunction main() -> i32 {\n    #calls();\n    return 0;\n}\n"));
+        const misspelled: Option<i64> = this.wait_saying(server, 0, Str::new("cannot find function `shwo` where this code is put"));
+        tally.check(this.line_of(server, misspelled, Str::new("shwo")) == 3, this.named("a mistake in code made from a text is where the code is put").as_str(), this.last_published(server).as_str());
+        tally.check(this.is_related_here(server, misspelled, 1, Str::new("line 2 of the text made here: not found there")),
+                    this.named("what is said of the text is where it is made").as_str(), this.last_published(server).as_str());
+
+        const said: i64 = server.notifications.length();
+        this.save(server, Str::new("\nfunction calls(text: string) -> #block { return #block::parse(text); }\nfunction main() -> i32 {\n    #calls(\"const n: i32 = 1;\n        shwo(n);\");\n    return 0;\n}\n"));
+        const inside: Option<i64> = this.wait_saying(server, said, Str::new("cannot find function `shwo` where this code is put"));
+        tally.check(this.line_of(server, inside, Str::new("shwo")) == 4, this.named("a mistake in a text that is given is on its line of the text").as_str(), this.last_published(server).as_str());
+
+        const endless: Str = Str::new("\nfunction forever() -> i32 { mut n: i32 = 0; loop { n = n ^ 1; } return n; }\nconst BAD: i32 = #forever();\nfunction main() -> i32 { return BAD; }\n");
+        this.save(server, endless);
+        const stopped: Option<i64> = this.wait_saying(server, 0, Str::new("for only 2 seconds after a save"));
+        tally.check(this.line_of(server, stopped, Str::new("for only 2 seconds")) == 2, this.named("code that never ends is stopped, and said where it is run").as_str(), this.last_published(server).as_str());
+        tally.check(!this.shows(server, stopped.unwrap_or(-1), Str::new("panicked while it ran")), this.named("what an earlier run found on an edited line is gone").as_str(), Str::new(""));
+
+        this.save(server, endless);
+        this.wait_running(server, tally);
+        this.save(server, Str::new("\nfunction main() -> i32 {\n    #warning(\"after one that never ends\");\n    return 0;\n}\n"));
+        this.expect(server, tally, "a save stops the run before it", Str::new("after one that never ends"));
+
+        const refused: i64 = server.notifications.length();
+        this.answer(server, false);
+        const cleared: Option<i64> = Smoke::wait_published_after(server, this.uri.as_str(), refused - 1, Smoke::COLD_SECONDS * 1000);
+        tally.check(cleared.is_some() && !this.shows(server, cleared.unwrap_or(-1), Str::new("after one that never ends")),
+                    this.named("no longer allowed, what runs found is gone").as_str(), Str::new(""));
+
+        // Left running for the server's end to stop.
+        this.answer(server, true);
+        this.save(server, endless);
+        this.wait_running(server, tally);
+    }
+
+    /// Check that the server `id`, which has ended, left no run behind: one
+    /// that runs on keeps its notes.
+    public left_nothing(&this, id: i32, tally: mut &Tally) -> void {
+        tally.check(CodeRunChecks::notes_of(id) == 0, this.named("the server's end stops the code it had run").as_str(), Str::new("the notes of a run are still there"));
+    }
+
+    /// How many runs of the server `id` have their notes in the system's
+    /// scratch directory.
+    private static notes_of(id: i32) -> i64 {
+        const prefix: String = f"cryolsp-run-{id}-";
+        mut count: i64 = 0;
+        const nothing_excluded: Array<String> = Array::<String>::new();
+        const names: Array<String> = Tree::names(env::temporary_directory().as_path(), &nothing_excluded).unwrap_or(Array::<String>::new());
+        for (name in names.iterate_references()) {
+            if (name.as_str().starts_with(prefix.as_str()) && name.as_str().ends_with(".running")) { count++; }
+        }
+        return count;
+    }
+
+    /// Wait until the server has a run going.
+    private wait_running(&this, server: mut &Server, tally: mut &Tally) -> void {
+        const started: Instant = Instant::now();
+        while (CodeRunChecks::notes_of(server.id()) == 0) {
+            if (started.elapsed().as_seconds() > Smoke::COLD_SECONDS as u64) {
+                tally.check(false, this.named("a run begins").as_str(), Str::new("no notes of one"));
+                return;
+            }
+            const _: boolean = server.receive_before(&Instant::now(), 20);
+        }
+    }
+
+    /// An editor that does not ask the user: no code runs.  A run would be
+    /// stopped, and its findings forgotten, by nothing that is sent here, so
+    /// what a second save publishes would show them.
+    public never_asked(mut &this, server: mut &Server, tally: mut &Tally) -> void {
+        const warned: Str = Str::new("\nfunction main() -> i32 {\n    #warning(\"said by a run\");\n    return 0;\n}\n");
+        this.open(server, warned);
+        mut last: i64 = Smoke::wait_published(server, this.uri.as_str(), Smoke::COLD_SECONDS).unwrap_or(-1);
+        mut is_shown: boolean = false;
+        for (mut i: i64 = 0; i < 2; i++) {
+            this.save(server, warned);
+            last = Smoke::wait_published_after(server, this.uri.as_str(), last, Smoke::COLD_SECONDS * 1000).unwrap_or(last);
+            is_shown = is_shown || this.shows(server, last, Str::new("said by a run"));
+        }
+        tally.check(!is_shown && !this.wait_question_for(server, 0), this.named("an editor that asks no one has nothing run").as_str(), Str::new(""));
+    }
+
+    private named(&this, check: string) -> String { return f"{this.label.as_str()}: {check}"; }
+
+    private open(&this, server: mut &Server, text: Str) -> void {
+        const _: boolean = File::write_text(this.path.as_path(), text).is_ok();
+        Smoke::open_document(server, this.uri.as_str(), text);
+    }
+
+    private save(mut &this, server: mut &Server, text: Str) -> void {
+        const _: boolean = File::write_text(this.path.as_path(), text).is_ok();
+        this.version++;
+        Smoke::change(server, this.uri.as_str(), this.version, text, true);
+    }
+
+    private answer(&this, server: mut &Server, allowed: boolean) -> void {
+        server.notify(Str::new("cryo/runCode"), f"{{\"folder\":{Frames::quoted(this.folder.as_str()).as_str()},\"allowed\":{allowed}}}".as_str());
+    }
+
+    /// Check that diagnostics published from now on come to say `message`.
+    private expect(&this, server: mut &Server, tally: mut &Tally, check: string, message: Str) -> void {
+        const found: Option<i64> = this.wait_saying(server, 0, message);
+        tally.check(found.is_some(), this.named(check).as_str(), f"nothing published says '{message}'".as_str());
+    }
+
+    /// The first diagnostics published at or after index `from` that say
+    /// `message`.
+    private wait_saying(&this, server: mut &Server, from: i64, message: Str) -> Option<i64> {
+        return this.wait_saying_at(server, from, message, -1);
+    }
+
+    /// The first that say it of a place on the line `line`; -1 for any line.  What
+    /// was published of the text before an edit may arrive after the edit is sent,
+    /// and says it of the line it was on then.
+    private wait_saying_at(&this, server: mut &Server, from: i64, message: Str, line: i64) -> Option<i64> {
+        const started: Instant = Instant::now();
+        mut next: i64 = from;
+        loop {
+            server.take_waiting();
+            while (next < server.notifications.length()) {
+                if (this.shows(server, next, message) && (line < 0 || this.line_of(server, Option::Some(next), message) == line)) { return Option::Some(next); }
+                next++;
+            }
+            if (server.ended() || !server.receive_before(&started, Smoke::COLD_SECONDS * 1000)) { return Option::None; }
+        }
+    }
+
+    private wait_question(&this, server: mut &Server) -> boolean { return this.wait_question_for(server, Smoke::COLD_SECONDS * 1000); }
+
+    private wait_question_for(&this, server: mut &Server, milliseconds: i64) -> boolean {
+        const started: Instant = Instant::now();
+        loop {
+            server.take_waiting();
+            for (message in server.notifications.iterate_references()) {
+                if (Reading::text(message, Str::new("method")) == "cryo/asksToRunCode") { return true; }
+            }
+            if (server.ended() || !server.receive_before(&started, milliseconds)) { return false; }
+        }
+    }
+
+    /// The diagnostics published last, for the line of a check that failed.
+    private last_published(&this, server: mut &Server) -> String {
+        return match (Smoke::newest(server, Str::new("textDocument/publishDiagnostics"), this.uri.as_str())) {
+            Option::Some(index) => { f"last published {Reading::shown(server.notifications.get_reference(index)).as_str()}" }
+            Option::None        => { String::from("nothing published") }
+        };
+    }
+
+    private shows(&this, server: &Server, index: i64, message: Str) -> boolean { return this.times_said(server, Option::Some(index), message) > 0; }
+
+    /// How many of the diagnostics published at `index` say `message`.
+    private times_said(&this, server: &Server, index: Option<i64>, message: Str) -> i64 {
+        const published: &Value = match (server.notifications.get_reference(index.unwrap_or(-1))) {
+            Option::Some(found) => { found }
+            Option::None        => { return 0; }
+        };
+        mut times: i64 = 0;
+        for (diagnostic in Reading::elements(published, Str::new("params.diagnostics")).iterate_references()) {
+            if (Reading::text(*diagnostic, Str::new("message")).contains(message)) { times++; }
+        }
+        return times;
+    }
+
+    /// Whether a diagnostic published at `index` says `message` of a place on the
+    /// line `line` of the program, and nothing of a place in any other file.
+    private is_related_here(&this, server: &Server, index: Option<i64>, line: i64, message: Str) -> boolean {
+        const published: &Value = match (server.notifications.get_reference(index.unwrap_or(-1))) {
+            Option::Some(found) => { found }
+            Option::None        => { return false; }
+        };
+        mut is_said: boolean = false;
+        for (diagnostic in Reading::elements(published, Str::new("params.diagnostics")).iterate_references()) {
+            for (related in Reading::elements(*diagnostic, Str::new("relatedInformation")).iterate_references()) {
+                if (Reading::text(*related, Str::new("location.uri")) != this.uri.as_str()) { return false; }
+                const at: i64 = match (Reading::at(*related, Str::new("location.range.start.line"))) {
+                    Option::Some(found) => { found.as::<i64>().unwrap_or(-1) }
+                    Option::None        => { -1 }
+                };
+                if (at == line && Reading::text(*related, Str::new("message")).contains(message)) { is_said = true; }
+            }
+        }
+        return is_said;
+    }
+
+    /// The line of the diagnostic saying `message` in those published at
+    /// `index`; -1 where there is none.
+    private line_of(&this, server: &Server, index: Option<i64>, message: Str) -> i64 {
+        const published: &Value = match (server.notifications.get_reference(index.unwrap_or(-1))) {
+            Option::Some(found) => { found }
+            Option::None        => { return -1; }
+        };
+        for (diagnostic in Reading::elements(published, Str::new("params.diagnostics")).iterate_references()) {
+            if (!Reading::text(*diagnostic, Str::new("message")).contains(message)) { continue; }
+            return match (Reading::at(*diagnostic, Str::new("range.start.line"))) {
+                Option::Some(line) => { line.as::<i64>().unwrap_or(-1) }
+                Option::None       => { -1 }
+            };
+        }
+        return -1;
+    }
+}

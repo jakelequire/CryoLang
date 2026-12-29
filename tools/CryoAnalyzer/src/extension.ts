@@ -13,7 +13,9 @@ import {
 import { getConfig, resolveServerPath } from './config';
 import { createStatusBar, updateStatus, disposeStatusBar } from './statusBar';
 import { registerCommands } from './commands';
+import { chooseCodeRuns, registerCodeRuns, storedAnswers } from './codeRuns';
 import { registerDiagnosticView } from './diagnosticView';
+import { registerFilledCalls } from './filledCall';
 import { extendMarkdownIt, initHighlighter } from './markdownPreview';
 import { initInactiveRegions, registerInactiveRegions } from './inactiveRegions';
 
@@ -103,6 +105,11 @@ export async function activate(
     // Both grab the LanguageClient lazily so they survive server
     // restarts without a re-registration step.
     registerDiagnosticView(context, () => client, outputChannel);
+    registerFilledCalls(context, () => client);
+
+    context.subscriptions.push(
+        vscode.commands.registerCommand('cryo.chooseCodeRuns', () => chooseCodeRuns(client, context))
+    );
 
     // Inactive-region dimming: create the fade decoration + keep newly-visible
     // editors painted. The per-client notification subscription is set up in
@@ -212,9 +219,14 @@ async function startClient(context: vscode.ExtensionContext): Promise<void> {
     // Build client options
     const clientOptions: LanguageClientOptions = {
         documentSelector: [{ scheme: 'file', language: 'cryo' }],
-        initializationOptions: config.analyseWhileTypingLimit === null
-            ? {}
-            : { analyseWhileTypingLimit: config.analyseWhileTypingLimit },
+        initializationOptions: {
+            ...(config.analyseWhileTypingLimit === null
+                ? {}
+                : { analyseWhileTypingLimit: config.analyseWhileTypingLimit }),
+            ...(config.codeRunLimit === null ? {} : { codeRunLimit: config.codeRunLimit }),
+            // Tells the server that this editor asks the user, too.
+            runCode: storedAnswers(context),
+        },
         synchronize: {
             fileEvents: vscode.workspace.createFileSystemWatcher('**/*.cryo'),
         },
@@ -323,6 +335,7 @@ async function startClient(context: vscode.ExtensionContext): Promise<void> {
         outputChannel.appendLine('CryoLSP started successfully');
         // Subscribe to inactive-region notifications for this client instance.
         context.subscriptions.push(registerInactiveRegions(client));
+        context.subscriptions.push(registerCodeRuns(client, context));
         reportServerVersion(client, serverPath, context, outputChannel);
         updateStatus('ready');
     } catch (error) {

@@ -5,7 +5,7 @@
 
 namespace compiler::diag::diagnostic;
 
-import compiler::diag::{ ErrorCode, find_best_candidate, Severity, SourceSpan, SpanLabel, Suggestion };
+import compiler::diag::{ ErrorCode, find_best_candidate, PastedCode, PastedFrom, RepeatedCode, Severity, SourceSpan, SpanLabel, Suggestion, SuggestionPart, UsedVersion };
 import std::fmt;
 import std::core::hash::{ FnvHasher, Hasher };
 import std::collections::string::{ String };
@@ -39,6 +39,14 @@ type struct Diagnostic {
     // for a fix that is no single edit of the program; empty when the help
     // has none.
     example:     String;
+    // Whether a warning about a macro's code is about each call that pastes
+    // it, as an error is, and not about the macro.
+    is_of_call:  boolean;
+    // Where the code of a macro is written that a call pasted, for an error that
+    // is headed at the call.
+    pasted_code: SourceSpan;
+    // Whether it was printed when it was said, before the others are.
+    is_printed:  boolean;
 
     /// A diagnostic of `severity` and `code` saying `message`, with no
     /// location, labels, children or cause.
@@ -54,12 +62,43 @@ type struct Diagnostic {
             cause:       String::new(),
             cause_headline: String::new(),
             example:     String::new(),
+            is_of_call:  false,
+            pasted_code: SourceSpan::none(),
+            is_printed:  false,
         };
     }
 
     /// Create an error diagnostic (no location yet; attach with at()).
     static error<T>(code: ErrorCode, message: T) -> Diagnostic where T: Display {
         return Diagnostic::new(Severity::Error, code, message);
+    }
+
+    /// The refusal of `This`, written at `span`, where no type is around it.
+    static this_of_no_type(span: SourceSpan) -> Diagnostic {
+        return Diagnostic::error(ErrorCode::E0203_UNDEFINED_TYPE, "`This` is used outside a type, a trait and an `implement` block")
+            .at_with_label(span, "`This` is the type around it, and there is none here").help("write the name of the type");
+    }
+
+    /// `count` arguments, as a message says it.
+    static arguments_counted(count: i64) -> String {
+        if (count == 0) { return String::from("no arguments"); }
+        return f"{count} argument{if (count == 1) { "" } else { "s" }}";
+    }
+
+    /// The refusal of a call that gives `given` arguments where `callee` takes
+    /// `expected`, or more too where `takes_more`.
+    static wrong_count(callee: string, expected: i64, takes_more: boolean, given: i64) -> Diagnostic {
+        const taken: String = f"{if (takes_more) { "at least " } else { "" }}{Diagnostic::arguments_counted(expected)}";
+        const got: String = if (given == 0) { String::from("none") } else { f"{given}" };
+        return Diagnostic::error(if (given < expected) { ErrorCode::E0216_TOO_FEW_ARGS } else { ErrorCode::E0215_TOO_MANY_ARGS },
+            f"{callee} takes {taken}, and is given {got}");
+    }
+
+    /// The refusal (E0307) of `written` type arguments on `shown`, which has
+    /// `parameters` type parameters.
+    static wrong_type_argument_count(shown: string, parameters: i64, written: i64) -> Diagnostic {
+        const given: String = if (written == 0) { String::from("no type arguments are") } else { f"{written} type argument{if (written == 1) { " is" } else { "s are" }}" };
+        return Diagnostic::error(ErrorCode::E0307_CANNOT_INFER_TYPE_ARG, f"`{shown}` has {parameters} type parameter{if (parameters == 1) { "" } else { "s" }}, and {given} written");
     }
 
     /// Create a warning diagnostic.
@@ -90,6 +129,13 @@ type struct Diagnostic {
         return r;
     }
 
+    /// This diagnostic, of each call that pastes the code it is about.
+    of_call(&this) -> Diagnostic {
+        mut r: Diagnostic = this.clone();
+        r.is_of_call = true;
+        return r;
+    }
+
     /// Append a note child diagnostic.
     with_note<T>(&this, message: T) -> Diagnostic where T: Display {
         mut r: Diagnostic = this.clone();
@@ -107,19 +153,194 @@ type struct Diagnostic {
         return r;
     }
 
-    /// This diagnostic, about code the compiler wrote for `place`, reported
-    /// at `place` with `note`.  Its labels, its located children and its
-    /// fixes are at the written code's positions, on no line of the source,
-    /// and are dropped.
-    written_for<T>(&this, place: SourceSpan, note: T) -> Diagnostic where T: Display {
-        mut r: Diagnostic = Diagnostic::new(this.severity, this.code, this.message.as_str());
-        r.span = place;
-        r.labels.push(SpanLabel::primary(place, this.message.as_str()));
-        for (mut i: i64 = 0; i < this.children.length(); i++) {
-            if (!this.children[i].span.has_location()) { r.children.push(this.children[i].clone()); }
+    /// This diagnostic, where it is reported outside the call that pasted the code
+    /// at `span`, with a note of that call, and of each between the two.
+    with_calls_of(&this, span: &SourceSpan) -> Diagnostic {
+        mut noted: Diagnostic = this.clone();
+        if (this.span.within(&span.outermost())) { return noted; }
+        mut from: PastedFrom* = span.placed_by();
+        while (from != null) {
+            noted = noted.with_note_at(from.said_of_call(from.call.placed_by()), from.call);
+            from = from.call.placed_by();
         }
-        r.children.push(Diagnostic::new(Severity::Note, ErrorCode::E0000_UNKNOWN, note));
+        return noted;
+    }
+
+    /// This diagnostic, where what it says of `file` is of code that `from` pasted.
+    pasted_in(&this, file: string, from: PastedFrom*) -> Diagnostic {
+        return this.with_places(&(span: SourceSpan) -> SourceSpan { return if (span.file == file) { span.pasted_by(from) } else { span }; });
+    }
+
+    /// This diagnostic, where what it says of `code` is of this time it is read.
+    read_in(&this, code: RepeatedCode*) -> Diagnostic {
+        return this.with_places(&(span: SourceSpan) -> SourceSpan { return RepeatedCode::place(code, span); });
+    }
+
+    /// This diagnostic with each place in it as `placed` gives it.
+    private with_places<F>(&this, placed: &F) -> Diagnostic where F: (SourceSpan) -> SourceSpan {
+        mut r: Diagnostic = this.clone();
+        r.span = placed(r.span);
+        for (mut i: i64 = 0; i < r.labels.length(); i++) { r.labels[i].span = placed(r.labels[i].span); }
+        for (mut i: i64 = 0; i < r.children.length(); i++) { r.children[i] = r.children[i].with_places(placed); }
+        for (mut i: i64 = 0; i < r.suggestions.length(); i++) {
+            const parts: mut &[SuggestionPart] = &r.suggestions[i].parts;
+            for (mut k: i64 = 0; k < parts.length(); k++) { parts[k].span = placed(parts[k].span); }
+        }
         return r;
+    }
+
+    /// This diagnostic as it is reported where a macro's call pasted the code
+    /// it is about.  An error is the call's: it is headed there, with what the
+    /// call gives that part of the code marked, and a note shows it in the
+    /// macro's code, with every call between the two.  An error about code
+    /// that a macro is given shows where the macro uses it.  A warning is the
+    /// macro's own, whatever calls paste it, unless it says it is of the call.
+    /// `pasted_code` is what macros were given and where they paste it.  An
+    /// error in what a `#for` repeats says in which of its passes it is.
+    in_program(&this, pasted_code: &[PastedCode]) -> Diagnostic { return this.with_edits_told().placed_in_program(pasted_code); }
+
+    /// This diagnostic with what each fix that edits pasted code says to do as
+    /// help, and not as an edit: what suits this call may not suit another.
+    private with_edits_told(&this) -> Diagnostic {
+        mut r: Diagnostic = this.clone();
+        r.suggestions.clear();
+        for (suggestion in this.suggestions.iterate_references()) {
+            if (!suggestion.edits_pasted_code()) { r.suggestions.push(suggestion.clone()); } else if (!suggestion.is_told) { r = r.help(suggestion.message.as_str()); }
+        }
+        return r;
+    }
+
+    private placed_in_program(&this, pasted_code: &[PastedCode]) -> Diagnostic {
+        mut r: Diagnostic = this.clone();
+        const pasted: PastedFrom* = this.span.placed_by();
+        if (pasted == null) {
+            if (this.severity.is_error()) {
+                r.note_passes(&this.span);
+                if (!this.is_of_call) { r.note_uses(&this.span, pasted_code); }
+                r.note_made(&this.span, pasted_code);
+                r.note_versions(&this.span);
+            }
+            return r;
+        }
+        const call: SourceSpan = this.span.outermost();
+        if (!this.severity.is_error() && !this.is_of_call) {
+            r.span.pasted = null;
+            for (mut i: i64 = 0; i < r.labels.length(); i++) { r.labels[i].span.pasted = null; }
+            return r.with_note_at(pasted.said_of_call(null), call).with_text_noted(pasted);
+        }
+        r.cause = String::new();
+        r.pasted_code = this.span.pasted_by(null);
+        r.span = call;
+        r.labels.clear();
+        r.children.clear();
+        mut code: Diagnostic = Diagnostic::new(Severity::Note, ErrorCode::E0000_UNKNOWN, f"the code is in {pasted.titled()}");
+        code.span = this.span;
+        for (label in this.labels.iterate_references()) {
+            if (label.span.placed_by() == null) { r.labels.push(label.clone()); } else { code.labels.push(label.clone()); }
+        }
+        r.children.push(code);
+        r = r.with_text_noted(pasted);
+        r.note_passes(&this.span);
+        mut inner: PastedFrom* = pasted;
+        while (inner.call.placed_by() != null) {
+            r = r.with_note_at(inner.said_of_call(inner.call.placed_by()), inner.call);
+            r.note_passes(&inner.call);
+            inner = inner.call.placed_by();
+        }
+        r.note_passes(&inner.call);
+        r.note_versions(&inner.call);
+        r.labels.insert(0, SpanLabel::primary(call, inner.said_of_place()));
+        for (label in this.labels.iterate_references()) { r.mark_given(&label.span, pasted_code); }
+        for (child in this.children.iterate_references()) { r.children.push(child.clone()); }
+        r.note_made(&this.span, pasted_code);
+        // The mistake is one however many calls paste it, where all that is said
+        // of it but the call is the same.
+        mut said: String = f"{this.code.format()} {this.span.to_string()} {this.message}";
+        for (child in r.children.iterate_references()) { said.append(f"\n{child.span.to_string()} {child.message}"); }
+        return r.caused_by(said, this.message.clone());
+    }
+
+    /// This diagnostic with a note of where the text that `from` pasted, where it
+    /// is one, is made into code.
+    private with_text_noted(&this, from: PastedFrom*) -> Diagnostic {
+        return if (from.is_text && !from.is_of_entry()) { this.with_note_at("the text is made into code here", from.declared) } else { this.clone() };
+    }
+
+    /// Note where the code that was made while compiling and is pasted at `at`
+    /// is written, unless a label or a note shows a part of it already.
+    private note_made(mut &this, at: &SourceSpan, pasted_code: &[PastedCode]) -> void {
+        for (code in pasted_code.iterate_references()) {
+            if (!code.is_made || !code.at.is_at(at)) { continue; }
+            const written: SourceSpan = code.given.pasted_by(null);
+            for (label in this.labels.iterate_references()) { if (label.span.pasted_by(null).within(&written)) { return; } }
+            for (child in this.children.iterate_references()) { if (child.span.pasted_by(null).within(&written)) { return; } }
+            *this = this.with_note_at(f"`{code.name}` is this code", code.given);
+            return;
+        }
+    }
+
+    /// Note which pass of each `#for` around it, in the same code, `span` is in.
+    private note_passes(mut &this, span: &SourceSpan) -> void {
+        mut pass: PastedFrom* = span.in_pass();
+        while (pass != null) {
+            *this = this.with_note_at(pass.pass.said, pass.call);
+            pass = pass.call.in_pass();
+        }
+    }
+
+    /// Note for which types the function `span` is in was made, and where it is
+    /// first used with them; the same of the function that use is in, and so on
+    /// for the first few that are not at one place.
+    private note_versions(mut &this, span: &SourceSpan) -> void {
+        const shown_most: i64 = 4;
+        mut version: UsedVersion* = span.in_version();
+        mut last: SourceSpan = SourceSpan::none();
+        for (mut i: i64 = 0; i < shown_most && version != null; i++) {
+            while (version != null && last.has_location() && version.asked.outermost().is_at(&last)) { version = version.asked.in_version(); }
+            if (version == null) { return; }
+            last = version.asked.outermost();
+            *this = if (version.asked.has_location()) { this.with_note_at(f"this is in {version.shown}, first used here", version.asked.outermost()) } else { this.with_note(f"this is in {version.shown}") };
+            version = version.asked.in_version();
+        }
+    }
+
+    /// Mark what the program gives the macros' code at `span`, by the name
+    /// the macro called there gives it.  Code of several lines is not marked:
+    /// it is no one place.
+    private mark_given(mut &this, span: &SourceSpan, pasted_code: &[PastedCode]) -> void {
+        for (code in pasted_code.iterate_references()) {
+            if (!code.at.within(span)) { continue; }
+            if (code.given.placed_by() != null) {
+                this.mark_given(&code.given, pasted_code);
+                continue;
+            }
+            mut is_marked: boolean = code.given.start_line != code.given.end_line;
+            for (label in this.labels.iterate_references()) { is_marked = is_marked || label.span.is_at(&code.given); }
+            if (!is_marked) { this.labels.push(SpanLabel::secondary(code.given, f"given as `{code.name}`")); }
+        }
+    }
+
+    /// Note each place where a macro uses the code written at `given`, the
+    /// innermost macro where one hands it on to another; the first few of
+    /// many.
+    private note_uses(mut &this, given: &SourceSpan, pasted_code: &[PastedCode]) -> void {
+        const shown_most: i64 = 3;
+        for (code in pasted_code.iterate_references()) {
+            // A part of a text that the call is given shows where it is used.
+            if (!code.given.is_at(given) || given.within(&code.at)) { continue; }
+            const before: i64 = this.children.length();
+            this.note_uses(&code.at, pasted_code);
+            if (this.children.length() > before) { continue; }
+            mut noted: i64 = 0;
+            mut is_noted: boolean = false;
+            for (child in this.children.iterate_references()) {
+                for (used in pasted_code.iterate_references()) { if (used.given.is_at(given) && child.span.is_at(&used.at)) { noted += 1; } }
+                is_noted = is_noted || child.span.is_at(&code.at);
+            }
+            if (is_noted || noted >= shown_most) { continue; }
+            const user: PastedFrom* = code.at.placed_by();
+            *this = this.with_note_at(if (user == null) { String::from("it is placed here") } else { f"{user.titled()} uses it here, as `{code.name}`" }, code.at);
+        }
     }
 
     /// Append a help child diagnostic.
@@ -145,6 +366,12 @@ type struct Diagnostic {
         mut r: Diagnostic = this.clone();
         r.labels.push(SpanLabel::secondary(span, message));
         return r;
+    }
+
+    /// `also_at`, where `span` is code that was written elsewhere than what
+    /// this is about: what a macro is given, which its own code does not show.
+    also_given<T>(&this, span: SourceSpan, message: T) -> Diagnostic where T: Display {
+        return if (span.pasted == this.span.pasted) { this.clone() } else { this.also_at(span, message) };
     }
 
     /// A secondary label at `span`, inside the declaration named at
@@ -186,6 +413,12 @@ type struct Diagnostic {
             if (!this.suggestions[i].same_edits(&other.suggestions[i])) { return false; }
         }
         return true;
+    }
+
+    /// Whether this is an error about code that a call pasted, and `said` is the same
+    /// about that code where it is written.
+    repeats(&this, said: &Diagnostic) -> boolean {
+        return this.pasted_code.has_location() && !said.pasted_code.has_location() && this.code == said.code && this.pasted_code.is_at(&said.span) && this.message == said.message;
     }
 
     /// The indices of the diagnostics in `all` that are the same problem as
@@ -239,6 +472,9 @@ type struct Diagnostic {
             cause:       head.cause.clone(),
             cause_headline: head.cause_headline.clone(),
             example:     head.example.clone(),
+            is_of_call:  head.is_of_call,
+            pasted_code: head.pasted_code,
+            is_printed:  head.is_printed,
         };
         for (mut k: i64 = 1; k < order.length(); k++) {
             const site: &Diagnostic = &sites[order[k]];
@@ -312,17 +548,24 @@ type struct Diagnostic {
         return this.similar_name(candidates[found.unwrap()], kind, span, applicable);
     }
 
+    /// The article a message writes before `word`: "an" where it is said with a
+    /// vowel first, as `Own`, `i32` and `f64` are and `Unit` is not.
+    static article(word: string) -> string {
+        const read: Str = Str::new(word);
+        const is_float: boolean = read == "f32" || read == "f64";
+        return if (is_float || (!read.is_empty() && Str::new("aeioAEIO").contains(read.byte_substring(0, 1)))) { "an" } else { "a" };
+    }
+
     /// Append the help naming `best`, a `kind` spelled near the name written
     /// at `span`, and, when `applicable`, the machine-applicable edit writing
     /// `best` there.  A caller passes `applicable` only when the edit is
     /// certain to be accepted where it lands.
     similar_name(&this, best: string, kind: string, span: SourceSpan, applicable: boolean) -> Diagnostic {
-        mut r: Diagnostic = this.help(
-            fmt::format("a %s with a similar name exists: `%s`", kind, best));
+        mut r: Diagnostic = this.help(if (kind == "name") { f"a similar name exists: `{best}`" } else { f"{Diagnostic::article(kind)} {kind} with a similar name exists: `{best}`" });
         if (!applicable) { return r; }
-        r = r.suggest(Suggestion::machine_applicable(span, best,
-            fmt::format("did you mean `%s`?", best)));
-        return r;
+        mut written: Suggestion = Suggestion::machine_applicable(span, best, f"did you mean `{best}`?");
+        written.is_told = true;
+        return r.suggest(written);
     }
 
     /// Format for display (simple, non-rendered format).
@@ -354,6 +597,9 @@ implement trait Clone for struct Diagnostic {
             cause:       this.cause.clone(),
             cause_headline: this.cause_headline.clone(),
             example:     this.example.clone(),
+            is_of_call:  this.is_of_call,
+            pasted_code: this.pasted_code,
+            is_printed:  this.is_printed,
         };
     }
 }

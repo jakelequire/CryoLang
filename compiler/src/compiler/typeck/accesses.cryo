@@ -8,14 +8,14 @@
 namespace compiler::typeck::accesses;
 
 import compiler::ast::{ LiteralKind, ReceiverForm, Visibility };
-import compiler::diag::{ SourceSpan };
-import compiler::hir::{ HirExpressionId, HirExpressionKind, HirItemKind, HirOwner, HirPath, HirSegment };
+import compiler::diag::{ Diagnostic, ErrorCode, SourceSpan };
+import compiler::hir::{ HirExpressionId, HirExpressionKind, HirItem, HirItemKind, HirOwner, HirPath, HirSegment };
 import compiler::types::{
     AssociatedType, FamilyOwner, GenericParamType, GlobalEntry, OverloadId, TupleType, Type, TypeArena, TypeCheckResult, TypeKind, TypeRef,
 };
 import compiler::names::{ DefId, DefKind, LangItem, ResBase, SymbolStr };
 import compiler::typeck::{
-    Adjustment, AdjustmentStep, BodyChecker, CalledFunction, CompilationContext, MemberAnswer, MemberRefusals, MissingMember, ReachedValue, ReadMethod, StructShape,
+    Adjustment, AdjustmentStep, BodyChecker, CalledFunction, CompilationContext, InstanceParts, MemberAnswer, MemberRefusals, MissingMember, NamesInstead, ReachedValue, ReadMethod, StructShape,
 };
 
 implement struct BodyChecker {
@@ -26,8 +26,10 @@ implement struct BodyChecker {
     /// Check `id`, the path `path`, where a value of type `expected` is
     /// expected.
     path(mut &this, id: HirExpressionId, path: &HirPath, expected: TypeRef) -> TypeRef {
+        if (this.refuse_piece_in_path(path)) { return TypeRef::invalid(); }
         match (path.base) {
             ResBase::Def(definition) => {
+                if (this.refuse_undeclared(id, definition)) { return TypeRef::invalid(); }
                 const held: TypeRef = this.global_type(definition, this.owner.expression(id).span);
                 if (path.relative.is_empty() && held.is_valid()) { return held; }
                 if (path.relative.is_empty() && this.ctx.defs.kind_of(definition) == DefKind::Value) {
@@ -36,18 +38,34 @@ implement struct BodyChecker {
             }
             _ => { }
         }
-        const constant: DefId = BodyChecker::type_constant(this.ctx, path);
+        const constant: DefId = this.constant_named(path);
         if (constant.is_valid()) { return this.constant_value(id, path, constant); }
         match (this.named_function(path)) {
             Option::Some(named) => { return this.function_value(id, path, &named, expected); }
             Option::None        => { }
         }
-        match (this.named_variant(path)) {
-            Option::Some(named) => { return this.variant_value(id, path, &named, expected); }
+        match (this.named_variant(path, expected)) {
+            Option::Some(named) => { return this.variant_value(id, path, &named); }
             Option::None        => { }
         }
-        if (this.refuse_unknown_variant(id, path) || this.refuse_undecided_function(path, this.owner.expression(id).span)) { return TypeRef::invalid(); }
+        if (this.refuse_unknown_variant(id, path, expected) || this.refuse_undecided_function(path, this.owner.expression(id).span)) { return TypeRef::invalid(); }
         return this.method_value(id, path, expected);
+    }
+
+    /// Refuse (E0650) `id`, which names the function or the value `definition`, where
+    /// it is not declared yet and this body runs to say what is; whether it was.
+    private refuse_undeclared(mut &this, id: HirExpressionId, definition: DefId) -> boolean {
+        if (!this.ctx.code_values.is_early) { return false; }
+        match (this.program.owner_of(this.ctx.defs.table_key(definition))) {
+            Option::Some(known) if (!this.program.owner(known).is_body_left) => { return false; }
+            _                                                                => { }
+        }
+        match (this.ctx.defs.kind_of(definition)) {
+            DefKind::Function | DefKind::Value => { }
+            _                                  => { return false; }
+        }
+        this.ctx.refuse_not_known_yet(definition, this.owner.expression(id).span);
+        return true;
     }
 
     /// The type of the global or the constant of a module that `definition`
@@ -74,8 +92,20 @@ implement struct BodyChecker {
         return ctx.declared.type_constant(owner, path.relative[0].name);
     }
 
+    /// As `type_constant`, where the type may be what a type parameter stands
+    /// for in this body.
+    constant_named(&this, path: &HirPath) -> DefId {
+        return match (path.base) {
+            ResBase::GenericParam(_) | ResBase::TraitThis(_) if (path.relative.length() == 1) => {
+                this.ctx.declared.type_constant(this.ctx.decl_index.def_of(this.declared_by(path), this.ctx.type_arena), path.relative[0].name)
+            }
+            _ => { BodyChecker::type_constant(this.ctx, path) }
+        };
+    }
+
     /// Check `id`, the path `path` of `constant`, which a type declares.
     private constant_value(mut &this, id: HirExpressionId, path: &HirPath, constant: DefId) -> TypeRef {
+        if (this.refuse_undeclared(id, constant)) { return TypeRef::invalid(); }
         if (!this.ctx.decl_index.global_entry_of_def(constant).valid) { return this.unknown_value(id, constant, this.path_text(path)); }
         const held: TypeRef = this.constant_type(path, constant, this.owner.expression(id).span);
         if (!held.is_valid()) { return this.wait(id, "path"); }
@@ -92,8 +122,8 @@ implement struct BodyChecker {
         match (this.heads().owner_defining(constant)) {
             Option::Some(declared) => {
                 match (&declared.item.kind) {
-                    HirItemKind::Global(written) => {
-                        this.members().hidden_constant(path.relative[0].name, this.ctx.decl_index.type_of_def(entry.owner), written.visibility,
+                    HirItemKind::Global(written) if (!this.is_by_target(path)) => {
+                        this.members().hidden_constant(constant, path.relative[0].name, this.ctx.decl_index.type_of_def(entry.owner), written.visibility,
                             entry.declared_in, span);
                     }
                     _ => { }
@@ -118,14 +148,19 @@ implement struct BodyChecker {
         }
         const span: SourceSpan = if (name.span.has_location()) { name.span } else { this.owner.expression(id).span };
         const value: TypeRef = this.checker.behind_indirections(given);
+        if (this.ctx.type_arena.kind_of(value) == TypeKind::Code) {
+            this.record_steps(object, &this.steps_to(given, value));
+            return this.fact_of_code(id, object, value, name, span);
+        }
         const reached: ReachedValue = match (this.having_member(value, name.name, false)) {
             Option::Some(found) => { found }
             Option::None        => { return this.wait(id, "member"); }
         };
+        if (this.refuse_piece_of_value(name, reached.value)) { return TypeRef::invalid(); }
         mut steps: [Adjustment] = this.steps_to(given, value);
         steps.append(&reached.steps);
         this.record_steps(object, &steps);
-        const held: TypeRef = this.member_of(id, object, value, reached.value, name.name, span);
+        const held: TypeRef = this.member_of(id, object, value, reached.value, name, span);
         if (!held.is_valid()) { this.record_steps(object, &[]); }
         return held;
     }
@@ -133,8 +168,9 @@ implement struct BodyChecker {
     /// The type of the member `name` of `object`, whose value is of type
     /// `written` and has it on one of type `value`: itself, or what its
     /// `Deref` reads.
-    private member_of(mut &this, id: HirExpressionId, object: HirExpressionId, written: TypeRef, value: TypeRef, name: SymbolStr,
+    private member_of(mut &this, id: HirExpressionId, object: HirExpressionId, written: TypeRef, value: TypeRef, segment: &HirSegment,
                       span: SourceSpan) -> TypeRef {
+        const name: SymbolStr = segment.name;
         const arena: TypeArena* = this.ctx.type_arena;
         match (arena.kind_of(value)) {
             TypeKind::Tuple => {
@@ -161,11 +197,12 @@ implement struct BodyChecker {
             Option::Some(shape) => {
                 const position: i64 = shape.position(name);
                 if (position >= 0) {
-                    this.is_reachable(&shape, position, span, false);
+                    // What a field is known by names it wherever that is.
+                    if (!this.names_field(segment)) { this.is_reachable(&shape, position, span, false); }
                     this.results.members.insert(id.index, MemberAnswer::Field(position));
                     return this.read_as(object, value, shape.field_type(this.ctx, position));
                 }
-                if (this.writes_field(&shape, name)) { return this.wait(id, "member"); }
+                if (this.waits_for_field(&shape, name)) { return this.wait(id, "member"); }
             }
             Option::None => { }
         }
@@ -206,16 +243,21 @@ implement struct BodyChecker {
         const arena: TypeArena* = this.ctx.type_arena;
         const parameter: GenericParamType* = arena.generic_param_or_null(value);
         if (parameter != null && !arena.is_this_placeholder(parameter)) {
-            this.members().field_of_parameter(name, this.ctx.resolve_str(parameter.param_name),
-                this.program.is_bounded(parameter.param_sym), span);
+            const is_bounded: boolean = this.program.is_bounded(parameter.param_sym);
+            this.members().field_of_parameter(name, this.ctx.resolve_str(parameter.param_name), is_bounded,
+                &if (is_bounded) { Option::None } else { this.hidden_by(value) }, span);
             return TypeRef::invalid();
         }
+        const object: SourceSpan = match (&this.owner.expression(id).kind) {
+            HirExpressionKind::Member(object, _) => { this.owner.expression(object).span }
+            _                                    => { span }
+        };
         const owner: TypeRef = this.method_owner(value);
         if (!owner.is_valid()) {
-            this.members().without_members(name, value, span);
+            this.members().without_members(name, value, span, object);
             return TypeRef::invalid();
         }
-        const type_name: string = this.ctx.resolve_str(this.ctx.decl_index.lookup_type_name(this.method_owner(written)));
+        const type_name: string = this.ctx.type_resolver.message_display(written);
         const methods: [OverloadId] = this.ctx.decl_index.lookup_family_entries(FamilyOwner::Type(owner), name);
         if (!methods.is_empty()) {
             this.members().method_read(&ReadMethod {
@@ -225,14 +267,20 @@ implement struct BodyChecker {
         }
         const definition: DefId = this.ctx.decl_index.def_of(value, arena);
         const is_constant: boolean = this.ctx.declared.type_constant(definition, name).is_valid();
-        const missing: MissingMember = if (is_constant) { MissingMember::Constant } else { MissingMember::Unknown(this.member_names(value, owner)) };
-        this.members().unknown(name, type_name, missing, span);
+        const macros: [&HirItem] = this.visible_macros(true);
+        mut is_macro: boolean = false;
+        for (mut i: i64 = 0; i < macros.length(); i++) { is_macro = is_macro || macros[i].name == name; }
+        const missing: MissingMember = if (is_constant) { MissingMember::Constant } else {
+            if (is_macro) { MissingMember::Macro } else { MissingMember::Unknown(this.member_names(value, owner)) }
+        };
+        this.members().unknown(name, value, type_name, missing, span, object);
         return TypeRef::invalid();
     }
 
     /// The registered type `value` has its methods from: itself, or the
     /// template it is an instance of; invalid for a type with none.
     method_owner(&this, value: TypeRef) -> TypeRef {
+        InstanceParts::read_methods(this.ctx, value);
         return this.ctx.decl_index.method_owner(value, this.ctx.type_arena);
     }
 
@@ -271,6 +319,15 @@ implement struct BodyChecker {
         };
     }
 
+    /// The names that a call on a value of the type `value` may have meant: of its
+    /// fields, and of the methods of `owner`, the type it has them from.
+    names_instead(&this, value: TypeRef, owner: TypeRef) -> NamesInstead {
+        return NamesInstead {
+            on_value: this.heads().names_called(owner, value, false), statics: this.heads().names_called(owner, value, true),
+            fields: match (StructShape::of(this.ctx, value)) { Option::Some(shape) => { this.field_names(&shape) } Option::None => { [] } },
+        };
+    }
+
     /// The names of the fields of the type `value` and of the methods of
     /// `owner`, the type it has them from.
     member_names(&this, value: TypeRef, owner: TypeRef) -> [string] {
@@ -278,8 +335,7 @@ implement struct BodyChecker {
             Option::Some(shape) => { this.field_names(&shape) }
             Option::None        => { return []; }
         };
-        const methods: [SymbolStr] = this.ctx.decl_index.method_names(owner);
-        for (mut i: i64 = 0; i < methods.length(); i++) { names.push(this.ctx.resolve_str(methods[i])); }
+        names.append(&this.heads().names_for(owner, value));
         return names;
     }
 
@@ -296,6 +352,7 @@ implement struct BodyChecker {
         }
         const arena: TypeArena* = this.ctx.type_arena;
         const value: TypeRef = this.behind_references(given);
+        if (arena.kind_of(value) == TypeKind::Code) { return this.element_of_code(id, array, given, value, index); }
         // The bounds on a type parameter may say the type its index is
         // wanted as.
         const at: TypeRef = this.expression(index, this.viewed_at(this.checker.behind_indirections(given)));

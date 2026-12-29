@@ -15,7 +15,7 @@ import compiler::hir::{ HirExpressionId, HirExpressionKind };
 import compiler::lex::{ TokenType };
 import compiler::names::{ DefId, LangItem, SymbolStr };
 import compiler::typeck::{
-    Adjustment, AdjustmentStep, BodyChecker, BorrowOrigin, BoundsAnswer, CallInference, CheckedReceiver, Coercion, MethodCandidate, MethodChoice,
+    Adjustment, AdjustmentStep, ArgumentPlace, BodyChecker, BorrowOrigin, BoundsAnswer, CallInference, CheckedReceiver, Coercion, MethodCandidate, MethodChoice,
     NamedMethods, OperatorTraitMap,
 };
 import compiler::types::{ RefMutability, TypeArena, TypeCheckResult, TypeKind, TypeRef };
@@ -305,7 +305,7 @@ implement struct BodyChecker {
     private lend(mut &this, id: HirExpressionId, given: TypeRef, lent: TypeRef, wanted: TypeRef) -> void {
         mut steps: [Adjustment] = [];
         if (given != lent) { steps.push(Adjustment { step: AdjustmentStep::Borrow(BorrowOrigin::Argument), gives: lent }); }
-        const made: Coercion = if (lent == wanted) { Coercion::Made([]) } else { this.argument_coercion(0, id, lent, wanted) };
+        const made: Coercion = if (lent == wanted) { Coercion::Made([]) } else { this.argument_coercion(&ArgumentPlace::InOrder(0), id, lent, wanted) };
         match (made) {
             Coercion::Made(more) => {
                 steps.append(&more);
@@ -332,11 +332,11 @@ implement struct BodyChecker {
                 }
                 _ => { }
             }
-            if (this.refuse_withheld(operator_trait, this.ctx.intern(map.method), value, this.owner.expression(id).span)) { return given; }
+            if (this.refuse_withheld(operator_trait, this.ctx.intern(map.method), value, this.owner.expression(id).span)) { return TypeRef::invalid(); }
         }
         const span: SourceSpan = this.owner.expression(id).span;
-        if (!this.operators().missing_implementation(given, &map, op, span)) { this.operators().unary(refused, span); }
-        return given;
+        if (!this.operators().missing_implementation(given, &map, op, span)) { this.operators().unary(refused, op, given, span); }
+        return TypeRef::invalid();
     }
 
     // ---- Indexing ----
@@ -462,10 +462,11 @@ implement struct BodyChecker {
             && (given_by == this.ctx.declared.wellknown(reader) || given_by == this.ctx.declared.wellknown(writer));
     }
 
-    /// The value the place `id` is read out of by `Index` or `Deref`: such a
+    /// The value `place` is read out of by `Index` or `Deref`: such a
     /// place is written by the method on that value that writes, so it is as
     /// writable as the value.  None for any other place.
-    read_out_of(&this, id: HirExpressionId) -> Option<HirExpressionId> {
+    read_out_of(&this, place: HirExpressionId) -> Option<HirExpressionId> {
+        const id: HirExpressionId = this.standing(place);
         return match (&this.owner.expression(id).kind) {
             HirExpressionKind::Index(array, _) => {
                 return if (this.calls_of(id, LangItem::Index, LangItem::IndexMutable)) { Option::Some(array) } else { Option::None };
@@ -477,9 +478,10 @@ implement struct BodyChecker {
         };
     }
 
-    /// The value `id`, a `[]` that gives a view, is a view of; none for any
+    /// The value that `value`, a `[]` that gives a view, is a view of; none for any
     /// other expression.
-    viewed_by(&this, id: HirExpressionId) -> Option<HirExpressionId> {
+    viewed_by(&this, value: HirExpressionId) -> Option<HirExpressionId> {
+        const id: HirExpressionId = this.standing(value);
         return match (&this.owner.expression(id).kind) {
             HirExpressionKind::Index(array, _) => {
                 return if (this.calls_of(id, LangItem::IndexView, LangItem::IndexViewMutable)) { Option::Some(array) } else { Option::None };
@@ -488,11 +490,12 @@ implement struct BodyChecker {
         };
     }
 
-    /// Make each read on the way into the place `id`, which is written, the
+    /// Make each read on the way into `place`, which is written, the
     /// write it is: `[]` calls `index_mutable` or `view_mutable` and `*`
     /// calls `deref_mutable`.  A place reached through an indirection is
     /// written through that and leaves what is before it as it is.
-    write_through(mut &this, id: HirExpressionId) -> void {
+    write_through(mut &this, place: HirExpressionId) -> void {
+        const id: HirExpressionId = this.standing(place);
         match (&this.owner.expression(id).kind) {
             HirExpressionKind::Index(array, index) => {
                 if (this.viewed_by(id).is_some()) {

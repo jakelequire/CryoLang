@@ -1,0 +1,352 @@
+/// Lowering the attributes that a program declares and writes on its declarations.
+///
+/// One, `macro ![range(min: i32, max: i32)];`, is a struct whose fields are its
+/// parameters.  Where it is written on something, what it is given is a constant of
+/// that struct, an owner of its own beside the item it is on, whose value is worked out
+/// while compiling, and the item says which constant it is.  Nothing in the program
+/// names it, so it is not in what is compiled.  The code of one that has a body is a
+/// macro beside the struct, which the same definition is.
+
+namespace compiler::hir::attributes;
+
+import compiler::ast::{
+    AppliedAttribute, CodePass, CompileTimeForm, DeclarationNode, DeclKind, Directive, DirectiveNode, ExpressionNode, ExprKind, ImplBlock, Listed, ListKind, MacroDecl, Node, NodeInPass,
+    NodeNumbering, PieceOfCode, VarDecl, Visibility,
+};
+import compiler::diag::{ ErrorCode, SourceSpan };
+import compiler::hir::{
+    HirArray, HirAttribute, HirAttributeTarget, HirCalledMacro, HirExpressionId, HirExpressionKind, HirField, HirFieldValue, HirGlobal, HirItem, HirItemKind, HirLowering, HirOrigin, HirPath,
+    HirNamedAttribute, HirPlace, HirRun, HirSite, HirStruct, HirTypeId, HirTypeKind, HirTypeValue, Mutability, OutsideMember, OwnerId,
+};
+import compiler::parser::{ Parser };
+import compiler::names::{ DefId, DefKind, LangItem, Res, ResBase, ResSlot, SymbolStr };
+import compiler::resolver::{ MacroArgument, MacroCall };
+import std::collections::str::{ Str };
+import std::core::hash::{ Hash };
+
+/// An attribute on a declaration, whose values are lowered once the item is that the
+/// declaration is, or is a member of.
+type struct HirWrittenAttribute {
+    written: DirectiveNode*;
+    /// What it is on, in the pass that declares it.
+    carrier: NodeInPass;
+    given:   HirAttribute;
+}
+
+/// An attribute and what has it: one above a form is on each declaration that the form
+/// leaves.
+type struct HirCarriedAttribute with [Eq, Hash] {
+    carrier: NodeInPass;
+    written: NodeInPass;
+}
+
+implement struct HirLowering {
+    /// Those of `written` that are the compiler's, or that nothing declares.
+    directives_of(mut &this, written: &[DirectiveNode*]) -> [Directive] {
+        mut directives: [Directive] = [];
+        for (directive in written.iter()) {
+            if (directive.used != null && !this.attribute_named(directive.used.name).is_pending()) {
+                this.answers.refused(this.node(directive.id));
+                continue;
+            }
+            directives.push(Directive::of(directive));
+        }
+        return directives;
+    }
+
+    /// The attributes on `d` that a program declares, each with the constant that
+    /// holds what it is given.  One that is refused is left out.
+    attributes_on(mut &this, d: DeclarationNode*) -> [HirAttribute] {
+        mut attributes: [HirAttribute] = [];
+        for (directive in d.directives_in(this.pass()).iter()) {
+            match (this.answers.macro_call(this.node(directive.id))) {
+                Option::Some(used) => {
+                    const attribute: DefId = used.macros[0].definition;
+                    const span: SourceSpan = this.declared_at(directive.span);
+                    const value: DefId = this.ctx.register_in_module(this.ctx.module_graph.get_module(this.module_index as i64).path(), this.name_of(attribute), DefKind::Value, span);
+                    const given: HirAttribute = HirAttribute { attribute: attribute, value: value, span: span };
+                    this.written_attributes.push(HirWrittenAttribute { written: directive, carrier: this.node(d.id), given: given });
+                    attributes.push(given);
+                }
+                Option::None       => { }
+            }
+        }
+        return attributes;
+    }
+
+    /// What `name`, an attribute's, names: a path names it by its last segment.
+    private attribute_named(mut &this, name: ExpressionNode*) -> ResSlot {
+        const named: ResSlot = this.answers.name(this.node(name.id));
+        const member: DefId = this.answers.member(this.node(name.id));
+        return if (member.is_valid()) { ResSlot::Answered(Res::Def(member)) } else { named };
+    }
+
+    name_of(&this, attribute: DefId) -> SymbolStr { return this.defs.leaf_of(attribute).spelling(); }
+
+    /// The attribute `written` where an expression is: what a question asks for.
+    lower_attribute_asked(mut &this, written: DirectiveNode*, origin: HirOrigin) -> HirExpressionId {
+        const span: SourceSpan = written.span;
+        const name: string = written.directive_kind.as_string();
+        if (written.used == null) {
+            const known: [string] = Directive::built_in();
+            for (mut i: i64 = 0; i < known.length(); i++) {
+                if (Str::new(known[i]) == Str::new(name)) { return this.add_expression(HirExpressionKind::Attribute(HirNamedAttribute::BuiltIn(i)), span, origin); }
+            }
+            this.fail("an attribute that nothing declares", span);
+            return this.error_of([], span, origin);
+        }
+        return match (this.attribute_named(written.used.name)) {
+            ResSlot::Answered(Res::Def(attribute)) => { this.add_expression(HirExpressionKind::Attribute(HirNamedAttribute::Declared(attribute)), span, origin) }
+            _                                      => { this.error_of([], span, origin) }
+        };
+    }
+
+    /// The forms that put the code of each attribute on `item`, or on a member of it,
+    /// beside the item, in `pass`: the ones that a program declares, or that nothing
+    /// does yet.  Those on the fields or the variants of a type that another attribute may
+    /// replace are not among them.
+    forms_beside(mut &this, item: DeclarationNode*, pass: CodePass) -> [Node] {
+        if (item == null) { return []; }
+        mut carriers: [Listed<DeclarationNode>] = DeclarationNode::may_carry(item);
+        if (HirLowering::may_be_replaced(item, pass) || HirLowering::gives_contents(item)) { carriers.retain((each: &Listed<DeclarationNode>) -> boolean { return !HirLowering::is_content(each.in_any()); }); }
+        return this.forms_on(item, &carriers, pass);
+    }
+
+    /// The forms that put the code of each attribute on a field or a variant of the type
+    /// `item` beside it, in `pass`: of those it has once each attribute on the type itself
+    /// has given it others or left it as it was.  None as long as one has not.
+    forms_of_contents(mut &this, item: DeclarationNode*, pass: CodePass) -> Option<[Node]> {
+        const (source, within): (DeclarationNode*, CodePass) = this.contents_from(item, pass)?;
+        mut carriers: [Listed<DeclarationNode>] = [];
+        for (listed in DeclarationNode::may_carry(source).iterate_references()) {
+            const (member, own): (DeclarationNode*, CodePass) = listed.at(within);
+            if (HirLowering::is_content(member)) { carriers.push(if (source == item) { *listed } else { Listed::<DeclarationNode>::left(member, own) }); }
+        }
+        return Option::Some(this.forms_on(item, &carriers, pass));
+    }
+
+    /// What `block`, which the `with` clause of a type in `pass` asked for, is once it is
+    /// known what the type holds: the block itself where that is what is written.  None
+    /// for one that is refused.
+    derived_from_contents(mut &this, block: DeclarationNode*, pass: CodePass) -> Option<DeclarationNode*> {
+        const written: ImplBlock* = DeclarationNode::impl_of(block);
+        const declared: DeclarationNode* = written.asked_by.declared;
+        const (source, within): (DeclarationNode*, CodePass) = this.contents_from(declared, pass).unwrap_or((declared, pass));
+        if (source == declared && !written.is_unmet) { return Option::Some(block); }
+        NodeNumbering::go_on(this.ctx.resolutions.node_count());
+        const derived: DeclarationNode* = Parser::derived_anew(written, pass, source, within, this.ctx.source);
+        this.end_tree();
+        return if (derived == null) { Option::None } else { Option::Some(derived) };
+    }
+
+    /// Where the fields or the variants are written that the type `item`, in `pass`, has
+    /// once each attribute on it has run, and the pass they are in there; none as long as
+    /// one has not.
+    contents_from(&this, item: DeclarationNode*, pass: CodePass) -> Option<(DeclarationNode*, CodePass)> {
+        const definition: DefId = this.answers.table().definition(pass.of(item.id));
+        if (!definition.is_valid()) { return Option::None; }
+        const owner: OwnerId = this.program.owner_of(this.defs.table_key(definition))?;
+        if (this.program.owner(owner).is_body_left) { return Option::None; }
+        return Option::Some(match (this.bodies_from.get(&owner.index)) {
+            Option::Some(given) if (given.replacement != null) => { (given.replacement, this.environments.pass_over(given.place.environment)) }
+            _                                                  => { (item, pass) }
+        });
+    }
+
+    /// Whether an attribute on `item`, a type in `pass`, may give it other fields or variants, as
+    /// far as is known before it is resolved.
+    static may_be_replaced(item: DeclarationNode*, pass: CodePass) -> boolean {
+        return item != null && HirLowering::has_contents(item) && DirectiveNode::any_used(&item.directives_in(pass));
+    }
+
+    /// Whether `member` is a field or a variant.
+    static is_content(member: DeclarationNode*) -> boolean { return DeclarationNode::field_of(member) != null || DeclarationNode::variant_of(member) != null; }
+
+    /// The forms that put the code of each attribute on one of `carriers`, which are `item`
+    /// and members that it has, beside it in `pass`.
+    private forms_on(mut &this, item: DeclarationNode*, carriers: &[Listed<DeclarationNode>], pass: CodePass) -> [Node] {
+        mut forms: [Node] = [];
+        NodeNumbering::go_on(this.ctx.resolutions.node_count());
+        for (listed in carriers.iterate_references()) {
+            const (target, within): (DeclarationNode*, CodePass) = listed.at(pass);
+            if (target.kind_as_code().is_none()) { continue; }
+            for (directive in target.directives_in(within).iter()) {
+                if (directive.used == null) { continue; }
+                const applied: AppliedAttribute* = new AppliedAttribute { written: directive, item: item, target: *listed };
+                const code: ExpressionNode* = ExpressionNode::of(ExprKind::Applied(applied), directive.span);
+                const form: CompileTimeForm* = new CompileTimeForm::Code(code, ListKind::Items);
+                this.beside.insert(HirCarriedAttribute { carrier: within.of(target.id), written: within.of(directive.id) }, form);
+                forms.push(Node::Decl(DeclarationNode::of(DeclKind::Form(form), directive.span)));
+            }
+        }
+        this.end_tree();
+        return forms;
+    }
+
+    /// The form that puts the code of the attribute `written`, which `carrier` has,
+    /// beside its item; none where it has no code.
+    form_beside(&this, carrier: NodeInPass, written: NodeInPass) -> Option<CompileTimeForm*> {
+        return this.beside.get(&HirCarriedAttribute { carrier: carrier, written: written });
+    }
+
+    /// Whether `applied` runs code for what it is written on.
+    runs_code(&this, applied: AppliedAttribute*) -> boolean {
+        return match (this.answers.table().macro_call(applied.target.pass_in(this.pass()).of(applied.written.id))) {
+            Option::Some(used) => { !DeclarationNode::macro_of(this.declared.declaration_of(used.macros[0].definition)).is_tag() }
+            Option::None       => { false }
+        };
+    }
+
+    /// The site of `applied`, whose code runs for what it is written on.
+    applied_site(mut &this, applied: AppliedAttribute*) -> HirSite {
+        const (target, within): (DeclarationNode*, CodePass) = applied.target.at(this.pass());
+        const outside: Option<OutsideMember> = if (target == applied.item) { Option::None } else { this.enter_member(within.of(target.id)) };
+        const used: &MacroCall = this.answers.table().macro_call(within.of(applied.written.id)).unwrap();
+        mut values: [HirExpressionId] = [];
+        mut parameters: [i64] = [];
+        for (mut i: i64 = 0; i < used.arguments.length(); i++) {
+            if (this.takes_code(used, i)) { continue; }
+            const argument: &MacroArgument = &used.arguments[i];
+            const first_expression: u32 = this.nodes.expressions.next();
+            const around: HirPlace = this.enter_run();
+            const value: HirExpressionId = this.lower_given(argument.given);
+            this.place = around;
+            values.push(this.worked_out(value, first_expression, argument.given.span()));
+            parameters.push(used.macros[0].parameters[i]);
+        }
+        const site: HirSite = HirSite {
+            id: this.site_of(applied.written.id, applied.written.span),
+            macros: [HirCalledMacro { definition: used.macros[0].definition, parameters: parameters }],
+            on_value: Option::None, callee: this.here(applied.written.used.name.span), mark: SourceSpan::none(), type_arguments: [], values: values,
+            target: Option::Some(this.written_on(applied.item, target, within, applied.written)),
+        };
+        this.leave_member(outside);
+        return site;
+    }
+
+    /// `target` in the pass `within`, which is `item` or a member of it, as what the
+    /// attribute `written` is on.
+    private written_on(&this, item: DeclarationNode*, target: DeclarationNode*, within: CodePass, written: DirectiveNode*) -> HirAttributeTarget {
+        return match (target.kind) {
+            DeclKind::Field(field)     => { HirAttributeTarget::Part(this.answers.table().definition(this.node(item.id)), field.name.spelling(within)) }
+            DeclKind::Variant(variant) => { HirAttributeTarget::Part(this.answers.table().definition(this.node(item.id)), variant.name.spelling(within)) }
+            DeclKind::Method(method)   => { HirAttributeTarget::Function(this.answers.table().definition(within.of(method.func.id))) }
+            DeclKind::Function(_)      => { HirAttributeTarget::Function(this.answers.table().definition(within.of(target.id))) }
+            _                          => {
+                // It is given what the ones above it left.
+                const above: [HirCarriedAttribute] = this.replacing_until(target, within, written);
+                HirAttributeTarget::Type(this.answers.table().definition(within.of(target.id)), above.length())
+            }
+        };
+    }
+
+    /// Lower what each attribute met since the last item is given, after the item.
+    lower_attribute_values(mut &this, items: mut &[OwnerId]) -> void {
+        for (mut i: i64 = 0; i < this.written_attributes.length(); i++) {
+            const met: HirWrittenAttribute = this.written_attributes[i];
+            const outside: Option<OutsideMember> = this.enter_member(met.carrier);
+            items.push(this.lower_attribute_value(&met));
+            this.leave_member(outside);
+        }
+        this.written_attributes.clear();
+    }
+
+    /// The constant that holds what the attribute `met` is given.
+    private lower_attribute_value(mut &this, met: &HirWrittenAttribute) -> OwnerId {
+        const call: &MacroCall = this.answers.table().macro_call(this.node(met.written.id)).unwrap();
+        const attribute: DefId = met.given.attribute;
+        const declared: MacroDecl* = DeclarationNode::macro_of(this.declared.declaration_of(attribute));
+        const span: SourceSpan = met.written.span;
+        mut given: [[PieceOfCode]] = [];
+        for (_ in declared.parameters.iter()) { given.push([]); }
+        for (mut i: i64 = 0; i < call.arguments.length(); i++) { given[call.macros[0].parameters[i]].push(call.arguments[i].given); }
+        const first_expression: u32 = this.nodes.expressions.next();
+        const around: HirPlace = this.enter_run();
+        mut values: [HirFieldValue] = [];
+        for (mut i: i64 = 0; i < declared.parameters.length(); i++) {
+            const parameter: VarDecl* = DeclarationNode::var_of(declared.parameters[i]);
+            const value: HirExpressionId = if (parameter.is_several()) { this.lower_several_given(&given[i], span) } else { this.lower_given(given[i][0]) };
+            values.push(HirFieldValue { name: parameter.name.spelling(this.declared.pass_of(attribute)), value: value, span: this.here(span) });
+        }
+        const held: HirExpressionId = this.add_expression(HirExpressionKind::Struct(HirPath::unwritten(ResBase::Def(attribute), [], [], this.here(span)), values), span, HirOrigin::Generated);
+        this.place = around;
+        const global: HirGlobal = HirGlobal {
+            global_type: Option::Some(this.add_type(HirTypeKind::Path(HirPath::unwritten(ResBase::Def(attribute), [], [], this.here(span))), span, HirOrigin::Generated)),
+            initializer: Option::Some(this.worked_out(held, first_expression, span)),
+            mutable: false, is_extern: false, is_attribute: true, visibility: declared.visibility,
+        };
+        return this.finish(HirItem {
+            definition: met.given.value, name: this.name_of(attribute), kind: HirItemKind::Global(global), directives: [], attributes: [], documentation: "",
+            span: met.given.span, name_span: SourceSpan::none(),
+        }, HirOrigin::Generated, Option::None);
+    }
+
+    /// The slice of `given`, all that a parameter that takes several is given.  They
+    /// are a constant of their own, which the slice may lead to for as long as the
+    /// program does.
+    private lower_several_given(mut &this, given: &[PieceOfCode], span: SourceSpan) -> HirExpressionId {
+        const first_expression: u32 = this.nodes.expressions.next();
+        const around: HirPlace = this.enter_run();
+        mut elements: [HirExpressionId] = [];
+        for (one in given.iterate_references()) { elements.push(this.lower_given(*one)); }
+        const row: HirExpressionId = this.add_expression(HirExpressionKind::Array(HirArray::Elements(elements)), span, HirOrigin::Generated);
+        this.place = around;
+        const held: HirExpressionId = this.worked_out(row, first_expression, span);
+        return this.add_expression(HirExpressionKind::Borrow(held), span, HirOrigin::Generated);
+    }
+
+    /// What an attribute is given in one place: a value, or a type.
+    private lower_given(mut &this, given: PieceOfCode) -> HirExpressionId {
+        return match (given) {
+            PieceOfCode::Expression(value) => { this.lower_expression(value) }
+            PieceOfCode::Type(annotation)  => {
+                const written: HirTypeId = this.lower_type(annotation);
+                this.add_expression(HirExpressionKind::TypeValue(HirTypeValue { written: written, is_marked: true }), given.span(), HirOrigin::Written)
+            }
+            PieceOfCode::Block(block)      => {
+                this.fail("a block given to an attribute that only holds what it is given", block.span);
+                this.error_of([], block.span, HirOrigin::Written)
+            }
+        };
+    }
+
+    /// `called`, whose expressions are those from `first_expression` on, as code that
+    /// runs while compiling.
+    private worked_out(mut &this, called: HirExpressionId, first_expression: u32, span: SourceSpan) -> HirExpressionId {
+        return this.add_run(HirExpressionKind::Run(HirRun { called: called, pass: Option::None, first_expression: first_expression }), span, HirOrigin::Generated);
+    }
+
+    /// The struct that the attribute `m`, which `d` declares, holds its values in.
+    lower_attribute(mut &this, d: DeclarationNode*, m: MacroDecl*) -> OwnerId {
+        // Its code is lowered beside it, and reads what the two have in common.
+        const outside: boolean = this.answers.defer(!m.is_tag());
+        const definition: DefId = this.answers.definition(this.node(d.id));
+        mut fields: [HirField] = [];
+        for (declared in m.parameters.iter()) {
+            const parameter: VarDecl* = DeclarationNode::var_of(declared);
+            this.answers.binding(this.node(declared.id));
+            const each: HirTypeId = this.lower_type(parameter.each_annotation());
+            fields.push(HirField {
+                name: parameter.name.spelling(this.pass()), field_type: if (parameter.is_several()) { this.several_of(each, declared.span) } else { each },
+                default_value: Option::None, default_code: null, visibility: Visibility::Public, directives: [], attributes: [], documentation: "",
+                span: this.declared_at(declared.span),
+            });
+        }
+        const held: HirStruct = HirStruct { generics: [], fields: fields, bounds: [], members: [], visibility: m.visibility };
+        const owner: OwnerId = this.finish(this.item_of(d, definition, m.name.spelling(this.pass()), HirItemKind::Struct(held)), HirLowering::origin_of(d), Option::None);
+        this.answers.defer(outside);
+        return owner;
+    }
+
+    /// The type of the field that holds any number of values, each of the type
+    /// `each`: a slice of them.
+    private several_of(mut &this, each: HirTypeId, span: SourceSpan) -> HirTypeId {
+        const slice: DefId = this.declared.wellknown(LangItem::Slice);
+        if (!slice.is_valid()) {
+            this.ctx.diagnostics.error_at(ErrorCode::E0233_UNDEFINED_SYMBOL, "an attribute holds several values in a `Slice`, which this program does not have; add `import std::core::slice;`", span);
+            return this.add_type(HirTypeKind::Error([each]), span, HirOrigin::Generated);
+        }
+        const row: HirTypeId = this.add_type(HirTypeKind::Path(HirPath::unwritten(ResBase::Def(slice), [each], [], this.here(span))), span, HirOrigin::Generated);
+        return this.add_type(HirTypeKind::Reference(row, Mutability::Shared), span, HirOrigin::Generated);
+    }
+}

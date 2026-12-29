@@ -16,6 +16,9 @@ type enum CompileMode {
     StdlibBatch;
     /// Language-server mode: frontend + partial semantic, no codegen.
     Lsp;
+    /// `Lsp` with the code that runs while compiling run: what an editor asks
+    /// for once it may, in a process of its own.
+    LspRuns;
     /// `cryo check` mode: full multi-module frontend + semantic analysis
     /// (imports/stdlib loaded and registered, so cross-module type references
     /// resolve exactly as in a real build), but codegen is gated off - the
@@ -23,6 +26,13 @@ type enum CompileMode {
     /// diagnostics are flushed to the terminal (the LSP consumes them as JSON
     /// instead), so `cryo check` reports the same errors/warnings a build would.
     Check;
+    /// `Check` of the sources `Test` compiles, `tests/` among them.
+    CheckTests;
+    /// `Check` of the program with a text the compiler made in place of one
+    /// of its files.  It prints nothing, since no file has that text, and
+    /// runs only the code that decides what the files declare: the rest of the
+    /// program's has run once.
+    Reread(RunSources);
     /// Test mode: compile src/ + tests/, suppress the user's main, and
     /// emit a synthesized test main that drives every `![test]` function
     /// fork-per-test through `std::test::runner::run_all`.
@@ -30,6 +40,20 @@ type enum CompileMode {
     /// `cryo interpret` mode: the `Check` front end and its move check,
     /// then the program's MIR up to a phase, for the interpreter to run.
     Interpret;
+    /// The program a build for another machine makes, read a second time for
+    /// this one: the code that runs while compiling runs here.  It stops
+    /// before any body is checked, writes nothing and reports nothing, and is
+    /// a part of the build it is read for.
+    ForRuns(RunSources);
+}
+
+/// Which sources a program that is read again is made of: those of the build
+/// it is read for.
+type enum RunSources {
+    Program;
+    /// With its `tests/`.
+    Tests;
+    StandardLibrary;
 }
 
 implement enum CompileMode {
@@ -40,12 +64,20 @@ implement enum CompileMode {
             CompileMode::MultiModule => { true  }
             CompileMode::StdlibBatch => { false }
             CompileMode::Lsp         => { true  }
+            CompileMode::LspRuns     => { true  }
             CompileMode::Check       => { true  }
+            CompileMode::CheckTests  => { true  }
+            CompileMode::Reread(_)   => { true  }
             CompileMode::Test        => { true  }
             CompileMode::Interpret   => { true  }
+            CompileMode::ForRuns(sources) => {
+                match (sources) {
+                    RunSources::StandardLibrary => { false }
+                    _                           => { true }
+                }
+            }
         };
     }
-
 
     /// Whether IR generation and object emission are performed.
     codegen_enabled(&this) -> boolean {
@@ -54,9 +86,42 @@ implement enum CompileMode {
             CompileMode::MultiModule => { true  }
             CompileMode::StdlibBatch => { true  }
             CompileMode::Lsp         => { false }
+            CompileMode::LspRuns     => { false }
             CompileMode::Check       => { false }
+            CompileMode::CheckTests  => { false }
+            CompileMode::Reread(_)   => { false }
             CompileMode::Test        => { true  }
             CompileMode::Interpret   => { false }
+            CompileMode::ForRuns(_)  => { false }
+        };
+    }
+
+    /// Whether the code a program runs while it is compiled runs.  An editor
+    /// runs none of a project it was only opened on, and a program that is
+    /// checked once more has run its own.
+    runs_code(&this) -> boolean {
+        return match (this) {
+            CompileMode::Lsp | CompileMode::Reread(_) => { false }
+            _                                         => { true }
+        };
+    }
+
+    /// Whether the code that decides what a file declares runs.  A program that
+    /// is read once more has no declarations without it.
+    decides_declarations(&this) -> boolean {
+        return match (this) {
+            CompileMode::Lsp => { false }
+            _                => { true }
+        };
+    }
+
+    /// Whether what decides what a file declares runs only where it asks about the
+    /// program and calls no code but the standard library's, shut off from the
+    /// machine: an editor does so while its user types, and says nothing of the rest.
+    declares_shut_off(&this) -> boolean {
+        return match (this) {
+            CompileMode::Lsp => { true }
+            _                => { false }
         };
     }
 
@@ -70,10 +135,58 @@ implement enum CompileMode {
             CompileMode::MultiModule => { false }
             CompileMode::StdlibBatch => { false }
             CompileMode::Lsp         => { false }
+            CompileMode::LspRuns     => { false }
             CompileMode::Check       => { false }
+            CompileMode::CheckTests  => { true  }
             CompileMode::Test        => { true  }
             CompileMode::Interpret   => { false }
+            CompileMode::ForRuns(sources) | CompileMode::Reread(sources) => {
+                match (sources) {
+                    RunSources::Tests => { true }
+                    _                 => { false }
+                }
+            }
         };
+    }
+
+    /// Whether the compilation is a part of a build that has begun: what that
+    /// build holds, and what it has written, is not this one's to end or
+    /// write again.
+    is_within_build(&this) -> boolean {
+        return match (this) {
+            CompileMode::ForRuns(_) => { true }
+            _                       => { false }
+        };
+    }
+
+    /// Whether all it allocates lies in an arena of the language server, which is given
+    /// back whole when the server is done with the analysis.
+    lies_in_servers_arena(&this) -> boolean {
+        return match (this) {
+            CompileMode::Lsp | CompileMode::LspRuns => { true }
+            _                                       => { false }
+        };
+    }
+
+    /// Whether its diagnostics are printed.  The language server reads them
+    /// where they are collected, and so does what a program is read again
+    /// for.
+    prints_diagnostics(&this) -> boolean {
+        return match (this) {
+            CompileMode::Lsp | CompileMode::LspRuns | CompileMode::ForRuns(_) | CompileMode::Reread(_) => { false }
+            _                                                                                          => { true }
+        };
+    }
+
+    /// The mode a program built in this one is read again in, for the code it
+    /// runs while compiling.
+    for_runs(&this) -> CompileMode {
+        return CompileMode::ForRuns(match (this) {
+            CompileMode::StdlibBatch => { RunSources::StandardLibrary }
+            CompileMode::Test | CompileMode::CheckTests => { RunSources::Tests }
+            CompileMode::Reread(sources) => { sources }
+            _                        => { RunSources::Program }
+        });
     }
 
     /// Human-readable label for diagnostics and logging.
@@ -83,9 +196,13 @@ implement enum CompileMode {
             CompileMode::MultiModule => { "multi-module"  }
             CompileMode::StdlibBatch => { "stdlib-batch"  }
             CompileMode::Lsp         => { "lsp"           }
+            CompileMode::LspRuns     => { "lsp-runs"      }
             CompileMode::Check       => { "check"         }
+            CompileMode::CheckTests  => { "check-tests"   }
+            CompileMode::Reread(_)   => { "reread"        }
             CompileMode::Test        => { "test"          }
             CompileMode::Interpret   => { "interpret"     }
+            CompileMode::ForRuns(_)  => { "for-runs"      }
         };
     }
 }

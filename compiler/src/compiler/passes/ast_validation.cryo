@@ -11,13 +11,15 @@
 
 namespace compiler::passes::ast_validation;
 
-import compiler::diag::{ DiagnosticSnapshot, ErrorCode, PassResult, SourceSpan };
+import compiler::diag::{ Diagnostic, DiagnosticSnapshot, ErrorCode, PassResult, RepeatedCode, SourceSpan };
 import compiler::ast::{
-    BlockStmt, DeclarationNode, DeclKind, EnumDecl, ExternBlock, FieldDecl, FunctionDecl, ImplBlock, ImportDecl, IntrinsicDecl, MethodDecl, Node, ProgramNode,
-    Stmt, StmtKind, StructDecl, TraitDecl, TypeAliasDecl, UnionDecl, VarDecl,
+    BlockStmt, CodePass, CompileTimeForm, DeclarationNode, DeclKind, EnumDecl, ExternBlock, FunctionDecl, ImplBlock, ImportDecl, IntrinsicDecl, Listed, MethodDecl,
+    Node, ProgramNode, Stmt, StmtKind, StructDecl, TraitDecl, TypeAliasDecl, UnionDecl, VarDecl,
 };
 import compiler::modules::{ SourceContext };
+import compiler::names::{ SymbolStr };
 import compiler::utils::{ Log, LogArea, LogLevel };
+import std::collections::hashmap::{ HashMap };
 import std::fmt;
 import std::fmt::display::{ Display };
 
@@ -27,6 +29,8 @@ import std::fmt::display::{ Display };
 type struct ASTValidator {
     ctx:          mut SourceContext*;
     error_count:  i64;
+    /// The pass over the code checked.
+    pass:         CodePass = CodePass::as_written();
 
     static new(ctx: mut SourceContext*) -> ASTValidator {
         return ASTValidator {
@@ -36,7 +40,7 @@ type struct ASTValidator {
     }
 
     emit<T>(mut &this, code: ErrorCode, message: T, span: SourceSpan) -> void where T: Display {
-        this.ctx.diagnostics.error_at(code, message, span);
+        this.ctx.diagnostics.error_at(code, message, this.pass.at(span));
         this.error_count += 1;
     }
 
@@ -61,8 +65,13 @@ type struct ASTValidator {
             return;
         }
 
-        for (mut i: i64 = 0; i < root.statements.length(); i++) {
-            const stmt: Node = root.statements[i];
+        this.validate_items(&root.statements);
+    }
+
+    /// Validate `items`, a file's or those a form holds in place of some.
+    validate_items(mut &this, items: &[Node]) -> void {
+        for (mut i: i64 = 0; i < items.length(); i++) {
+            const stmt: Node = items[i];
             if (stmt.is_null()) {
                 this.emit_no_span(ErrorCode::E0050_NULL_AST_NODE,
                     fmt::format("null top-level statement at index %lld", i));
@@ -108,7 +117,14 @@ type struct ASTValidator {
             DeclKind::Struct(n)    => { this.validate_struct(d, n); }
             DeclKind::Impl(n)      => { this.validate_impl_block(d, n); }
             DeclKind::Variable(n)  => { this.validate_variable(d, n); }
-            DeclKind::Module(_) | DeclKind::Variant(_)
+            DeclKind::Form(form)   => {
+                match (*form) {
+                    // An item that waits for its members is checked with them.
+                    CompileTimeForm::Named(_) => { }
+                    _                         => { for (held in form.lists()) { this.validate_items(&held.entries); } }
+                }
+            }
+            DeclKind::Macro(_) | DeclKind::Module(_) | DeclKind::Variant(_)
             | DeclKind::Destructure(_) | DeclKind::Field(_) | DeclKind::GenericParam(_)
             | DeclKind::Method(_) => {}
         }
@@ -119,7 +135,7 @@ type struct ASTValidator {
 
     validate_function(mut &this, func_decl: DeclarationNode*) -> void {
         const func: FunctionDecl* = DeclarationNode::fn_of(func_decl);
-        if (!func.name.is_valid()) {
+        if (func.name.is_missing()) {
             this.emit(ErrorCode::E0051_MISSING_FUNCTION_NAME,
                 "function declaration has no name", func_decl.span);
         }
@@ -129,13 +145,13 @@ type struct ASTValidator {
             if (func.parameters[i] == null) {
                 this.emit(ErrorCode::E0053_NULL_PARAMETER,
                     fmt::format("null parameter at index %lld in function `%s`",
-                        i, this.ctx.intern_table.resolve(func.name)),
+                        i, func.name.text(this.ctx.intern_table, this.pass)),
                     func_decl.span);
             }
         }
 
         this.validate_generic_params(func.generic_params, func_decl.span,
-            this.ctx.intern_table.resolve(func.name));
+            func.name.text(this.ctx.intern_table, this.pass));
 
         // Validate body (if present); null body is valid for extern/forward decls
         if (func.body != null) {
@@ -144,132 +160,94 @@ type struct ASTValidator {
     }
 
     validate_struct(mut &this, d: DeclarationNode*, node: StructDecl*) -> void {
-        if (!node.name.is_valid()) {
+        if (node.name.is_missing()) {
             this.emit(ErrorCode::E0052_MISSING_TYPE_NAME,
                 "struct declaration has no name", d.span);
             return;
         }
 
-        const name: string = this.ctx.intern_table.resolve(node.name);
+        const name: string = node.name.text(this.ctx.intern_table, this.pass);
 
-        for (mut i: i64 = 0; i < node.fields.length(); i++) {
-            if (node.fields[i] == null) {
-                this.emit(ErrorCode::E0054_NULL_FIELD,
-                    fmt::format("null field at index %lld in struct `%s`", i, name),
-                    d.span);
-            }
-        }
-        this.check_duplicate_fields(node.fields, name);
+        this.check_duplicates(node.fields, ErrorCode::E0356_DUPLICATE_FIELD, "field", name, node.replaced != null);
 
         this.validate_methods(node.methods, name, d.span);
         this.validate_generic_params(node.generic_params, d.span, name);
     }
 
     /// Validate a union declaration.  Mirrors `validate_struct` (name, no
-    /// null/duplicate fields, methods, generic params); additionally an
-    /// untagged union must declare at least one field, since its size/layout
-    /// is defined by its members.
+    /// null/duplicate fields, methods, generic params).
     validate_union(mut &this, d: DeclarationNode*, node: UnionDecl*) -> void {
-        if (!node.name.is_valid()) {
+        if (node.name.is_missing()) {
             this.emit(ErrorCode::E0052_MISSING_TYPE_NAME,
                 "union declaration has no name", d.span);
             return;
         }
 
-        const name: string = this.ctx.intern_table.resolve(node.name);
+        const name: string = node.name.text(this.ctx.intern_table, this.pass);
 
-        if (node.fields.length() == 0) {
-            this.emit(ErrorCode::E0054_NULL_FIELD,
-                fmt::format("union `%s` must declare at least one field", name),
-                d.span);
-        }
-
-        for (mut i: i64 = 0; i < node.fields.length(); i++) {
-            if (node.fields[i] == null) {
-                this.emit(ErrorCode::E0054_NULL_FIELD,
-                    fmt::format("null field at index %lld in union `%s`", i, name),
-                    d.span);
-            }
-        }
-        this.check_duplicate_fields(node.fields, name);
+        this.check_duplicates(node.fields, ErrorCode::E0356_DUPLICATE_FIELD, "field", name, node.replaced != null);
 
         this.validate_methods(node.methods, name, d.span);
         this.validate_generic_params(node.generic_params, d.span, name);
     }
 
-    /// Reject two fields that share a name within one struct. A
-    /// duplicate makes field layout and member access ambiguous.
-    check_duplicate_fields(mut &this, fields: &[DeclarationNode*],
-                           container: string) -> void {
-        mut seen: [u32] = [];
-        for (mut i: i64 = 0; i < fields.length(); i++) {
-            const f_decl: DeclarationNode* = fields[i];
-            const f: FieldDecl* = DeclarationNode::field_of(f_decl);
-            if (f == null) { continue; }
-            mut dup: boolean = false;
-            for (mut k: i64 = 0; k < seen.length(); k++) {
-                if (seen[k] == f.name.id) { dup = true; break; }
-            }
-            if (dup) {
-                this.emit(ErrorCode::E0356_DUPLICATE_FIELD,
-                    fmt::format("duplicate field `%s` in `%s`",
-                        this.ctx.intern_table.resolve(f.name), container),
-                    f_decl.span);
-            } else {
-                seen.push(f.name.id);
+    /// Refuse, as `code`, a member of `members` whose name one before it has: each
+    /// is a `kind`, a field or a variant, of the type `container`, and is found by
+    /// its name alone.  In what `replaces` those of a type they are the type's new ones.
+    private check_duplicates(mut &this, members: &[Listed<DeclarationNode>], code: ErrorCode, kind: string, container: string, replaces: boolean) -> void {
+        mut seen: HashMap<u32, SourceSpan> = HashMap::<u32, SourceSpan>::new();
+        for (listed in members.iterate_references()) {
+            const (member, within): (DeclarationNode*, CodePass) = listed.at(this.pass);
+            const name: SymbolStr = match (DeclarationNode::named_in(member, within)) {
+                Option::Some(written) => { written }
+                Option::None          => { continue; }
+            };
+            const at: SourceSpan = within.at(member.name_span);
+            match (seen.get(&name.id)) {
+                Option::Some(first) => {
+                    this.error_count += 1;
+                    const shown: string = this.ctx.intern_table.resolve(name);
+                    const refusal: Diagnostic = Diagnostic::error(code, if (replaces) { f"`#replace` gives two {kind}s of the name `{shown}`" } else { f"duplicate {kind} `{shown}` in `{container}`" })
+                        .at_with_label(at, "declared again here").also_at(first, "first declared here");
+                    this.ctx.diagnostics.emit(if (!replaces) { refusal } else {
+                        refusal.help(f"give the new one a name of its own, or leave the other out: `#if ({kind}.name != \"{shown}\") {{ (${kind}.declaration); }}`")
+                    });
+                }
+                Option::None        => { seen.insert(name.id, at); }
             }
         }
     }
 
     validate_enum(mut &this, d: DeclarationNode*, node: EnumDecl*) -> void {
-        if (!node.name.is_valid()) {
+        if (node.name.is_missing()) {
             this.emit(ErrorCode::E0052_MISSING_TYPE_NAME,
                 "enum declaration has no name", d.span);
             return;
         }
 
-        const name: string = this.ctx.intern_table.resolve(node.name);
+        const name: string = node.name.text(this.ctx.intern_table, this.pass);
 
-        if (node.variants.length() == 0) {
-            this.emit(ErrorCode::E0057_EMPTY_ENUM_VARIANTS,
-                fmt::format("enum `%s` has no variants", name), d.span);
-        }
-
-        for (mut i: i64 = 0; i < node.variants.length(); i++) {
-            if (node.variants[i] == null) {
-                this.emit(ErrorCode::E0058_NULL_ENUM_VARIANT,
-                    fmt::format("null variant at index %lld in enum `%s`", i, name),
-                    d.span);
-            }
-        }
+        this.check_duplicates(node.variants, ErrorCode::E0205_REDEFINED_SYMBOL, "variant", name, node.replaced != null);
 
         this.validate_generic_params(node.generic_params, d.span, name);
     }
 
     validate_trait(mut &this, d: DeclarationNode*, node: TraitDecl*) -> void {
-        if (!node.name.is_valid()) {
+        if (node.name.is_missing()) {
             this.emit(ErrorCode::E0052_MISSING_TYPE_NAME,
                 "trait declaration has no name", d.span);
             return;
         }
 
-        const name: string = this.ctx.intern_table.resolve(node.name);
+        const name: string = node.name.text(this.ctx.intern_table, this.pass);
 
-        for (mut i: i64 = 0; i < node.methods.length(); i++) {
-            if (node.methods[i] == null) {
-                this.emit(ErrorCode::E0055_NULL_METHOD,
-                    fmt::format("null method at index %lld in trait `%s`", i, name),
-                    d.span);
-            } else {
-                this.validate_function(node.methods[i]);
-            }
-        }
+        for (listed in node.methods.iterate_references()) { this.validate_member(listed); }
 
         this.validate_generic_params(node.generic_params, d.span, name);
     }
 
     validate_type_alias(mut &this, d: DeclarationNode*, node: TypeAliasDecl*) -> void {
-        if (!node.alias_name.is_valid()) {
+        if (node.alias_name.is_missing()) {
             this.emit(ErrorCode::E0052_MISSING_TYPE_NAME,
                 "type alias declaration has no name", d.span);
         }
@@ -277,19 +255,19 @@ type struct ASTValidator {
         if (node.target_annotation == null) {
             this.emit(ErrorCode::E0061_TYPE_ALIAS_MISSING_TARGET,
                 fmt::format("type alias `%s` has no target type",
-                    this.ctx.intern_table.resolve(node.alias_name)),
+                    node.alias_name.text(this.ctx.intern_table, this.pass)),
                 d.span);
         }
     }
 
     validate_impl_block(mut &this, d: DeclarationNode*, node: ImplBlock*) -> void {
-        if (!node.target_type.is_valid()) {
+        if (node.target_type.is_missing()) {
             this.emit(ErrorCode::E0062_IMPL_MISSING_TARGET,
                 "implement block has no target type", d.span);
             return;
         }
 
-        const name: string = this.ctx.intern_table.resolve(node.target_type);
+        const name: string = node.target_type.text(this.ctx.intern_table, this.pass);
         this.validate_methods(node.methods, name, d.span);
         this.validate_generic_params(node.generic_params, d.span, name);
     }
@@ -302,19 +280,11 @@ type struct ASTValidator {
     }
 
     validate_extern_block(mut &this, d: DeclarationNode*, node: ExternBlock*) -> void {
-        for (mut i: i64 = 0; i < node.functions.length(); i++) {
-            if (node.functions[i] == null) {
-                this.emit(ErrorCode::E0050_NULL_AST_NODE,
-                    fmt::format("null function at index %lld in extern block", i),
-                    d.span);
-            } else {
-                this.validate_function(node.functions[i]);
-            }
-        }
+        for (listed in node.functions.iterate_references()) { this.validate_member(listed); }
     }
 
     validate_variable(mut &this, d: DeclarationNode*, node: VarDecl*) -> void {
-        if (!node.name.is_valid()) {
+        if (node.name.is_missing()) {
             this.emit(ErrorCode::E0052_MISSING_TYPE_NAME,
                 "variable declaration has no name", d.span);
         }
@@ -338,11 +308,24 @@ type struct ASTValidator {
     }
 
 
-    /// Validate a [DeclarationNode*] array (used by struct, union, impl).
-    validate_methods(mut &this, methods: &[DeclarationNode*], owner: string,
+    /// Validate `listed`, a function that a trait or an `extern` block declares, in
+    /// the pass it is in.
+    private validate_member(mut &this, listed: &Listed<DeclarationNode>) -> void {
+        const (declared, within): (DeclarationNode*, CodePass) = listed.at(this.pass);
+        const outside: CodePass = this.pass;
+        this.pass = within;
+        this.validate_function(declared);
+        this.pass = outside;
+    }
+
+    /// Validate the methods of a struct, a union or an implementation, each in the
+    /// pass it is in.
+    validate_methods(mut &this, methods: &[Listed<DeclarationNode>], owner: string,
                      owner_span: SourceSpan) -> void {
+        const outside: CodePass = this.pass;
         for (mut i: i64 = 0; i < methods.length(); i++) {
-            const method_decl: DeclarationNode* = methods[i];
+            const (method_decl, within): (DeclarationNode*, CodePass) = methods[i].at(outside);
+            this.pass = within;
             const method: MethodDecl* = DeclarationNode::method_of(method_decl);
             if (method == null) {
                 this.emit(ErrorCode::E0055_NULL_METHOD,
@@ -359,6 +342,7 @@ type struct ASTValidator {
             }
             this.validate_function(method.func);
         }
+        this.pass = outside;
     }
 
     /// Validate generic parameter list for null entries.
@@ -392,6 +376,15 @@ type struct ASTValidator {
 // Entry point: static method for cross-module dispatch
 
 type struct ASTValidationPass {
+    /// Check `items`, put in a module whose tree is written, as they are in `pass`.
+    static check_items(items: &[Node], pass: CodePass, ctx: mut SourceContext*) -> void {
+        mut validator: ASTValidator = ASTValidator::new(ctx);
+        validator.pass = pass;
+        const outside: RepeatedCode* = ctx.diagnostics.read(pass.code());
+        validator.validate_items(items);
+        ctx.diagnostics.read(outside);
+    }
+
     static run(ctx: mut SourceContext*) -> PassResult {
         const snap: DiagnosticSnapshot = ctx.diagnostics.snapshot();
 

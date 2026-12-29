@@ -10,13 +10,173 @@ import std::collections::string::{ String };
 import std::fs::path::{ Path };
 
 
-/// Location information attached to a diagnostic.
-type struct SourceSpan with [Eq] {
+/// A pass of a `#for`.
+type struct ForPass {
+    /// The names the `#for` gives its items.
+    names: [string];
+    /// Which pass it is, and what each name is there, for a message.
+    said:  string;
+}
+
+/// A generic function or type made for some types, whose code is decided for them.
+type struct UsedVersion {
+    /// Which one it is and what its type parameters are, for a message.
+    shown: string;
+    /// The first use of it; no place where no code says it.
+    asked: SourceSpan;
+}
+
+/// Why code stands where it was not written, or is more than once in the
+/// program: a macro was called there, code that a function made was placed
+/// there, a `#for` repeats it, or it is in a function made once for each set of
+/// types.
+type struct PastedFrom {
+    /// The macro whose code it is, or the function that made it; "" for
+    /// anything else.
+    name:     string;
+    /// Where the macro or the function is declared.
+    declared: SourceSpan;
+    /// The call, the `$` that placed what a function made, or the `#for`, which
+    /// is itself pasted where another macro's code, or a pass, writes it.
+    call:     SourceSpan;
+    /// The pass it is; null for anything else.
+    pass:     ForPass* = null;
+    /// The function it is the code of; null for anything else.  Nothing is
+    /// around it.
+    version:  UsedVersion* = null;
+    /// Whether `name` is a function that made the code while compiling.
+    is_made:  boolean = false;
+    /// Whether a text made while compiling spells the code; `declared` is where
+    /// that text is made into code.
+    is_text:  boolean = false;
+    /// Whether `name` is an attribute, and `call` where it is written.
+    is_attribute: boolean = false;
+
+    /// The code that a text spells, made into code at `made_at` and placed by
+    /// `call`.
+    static of_text(made_at: SourceSpan, call: SourceSpan) -> PastedFrom* {
+        return new PastedFrom { name: "", declared: made_at, call: call, is_made: true, is_text: true };
+    }
+
+    /// The code that the entry `name` of a `with` clause, at `entry`, stands
+    /// for, a text the compiler writes.
+    static of_entry(name: string, entry: SourceSpan) -> PastedFrom* {
+        return new PastedFrom { name: name, declared: entry, call: entry, is_made: true, is_text: true };
+    }
+
+    /// Whether an entry of a `with` clause stands for the code.
+    is_of_entry(&this) -> boolean { return this.is_text && this.name.length() > 0; }
+
+    /// What a message calls it: the macro or the function by its name.
+    titled(&this) -> string {
+        if (this.is_of_entry()) { return f"what `with [{this.name}]` stands for".into_raw(); }
+        if (this.is_text) { return "the text made while compiling"; }
+        if (this.is_made) { return f"function `{this.name}`".into_raw(); }
+        return if (this.is_attribute) { f"attribute `{this.shown()}`".into_raw() } else { f"macro `{this.name}`".into_raw() };
+    }
+
+    /// Its name as it is written where its code is asked for.
+    private shown(&this) -> string { return if (this.is_attribute) { f"![{this.name}]".into_raw() } else { this.name }; }
+
+    /// What was done at `call` for the code to be put.
+    put_by(&this) -> string {
+        if (this.is_made) { return "placed"; }
+        return if (this.is_attribute) { "written" } else { "called" };
+    }
+
+    /// What a message calls the code that it pastes, which is made while compiling.
+    code_titled(&this) -> string {
+        if (this.is_of_entry()) { return f"the code that `with [{this.name}]` stands for".into_raw(); }
+        return if (this.is_text) { "the code of a text made while compiling" } else { f"the code that function `{this.name}` gives".into_raw() };
+    }
+
+    /// What an error in the code says of the place in the program that it is
+    /// reported at.
+    said_of_place(&this) -> string {
+        if (this.is_of_entry()) { return "in the code this entry stands for"; }
+        if (this.is_attribute) { return "in the code this attribute adds"; }
+        return if (this.is_made) { "in the code placed here" } else { f"in this call of `{this.name}`".into_raw() };
+    }
+
+    /// What a message says of `call`, in the code of `around`, null for the
+    /// program's own.
+    said_of_call(&this, around: PastedFrom*) -> string {
+        if (this.is_of_entry()) { return f"`{this.name}` stands for the code here".into_raw(); }
+        if (this.is_attribute) { return if (around == null) { f"`{this.shown()}` adds the code here" } else { f"{around.titled()} writes `{this.shown()}` here" }.into_raw(); }
+        if (around != null) { return if (this.is_made) { f"{around.titled()} places it here".into_raw() } else { f"`{around.shown()}` calls `{this.name}`".into_raw() }; }
+        return if (this.is_made) { "the code is placed here" } else { f"macro `{this.name}` is called here".into_raw() };
+    }
+
+    /// The code that `from` pasted, null for code that stands where it is
+    /// written, where all of it is pasted by `outer` in turn.
+    static within(from: PastedFrom*, outer: PastedFrom*) -> PastedFrom* {
+        if (from == null || from.version != null) { return outer; }
+        return new PastedFrom {
+            name: from.name, declared: from.declared, call: from.call.pasted_by(PastedFrom::within(from.call.pasted, outer)), pass: from.pass, is_made: from.is_made, is_text: from.is_text,
+            is_attribute: from.is_attribute,
+        };
+    }
+
+    /// The code of a function made for some types.
+    static of_version(version: UsedVersion*) -> PastedFrom {
+        return PastedFrom { name: "", declared: SourceSpan::none(), call: version.asked, version: version };
+    }
+
+    /// Whether `from`, null for code that stands where it is written, or what
+    /// is around it is a function made for some types.
+    static is_in_version(from: PastedFrom*) -> boolean {
+        mut around: PastedFrom* = from;
+        while (around != null) {
+            if (around.version != null) { return true; }
+            around = around.call.pasted;
+        }
+        return false;
+    }
+}
+
+/// Code that the tree holds once and the program has more than once, where it is
+/// read as one of these.
+type struct RepeatedCode {
+    /// Where the tree holds it.
+    written: SourceSpan;
+    /// What puts it into the program this time.
+    from:    PastedFrom*;
+    /// The code around it that is so too; null for none.
+    around:  RepeatedCode*;
+
+    /// `span`, a place in the tree, as a place in the program where `code` is
+    /// read; null for code that is there once.
+    static place(code: RepeatedCode*, span: SourceSpan) -> SourceSpan {
+        for (mut held: RepeatedCode* = code; held != null; held = held.around) {
+            if (span.pasted == held.written.pasted && span.within(&held.written)) { return span.pasted_by(held.from); }
+        }
+        return span;
+    }
+}
+
+/// Code at a place where it is pasted: code a macro is given, where the macro
+/// pastes it, or code that was made while compiling.
+type struct PastedCode {
+    /// What it is named there.
+    name:  string;
+    /// Where the code around it says so.
+    at:    SourceSpan;
+    /// Where the code itself is written.
+    given: SourceSpan;
+    /// Whether it was made while compiling.
+    is_made: boolean;
+}
+
+/// A place in the source.
+type struct SourceSpan {
     file:       string;
     start_line: u32;
     start_col:  u32;
     end_line:   u32;
     end_col:    u32;
+    /// What pasted the code written here into the program; null for code that
+    /// stands where it is written.
+    pasted:     PastedFrom*;
 
     /// A span with no location (for diagnostics without source context).
     static none() -> SourceSpan {
@@ -26,6 +186,7 @@ type struct SourceSpan with [Eq] {
             start_col:  0,
             end_line:   0,
             end_col:    0,
+            pasted:     null,
         };
     }
 
@@ -38,17 +199,109 @@ type struct SourceSpan with [Eq] {
             start_col:  start_col,
             end_line:   end_line,
             end_col:    end_col,
+            pasted:     null,
         };
+    }
+
+    /// Whether `other` is written in the same place, whatever pasted either.
+    is_where(&this, other: &SourceSpan) -> boolean { return this.pasted_by(null).equals(&other.pasted_by(null)); }
+
+    /// This place, whose code `pasted` put into the program.
+    pasted_by(&this, pasted: PastedFrom*) -> SourceSpan {
+        mut at: SourceSpan = *this;
+        at.pasted = pasted;
+        return at;
+    }
+
+    /// Whether this is in a pass of a `#for` that gives its items `name`.
+    is_named_by_pass(&this, name: string) -> boolean {
+        mut from: PastedFrom* = this.pasted;
+        while (from != null && from.pass != null) {
+            if (from.pass.names.contains(&name)) { return true; }
+            from = from.call.pasted;
+        }
+        return false;
+    }
+
+    /// The place from one position to another of the code this one is in.
+    part(&this, start_line: u32, start_col: u32, end_line: u32, end_col: u32) -> SourceSpan {
+        return SourceSpan::new(this.file, start_line, start_col, end_line, end_col).pasted_by(this.pasted);
+    }
+
+    /// The place in the program this code stands at: the call the program
+    /// writes, for code a macro's call pasted, and where the program places what
+    /// a function made.
+    outermost(&this) -> SourceSpan {
+        const from: PastedFrom* = this.placed_by();
+        return if (from == null) { this.pasted_by(null) } else { from.call.outermost() };
+    }
+
+    /// The call of the macro whose code this is, or what placed it where a
+    /// function made it; null for code that stands where it is written.  A pass
+    /// of a `#for` is a part of the code that writes it.
+    placed_by(&this) -> PastedFrom* {
+        mut from: PastedFrom* = this.pasted;
+        while (from != null && from.pass != null) { from = from.call.pasted; }
+        return if (from != null && from.version == null) { from } else { null };
+    }
+
+    /// The function made for some types that this is code of, also through the
+    /// macros it calls; null for code of none.
+    in_version(&this) -> UsedVersion* {
+        mut from: PastedFrom* = this.pasted;
+        while (from != null && from.version == null) { from = from.call.pasted; }
+        return if (from == null) { null } else { from.version };
+    }
+
+    /// The pass of a `#for` this is code of, the innermost; null for code of
+    /// none, up to the macro it is in.
+    in_pass(&this) -> PastedFrom* { return if (this.pasted != null && this.pasted.pass != null) { this.pasted } else { null }; }
+
+    /// Whether `name` is one that a `#for` around this code, in the same code,
+    /// gives its items.
+    is_named_by_a_pass(&this, name: string) -> boolean {
+        mut from: PastedFrom* = this.in_pass();
+        while (from != null) {
+            if (from.pass.names.contains(&name)) { return true; }
+            from = from.call.in_pass();
+        }
+        return false;
+    }
+
+    /// What a running program says its place here is in, `function` being the
+    /// function it stands in: for code a macro's call pasted, the macro and
+    /// the line in it too, a file named as `names` names it.
+    inside(&this, function_name: string, names: &ProgramFileNames) -> string {
+        const from: PastedFrom* = this.placed_by();
+        // An entry of a `with` clause is the place itself.
+        if (from == null || from.is_of_entry()) { return function_name; }
+        if (from.is_text) {
+            const made: SourceSpan = from.declared;
+            return f"{function_name}, from line {this.start_line} of the text made at {names.name_of(made.file)}:{made.start_line}:{made.start_col}".into_raw();
+        }
+        return f"{function_name}, from {from.titled()} at {names.name_of(this.file)}:{this.start_line}:{this.start_col}".into_raw();
     }
 
     has_location(&this) -> boolean {
         return this.start_line > 0;
     }
 
+    /// Whether this is the very place `other` is.  Code a macro pasted is
+    /// at one place where the calls that pasted it are, whichever reading of
+    /// the program each is of.
+    is_at(&this, other: &SourceSpan) -> boolean {
+        if (this.pasted != other.pasted) {
+            if (this.pasted == null || other.pasted == null || !this.pasted.call.is_at(&other.pasted.call)) { return false; }
+        }
+        return this.has_location() && other.has_location() && this.file == other.file && this.start_line == other.start_line
+            && this.start_col == other.start_col && this.end_line == other.end_line && this.end_col == other.end_col;
+    }
+
     /// True when this span lies inside `other`, in the same file: it starts
-    /// no earlier and ends no later.  A span with no location lies inside
-    /// nothing.
+    /// no earlier and ends no later, or a macro called inside `other` pasted
+    /// it.  A span with no location lies inside nothing.
     within(&this, other: &SourceSpan) -> boolean {
+        if (this.pasted != other.pasted) { return this.pasted != null && this.pasted.call.within(other); }
         if (!this.has_location() || !other.has_location() || this.file != other.file) { return false; }
         const starts_inside: boolean = this.start_line > other.start_line
             || (this.start_line == other.start_line && this.start_col >= other.start_col);
@@ -60,13 +313,13 @@ type struct SourceSpan with [Eq] {
     /// The zero-width point where this span ends, where text written after
     /// it is inserted.  No location when the span has none.
     end_point(&this) -> SourceSpan {
-        return SourceSpan::new(this.file, this.end_line, this.end_col, this.end_line, this.end_col);
+        return this.part(this.end_line, this.end_col, this.end_line, this.end_col);
     }
 
     /// The empty span where this one starts: where an insertion before the
     /// spanned text goes.
     start_point(&this) -> SourceSpan {
-        return SourceSpan::new(this.file, this.start_line, this.start_col, this.start_line, this.start_col);
+        return this.part(this.start_line, this.start_col, this.start_line, this.start_col);
     }
 
     /// The span from where this one starts to where `inner`, a span inside
@@ -74,13 +327,15 @@ type struct SourceSpan with [Eq] {
     /// operand.  No location when either has none.
     up_to(&this, inner: SourceSpan) -> SourceSpan {
         if (!this.has_location() || !inner.has_location()) { return SourceSpan::none(); }
-        return SourceSpan::new(this.file, this.start_line, this.start_col, inner.start_line, inner.start_col);
+        return this.part(this.start_line, this.start_col, inner.start_line, inner.start_col);
     }
 
     /// True when this span starts before `other`: by file path, then line,
     /// then column.  A span with no location starts before none, and every
-    /// located span starts before it.
+    /// located span starts before it.  Code that different calls put into the
+    /// program is in the order of the calls.
     starts_before(&this, other: &SourceSpan) -> boolean {
+        if (this.pasted != other.pasted) { return this.outermost().starts_before(&other.outermost()); }
         if (!this.has_location()) { return false; }
         if (!other.has_location()) { return true; }
         if (this.file != other.file) { return Str::new(this.file).compare(&Str::new(other.file)) == Ordering::Less; }
@@ -91,12 +346,13 @@ type struct SourceSpan with [Eq] {
     /// The smallest span covering both operands: earliest start, latest end.
     /// A location-less operand contributes nothing (the other is returned as
     /// is), so a caller can fold over spans that may be absent without
-    /// guarding each one.  Operands from different files are NOT merged -
-    /// `a` is returned, since a range straddling two files points nowhere.
+    /// guarding each one.  Operands from different files, or put into the
+    /// program by different calls, are NOT merged - `a` is returned, since a
+    /// range straddling the two points nowhere.
     static covering(a: SourceSpan, b: SourceSpan) -> SourceSpan {
         if (!a.has_location()) { return b; }
         if (!b.has_location()) { return a; }
-        if (!a.file.eq(b.file)) { return a; }
+        if (!a.file.eq(b.file) || a.pasted != b.pasted) { return a; }
 
         mut start_line: u32 = a.start_line;
         mut start_col:  u32 = a.start_col;
@@ -114,7 +370,7 @@ type struct SourceSpan with [Eq] {
             end_col  = b.end_col;
         }
 
-        return SourceSpan::new(a.file, start_line, start_col, end_line, end_col);
+        return a.part(start_line, start_col, end_line, end_col);
     }
 
     to_string(&this) -> string {
@@ -122,6 +378,13 @@ type struct SourceSpan with [Eq] {
             return "<unknown>";
         }
         return fmt::format("%s:%u:%u", this.file, this.start_line, this.start_col).into_raw();
+    }
+}
+
+implement trait Eq for struct SourceSpan {
+    equals(&this, other: &SourceSpan) -> boolean {
+        return this.file == other.file && this.start_line == other.start_line && this.start_col == other.start_col
+            && this.end_line == other.end_line && this.end_col == other.end_col && this.pasted == other.pasted;
     }
 }
 

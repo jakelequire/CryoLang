@@ -9,13 +9,13 @@ namespace compiler::mir::uses;
 
 import compiler::names::{ DefId, IntrinsicKind };
 import compiler::diag::{ SourceSpan };
-import compiler::ast::{ DeclarationNode, FunctionDecl, TraitDecl };
+import compiler::ast::{ DeclarationNode, Directive, DirectiveNode, FunctionDecl, TraitDecl };
 import compiler::hir::{ OwnerId };
 import compiler::mir::{
     InstanceRefusals, MirAggregateKind, MirBlock, MirBody, MirCallee, MirConstantValue, MirFunction, MirInstance, MirInstances, MirOperand, MirOperands,
     MirRvalue, MirStatementKind, MirTerminatorKind, ObjectTable, TableMethod,
 };
-import compiler::types::{ FunctionType, HeadTerms, ObjectType, OverloadId, TraitImplHead, TypeArena, TypeRef };
+import compiler::types::{ ConstantTable, ConstantUses, FunctionType, HeadTerms, ObjectType, OverloadId, TraitImplHead, TypeArena, TypeRef };
 import compiler::thir::{ ThirBody };
 import compiler::typeck::{ Conversion };
 import std::collections::str::{ Str };
@@ -26,29 +26,43 @@ import std::collections::str::{ Str };
 type struct NotedUses {
     /// Whether each function the body uses at types is used.
     functions: [boolean];
+    /// Those it uses by their entries.
+    declared:  [OverloadId];
     /// The types it makes values of from their parts, closures among them.
     made:      [TypeRef];
+    /// The globals it reads, writes or lends.
+    globals:   [DefId];
     /// Where it catches a panic.
     caught:    [SourceSpan];
+    /// Each attribute that it may ask the whole program about, as it is written; one that is
+    /// empty where it asks, and names none.
+    asks_about: [string];
     /// What the lambdas written in it use.
     lambdas:   [NotedUses];
 
     static of(instance: MirInstance*) -> NotedUses {
         const body: MirBody* = instance.body;
-        mut noted: NotedUses = NotedUses { functions: [], made: [], caught: [], lambdas: [] };
+        const constants: ConstantTable* = instance.ctx.const_table;
+        mut noted: NotedUses = NotedUses { functions: [], declared: [], made: [], globals: [], caught: [], asks_about: [], lambdas: [] };
+        mut asks_program: boolean = false;
+        mut named: [string] = [];
         for (mut i: i64 = 0; i < body.uses.length(); i++) { noted.functions.push(false); }
         for (mut b: i64 = 0; b < body.blocks.length(); b++) {
             if (!instance.runs(b)) { continue; }
             const block: &MirBlock = &body.blocks[b];
             for (mut s: i64 = 0; s < block.statements.length(); s++) {
-                noted.values(&block.statements[s].kind.operands());
+                noted.values(constants, &block.statements[s].kind.operands());
                 match (&block.statements[s].kind) {
                     MirStatementKind::Assign(_, MirRvalue::Intrinsic(_, named, _))                    => { noted.function_(named); }
                     MirStatementKind::Assign(place, MirRvalue::Aggregate(MirAggregateKind::Whole, _)) => { noted.made.push(instance.type_of_place(&place)); }
+                    MirStatementKind::Assign(_, MirRvalue::TypeCode(held))                            => {
+                        const declared: DefId = instance.ctx.decl_index.def_of(held, instance.ctx.type_arena);
+                        if (declared.is_valid()) { named.push(instance.ctx.intern_table.shown(instance.ctx.defs.leaf_of(declared))); }
+                    }
                     _                                                                                 => { }
                 }
             }
-            noted.values(&block.terminator.kind.operands());
+            noted.values(constants, &block.terminator.kind.operands());
             match (&block.terminator.kind) {
                 MirTerminatorKind::Call(call) => {
                     match (&call.callee) {
@@ -57,24 +71,44 @@ type struct NotedUses {
                     }
                     match (&call.callee) {
                         MirCallee::Function(named) | MirCallee::Intrinsic(_, named) => { noted.function_(named); }
+                        MirCallee::Question(asked) if (asked.is_of_program())       => {
+                            asks_program = true;
+                            match (&call.arguments[0]) {
+                                MirOperand::Constant(constant) => {
+                                    match (constant.value) {
+                                        MirConstantValue::Integer(place) => { named.push(DirectiveNode::marked(Directive::built_in()[place.bits() as i64])); }
+                                        _                                => { }
+                                    }
+                                }
+                                _                              => { }
+                            }
+                        }
                         _                                                           => { }
                     }
                 }
                 _                             => { }
             }
         }
+        if (asks_program) { noted.asks_about = if (named.is_empty()) { [""] } else { named }; }
         for (mut i: i64 = 0; i < instance.lambda_count(); i++) { noted.lambdas.push(NotedUses::of(instance.lambda(i))); }
         return noted;
     }
 
-    /// Note each function that is a value among `read`.
-    private values(mut &this, read: &MirOperands) -> void {
+    /// Note each function and each global that is a value among `read`, or
+    /// that a constant among them leads to.
+    private values(mut &this, constants: ConstantTable*, read: &MirOperands) -> void {
         for (mut i: i64 = 0; i < read.length(); i++) {
             match (read.at(i)) {
                 MirOperand::Constant(constant) => {
                     match (constant.value) {
-                        MirConstantValue::Function(named) => { this.function_(named); }
-                        _                                 => { }
+                        MirConstantValue::Function(named)    => { this.function_(named); }
+                        MirConstantValue::Global(definition) => { this.globals.push(definition); }
+                        MirConstantValue::Block(block)       => {
+                            const uses: ConstantUses = constants.leads_to(block);
+                            this.declared.append(&uses.functions);
+                            this.globals.append(&uses.globals);
+                        }
+                        _                                    => { }
                     }
                 }
                 _ => { }
@@ -84,8 +118,71 @@ type struct NotedUses {
 
     private function_(mut &this, named: MirFunction) -> void {
         match (named) {
-            MirFunction::At(position) => { this.functions[position as i64] = true; }
-            _                         => { }
+            MirFunction::At(position)    => { this.functions[position as i64] = true; }
+            MirFunction::Declared(entry) => { this.declared.push(entry); }
+            // Its call is asked for where it is made.
+            MirFunction::Closure(_)      => { }
+        }
+    }
+}
+
+/// What an instance uses that no instruction names.
+type enum UnnamedUse {
+    /// The table of a value of the first type behind an object of the second.
+    Table(TypeRef, TypeRef);
+    /// What the release of a value of the type runs.
+    Release(TypeRef);
+}
+
+implement enum UnnamedUse {
+    /// Those of `instance` and of the lambdas written in it.
+    static of(instance: MirInstance*) -> [UnnamedUse] {
+        mut found: [UnnamedUse] = [];
+        UnnamedUse::find(instance, &found);
+        return found;
+    }
+
+    private static find(instance: MirInstance*, found: mut &[UnnamedUse]) -> void {
+        const body: MirBody* = instance.body;
+        for (mut b: i64 = 0; b < body.blocks.length(); b++) {
+            if (!instance.runs(b)) { continue; }
+            UnnamedUse::find_tables(instance, &body.blocks[b].terminator.kind.operands(), found);
+            for (mut s: i64 = 0; s < body.blocks[b].statements.length(); s++) {
+                UnnamedUse::find_tables(instance, &body.blocks[b].statements[s].kind.operands(), found);
+                match (&body.blocks[b].statements[s].kind) {
+                    MirStatementKind::Assign(place, MirRvalue::Convert(value, written)) => {
+                        mut from: TypeRef = instance.type_of_operand(&value);
+                        for (step in instance.conversions(written, from, instance.type_of_place(&place))) {
+                            if (step.conversion == Conversion::Object) { found.push(UnnamedUse::Table(instance.ctx.type_arena.pointee_of(from), step.gives)); }
+                            from = step.gives;
+                        }
+                    }
+                    _ => { }
+                }
+            }
+            match (&body.blocks[b].terminator.kind) {
+                MirTerminatorKind::Drop(drop) => { found.push(UnnamedUse::Release(instance.type_of_place(&drop.place))); }
+                _                             => { }
+            }
+        }
+        for (mut i: i64 = 0; i < instance.lambda_count(); i++) { UnnamedUse::find(instance.lambda(i), found); }
+    }
+
+    /// Add the tables the constants among `read` lead to.
+    private static find_tables(instance: MirInstance*, read: &MirOperands, found: mut &[UnnamedUse]) -> void {
+        for (mut i: i64 = 0; i < read.length(); i++) {
+            match (read.at(i)) {
+                MirOperand::Constant(constant) => {
+                    match (constant.value) {
+                        MirConstantValue::Block(block) => {
+                            const uses: ConstantUses = instance.ctx.const_table.leads_to(block);
+                            for (mut t: i64 = 0; t < uses.tables.length(); t++) { found.push(UnnamedUse::Table(uses.tables[t].value, uses.tables[t].object)); }
+                        }
+                        _ => { }
+                    }
+                }
+                _ => { }
+            }
         }
     }
 }
@@ -102,14 +199,14 @@ implement struct MirInstances {
             if (!terms.parameters.is_empty() || this.ctx.type_arena.is_whole_instance(terms.subject)) { continue; }
             const declared: TraitDecl* = this.ctx.declared.get_trait_decl(heads[i].trait_id);
             for (mut m: i64 = 0; m < declared.methods.length(); m++) {
-                const method: FunctionDecl* = DeclarationNode::fn_of(declared.methods[m]);
+                const method: FunctionDecl* = DeclarationNode::fn_of(declared.methods[m].in_any());
                 if (method.body == null || !method.generic_params.is_empty()) { continue; }
                 const definition: DefId = this.ctx.declared.trait_item_definition(heads[i].trait_id, m);
                 match (this.functions.implementing(definition, terms.subject, &terms.trait_arguments, &[])) {
                     // A type has none that its own types do not meet the
                     // bounds of, and one refused where it is written has no
                     // body.
-                    Option::Some(found) if (this.is_copy_missing(this.copy_on(&found, definition)) && this.is_made_unasked(found.function, terms.subject)) => { this.entry_of(&found); }
+                    Option::Some(found) if (this.is_copy_missing(this.copy_on(&found, definition)) && this.is_made_unasked(found.function, terms.subject)) => { this.entry_of(&found, SourceSpan::none()); }
                     _                                                                                                                       => { }
                 }
             }
@@ -127,6 +224,7 @@ implement struct MirInstances {
     /// One that takes or gives the type inside a larger one, as an adapter over
     /// it does, asks for its own copy on that one, and so on with no end.
     is_made_unasked(&this, written: OwnerId, owner: TypeRef) -> boolean {
+        if (this.program.left_out.contains(&written.index)) { return false; }
         const arena: mut TypeArena* = this.ctx.type_arena;
         const body: ThirBody* = this.program.body_of(written);
         if (body == null || arena.mentions_this_outside_projection(body.result)) { return false; }
@@ -149,6 +247,8 @@ implement struct MirInstances {
         for (mut i: i64 = 0; i < noted.made.length(); i++) {
             if (this.program.closure_body(noted.made[i]) != null) { this.entry_of_closure(noted.made[i]); }
         }
+        for (mut i: i64 = 0; i < noted.declared.length(); i++) { this.reach_declared(noted.declared[i]); }
+        for (mut i: i64 = 0; i < noted.globals.length(); i++) { this.reach_global(noted.globals[i]); }
         for (mut i: i64 = 0; i < noted.caught.length(); i++) { InstanceRefusals { ctx: this.ctx }.catching(noted.caught[i]); }
         // A body that names no type parameter leaves nothing to its types.
         if (!instance.is_as_written()) { this.judge_choices(instance, source); }
@@ -181,30 +281,16 @@ implement struct MirInstances {
         }
     }
 
-    /// Ask for the instances `instance` and the lambdas written in it use that
-    /// no instruction names.
+    /// Ask for what `instance` and the lambdas written in it use that no
+    /// instruction names.
     ask_for_uses(mut &this, instance: MirInstance*) -> void {
-        const body: MirBody* = instance.body;
-        for (mut b: i64 = 0; b < body.blocks.length(); b++) {
-            if (!instance.runs(b)) { continue; }
-            for (mut s: i64 = 0; s < body.blocks[b].statements.length(); s++) {
-                match (&body.blocks[b].statements[s].kind) {
-                    MirStatementKind::Assign(place, MirRvalue::Convert(value, written)) => {
-                        mut from: TypeRef = instance.type_of_operand(&value);
-                        for (step in instance.conversions(written, from, instance.type_of_place(&place))) {
-                            if (step.conversion == Conversion::Object) { this.ask_for_table(this.ctx.type_arena.pointee_of(from), step.gives); }
-                            from = step.gives;
-                        }
-                    }
-                    _ => { }
-                }
-            }
-            match (&body.blocks[b].terminator.kind) {
-                MirTerminatorKind::Drop(drop) => { this.ask_for_release(instance.type_of_place(&drop.place)); }
-                _                             => { }
+        const uses: [UnnamedUse] = UnnamedUse::of(instance);
+        for (mut i: i64 = 0; i < uses.length(); i++) {
+            match (uses[i]) {
+                UnnamedUse::Table(value, object) => { this.ask_for_table(value, object); }
+                UnnamedUse::Release(released)    => { this.ask_for_release(released); }
             }
         }
-        for (mut i: i64 = 0; i < instance.lambda_count(); i++) { this.ask_for_uses(instance.lambda(i)); }
     }
 
     /// Ask for what the table of a value of type `value` behind an object of
@@ -218,10 +304,10 @@ implement struct MirInstances {
             const arguments: [TypeRef] = this.ctx.type_resolver.recorded_arguments_to(held.trait_def, &held.args, value, traits[t]);
             const declared: TraitDecl* = this.ctx.declared.get_trait_decl(traits[t]);
             for (mut m: i64 = 0; m < declared.methods.length(); m++) {
-                const method: FunctionDecl* = DeclarationNode::fn_of(declared.methods[m]);
+                const method: FunctionDecl* = DeclarationNode::fn_of(declared.methods[m].in_any());
                 const definition: DefId = this.ctx.declared.trait_item_definition(traits[t], m);
                 const is_located: boolean = this.ctx.decl_index.is_caller_located(definition);
-                if (this.ctx.type_resolver.recorded_trait(traits[t]).outside_tables.contains(&method.name)) {
+                if (this.ctx.type_resolver.recorded_trait(traits[t]).outside_tables.contains(&method.name.spelling(declared.methods[m].pass_in(this.ctx.declared.pass_of(traits[t]))))) {
                     methods.push(TableMethod { entry: OverloadId::invalid(), is_located: is_located });
                     continue;
                 }
@@ -230,7 +316,11 @@ implement struct MirInstances {
                     continue;
                 }
                 match (this.functions.implementing(definition, value, &arguments, &[])) {
-                    Option::Some(found) => { methods.push(TableMethod { entry: this.entry_of(&found), is_located: is_located }); }
+                    // Only code that runs while compiling calls one left out.
+                    Option::Some(found) if (this.program.left_out.contains(&found.function.index)) => {
+                        methods.push(TableMethod { entry: OverloadId::invalid(), is_located: is_located });
+                    }
+                    Option::Some(found) => { methods.push(TableMethod { entry: this.entry_of(&found, SourceSpan::none()), is_located: is_located }); }
                     Option::None        => { this.ctx.ice_at("a trait object's value has no method its table is to hold", this.ctx.defs.span_of(definition)); }
                 }
             }
@@ -253,7 +343,10 @@ implement struct MirInstances {
         if (!this.ctx.needs_release(released) || !this.is_first(released)) { return; }
         const release: mut MirInstance* = this.bodies.add_release(this.ctx, released);
         // The release of a future whose body is refused has nothing to run.
-        if (release == null) { return; }
+        if (release == null) {
+            this.lacks_body = true;
+            return;
+        }
         this.find_uses(release, null, &NotedUses::of(release));
         this.ask_for_uses(release);
     }

@@ -13,8 +13,8 @@ import compiler::thir::{
     ThirBlock, ThirBuilder, ThirExpressionKind, ThirLiteral, ThirMatch, ThirPattern, ThirPatternKind, ThirReturn, ThirStatement, ThirStatementKind,
     ThirStaticArm, ThirStaticMatch,
 };
-import compiler::typeck::{ BorrowOrigin, CalledFunction, ConvertedText, EarlyReturn, MemberAnswer, NarrowedArm, PatternAnswer, TypeckResults };
-import compiler::types::{ RefMutability, TraitChecker, TypeKind, TypeRef };
+import compiler::typeck::{ BorrowOrigin, CalledFunction, ConvertedText, EarlyReturn, ListedTypes, MemberAnswer, NarrowedArm, PatternAnswer, TypeckResults };
+import compiler::types::{ RefMutability, TypeKind, TypeRef };
 
 /// The value a pattern tests.
 type struct TestedValue {
@@ -28,11 +28,12 @@ implement struct ThirBuilder {
     /// that stands as a statement.
     match_of(mut &this, matched: HirExpressionId, written: &[HirArm], result: TypeRef, span: SourceSpan) -> Result<ExpressionId, LoweringFailure> {
         mut subject: ExpressionId = this.adjusted(matched)?;
-        const borrowed: boolean = this.arena.pointee_of(this.type_of(subject)).is_valid();
+        const given_as: TypeRef = this.type_of(subject);
+        const borrowed: boolean = this.arena.pointee_of(given_as).is_valid();
         if (borrowed) { subject = this.followed(subject, DereferenceOrigin::Implied, this.span_of(matched))?; }
         const tested: TestedValue = TestedValue { value_type: this.type_of(subject), borrowed: borrowed };
         mut arms: [ThirArm] = [];
-        for (mut i: i64 = 0; i < written.length(); i++) { arms.push(this.arm(&written[i], &tested, result)?); }
+        for (mut i: i64 = 0; i < written.length(); i++) { arms.push(this.arm(&written[i], &tested, given_as, result)?); }
         return Result::Ok(this.chosen_among(subject, arms, result, span));
     }
 
@@ -49,7 +50,9 @@ implement struct ThirBuilder {
         return this.add(ThirExpressionKind::Match(ThirMatch { subject: subject, arms: arms }), result, span);
     }
 
-    private arm(mut &this, written: &HirArm, tested: &TestedValue, result: TypeRef) -> Result<ThirArm, LoweringFailure> {
+    /// The arm `written` of a `match` on a value of type `given_as`, whose patterns
+    /// test `tested`: that value, or what it leads to where it is an address.
+    private arm(mut &this, written: &HirArm, tested: &TestedValue, given_as: TypeRef, result: TypeRef) -> Result<ThirArm, LoweringFailure> {
         const outer_block: ScopeId = this.block;
         const outer: ScopeId = this.enter(ScopeKind::Arm, written.span);
         const scope: ScopeId = this.temporaries;
@@ -57,7 +60,13 @@ implement struct ThirBuilder {
         this.block = scope;
         mut bound: [HirLocalId] = [];
         mut patterns: [PatternId] = [];
-        for (mut i: i64 = 0; i < written.patterns.length(); i++) { patterns.push(this.pattern(written.patterns[i], tested, &bound)?); }
+        for (mut i: i64 = 0; i < written.patterns.length(); i++) {
+            patterns.push(match (&this.owner.pattern(written.patterns[i]).kind) {
+                // A name for the whole is the address itself, as any value is.
+                HirPatternKind::Binding(local) if (tested.borrowed) => { this.bound(local, given_as, BindingMode::Address, &bound, this.owner.pattern(written.patterns[i]).span)? }
+                _                                                   => { this.pattern(written.patterns[i], tested, &bound)? }
+            });
+        }
         const guard: Option<ExpressionId> = match (written.guard) {
             Option::Some(test) => { Option::Some(this.condition(test)?) }
             Option::None       => { Option::None }
@@ -100,7 +109,7 @@ implement struct ThirBuilder {
     /// `result`.  An arm the check read once for each type it lists is one
     /// for each; a body with no type parameters has its one arm's block.
     static_match(mut &this, written: &HirStaticMatch, result: TypeRef, span: SourceSpan) -> Result<ExpressionId, LoweringFailure> {
-        if (!this.results.is_open) { return this.block_value(written.arms[0].body, result); }
+        if (!this.results.is_open && this.owner.version_of.is_none()) { return this.block_value(written.arms[0].body, result); }
         const subject: TypeRef = this.written_type(written.subject);
         if (!this.arena.contains_generic_param(subject)) { return this.arm_for(written, subject, result, span); }
         mut arms: [ThirStaticArm] = [];
@@ -128,31 +137,19 @@ implement struct ThirBuilder {
     /// The value, of type `result`, of the one arm of the `static match`
     /// `written` that takes `subject`: the default of a field is checked in
     /// the struct's parameters, and built where a literal says what they
-    /// are.  No arm that takes it, or several, is refused (E0645).
+    /// are, and so is a version of a function.
     private arm_for(mut &this, written: &HirStaticMatch, subject: TypeRef, result: TypeRef, span: SourceSpan) -> Result<ExpressionId, LoweringFailure> {
-        mut taken: [i64] = [];
-        mut named: [TypeRef] = [];
-        mut other: Option<i64> = Option::None;
-        for (mut i: i64 = 0; i < written.arms.length() && other.is_none(); i++) {
-            if (written.arms[i].types.is_empty()) { other = Option::Some(i); }
-            for (mut k: i64 = 0; k < written.arms[i].types.length(); k++) {
-                const listed: TypeRef = this.written_type(written.arms[i].types[k]);
-                named.push(listed);
-                if (listed == subject) { taken.push(i); }
-            }
+        mut arms: [ListedTypes] = [];
+        for (arm in written.arms.iterate_references()) {
+            mut listed: ListedTypes = ListedTypes { types: [], places: [] };
+            for (type_ in arm.types.iter()) { listed.types.push(this.written_type(type_)); }
+            arms.push(listed);
         }
-        if (taken.is_empty()) {
-            match (other) {
-                Option::Some(arm) => { taken.push(arm); }
-                Option::None      => { }
-            }
-        }
-        if (taken.length() != 1) {
-            const checker: TraitChecker = this.ctx.traits();
-            this.ctx.emit_diagnostic(if (taken.is_empty()) { checker.no_arm_for(subject, &named, span) } else { checker.several_arms_for(subject, span) });
-            return Result::Err(LoweringFailure { reason: "static match that was refused", span: span, is_refused: true });
-        }
-        const body: HirExpressionId = written.arms[taken[0]].body;
+        const arm: i64 = match (ListedTypes::arm_for(this.ctx, &arms, subject, span)) {
+            Option::Some(found) => { found }
+            Option::None        => { return Result::Err(LoweringFailure { reason: "static match that was refused", span: span, is_refused: true }); }
+        };
+        const body: HirExpressionId = written.arms[arm].body;
         return match (this.results.narrowed_for(body, subject)) {
             Option::Some(narrowed) => { this.narrowed_arm(narrowed, subject, result) }
             Option::None           => { this.block_value(body, result) }
@@ -184,7 +181,7 @@ implement struct ThirBuilder {
     }
 
     /// What the check found the pattern `id` to be.
-    private answer_of(&this, id: HirPatternId) -> &PatternAnswer { return this.results.patterns.get_reference(&id.index).unwrap(); }
+    answer_of(&this, id: HirPatternId) -> &PatternAnswer { return this.results.patterns.get_reference(&id.index).unwrap(); }
 
     /// The pattern `id` against `tested`.  The names it binds are added to
     /// `bound`, those of its arm's patterns so far.
@@ -203,7 +200,7 @@ implement struct ThirBuilder {
         }
         const kind: ThirPatternKind = match (&written.kind) {
             HirPatternKind::Wildcard          => { ThirPatternKind::Wildcard }
-            HirPatternKind::Binding(local)    => { return Result::Ok(this.bound(local, tested, bound, span)); }
+            HirPatternKind::Binding(local)    => { return this.bound(local, matched_type, this.binding_mode(tested, this.owner.local(local).mutable), bound, span); }
             HirPatternKind::Literal(literal)  => {
                 match (&this.answer_of(id).text) {
                     Option::Some(text) => { this.compared(&literal, &text, matched_type, span)? }
@@ -248,9 +245,10 @@ implement struct ThirBuilder {
         return Result::Ok(made);
     }
 
-    /// The name `local` given to `tested`.  The alternatives of an arm bind
+    /// The name `local` given to a value of type `held` as `mode` says.  The alternatives of an arm bind
     /// one local, whichever of them matched.
-    private bound(mut &this, local: HirLocalId, tested: &TestedValue, bound: mut &[HirLocalId], span: SourceSpan) -> PatternId {
+    private bound(mut &this, local: HirLocalId, held: TypeRef, mode: BindingMode, bound: mut &[HirLocalId],
+                  span: SourceSpan) -> Result<PatternId, LoweringFailure> {
         const written: &HirLocal = this.owner.local(local);
         mut shared: Option<LocalId> = Option::None;
         for (mut i: i64 = 0; i < bound.length(); i++) {
@@ -259,10 +257,10 @@ implement struct ThirBuilder {
         bound.push(local);
         const named: LocalId = match (shared) {
             Option::Some(declared) => { declared }
-            Option::None           => { this.declare(local, LocalKind::Pattern, tested.value_type, written.mutable, span) }
+            Option::None           => { this.declare(local, LocalKind::Pattern, held, written.mutable, span)? }
         };
         this.locals[local.index as i64] = Option::Some(named);
-        return this.binding(named, this.binding_mode(tested, written.mutable), span);
+        return Result::Ok(this.binding(named, mode, span));
     }
 
     /// How a name is given to `tested`.  A value matched by value, of a type
@@ -394,21 +392,22 @@ implement struct ThirBuilder {
     /// The pattern `id`, by which the declaration at `span` takes apart a
     /// value of type `matched_type`.
     taken_apart(mut &this, id: HirPatternId, matched_type: TypeRef, span: SourceSpan) -> Result<PatternId, LoweringFailure> {
-        this.declare_parts(id);
+        this.declare_parts(id)?;
         return this.parts_of(id, matched_type, span);
     }
 
     /// Declare the names `id` binds, in the order they are written.
-    private declare_parts(mut &this, id: HirPatternId) -> void {
+    private declare_parts(mut &this, id: HirPatternId) -> Result<(), LoweringFailure> {
         const written: &HirPattern = this.owner.pattern(id);
         match (&written.kind) {
             HirPatternKind::Binding(local) => {
-                this.declare(local, LocalKind::Variable, this.decided_type(this.results.local_type(local)), this.owner.local(local).mutable, written.span);
+                this.declare(local, LocalKind::Variable, this.decided_type(this.results.local_type(local)), this.owner.local(local).mutable, written.span)?;
             }
-            HirPatternKind::Tuple(parts)   => { for (mut i: i64 = 0; i < parts.length(); i++) { this.declare_parts(parts[i]); } }
-            HirPatternKind::Fields(parts)  => { for (mut i: i64 = 0; i < parts.length(); i++) { this.declare_parts(parts[i].pattern); } }
+            HirPatternKind::Tuple(parts)   => { for (mut i: i64 = 0; i < parts.length(); i++) { this.declare_parts(parts[i])?; } }
+            HirPatternKind::Fields(parts)  => { for (mut i: i64 = 0; i < parts.length(); i++) { this.declare_parts(parts[i].pattern)?; } }
             _                              => { }
         }
+        return Result::Ok(());
     }
 
     /// The pattern `id` of a value of type `matched_type`, the names it

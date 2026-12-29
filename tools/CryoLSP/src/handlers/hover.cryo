@@ -17,12 +17,12 @@ import std::encoding::value;
 import compiler::analysis::{ Analysis, Target };
 import compiler::typeck::{ CompilationContext };
 import compiler::ast::{
-    DeclarationNode, DeclKind, DirectiveNode, EnumVariant, ExpressionNode, FieldDecl, FormatPiece, FormatStringExpr, FunctionDecl, ImportDecl, LiteralExpr,
-    LiteralKind, MethodDecl, Node, Stmt, TypeAnnotation, VarDecl, Visibility, Walk,
+    CodePass, DeclarationNode, DeclKind, DirectiveNode, EnumVariant, ExpressionNode, FieldDecl, FormatPiece, FormatStringExpr, FunctionDecl, ImportDecl,
+    LiteralExpr, LiteralKind, MethodDecl, Node, Stmt, TypeAnnotation, VarDecl, Visibility, Walk,
 };
 import compiler::modules::{ ModulePath };
 import compiler::diag::{ SourceSpan };
-import compiler::types::{ Type, TypeRef };
+import compiler::types::{ FunctionType, Type, TypeKind, TypeRef };
 import compiler::ast::node_locator;
 import compiler::names::{ DeclVisibility, DefId, DefKind, SymbolID };
 import compiler::resolver::{ Symbol, SymbolKind };
@@ -203,12 +203,16 @@ type struct Shown {
                     this.text.append(this.type_text(Analysis::of(this.ctx).return_type(decl)));
                 }
             }
+            DeclKind::Macro(m) => {
+                const written: Option<String> = this.written_head(decl, decl, m.body);
+                this.text = if (written.is_some()) { written.unwrap() } else { f"{reach}macro {this.path(d)}" };
+            }
             DeclKind::Intrinsic(f) => {
                 const written: Option<String> = this.written_head(decl, decl, f.body);
                 this.text = if (written.is_some()) {
                     written.unwrap()
                 } else {
-                    f"{reach}intrinsic function {this.path(d)}({this.params(&f.parameters, false, f.is_variadic)}) -> {this.type_text(Analysis::of(this.ctx).return_type(decl))}"
+                    f"{reach}intrinsic function {this.path(d)}({this.params(&f.parameters, false, f.is_variadic, null)}) -> {this.type_text(Analysis::of(this.ctx).return_type(decl))}"
                 };
             }
             DeclKind::TypeAlias(_) => { this.text = this.written_or(decl, f"{reach}type {this.path(d)}"); }
@@ -231,7 +235,7 @@ type struct Shown {
             }
             DeclKind::Import(_) | DeclKind::Module(_) | DeclKind::Impl(_)
             | DeclKind::Variant(_) | DeclKind::Extern(_) | DeclKind::Destructure(_)
-            | DeclKind::Field(_) | DeclKind::GenericParam(_) => {
+            | DeclKind::Field(_) | DeclKind::GenericParam(_) | DeclKind::Form(_) => {
                 this.text = String::from_string(this.path(d));
             }
         }
@@ -256,19 +260,28 @@ type struct Shown {
 
     /// A function's head as its source writes it: from its first modifier
     /// up to its body, or to its end without the `;` closing it when it has
-    /// none.  None when the text the analysis read cannot be had.
+    /// none.  None when the text the analysis read cannot be had, or does not say
+    /// what `$` inserts in it.
     written_head(&this, outer: DeclarationNode*, own: DeclarationNode*, body: Stmt*) -> Option<String> {
         const at: SourceSpan = Shown::written_extent(outer, own);
         if (body != null && body.span.start_line != 0) {
-            return this.written_text(at, body.span.start_line, body.span.start_col, false);
+            return Shown::with_nothing_inserted(this.written_text(at, body.span.start_line, body.span.start_col, false));
         }
-        return this.written_text(at, at.end_line, at.end_col, false);
+        return Shown::with_nothing_inserted(this.written_text(at, at.end_line, at.end_col, false));
+    }
+
+    /// `head`, unless `$` inserts a part of it: that part is a name or a type which
+    /// only the declaration has.
+    private static with_nothing_inserted(head: Option<String>) -> Option<String> {
+        const text: String = head?;
+        return if (text.as_str().find_byte('$' as u8).is_some()) { Option::None } else { Option::Some(text) };
     }
 
     /// A method's hover head: the modifiers written before its name but
     /// `static`, then its owner and itself (`method_prefix`), its head as
     /// written from its name, and its return type when none is written.
-    /// None when the text the analysis read cannot be had.
+    /// None when the text the analysis read cannot be had, or does not say what `$`
+    /// inserts in it.
     method_head(&this, d: DefId, decl: DeclarationNode*, m: MethodDecl*) -> Option<String> {
         const f_decl: DeclarationNode* = m.func;
         const name: SourceSpan = f_decl.name_span;
@@ -281,7 +294,7 @@ type struct Shown {
             end_line = body.span.start_line;
             end_col = body.span.start_col;
         }
-        const written: Option<String> = this.written_text(name, end_line, end_col, false);
+        const written: Option<String> = Shown::with_nothing_inserted(this.written_text(name, end_line, end_col, false));
         if (written.is_none()) { return Option::None; }
         // The modifiers written before the name, but `static`, which the
         // `::` between the owner and the name says.
@@ -477,7 +490,7 @@ type struct Shown {
                         if (written.is_some()) { line = Shown::with_reach(written.unwrap(), m.visibility); }
                     }
                 }
-                Member::Constant(c) => {
+                Member::Constant(c) | Member::Added(c, _) => {
                     if (this.expanded) {
                         mut shown: Shown = Shown::new(this.docs, this.names);
                         shown.def(c);
@@ -510,20 +523,21 @@ type struct Shown {
         }
         const fd: FieldDecl* = DeclarationNode::field_of(member);
         if (fd != null) {
-            return f"{this.ctx.intern_table.resolve(fd.name)}: {this.names.type_text_written(Analysis::of(this.ctx).declared_type(member), fd.type_annotation)};";
+            return f"{fd.name.text(this.ctx.intern_table, CodePass::as_written())}: {this.names.type_text_written(Analysis::of(this.ctx).declared_type(member), fd.type_annotation)};";
         }
         const v: EnumVariant* = DeclarationNode::variant_of(member);
-        if (v != null) { return f"{this.ctx.intern_table.resolve(v.name)};"; }
+        if (v != null) { return f"{v.name.text(this.ctx.intern_table, CodePass::as_written())};"; }
         return String::new();
     }
 
     /// `// size = N, align = M` and a newline, for a type the analysis laid
     /// out: one with no type parameters of its own.  Empty for a template,
-    /// which has no layout until it is instantiated.
+    /// which has no layout until it is instantiated, and for a type to which a form
+    /// that is not decided may add.
     layout_line(&this, d: DefId, decl: DeclarationNode*) -> String {
         if (Shown::has_type_parameters(decl)) { return String::new(); }
         const ty: Type* = this.ctx.type_arena.lookup(this.ctx.decl_index.type_of_def(d));
-        if (ty == null || ty.size_bytes() == 0) { return String::new(); }
+        if (ty == null || ty.size_bytes() == 0 || this.ctx.is_known_in_part(this.ctx.decl_index.type_of_def(d))) { return String::new(); }
         return f"// size = {ty.size_bytes()}, align = {ty.alignment()}\n";
     }
 
@@ -559,8 +573,12 @@ type struct Shown {
         // An instance method's first parameter is its receiver, written
         // `this`, `&this` or `mut &this`, and shown as written.
         const receiver: boolean = is_method && !is_static;
-        const parameters: String = this.params(&f.parameters, receiver, f.is_variadic);
-        const returns: string = this.names.type_text_written(Analysis::of(this.ctx).return_type(f_decl), f.return_type_annotation);
+        // One that a form leaves in several places is another function in each.
+        const own: Type* = this.ctx.type_arena.lookup(this.ctx.decl_index.func_type_of_def(d));
+        const called: FunctionType* = if (own != null && own.kind == TypeKind::Function) { own.as_function() } else { null };
+        const parameters: String = this.params(&f.parameters, receiver, f.is_variadic, called);
+        const returned: TypeRef = if (called != null) { called.return_type } else { Analysis::of(this.ctx).return_type(f_decl) };
+        const returns: string = this.names.type_text_written(returned, f.return_type_annotation);
         if (is_method) {
             const name: string = this.ctx.intern_table.shown(this.ctx.defs.leaf_of(d));
             return f"{this.method_prefix(d, f_decl, is_static)}{name}({parameters}) -> {returns}";
@@ -570,8 +588,9 @@ type struct Shown {
 
     /// The parameters as written.  A `variadic` function's last parameter
     /// written with no type is its named rest (`args...`); with none, the
-    /// rest is a bare `...`.
-    params(&this, ps: &[DeclarationNode*], receiver: boolean, variadic: boolean) -> String {
+    /// rest is a bare `...`.  `called` is the function's type, null where it is not
+    /// known.
+    params(&this, ps: &[DeclarationNode*], receiver: boolean, variadic: boolean, called: FunctionType*) -> String {
         mut out: String = String::new();
         mut named_rest: boolean = false;
         for (mut i: i64 = 0; i < ps.length(); i++) {
@@ -580,13 +599,14 @@ type struct Shown {
             // The receiver's name is its spelling (`&this`, `this`); a
             // `mut` written before it is the parameter's mutability.
             if (i == 0 && receiver && p.is_mutable) { out.append("mut "); }
-            out.append(this.ctx.intern_table.resolve(p.name));
+            out.append(p.name.text(this.ctx.intern_table, CodePass::as_written()));
             if (variadic && i == ps.length() - 1 && p.type_annotation == null) {
                 out.append("...");
                 named_rest = true;
             } else if (i > 0 || !receiver) {
                 out.append(": ");
-                out.append(this.names.type_text_written(Analysis::of(this.ctx).declared_type(ps[i]), p.type_annotation));
+                const held: TypeRef = if (called != null && i < called.param_types.length()) { called.param_types[i] } else { Analysis::of(this.ctx).declared_type(ps[i]) };
+                out.append(this.names.type_text_written(held, p.type_annotation));
             }
         }
         if (variadic && !named_rest) {
@@ -611,24 +631,28 @@ type struct Shown {
             this.text = f"{kw}{name}: {this.names.type_text_written(ty, declared.type_annotation)}";
             return;
         }
-        this.text = f"{kw}{name}: {this.type_text(ty)}";
+        // What a `#for` names has a type of its own in each pass.
+        this.text = if (ty.is_valid()) { f"{kw}{name}: {this.type_text(ty)}" } else { f"{kw}{name}" };
     }
 
     field(mut &this, owner: DefId, index: i64) -> void {
         const h: DeclarationNode* = Members::field_decl(this.ctx, owner, index);
-        if (h == null) { return; }
         const fd: FieldDecl* = DeclarationNode::field_of(h);
+        if (fd == null) { return; }
         this.show_directives(&h.attached_directives);
-        const name: string = this.ctx.intern_table.resolve(fd.name);
-        this.text = f"{fd.visibility.label()} field {this.path(owner)}.{name}: {this.names.type_text_written(Analysis::of(this.ctx).declared_type(h), fd.type_annotation)}";
+        const name: string = Members::field_name(this.ctx, owner, index);
+        this.text = f"{fd.visibility.label()} field {this.path(owner)}.{name}: {this.names.type_text_written(Analysis::of(this.ctx).field_type(owner, index), fd.type_annotation)}";
         this.doc = String::from_string(h.documentation);
     }
 
     variant(mut &this, owner: DefId, ordinal: i64) -> void {
         const v: DeclarationNode* = Members::variant_decl(this.ctx, owner, ordinal);
         if (v == null) { return; }
-        const name: string = this.ctx.intern_table.resolve(DeclarationNode::variant_of(v).name);
-        this.text = f"{this.path(owner)}::{name}";
+        mut held: String = String::new();
+        const types: &[TypeAnnotation*] = &DeclarationNode::variant_of(v).associated_types;
+        for (mut i: i64 = 0; i < types.length(); i++) { held.append(f"{if (i == 0) { "(" } else { ", " }}{this.names.type_text_written(TypeRef::invalid(), types[i])}"); }
+        if (!held.is_empty()) { held.append(")"); }
+        this.text = f"{this.path(owner)}::{Members::variant_name(this.ctx, owner, ordinal)}{held}";
         this.doc = String::from_string(v.documentation);
     }
 
@@ -750,7 +774,7 @@ type struct Shown {
         body.append(this.directives.as_str());
         body.append(this.text.as_str());
         body.append("\n```");
-        const doc: String = Shown::clean_doc(this.doc.as_str());
+        const doc: String = DeclarationNode::documentation_text(this.doc.as_str());
         if (doc.length() > 0) {
             body.append("\n\n");
             body.append(doc.as_str());
@@ -765,52 +789,6 @@ type struct Shown {
         return result;
     }
 
-    /// A doc comment as markdown: each line's `///`, `///!`, `/**`, `*`
-    /// or `*/` marker and one following space removed, trailing blanks
-    /// trimmed.
-    static clean_doc(raw: str::Str) -> String {
-        mut out: String = String::with_capacity(raw.length());
-        const newline: str::Str = str::Str::from("\n");
-        mut first: boolean = true;
-        for (written in raw.split(newline)) {
-            if (!first) { out.append("\n"); }
-            first = false;
-            mut line: str::Str = written;
-            while (line.length() > 0 && (line.byte_at(0).unwrap_or(0) == ' ' as u8 || line.byte_at(0).unwrap_or(0) == '\t' as u8)) {
-                line = line.byte_substring(1, line.length());
-            }
-            const markers: [string] = ["///!", "///", "/**", "*/"];
-            mut marked: boolean = false;
-            for (mut k: i64 = 0; k < markers.length() && !marked; k++) {
-                match (line.strip_prefix(str::Str::from(markers[k]))) {
-                    Option::Some(rest) => { line = rest; marked = true; }
-                    Option::None       => { }
-                }
-            }
-            // A lone `*` continues a block comment; `**` is text.
-            if (!marked && line.byte_at(0).unwrap_or(0) == '*' as u8 && line.byte_at(1).unwrap_or(0) != '*' as u8) {
-                line = line.byte_substring(1, line.length());
-            }
-            match (line.strip_prefix(str::Str::from(" "))) {
-                Option::Some(rest) => { line = rest; }
-                Option::None       => { }
-            }
-            // A `*/` closes the comment: nothing after it on its line is text.
-            match (line.find(str::Str::from("*/"))) {
-                Option::Some(end) => { line = line.byte_substring(0, end); }
-                Option::None      => { }
-            }
-            while (line.length() > 0 && (line.byte_at(line.length() - 1).unwrap_or(0) == ' ' as u8
-                    || line.byte_at(line.length() - 1).unwrap_or(0) == '\t' as u8)) {
-                line = line.byte_substring(0, line.length() - 1);
-            }
-            out.append(line);
-        }
-        while (out.length() > 0 && out.as_str().byte_at(out.length() - 1).unwrap_or(0) == '\n' as u8) {
-            out.truncate(out.length() - 1);
-        }
-        return out;
-    }
 }
 
 

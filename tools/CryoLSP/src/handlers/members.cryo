@@ -2,18 +2,21 @@
 ///!
 ///! A type's members are what its declaration holds - fields, constants,
 ///! methods, variants - then what every implementation block for
-///! the type adds.  A module's contents are
+///! the type adds, one that a macro or an attribute puts there included.
+///! A module's contents are
 ///! its export list and the modules nested under it.  Nothing here asks for
 ///! a member by its name: completion and the extended hover list them all.
 namespace lsp::handlers::members;
 
 import std::collections::str;
-import compiler::analysis::{ Analysis };
+import compiler::analysis::{ Analysis, WrittenMember };
 import compiler::typeck::{ CompilationContext };
-import compiler::ast::{ DeclarationNode, DeclKind, EnumDecl, FieldDecl, ImplBlock, MethodDecl, NodeLocator, ProgramNode, StructDecl, UnionDecl };
+import compiler::ast::{ CodePass, DeclarationNode, DeclKind, EnumDecl, EnumVariant, FieldDecl, ImplBlock, Listed, MethodDecl, NodeLocator, ProgramNode, StructDecl, UnionDecl };
+import compiler::hir::{ HirItem, HirItemKind, HirProgram };
 import compiler::modules::{ IndexedModule, ModulePath };
 import compiler::names::{ DefId, SymbolID };
 import compiler::resolver::{ SymbolKind };
+import compiler::types::{ FamilyOwner, OverloadId };
 
 
 /// One member of a type.
@@ -26,6 +29,9 @@ type enum Member {
     Method(MethodDecl*);
     /// A constant the type declares, by its definition.
     Constant(DefId);
+    /// A method that no file writes out, by its definition, and whether it is
+    /// static: a macro, an attribute or a `with` clause puts it there.
+    Added(DefId, boolean);
 }
 
 type struct Members {
@@ -45,49 +51,54 @@ type struct Members {
         const decl: DeclarationNode* = this.ctx.declared.declaration_of(d);
         if (decl == null) { return; }
         match (decl.kind) {
-            DeclKind::Enum(ed) => {
-                for (mut i: i64 = 0; i < ed.variants.length(); i++) {
-                    this.out.push(Member::Variant(d, i));
-                }
+            DeclKind::Enum(_) => {
+                const count: i64 = Analysis::of(this.ctx).members_of(d).length();
+                for (mut i: i64 = 0; i < count; i++) { this.out.push(Member::Variant(d, i)); }
             }
             DeclKind::Union(ud) => {
-                this.add_fields(d, &ud.fields);
-                this.add_constants(&ud.constants);
-                this.add_methods(&ud.methods);
+                this.add_fields(d);
+                this.add_constants(&ud.constants, this.ctx.declared.pass_of(d));
+                this.add_methods(&ud.methods, this.ctx.declared.pass_of(d));
             }
             DeclKind::Struct(sd) => {
-                this.add_fields(d, &sd.fields);
-                this.add_constants(&sd.constants);
-                this.add_methods(&sd.methods);
+                this.add_fields(d);
+                this.add_constants(&sd.constants, this.ctx.declared.pass_of(d));
+                this.add_methods(&sd.methods, this.ctx.declared.pass_of(d));
             }
             DeclKind::Import(_) | DeclKind::Intrinsic(_) | DeclKind::Impl(_)
             | DeclKind::Module(_) | DeclKind::Variant(_) | DeclKind::Destructure(_)
             | DeclKind::Extern(_) | DeclKind::TypeAlias(_) | DeclKind::Field(_)
             | DeclKind::GenericParam(_) | DeclKind::Trait(_) | DeclKind::Variable(_)
-            | DeclKind::Function(_) | DeclKind::Method(_) => { return; }
+            | DeclKind::Function(_) | DeclKind::Method(_) | DeclKind::Macro(_) | DeclKind::Form(_) => { return; }
         }
         this.add_blocks(d);
+        this.add_unwritten(d);
     }
 
-    add_fields(mut &this, owner: DefId, fields: &[DeclarationNode*]) -> void {
-        for (mut i: i64 = 0; i < fields.length(); i++) {
-            if (fields[i] != null) { this.out.push(Member::Field(owner, i)); }
-        }
+    add_fields(mut &this, owner: DefId) -> void {
+        const count: i64 = Analysis::of(this.ctx).members_of(owner).length();
+        for (mut i: i64 = 0; i < count; i++) { this.out.push(Member::Field(owner, i)); }
     }
 
-    add_constants(mut &this, constants: &[DeclarationNode*]) -> void {
+    /// Add `constants`, those of an item in the pass `item`.
+    add_constants(mut &this, constants: &[Listed<DeclarationNode>], item: CodePass) -> void {
         for (mut i: i64 = 0; i < constants.length(); i++) {
-            const d: DefId = Analysis::of(this.ctx).declared_def(constants[i]);
+            const (constant, pass): (DeclarationNode*, CodePass) = constants[i].at(item);
+            const d: DefId = this.ctx.resolutions.definition(pass.of(constant.id));
             if (d.is_valid()) { this.out.push(Member::Constant(d)); }
         }
     }
 
-    add_methods(mut &this, methods: &[DeclarationNode*]) -> void {
+    /// Add `methods`, those of an item in the pass `item`.
+    add_methods(mut &this, methods: &[Listed<DeclarationNode>], item: CodePass) -> void {
         for (mut i: i64 = 0; i < methods.length(); i++) {
-            const m_decl: DeclarationNode* = methods[i];
-            const m: MethodDecl* = DeclarationNode::method_of(m_decl);
+            const (listed, pass): (DeclarationNode*, CodePass) = methods[i].at(item);
+            const m: MethodDecl* = DeclarationNode::method_of(listed);
             if (m == null || m.func == null) { continue; }
-            this.out.push(Member::Method(m));
+            // One that a macro puts there is another in each place it does.
+            const declared: DefId = this.ctx.resolutions.definition(pass.of(m.func.id));
+            const is_added: boolean = declared.is_valid() && declared != Analysis::of(this.ctx).declared_def(m.func);
+            this.out.push(if (is_added) { Member::Added(declared, m.is_static) } else { Member::Method(m) });
         }
     }
 
@@ -103,36 +114,87 @@ type struct Members {
                 if (stmt == null || DeclarationNode::impl_of(stmt) == null) { continue; }
                 const ib: ImplBlock* = DeclarationNode::impl_of(stmt);
                 if (Analysis::of(this.ctx).implemented_type(stmt) == d) {
-                    this.add_constants(&ib.constants);
-                    this.add_methods(&ib.methods);
+                    this.add_constants(&ib.constants, CodePass::as_written());
+                    this.add_methods(&ib.methods, CodePass::as_written());
                 }
             }
         }
     }
 
+    /// The methods of the implementations for the type `d` that no file writes
+    /// out, which only the program as it was lowered has.
+    add_unwritten(mut &this, d: DefId) -> void {
+        mut written: [DefId] = [];
+        for (member in this.out.iterate_references()) {
+            match (member) {
+                Member::Method(m)           => { written.push(Analysis::of(this.ctx).declared_def(m.func)); }
+                Member::Added(method, _)    => { written.push(method); }
+                _                           => { }
+            }
+        }
+        const program: &HirProgram = &this.ctx.program;
+        for (module_ in program.modules().iterate_references()) {
+            for (id in module_.items.iter()) {
+                const item: &HirItem = &program.owner(id).item;
+                const named: DefId = match (&item.kind) {
+                    HirItemKind::Implementation(block) => { program.owner(id).named_definition(block.target) }
+                    _                                  => { continue; }
+                };
+                for (member in item.members().iter()) {
+                    const method: &HirItem = &program.owner(member).item;
+                    // A block for a type that a macro was given names none itself.
+                    const owner: DefId = if (named.is_valid()) { named } else { this.registered_on(method.definition) };
+                    match (&method.kind) {
+                        HirItemKind::Function(signature) if (owner == d && !written.contains(&method.definition)) => {
+                            this.out.push(Member::Added(method.definition, signature.is_static));
+                        }
+                        _ => { }
+                    }
+                }
+            }
+        }
+    }
+
+    /// The type whose method `method` is registered as; invalid where it is that of
+    /// none.
+    registered_on(&this, method: DefId) -> DefId {
+        const entry: OverloadId = this.ctx.decl_index.entry_of_def(method);
+        if (!entry.is_valid()) { return DefId::invalid(); }
+        return match (this.ctx.decl_index.entry_owner(entry)) {
+            FamilyOwner::Type(owner)        => { this.ctx.decl_index.def_of(owner, this.ctx.type_arena) }
+            FamilyOwner::Template(template) => { template }
+            FamilyOwner::Def(_)             => { DefId::invalid() }
+        };
+    }
 
     /// The declaration of field `index` of the type `owner`, or null.  The
     /// header: a field carries its spans and documentation there.
-    static field_decl(ctx: CompilationContext*, owner: DefId, index: i64) -> DeclarationNode* {
-        const decl: DeclarationNode* = ctx.declared.declaration_of(owner);
-        if (decl == null || index < 0) { return null; }
-        if (DeclarationNode::struct_of(decl) != null) {
-            const sd: StructDecl* = DeclarationNode::struct_of(decl);
-            if (index < sd.fields.length()) { return sd.fields[index]; }
-        } else if (DeclarationNode::union_of(decl) != null) {
-            const ud: UnionDecl* = DeclarationNode::union_of(decl);
-            if (index < ud.fields.length()) { return ud.fields[index]; }
-        }
-        return null;
+    static field_decl(ctx: CompilationContext*, owner: DefId, index: i64) -> DeclarationNode* { return Members::written(ctx, owner, index).0; }
+
+    /// What field `index` of the type `owner` is called; "" where it has no such field.
+    static field_name(ctx: CompilationContext*, owner: DefId, index: i64) -> string {
+        const (written, pass): (DeclarationNode*, CodePass) = Members::written(ctx, owner, index);
+        const field: FieldDecl* = DeclarationNode::field_of(written);
+        return if (field == null) { "" } else { field.name.text(ctx.intern_table, pass) };
+    }
+
+    /// What variant `ordinal` of the enum `owner` is called; "" where it has none such.
+    static variant_name(ctx: CompilationContext*, owner: DefId, ordinal: i64) -> string {
+        const (written, pass): (DeclarationNode*, CodePass) = Members::written(ctx, owner, ordinal);
+        const variant: EnumVariant* = DeclarationNode::variant_of(written);
+        return if (variant == null) { "" } else { variant.name.text(ctx.intern_table, pass) };
+    }
+
+    /// The declaration of member `position` of `owner`, a field or a variant, or null, and
+    /// the pass it is in.
+    private static written(ctx: CompilationContext*, owner: DefId, position: i64) -> (DeclarationNode*, CodePass) {
+        const members: [WrittenMember] = Analysis::of(ctx).members_of(owner);
+        if (position < 0 || position >= members.length()) { return (null as DeclarationNode*, CodePass::as_written()); }
+        return (members[position].declaration, members[position].pass);
     }
 
     /// The declaration of variant `ordinal` of the enum `owner`, or null.
-    static variant_decl(ctx: CompilationContext*, owner: DefId, ordinal: i64) -> DeclarationNode* {
-        const decl: DeclarationNode* = ctx.declared.declaration_of(owner);
-        const ed: EnumDecl* = DeclarationNode::enum_of(decl);
-        if (ed == null || ordinal < 0 || ordinal >= ed.variants.length()) { return null; }
-        return ed.variants[ordinal];
-    }
+    static variant_decl(ctx: CompilationContext*, owner: DefId, ordinal: i64) -> DeclarationNode* { return Members::written(ctx, owner, ordinal).0; }
 
     /// Whether a member is reached through a value (`x.m`) rather than
     /// through its type (`T::m`).
@@ -142,6 +204,7 @@ type struct Members {
             Member::Variant(_, _) => { false }
             Member::Method(md)    => { !md.is_static }
             Member::Constant(_)   => { false }
+            Member::Added(_, is_static) => { !is_static }
         };
     }
 
@@ -164,6 +227,10 @@ type struct Members {
                 return ctx.names.reaches(md.visibility, ctx.names.module_of_file(md.func.span.file), from);
             }
             Member::Constant(d) => { return !ctx.names.hidden_from(d, from); }
+            Member::Added(d, _) => {
+                const trait_: DefId = ctx.decl_index.entry_trait(ctx.decl_index.entry_of_def(d));
+                return !ctx.names.hidden_from(if (trait_.is_valid()) { trait_ } else { d }, from);
+            }
         }
     }
 

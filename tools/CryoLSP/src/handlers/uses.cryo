@@ -12,9 +12,10 @@ import std::core::mem;
 import compiler::analysis::{ Analysis, ImportedName, Target };
 import compiler::typeck::{ CompilationContext };
 import compiler::ast::{
-    CallExpr, DeclarationNode, DeclKind, EnumPattern, ExpressionNode, ExprKind, FieldDecl, FunctionDecl, MatchArmNode, MemberAccessExpr, MethodDecl, Node,
-    Pattern, PatternBinding, PatternKind, ProgramNode, Stmt, StmtKind, TypeAnnotation, UnaryExpr, VarDecl,
+    CallExpr, CodePass, CompileTimeForm, DeclarationNode, DeclKind, DirectiveNode, EnumPattern, ExpressionNode, ExprKind, FieldDecl, ForInStmt, FunctionDecl, Listed, MatchArmNode,
+    MemberAccessExpr, MethodDecl, Node, Pattern, PatternBinding, PatternKind, PieceOfCode, ProgramNode, Stmt, StmtKind, TypeAnnotation, UnaryExpr, VarDecl,
 };
+import compiler::ast::node_locator::{ InsertedNames };
 import compiler::diag::{ SourceSpan };
 import compiler::names::{ DefId };
 import compiler::types::{ TypeRef };
@@ -51,7 +52,7 @@ type struct Uses {
         for (mut m: u32 = 0; m < n; m++) {
             const all: [Use] = Uses::in_module(ctx, m as i64);
             for (mut i: i64 = 0; i < all.length(); i++) {
-                if (!all[i].target.same(target)) { continue; }
+                if (!Analysis::of(ctx).are_one(&all[i].target, target)) { continue; }
                 if (all[i].decl && !with_decl) { continue; }
                 found.push(all[i]);
             }
@@ -77,7 +78,11 @@ type struct Uses {
         };
         const program: ProgramNode* = ctx.module_graph.get_module_ast(m as u32);
         if (program != null) {
-            for (mut i: i64 = 0; i < program.statements.length(); i++) { w.node(program.statements[i]); }
+            for (mut i: i64 = 0; i < program.statements.length(); i++) {
+                w.node(program.statements[i]);
+                const inserted: [ExpressionNode*] = InsertedNames::in_node(program.statements[i]);
+                w.exprs(&inserted);
+            }
         }
         return w;
     }
@@ -92,13 +97,6 @@ type struct Uses {
         if (span.file == null || !span.file.eq(this.file)) { return; }
         this.out.push(Use { span: span, target: target, decl: decl, receiver: receiver,
                             inferred: TypeRef::invalid(), called: TypeRef::invalid() });
-    }
-
-    /// A name written at `span` and spelled with `length` bytes, whose
-    /// node's span starts where the name does.
-    static head(span: SourceSpan, length: i64) -> SourceSpan {
-        return SourceSpan::new(span.file, span.start_line, span.start_col,
-            span.start_line, span.start_col + length as u32);
     }
 
     // -- Annotations --
@@ -134,6 +132,19 @@ type struct Uses {
 
     annotations(mut &this, anns: &[TypeAnnotation*]) -> void {
         for (mut i: i64 = 0; i < anns.length(); i++) { this.annotation(anns[i]); }
+    }
+
+    // -- Attributes --
+
+    /// The attributes above `h` that a program declares, and what each is given.
+    attributes(mut &this, h: DeclarationNode*) -> void {
+        for (directive in h.attached_directives.iter()) { this.attribute(directive); }
+    }
+
+    attribute(mut &this, written: DirectiveNode*) -> void {
+        if (written.used == null) { return; }
+        this.expr(written.used.name, null);
+        for (argument in written.used.arguments.iter()) { this.expr(argument, null); }
     }
 
     // -- Declarations and statements --
@@ -172,11 +183,16 @@ type struct Uses {
         // walked where it is written.
         if (h.generated) { return; }
         match (h.kind) {
+            // Its members' attributes are found with the members.
+            DeclKind::Method(_) => { }
+            _                   => { this.attributes(h); }
+        }
+        match (h.kind) {
             DeclKind::Method(_) => { this.method(h); }
             DeclKind::Function(_) => { this.function(h, false); }
             DeclKind::Trait(d) => {
                 this.add(h.name_span, this.analysis.declared_target(h), true);
-                for (mut i: i64 = 0; i < d.methods.length(); i++) { this.function(d.methods[i], false); }
+                this.functions(&d.methods);
             }
             DeclKind::Impl(d) => {
                 this.add(d.target_type_span, this.analysis.implementation_head(h), false);
@@ -195,8 +211,8 @@ type struct Uses {
             }
             DeclKind::Variable(_) => { this.var_decl(h); }
             DeclKind::Extern(d) => {
-                for (mut i: i64 = 0; i < d.functions.length(); i++) { this.function(d.functions[i], false); }
-                for (mut i: i64 = 0; i < d.globals.length(); i++) { this.var_decl(d.globals[i]); }
+                this.functions(&d.functions);
+                for (mut i: i64 = 0; i < d.globals.length(); i++) { this.var_decl(d.globals[i].as_written()); }
             }
             DeclKind::Import(imp) => {
                 const last: i64 = imp.path_segment_spans.length() - 1;
@@ -224,28 +240,40 @@ type struct Uses {
             }
             DeclKind::Enum(d) => {
                 this.add(h.name_span, this.analysis.declared_target(h), true);
+                this.expr(d.replaced, null);
                 for (mut i: i64 = 0; i < d.variants.length(); i++) {
-                    if (d.variants[i] == null) { continue; }
-                    this.add(d.variants[i].name_span, Target::Variant(this.analysis.declared_def(h), i), true);
-                    this.annotations(&DeclarationNode::variant_of(d.variants[i]).associated_types);
+                    const variant: DeclarationNode* = d.variants[i].as_written();
+                    if (DeclarationNode::variant_of(variant) == null) { continue; }
+                    this.attributes(variant);
+                    this.add(variant.name_span, this.analysis.member_target(h, variant), true);
+                    this.annotations(&DeclarationNode::variant_of(variant).associated_types);
                 }
             }
             DeclKind::Union(d) => {
                 this.add(h.name_span, this.analysis.declared_target(h), true);
-                this.fields(&d.fields, this.analysis.declared_def(h));
+                this.fields(&d.fields, h);
                 this.methods(&d.methods);
             }
             DeclKind::Struct(d) => {
                 this.add(h.name_span, this.analysis.declared_target(h), true);
-                this.fields(&d.fields, this.analysis.declared_def(h));
+                this.expr(d.replaced, null);
+                this.fields(&d.fields, h);
                 this.methods(&d.methods);
             }
+            DeclKind::Macro(d) => {
+                this.add(h.name_span, this.analysis.declared_target(h), true);
+                for (mut i: i64 = 0; i < d.parameters.length(); i++) { this.var_decl(d.parameters[i]); }
+                this.var_decl(d.target);
+                this.node(Node::Stmt(d.body));
+            }
+            DeclKind::Form(form) => { this.form(form); }
             // Neither names a use.
             // A variant's uses are added with its enum, a field's with
             // its type; a generic parameter names no use here.
             DeclKind::Module(_) | DeclKind::Variant(_)
             | DeclKind::Field(_) | DeclKind::GenericParam(_) => {}
         }
+        for (form in DeclarationNode::member_forms(h).iter()) { this.decl(form); }
     }
 
     stmt(mut &this, s: Stmt*) -> void {
@@ -258,6 +286,7 @@ type struct Uses {
             }
             StmtKind::Block(b) => {
                 for (mut i: i64 = 0; i < b.statements.length(); i++) { this.node(Node::Stmt(b.statements[i])); }
+                if (b.declares()) { for (item in b.items.list.entries.iter()) { this.node(item); } }
             }
             StmtKind::UnsafeBlock(u) => { this.node(Node::Stmt(u.block)); }
             StmtKind::Return(r) => { this.expr(r.expression, null); }
@@ -289,6 +318,7 @@ type struct Uses {
                     if (m.arms[i] == null) { continue; }
                     this.annotations(&m.arms[i].type_patterns);
                     this.node(Node::Stmt(m.arms[i].body));
+                    this.form(m.arms[i].form);
                 }
             }
             StmtKind::Expr(e) => { this.expr(e.expression, null); }
@@ -300,6 +330,8 @@ type struct Uses {
                 this.expr(f.collection, null);
                 this.node(Node::Stmt(f.body));
             }
+            StmtKind::Form(f) => { this.form(f); }
+            StmtKind::StaticAssertion(a) => { this.expr(a.cond, null); }
             StmtKind::Break | StmtKind::Continue => {}
         }
     }
@@ -333,24 +365,37 @@ type struct Uses {
             this.var_decl(p_decl);
         }
         this.annotation(f.return_type_annotation);
+        this.expr(f.replaced, null);
         this.node(Node::Stmt(f.body));
     }
 
     method(mut &this, m_decl: DeclarationNode*) -> void {
         const m: MethodDecl* = DeclarationNode::method_of(m_decl);
         if (m == null) { return; }
+        this.attributes(m_decl);
         this.function(m.func, !m.is_static);
     }
 
-    methods(mut &this, ms: &[DeclarationNode*]) -> void {
-        for (mut i: i64 = 0; i < ms.length(); i++) { this.method(ms[i]); }
+    /// The functions of a trait or of an `extern` block.
+    functions(mut &this, declared: &[Listed<DeclarationNode>]) -> void {
+        for (one in declared.iterate_references()) {
+            if (DeclarationNode::fn_of(one.as_written()) == null) { continue; }
+            this.attributes(one.as_written());
+            this.function(one.as_written(), false);
+        }
     }
 
-    fields(mut &this, fs: &[DeclarationNode*], owner: DefId) -> void {
+    methods(mut &this, ms: &[Listed<DeclarationNode>]) -> void {
+        for (mut i: i64 = 0; i < ms.length(); i++) { this.method(ms[i].as_written()); }
+    }
+
+    fields(mut &this, fs: &[Listed<DeclarationNode>], holder: DeclarationNode*) -> void {
         for (mut i: i64 = 0; i < fs.length(); i++) {
-            const f: FieldDecl* = DeclarationNode::field_of(fs[i]);
+            const field: DeclarationNode* = fs[i].as_written();
+            const f: FieldDecl* = DeclarationNode::field_of(field);
             if (f == null) { continue; }
-            if (owner.is_valid()) { this.add(fs[i].name_span, Target::Field(owner, i), true); }
+            this.attributes(field);
+            this.add(field.name_span, this.analysis.member_target(holder, field), true);
             this.annotation(f.type_annotation);
             this.expr(f.default_value, null);
         }
@@ -363,6 +408,36 @@ type struct Uses {
             for (mut p: i64 = 0; p < arm.patterns.length(); p++) { this.pattern(arm.patterns[p]); }
             this.expr(arm.guard, null);
             this.node(Node::Stmt(arm.body));
+            this.form(arm.form);
+        }
+    }
+
+    /// The uses in what stands in place of an entry of a list; none for null.
+    form(mut &this, form: CompileTimeForm*) -> void { this.form_among(form, null); }
+
+    /// `form`, among the fields of the struct literal `literal`; that is null for any other.
+    form_among(mut &this, form: CompileTimeForm*, literal: ExpressionNode*) -> void {
+        if (form == null) { return; }
+        match (*form) {
+            CompileTimeForm::For(repeated) if (repeated.header != null) => {
+                const header: ForInStmt* = repeated.header.as_for_in();
+                if (header.pattern == null) { this.add(header.binding_span, this.analysis.loop_target(header), true); }
+            }
+            _ => { }
+        }
+        const held: [Node] = form.children();
+        for (mut i: i64 = 0; i < held.length(); i++) {
+            match (held[i]) {
+                Node::Expr(value) => {
+                    match (value.kind) {
+                        ExprKind::NamedArgument(_) => { this.expr(value, literal); }
+                        ExprKind::Form(inner)      => { this.form_among(inner, literal); }
+                        _                          => { this.expr(value, null); }
+                    }
+                }
+                Node::Arm(arm)    => { this.arms(&[arm]); }
+                _                 => { this.node(held[i]); }
+            }
         }
     }
 
@@ -414,7 +489,8 @@ type struct Uses {
         for (mut i: i64 = 0; i < es.length(); i++) { this.expr(es[i], null); }
     }
 
-    /// An expression; `call` is the call it is the callee of, or null.
+    /// An expression; `call` is the call it is the callee or a named argument
+    /// of, or null.
     expr(mut &this, written: ExpressionNode*, call: ExpressionNode*) -> void {
         if (written == null) { return; }
         const e: ExpressionNode* = this.analysis.as_read(written);
@@ -439,13 +515,17 @@ type struct Uses {
         match (e.kind) {
             ExprKind::Call(c) => {
                 this.expr(c.callee, e);
-                this.exprs(&c.arguments);
+                for (mut i: i64 = 0; i < c.arguments.length(); i++) {
+                    // The name of an argument is its call's to answer.
+                    const is_named: boolean = match (c.arguments[i].kind) { ExprKind::NamedArgument(_) => { true } _ => { false } };
+                    this.expr(c.arguments[i], if (is_named) { e } else { null });
+                }
                 this.annotations(&c.generic_args);
             }
             ExprKind::Identifier(id) => {
                 if (!id.is_this_keyword) {
                     const before: i64 = this.out.length();
-                    this.add(n.span, this.analysis.name_target(e), false);
+                    this.add(n.span, this.analysis.name_target(e, call), false);
                     if (call != null && this.out.length() > before) { this.out[before].called = this.analysis.type_of(e); }
                 }
                 this.annotations(&id.generic_args);
@@ -459,7 +539,7 @@ type struct Uses {
             }
             ExprKind::ScopeResolution(s) => {
                 if (!s.scope_is_this_type) {
-                    this.add(s.scope.span(), this.analysis.name_target(e), false);
+                    this.add(s.scope.span(), this.analysis.name_target(e, null), false);
                 }
                 this.add(s.member_span, this.analysis.member_target(e, call), false);
                 this.annotations(&s.generic_args);
@@ -468,6 +548,28 @@ type struct Uses {
             ExprKind::Sizeof(so)  => { this.annotation(so.type_ann); }
             ExprKind::Alignof(ao) => { this.annotation(ao.type_ann); }
             ExprKind::Typeof(t)   => { this.expr(t.operand, null); }
+            ExprKind::Insertion(i) => {
+                this.expr(i.value, null);
+                this.annotations(&i.generic_args);
+            }
+            ExprKind::NamedArgument(n) => {
+                if (n.name.inserted(CodePass::as_written()) == null) { this.add(n.name_span, this.analysis.name_target(e, call), false); }
+                this.expr(n.value, null);
+            }
+            ExprKind::Form(f)     => { this.form(f); }
+            ExprKind::Run(r)      => { this.expr(r.code, null); }
+            ExprKind::Attribute(asked) => { this.attribute(asked); }
+            // What an attribute adds is no code of a file: its own uses are those of the attribute.
+            ExprKind::Applied(_) | ExprKind::CompileTimeFunction(_) | ExprKind::Original => {}
+            ExprKind::Block(block) | ExprKind::Executed(block) => { this.node(Node::Stmt(block)); }
+            ExprKind::Code(c)     => {
+                for (mut i: i64 = 0; i < c.parameters.length(); i++) { this.var_decl(c.parameters[i]); }
+                match (c.code) {
+                    PieceOfCode::Block(block)     => { this.node(Node::Stmt(block)); }
+                    PieceOfCode::Expression(value) => { this.expr(value, null); }
+                    PieceOfCode::Type(annotation) => { this.annotation(annotation); }
+                }
+            }
             ExprKind::Unary(u)    => { this.expr(u.operand, null); }
             ExprKind::Await(aw)   => { this.expr(aw.operand, null); }
             ExprKind::Binary(b)   => {
@@ -513,6 +615,7 @@ type struct Uses {
                     if (m.arms[i] == null) { continue; }
                     this.annotations(&m.arms[i].type_patterns);
                     this.node(Node::Stmt(m.arms[i].body));
+                    this.form(m.arms[i].form);
                 }
             }
             ExprKind::If(t)       => {
@@ -531,14 +634,18 @@ type struct Uses {
             }
             ExprKind::Struct(sl)  => {
                 const name: SourceSpan = sl.type_path.span();
-                this.add(name, this.analysis.name_target(e), false);
+                this.add(name, this.analysis.name_target(e, null), false);
                 this.annotations(&sl.generic_args);
-                for (mut i: i64 = 0; i < sl.field_inits.length(); i++) {
-                    const field_len: i64 =
-                        this.analysis.ctx.intern_table.resolve(sl.field_inits[i].field_name).length();
-                    this.add(Uses::head(sl.field_inits[i].span, field_len),
-                        this.analysis.initialized_field(e, i), false);
-                    this.expr(sl.field_inits[i].value, null);
+                for (field in sl.field_inits.iterate_references()) {
+                    match (field.value.kind) {
+                        ExprKind::Form(form) => {
+                            this.form_among(form, e);
+                            continue;
+                        }
+                        _                    => { }
+                    }
+                    if (field.field_name.inserted(CodePass::as_written()) == null) { this.add(field.name_span, this.analysis.initialized_field(e, &field.field_name, field.value), false); }
+                    this.expr(field.value, null);
                 }
             }
             ExprKind::Yield(y)    => { this.expr(y.operand, null); }
@@ -550,6 +657,6 @@ type struct Uses {
             }
             ExprKind::Literal(_)  => { }
         }
-    
+
     }
 }

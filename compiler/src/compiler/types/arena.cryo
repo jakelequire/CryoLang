@@ -24,9 +24,8 @@ import std::core::option::{ Option };
 import std::collections::hashmap::{ HashMap };
 import std::core::hash::{ FnvHasher, Hasher };
 import std::fmt;
-import compiler::ast::{ ObjectForm };
+import compiler::ast::{ CodeAnswerKind, CodeKind, ObjectForm };
 import compiler::modules::{ ModulePath };
-import compiler::diag::{ SourceSpan };
 import std::alloc::allocator::{ GlobalAllocator };
 
 
@@ -69,6 +68,8 @@ type struct TypeArena {
     replaced: [Type*];
     // The instantiations naming type parameters that have been given parts.
     private open_instances: [TypeRef];
+    // How many have put those parts aside and not returned them.
+    private set_aside: i64;
     // -- Interned string table (borrowed from CompilationContext) --
     intern_table: mut InternTable*;
 
@@ -136,6 +137,9 @@ type struct TypeArena {
     // The slice item's template, invalid until the item is claimed and in a
     // build with no slice item.  See `set_slice_template`.
     slice_template:        TypeRef;
+    /// Whether the type of a piece of code was ever asked for: a program
+    /// with none is not searched for one.
+    has_code:              boolean;
 
     // The thread scope item's type, invalid until the item is claimed and in
     // a build with no thread scope.  See `holds_thread_scope`.
@@ -159,6 +163,7 @@ public:
             types:   [],
             replaced: [],
             open_instances: [],
+            set_aside: 0,
             refs:    TypeRefs::new(),
             lowered: 0,
             intern_table: intern_table,
@@ -194,6 +199,7 @@ public:
             dynamic_array_base:  TypeRef::invalid(),
             dynamic_array_alloc: TypeRef::invalid(),
             slice_template:      TypeRef::invalid(),
+            has_code:            false,
             thread_scope:        TypeRef::invalid(),
         };
 
@@ -255,6 +261,48 @@ public:
     get_string(&this) -> TypeRef { return this.string_type; }
     get_never(&this) -> TypeRef  { return this.never_type; }
     get_va_list(&this) -> TypeRef { return this.va_list_type; }
+
+    /// The type of a piece of code of `kind`, or of a row of several.
+    get_code(mut &this, kind: CodeKind, is_list: boolean) -> TypeRef {
+        const parts: [TypeRef] = [];
+        const hit: TypeRef = this.intern_find(TypeKind::Code, kind as u64, is_list as u64, &parts);
+        if (hit.is_valid()) { return hit; }
+        this.has_code = true;
+        const ref: TypeRef = this.alloc_type(TypeData::Code(kind, is_list));
+        this.intern_record(TypeKind::Code, kind as u64, is_list as u64, &parts, ref);
+        return ref;
+    }
+
+    /// The type of a row of pieces of code of `kind`: a slice of them, which
+    /// is walked and indexed as any other is.  A program with no slice has
+    /// the row itself, which answers for its length and its elements.
+    get_row_of_code(mut &this, kind: CodeKind) -> TypeRef {
+        if (!this.has_slices()) { return this.get_code(kind, true); }
+        return this.get_reference_to(this.slice_of(this.get_code(kind, false)), RefMutability::Immutable);
+    }
+
+    /// The type of `answer`, given to a question about a piece of code; invalid
+    /// for what an attribute holds, which the attribute says.
+    get_answer(mut &this, answer: CodeAnswerKind) -> TypeRef {
+        return match (answer) {
+            CodeAnswerKind::Text          => { this.get_string() }
+            CodeAnswerKind::Truth         => { this.get_bool() }
+            CodeAnswerKind::Number        => { this.get_i64() }
+            CodeAnswerKind::One(kind)     => { this.get_code(kind, false) }
+            CodeAnswerKind::Several(kind) => { this.get_row_of_code(kind) }
+            CodeAnswerKind::Held          => { TypeRef::invalid() }
+            CodeAnswerKind::Nothing       => { this.get_void() }
+        };
+    }
+
+    /// Whether `ty` is the type of a piece of code or is written with one.
+    holds_code(&this, ty: TypeRef) -> boolean {
+        if (!this.has_code || !ty.is_valid()) { return false; }
+        if (this.kind_of(ty) == TypeKind::Code) { return true; }
+        const parts: i64 = this.part_count(ty);
+        for (mut i: i64 = 0; i < parts; i++) { if (this.holds_code(this.part_at(ty, i))) { return true; } }
+        return false;
+    }
 
     get_i8(&this) -> TypeRef   { return this.i8_type; }
     get_i16(&this) -> TypeRef  { return this.i16_type; }
@@ -476,8 +524,17 @@ public:
         this.slice_template = template;
     }
 
+    /// Whether the program has the slice item.
+    has_slices(&this) -> boolean { return this.slice_template.is_valid(); }
+
     /// The slice of elements of type `element`.
     slice_of(mut &this, element: TypeRef) -> TypeRef { return this.create_instantiation(this.slice_template, &[element]); }
+
+    /// The type of the elements of the slice type `ty`; invalid for any other.
+    slice_element(&this, ty: TypeRef) -> TypeRef {
+        const is_slice: boolean = this.has_slices() && this.inst_generic_base(ty) == this.slice_template;
+        return if (is_slice) { this.inst_type_arg_at(ty, 0) } else { TypeRef::invalid() };
+    }
 
     /// Whether `ty` is the slice item or one of its instances, written
     /// directly or through an alias.
@@ -591,23 +648,21 @@ public:
     // definition afterwards; `qualified_name` is the type's own name, for
     // display and mangling, never a key.
 
-    /// Create a struct type named `qualified_name`, declared at `declared_at`.
-    create_struct(mut &this, qualified_name: SymbolStr, declared_in: ModulePath,
-                  declared_at: SourceSpan) -> TypeRef {
+    /// Create a struct type named `qualified_name`.
+    create_struct(mut &this, qualified_name: SymbolStr, declared_in: ModulePath) -> TypeRef {
         if (Log::enabled(LogArea::Types, LogLevel::Trace)) {
             Log::trace(LogArea::Types, f"struct type {this.intern_table.resolve(qualified_name)}");
         }
         return this.alloc_type(TypeData::Struct(
-            StructType::new(qualified_name, declared_in, declared_at, this.intern_table)));
+            StructType::new(qualified_name, declared_in, this.intern_table)));
     }
 
     /// Create a union type named `qualified_name`.  A union is a
     /// StructType with `is_union = true`; the struct machinery (field lookup,
     /// member resolution, generics) is shared, and the flag drives the
     /// divergent layout / LLVM lowering / drop behaviour.
-    create_union(mut &this, qualified_name: SymbolStr, declared_in: ModulePath,
-                 declared_at: SourceSpan) -> TypeRef {
-        const ref: TypeRef = this.create_struct(qualified_name, declared_in, declared_at);
+    create_union(mut &this, qualified_name: SymbolStr, declared_in: ModulePath) -> TypeRef {
+        const ref: TypeRef = this.create_struct(qualified_name, declared_in);
         const t: Type* = this.lookup(ref);
         if (t != null) {
             const st: mut StructType* = t.as_struct();
@@ -1201,10 +1256,31 @@ public:
     /// parts, until `return_open_parts`.  The parts are a type of their own,
     /// so what is read off a generic body names one type two ways where some
     /// of it was read before the instantiation had them and some after.  A
-    /// body checked once others are built is read as they were.
-    put_open_parts_aside(mut &this) -> void { this.lead_to_open_parts(false); }
+    /// body checked once others are built is read as they were.  They are
+    /// back once each that put them aside has returned them.
+    put_open_parts_aside(mut &this) -> void {
+        this.set_aside += 1;
+        if (this.set_aside == 1) { this.lead_to_open_parts(false); }
+    }
 
-    return_open_parts(mut &this) -> void { this.lead_to_open_parts(true); }
+    return_open_parts(mut &this) -> void {
+        this.set_aside -= 1;
+        if (this.set_aside == 0) { this.lead_to_open_parts(true); }
+    }
+
+    /// Have the parts put aside back for now, whoever put them aside: how many
+    /// did, for `put_aside_again`.
+    take_open_parts_back(mut &this) -> i64 {
+        const put_aside: i64 = this.set_aside;
+        if (put_aside > 0) { this.lead_to_open_parts(true); }
+        this.set_aside = 0;
+        return put_aside;
+    }
+
+    put_aside_again(mut &this, put_aside: i64) -> void {
+        this.set_aside = put_aside;
+        if (put_aside > 0) { this.lead_to_open_parts(false); }
+    }
 
     private lead_to_open_parts(mut &this, leads: boolean) -> void {
         for (mut i: i64 = 0; i < this.open_instances.length(); i++) {
@@ -1231,13 +1307,7 @@ public:
             et.set_generic_origin(instance.generic_base, &instance.type_args);
             return TypeData::Enum(et);
         }
-        const template: Type* = this.lookup(instance.generic_base);
-        const declared_at: SourceSpan = if (template != null && template.kind == TypeKind::Struct) {
-            template.as_struct().declared_at
-        } else {
-            SourceSpan::none()
-        };
-        mut st: mut StructType* = StructType::new(qualified_spec, declared_in, declared_at, this.intern_table);
+        mut st: mut StructType* = StructType::new(qualified_spec, declared_in, this.intern_table);
         if (is_union) { st.set_union(true); }
         if (display.is_valid()) { st.set_display_name(display); }
         st.set_generic_origin(instance.generic_base, &instance.type_args);
@@ -1718,8 +1788,8 @@ public:
         return this.types.length();
     }
 
-    /// Every type allocated, in the order they were.
-    every_type(&this) -> [TypeRef] { return this.refs.every(); }
+    /// The types allocated, in the order they were, from the one at `first` on.
+    types_from(&this, first: i64) -> [TypeRef] { return this.refs.made_from(first); }
 
     /// `ty` as text for a reader: a declared type by its path, or by the
     /// display it was given.
@@ -1882,7 +1952,7 @@ public:
         if (!Log::enabled(LogArea::Types, LogLevel::Trace)) { return; }
         Log::trace(LogArea::Types, f"type arena dump: {this.types.length()} types");
 
-        const every: [TypeRef] = this.every_type();
+        const every: [TypeRef] = this.types_from(0);
         for (mut i: i64 = 0; i < every.length(); i++) {
             const ty: Type* = this.lookup(every[i]);
             if (ty == null) { continue; }
@@ -2175,6 +2245,14 @@ public:
         if (t.kind == TypeKind::Struct) { return t.as_struct().type_args.length(); }
         if (t.kind == TypeKind::Enum)   { return t.as_enum().type_args.length(); }
         return 0;
+    }
+
+    /// The type arguments of `ty` as an instantiation, a copy; none if it is not
+    /// one.
+    inst_type_args(&this, ty: TypeRef) -> [TypeRef] {
+        mut arguments: [TypeRef] = [];
+        for (mut i: i64 = 0; i < this.inst_type_arg_count(ty); i++) { arguments.push(this.inst_type_arg_at(ty, i)); }
+        return arguments;
     }
 
     /// The `i`-th type argument of `ty` as an instantiation, or invalid.
