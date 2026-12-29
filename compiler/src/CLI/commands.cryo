@@ -256,6 +256,10 @@ type struct ProjSpec with [Clone] {
     /// every process it started, which fails the project.
     /// `ProgramRun::TIME_LIMIT_SECONDS` when the test.json writes none.
     time_limit: u64;
+    /// test.json `memory_limit`: the MiB each of those commands may hold before
+    /// it is stopped the same way.  `ProgramRun::MEMORY_LIMIT_MIB` when the
+    /// test.json writes none.
+    memory_limit: u64;
 
     static empty() -> ProjSpec {
         return ProjSpec {
@@ -267,7 +271,7 @@ type struct ProjSpec with [Clone] {
             directory: String::new(), directory_matches: String::new(),
             applied: false, applied_exit_code: 0, expanded: false,
             rebuild: false, rebuild_files: [], rebuild_sources: [], rebuild_arguments: [],
-            rebuild_sets_arguments: false, time_limit: ProgramRun::TIME_LIMIT_SECONDS
+            rebuild_sets_arguments: false, time_limit: ProgramRun::TIME_LIMIT_SECONDS, memory_limit: ProgramRun::MEMORY_LIMIT_MIB
         };
     }
 
@@ -279,6 +283,7 @@ type struct ProjSpec with [Clone] {
         mut first: ProjSpec = ProjSpec::empty();
         first.outcome = if (this.outcome == 0) { 0 } else { 1 };
         first.time_limit = this.time_limit;
+        first.memory_limit = this.memory_limit;
         for (mut i: i64 = 0; i < this.environment.length(); i++) {
             first.environment.push(this.environment[i].clone());
         }
@@ -296,6 +301,7 @@ type struct ProjSpec with [Clone] {
         run.outcome = 2;
         run.exit_code = this.applied_exit_code;
         run.time_limit = this.time_limit;
+        run.memory_limit = this.memory_limit;
         for (mut i: i64 = 0; i < this.environment.length(); i++) {
             run.environment.push(this.environment[i].clone());
         }
@@ -350,7 +356,7 @@ type enum ActionEnd {
     /// It ran past its time limit, in seconds, and was stopped with every
     /// process it started.
     TimedOut(u64);
-    /// It held more memory than its cap, in bytes, and was stopped the same
+    /// It held more memory than its limit, in MiB, and was stopped the same
     /// way.
     OverMemory(u64);
 }
@@ -370,7 +376,7 @@ implement enum ActionEnd {
         return match (this) {
             ActionEnd::Exited(_)         => { String::new() }
             ActionEnd::TimedOut(seconds) => { f"stopped after {seconds} s, its time limit" }
-            ActionEnd::OverMemory(bytes) => { f"stopped holding more than {bytes / 1048576} MiB, its memory cap" }
+            ActionEnd::OverMemory(limit) => { f"stopped holding more than {limit} MiB, its memory limit" }
         };
     }
 }
@@ -378,7 +384,7 @@ implement enum ActionEnd {
 /// A program a suite job runs, where its streams go, and the time it may
 /// take.  It is started directly, not through a shell, so the process the
 /// runner watches is the program itself: past its time limit, or holding
-/// more than `MEMORY_CAP_BYTES`, it is stopped with every process it
+/// more than `memory_mib`, it is stopped with every process it
 /// started, and only its own job fails.
 type struct ProgramRun {
     program:   String;
@@ -396,12 +402,13 @@ type struct ProgramRun {
     /// output's file.
     errors:  String;
     seconds: u64;
+    /// The most memory it may hold, in MiB, as `Child.memory_bytes` reads it.
+    memory_mib: u64;
 
-    /// The most memory one program may hold, in bytes, as
-    /// `Child.memory_bytes` reads it.  Far above what any test's compile
-    /// holds, far below what parallel jobs can hold at once without
-    /// exhausting the machine.
-    const MEMORY_CAP_BYTES: u64 = 8589934592;
+    /// The MiB a program may hold when nothing sets its limit: above what a
+    /// program of a test's size takes to compile, and little enough that as many
+    /// as run at once leave the machine room when each of them fills it.
+    const MEMORY_LIMIT_MIB: u64 = 2048;
 
     /// The seconds a program may run when nothing sets its limit: far
     /// above what any test's build and run takes, far below a build that
@@ -454,8 +461,8 @@ type struct ProgramRun {
             }
             match (child.memory_bytes()) {
                 Result::Ok(bytes) => {
-                    if (bytes > ProgramRun::MEMORY_CAP_BYTES) {
-                        return ProgramRun::stop(&child, ActionEnd::OverMemory(ProgramRun::MEMORY_CAP_BYTES));
+                    if (bytes > this.memory_mib * 1048576) {
+                        return ProgramRun::stop(&child, ActionEnd::OverMemory(this.memory_mib));
                     }
                 }
                 // Read again at the next poll; the time limit still ends it.
@@ -1735,7 +1742,7 @@ type struct Executor {
                 cmds.push([SuiteAction::Run(ProgramRun {
                     program: String::from_str(self_exe), arguments: arguments, directory: String::new(),
                     environment: [], output: out_path, appends: false, errors: String::new(),
-                    seconds: ProgramRun::TIME_LIMIT_SECONDS,
+                    seconds: ProgramRun::TIME_LIMIT_SECONDS, memory_mib: ProgramRun::MEMORY_LIMIT_MIB,
                 })]);
             }
             contents.push(content);
@@ -1988,9 +1995,9 @@ type struct Executor {
 
     /// Parse a project's `test.json` into a `ProjSpec`, or say what makes the
     /// file malformed (the caller reports that as a failing project).  A key
-    /// whose value has the wrong shape makes the file malformed: read as
-    /// absent, it would drop the assertion it spells and pass whatever the
-    /// project does.
+    /// that nothing reads, or whose value has the wrong shape, makes the file
+    /// malformed: read as absent, it would drop the assertion it spells and
+    /// pass whatever the project does.
     static parse_test_json(content: Str) -> Result<ProjSpec, String> {
         mut root: value::Value = match (json::Json::parse(content)) {
             Result::Ok(v)      => { v }
@@ -1998,6 +2005,7 @@ type struct Executor {
         };
         mut spec: ProjSpec = ProjSpec::empty();
         mut problems: [String] = [];
+        Executor::check_keys(&root, "test.json", "outcome ignore requires environment arguments command steps git_fixtures applied expanded time_limit memory_limit rebuild expect", &problems);
 
         // Outcome selects the FIXTURE: collect (default) / build / run.
         // `compile_fail` is a recognized alias for `build` + `fails`, so the
@@ -2050,6 +2058,7 @@ type struct Executor {
                         Option::Some(step) => {
                             mut one: ProjStep = ProjStep { arguments: [], write: String::new(), text: String::new(), refused: false };
                             if (step.is_object()) {
+                                Executor::check_keys(step, "a step", "write text fails", &problems);
                                 one.write = registry::VendorRegistry::text_field(step, str::Str::new("write"), str::Str::new(""));
                                 one.text = registry::VendorRegistry::text_field(step, str::Str::new("text"), str::Str::new(""));
                                 match (step.get(str::Str::new("fails"))) {
@@ -2096,6 +2105,7 @@ type struct Executor {
                 for (mut i: i64 = 0; i < fp.length(); i++) {
                     match (fp.at(i)) {
                         Option::Some(fixture) => {
+                            Executor::check_keys(fixture, "a git fixture", "name from commits", &problems);
                             mut one: ProjFixture = ProjFixture {
                                 name: registry::VendorRegistry::text_field(fixture, str::Str::new("name"), str::Str::new("")),
                                 from: registry::VendorRegistry::text_field(fixture, str::Str::new("from"), str::Str::new("")),
@@ -2106,6 +2116,7 @@ type struct Executor {
                                     for (mut j: i64 = 0; j < cp.length(); j++) {
                                         match (cp.at(j)) {
                                             Option::Some(commit) => {
+                                                Executor::check_keys(commit, "a git fixture's commit", "tree tag", &problems);
                                                 const made: ProjFixtureCommit = ProjFixtureCommit {
                                                     tree: registry::VendorRegistry::text_field(commit, str::Str::new("tree"), str::Str::new("")),
                                                     tag:  registry::VendorRegistry::text_field(commit, str::Str::new("tag"), str::Str::new("")),
@@ -2134,6 +2145,7 @@ type struct Executor {
         match (root.get(str::Str::new("applied"))) {
             Option::Some(ap) => {
                 spec.applied = true;
+                Executor::check_keys(ap, "\"applied\"", "exit_code", &problems);
                 match (ap.get(str::Str::new("exit_code"))) {
                     Option::Some(xp) => {
                         match (xp.as::<i64>()) {
@@ -2155,18 +2167,8 @@ type struct Executor {
             }
             Option::None => { }
         }
-        const time_limit_shape: string = "\"time_limit\" is a whole number of seconds above 0, as in \"time_limit\": 60";
-        match (root.get(str::Str::new("time_limit"))) {
-            Option::Some(tp) => {
-                match (tp.as::<i64>()) {
-                    Option::Some(n) => {
-                        if (n > 0) { spec.time_limit = n as u64; } else { problems.push(String::from_string(time_limit_shape)); }
-                    }
-                    Option::None => { problems.push(String::from_string(time_limit_shape)); }
-                }
-            }
-            Option::None => { }
-        }
+        Executor::read_limit(&root, "time_limit", "\"time_limit\" is a whole number of seconds above 0, as in \"time_limit\": 60", &spec.time_limit, &problems);
+        Executor::read_limit(&root, "memory_limit", "\"memory_limit\" is a whole number of MiB above 0, as in \"memory_limit\": 4096", &spec.memory_limit, &problems);
         // A `rebuild` that replaces no file and changes no argument would
         // build the same project twice and prove nothing about the second
         // build, and a replacement missing either side names nothing to
@@ -2176,11 +2178,13 @@ type struct Executor {
             Option::Some(rp) => {
                 spec.rebuild = true;
                 if (!rp.is_object()) { problems.push(String::from_string(rebuild_shape)); }
+                Executor::check_keys(rp, "\"rebuild\"", "replace arguments", &problems);
                 match (rp.get(str::Str::new("replace"))) {
                     Option::Some(list) => {
                         if (!list.is_array()) { problems.push(String::from_string(rebuild_shape)); }
                         for (mut i: i64 = 0; i < list.length(); i++) {
                             const entry: value::Value* = list.at(i).unwrap();
+                            Executor::check_keys(entry, "a replacement", "file with", &problems);
                             const target: Option<str::Str> = match (entry.get(str::Str::new("file"))) {
                                 Option::Some(fp) => { fp.as::<str::Str>() }
                                 Option::None     => { Option::None }
@@ -2207,6 +2211,7 @@ type struct Executor {
         match (root.get(str::Str::new("expect"))) {
             Option::Some(ep) => {
                 if (!ep.is_object()) { problems.push(String::from_string("\"expect\" holds the assertions by name, as in \"expect\": { \"exit_code\": 0, \"output_contains\": [\"text\"] }")); }
+                Executor::check_keys(ep, "\"expect\"", "exit_code fails diagnostic stdout_contains output_contains output_excludes output_in_order stderr_contains stderr_excludes stdout_line_prefixes stderr_line_prefixes file file_contains file_excludes directory directory_matches", &problems);
                 match (ep.get(str::Str::new("exit_code"))) {
                     Option::Some(xp) => {
                         match (xp.as::<i64>()) {
@@ -2277,6 +2282,37 @@ type struct Executor {
         }
         if (problems.length() > 0) { return Result::Err(problems[0].clone()); }
         return Result::Ok(spec);
+    }
+
+    /// Add to `problems` each key of `object`, which `place` says in a message,
+    /// that is not among `keys`, the ones read there, separated by spaces.
+    private static check_keys(object: &value::Value, place: string, keys: string, problems: mut &[String]) -> void {
+        match (object) {
+            value::Value::Object(entries) => {
+                for (mut i: i64 = 0; i < entries.length(); i++) {
+                    const key: Str = entries.key_at(i).unwrap();
+                    mut is_read: boolean = false;
+                    for (known in Str::new(keys).split(" ")) { is_read = is_read || known == key; }
+                    if (!is_read) { problems.push(f"{place} takes no \"{key}\", only {Str::new(keys).replace(" ", ", ")}"); }
+                }
+            }
+            _ => { }
+        }
+    }
+
+    /// Read the number `object.key` into `into`; a missing key leaves it, and one
+    /// that is no whole number above 0 adds `shape`, its correct form, to
+    /// `problems`.
+    private static read_limit(object: &value::Value, key: string, shape: string, into: mut &u64, problems: mut &[String]) -> void {
+        match (object.get(Str::new(key))) {
+            Option::Some(written) => {
+                match (written.as::<i64>()) {
+                    Option::Some(limit) if (limit > 0) => { *into = limit as u64; }
+                    _                                  => { problems.push(String::from_string(shape)); }
+                }
+            }
+            Option::None => { }
+        }
     }
 
     /// Read the path `object.key` into `into`; a missing key leaves it, and
@@ -2857,7 +2893,7 @@ type struct Executor {
         return ProgramRun {
             program: program, arguments: arguments,
             directory: String::from_str(proj_dir.as_str()), environment: environment,
-            output: output, appends: appends, errors: errors, seconds: spec.time_limit,
+            output: output, appends: appends, errors: errors, seconds: spec.time_limit, memory_mib: spec.memory_limit,
         };
     }
 

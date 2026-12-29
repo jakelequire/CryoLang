@@ -171,7 +171,7 @@ IntrinsicDecl      ::= Visibility? "intrinsic" "function" Ident
     non-constant condition is a compile error (E0237).  `cond` may use
     integer/boolean literals, `sizeof`/`alignof`, and arithmetic /
     comparison / logical / bitwise operators.                          *)
-StaticAssert       ::= "static_assert" "(" Expr ("," StringLit)? ")" ";"
+StaticAssert       ::= Directive* "static_assert" "(" Expr ("," StringLit)? ")" ";"
 
 ParamList          ::= Param ("," Param)* ("," VariadicParam)?
                      | VariadicParam

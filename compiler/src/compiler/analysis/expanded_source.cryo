@@ -266,6 +266,8 @@ type struct ExpandedSource {
     decided: HashMap<u32, [HirDecidedPlace], GlobalAllocator, FnvHasher>;
     /// The places of code in which nothing was decided: none.
     nowhere: [HirDecidedPlace];
+    /// Those in functions made for some types.
+    in_versions: [HirDecidedPlace];
     values:  KnownValues;
     /// Where the name of a method that `$` inserts may mean another as it is spelled.
     spelled_apart: HashSet<PastedPlace, GlobalAllocator, FnvHasher>;
@@ -329,7 +331,7 @@ type struct ExpandedSource {
         return new ExpandedSource {
             ctx: ctx, file: file, names: names, asked: asked, codes: [FilledCode::of_file()],
             files: HashMap::<string, mut FileText*, GlobalAllocator, FnvHasher>::new(),
-            pasted: ExpandedSource::pasted_sites(ctx), decided: ExpandedSource::decided_places(&ctx.pasting.lowering), values: KnownValues::of(ctx),
+            pasted: ExpandedSource::pasted_sites(ctx), decided: ExpandedSource::decided_places(&ctx.pasting.lowering), in_versions: ctx.pasting.lowering.decided_places(true), values: KnownValues::of(ctx),
             spelled_apart: ExpandedSource::names_apart(ctx),
             texts: ConstantText::of_file(names), filled: FilledText::new(), apart: [], loops: 0, undecided: 0, nowhere: [], named: [], imported: HashSet::<String>::new(),
             at_work: Option::None, given: [], contents: [], leaves_contents: false, emptied: [], added_by_members: [], original: Option::None, is_of_trait: false, beside: [],
@@ -362,7 +364,7 @@ type struct ExpandedSource {
 
     private static decided_places(lowering: &HirLowering) -> HashMap<u32, [HirDecidedPlace], GlobalAllocator, FnvHasher> {
         mut decided: HashMap<u32, [HirDecidedPlace], GlobalAllocator, FnvHasher> = HashMap::<u32, [HirDecidedPlace], GlobalAllocator, FnvHasher>::new();
-        const places: [HirDecidedPlace] = lowering.decided_places();
+        const places: [HirDecidedPlace] = lowering.decided_places(false);
         for (mut i: i64 = 0; i < places.length(); i++) {
             const key: u32 = ExpandedSource::number_within(places[i].within);
             match (decided.get_mutable(&key)) {
@@ -1253,6 +1255,36 @@ type struct CodeFiller {
             if (named.is_some()) { return named; }
         }
         return Option::None;
+    }
+
+    /// The name that `insertion`, in a function made once for each set of types, inserts
+    /// in every one of them: it reads nothing that depends on the types.  None where it
+    /// does, and where the function is made for none.
+    private name_in_versions(&this, insertion: ExpressionNode*) -> Option<&HirInsertedName> {
+        const value: ExpressionNode* = ExpressionNode::pasted_value(insertion);
+        if (value == null || !this.is_said_around(value)) { return Option::None; }
+        for (made in this.program.in_versions.iterate_references()) {
+            if (made.within != this.site || made.made != this.made()) { continue; }
+            if (!this.lowering().environments.pass_over(made.environment).is_same(&this.place.nodes)) { continue; }
+            const named: Option<&HirInsertedName> = this.lowering().environments.name_of(made.environment, insertion);
+            if (named.is_some()) { return named; }
+        }
+        return Option::None;
+    }
+
+    /// Whether `value` is a text that is written there, or that the pass of a `#for`
+    /// around it says, or some of those put together.
+    private is_said_around(&this, value: ExpressionNode*) -> boolean {
+        return match (value.kind) {
+            ExprKind::Literal(_)            => { true }
+            ExprKind::Identifier(_)         => { this.said_in_text(value).is_some() }
+            ExprKind::Binary(joined)        => { this.is_said_around(joined.left) && this.is_said_around(joined.right) }
+            ExprKind::FormatString(written) => {
+                for (piece in written.pieces.iter()) { if (piece.value != null && !this.is_said_around(piece.value)) { return false; } }
+                true
+            }
+            _                               => { false }
+        };
     }
 
     /// What `insertion` stands for where that is no name; none where no run said
@@ -2923,7 +2955,8 @@ implement trait Walk for CodeFiller {
             Option::Some(piece) => { this.put_value(e, &piece, this.stands_alone(e)); }
             Option::None if (this.is_template) => { InsertionExpr::walk_children(n, this); }
             Option::None        => {
-                match (this.name_inserted(e)) {
+                const known: Option<&HirInsertedName> = this.name_inserted(e);
+                match (if (known.is_some()) { known } else { this.name_in_versions(e) }) {
                     Option::Some(named) => { this.write_name(e, n, named); }
                     // It says what it is once the function is made for some types.
                     Option::None        => { this.program.undecided += 1; }
