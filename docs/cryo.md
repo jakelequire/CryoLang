@@ -10088,6 +10088,20 @@ A program that defines `__cryo_panic` with `![no_mangle]` replaces the runtime's
 Every panic and every failed check calls it, with the message and the place, and it
 must not return:
 
+```ini
+# cryoconfig for the program below
+[project]
+project_name = "own-panic"
+
+[[bin]]
+name = "own-panic"
+entry_point = "src/main.cryo"
+
+[compiler]
+no_std = true
+no_runtime = true
+```
+
 ```cryo
 type struct Location { file: string; line: u32; column: u32; function: string; }
 
@@ -10096,6 +10110,8 @@ function __cryo_panic(message: string, location: Location*) -> never {
     // Write the message where this machine shows it, then stop.
     loop { }
 }
+
+function main() -> i32 { return 0; }
 ```
 
 It does not get the standard library (no `println`, `String`, collections or
