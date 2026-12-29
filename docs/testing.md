@@ -487,6 +487,13 @@ key and the form it takes:
 test (project) p ... FAILED (malformed test.json: "output_contains" is a list of strings, as in "output_contains": ["text"])
 ```
 
+A name that nothing reads does the same, a misspelled assertion above all, and
+its line lists the names that stand there:
+
+```
+test (project) q ... FAILED (malformed test.json: a step takes no "txt", only write, text, fails)
+```
+
 Read as absent, such a key would drop the assertion it spells and pass the
 project whatever it does.
 
