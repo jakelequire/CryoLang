@@ -12,9 +12,9 @@ namespace compiler::typeck::code_values;
 import compiler::ast::{ CodeFunction, CodeKind, CodeQuestion, DeclarationNode, Directive, DirectiveNode, Visibility };
 import compiler::declarations::{ InstanceTypes, ItemScope };
 import compiler::diag::{ SourceSpan };
-import compiler::hir::{ CodeLooking, HirAttribute, HirAttributeTarget, HirCapturedId, HirField, HirGivenCode, HirItem, HirItemKind, HirLocal, HirLocalKind, HirMemberCode, HirModule, HirOwner, HirParameter, HirSignature, HirTemplateId, HirTypeId, HirVariant, OwnerId };
+import compiler::hir::{ CodeLooking, HirAttribute, HirAttributeTarget, HirCapturedId, HirField, HirGivenCode, HirGlobal, HirItem, HirItemKind, HirLocal, HirLocalKind, HirMemberCode, HirModule, HirOwner, HirParameter, HirSignature, HirTemplateId, HirTypeId, HirVariant, OwnerId };
 import compiler::names::{ DefId, DefKind, SymbolStr };
-import compiler::typeck::{ CompilationContext, EarlyRefusals, InstanceParts, MethodHeads, StructShape };
+import compiler::typeck::{ BodyChecker, CompilationContext, EarlyRefusals, InstanceParts, MethodHeads, StructShape };
 import compiler::types::{ CompileTimeConstant, CompileTimeValue, EnumVariantInfo, FamilyOwner, GenericBinding, OverloadId, ProgramNames, ResolutionContext, StaticBlockId, StaticData, TemplateEntry, Type, TypeArena, TypeChecker, TypeKind, TypeRef };
 import std::collections::str::{ Str };
 import std::collections::string::{ String };
@@ -37,6 +37,8 @@ type enum CodeValue {
     Function(FunctionPiece);
     /// A parameter of a function, by its position.
     Parameter(FunctionPiece, i64);
+    /// A constant or a global variable.
+    Constant(DefId);
     /// Code a macro is given, or a part of some.
     Code(GivenCode);
     /// A row of pieces, by their numbers.
@@ -247,9 +249,9 @@ type struct CodeQuestions {
     answer(&this, question: CodeQuestion, subject: u64, about: u64, span: SourceSpan) -> CodeAnswer {
         if (span.has_location()) { this.ctx.generic_registry.contents.asking = span; }
         match (question) {
-            CodeQuestion::FunctionsWithBuiltIn | CodeQuestion::TypesWithBuiltIn => { return this.of_program(question, AttributeAsked::BuiltIn(Directive::built_in()[subject as i64]), span); }
+            _ if (question.is_of_program_with_built_in()) => { return this.of_program(question, AttributeAsked::BuiltIn(Directive::built_in()[subject as i64]), span); }
             _ if (this.ctx.code_values.at(subject).is_none()) => { return CodeQuestions::never_given(); }
-            CodeQuestion::FunctionsWith | CodeQuestion::TypesWith => { return this.of_program(question, AttributeAsked::Declared(this.ctx.code_values.type_at(subject)), span); }
+            _ if (question.is_of_program()) => { return this.of_program(question, AttributeAsked::Declared(this.ctx.code_values.type_at(subject)), span); }
             CodeQuestion::Has        => { return CodeAnswer::Truth(this.value_carried(subject, about).is_some()); }
             CodeQuestion::HasBuiltIn => {
                 return CodeAnswer::Truth(match (this.carried_by(subject)) {
@@ -273,6 +275,7 @@ type struct CodeQuestions {
             Option::Some(CodeValue::Variant(owner, position))         => { this.of_variant(question, owner, position) }
             Option::Some(CodeValue::Function(piece))            => { this.of_function(question, piece) }
             Option::Some(CodeValue::Parameter(piece, position)) => { this.of_parameter(question, piece, position) }
+            Option::Some(CodeValue::Constant(definition))              => { this.of_constant(question, definition) }
             Option::Some(CodeValue::Code(code))                        => { this.of_code(question, &code) }
             Option::Some(CodeValue::Row(pieces))                       => { CodeQuestions::of_row(question, &pieces, about) }
             Option::None => { CodeQuestions::never_given() }
@@ -381,11 +384,12 @@ type struct CodeQuestions {
             CodeValue::Type(held) | CodeValue::Declared(held, _) => { this.declaration_of(held)?.item.name_span }
             CodeValue::Field(owner, position)     => { this.field_written(owner, position)?.span }
             CodeValue::Variant(owner, position)   => { this.variant_written(owner, position)?.span }
-            CodeValue::Function(piece)            => { this.function_written(piece.definition)?.item.name_span }
+            CodeValue::Function(piece)            => { this.item_defining(piece.definition)?.item.name_span }
             CodeValue::Parameter(piece, position) => {
-                const function_: &HirOwner = this.function_written(piece.definition)?;
+                const function_: &HirOwner = this.item_defining(piece.definition)?;
                 function_.local(CodeQuestions::signature_of(function_).parameters[position].local).span
             }
+            CodeValue::Constant(definition)       => { this.item_defining(definition)?.item.name_span }
             CodeValue::Code(code)                 => { code.ctx.pasting.looking().extent(&code.given) }
             CodeValue::Row(_)                     => { return Option::None; }
         };
@@ -411,7 +415,11 @@ type struct CodeQuestions {
                 return Option::Some(CarriedAttributes { attributes: &variant.attributes, directives: &variant.directives });
             }
             CodeValue::Function(piece)          => {
-                const item: &HirItem = &this.function_written(piece.definition)?.item;
+                const item: &HirItem = &this.item_defining(piece.definition)?.item;
+                return Option::Some(CarriedAttributes { attributes: &item.attributes, directives: &item.directives });
+            }
+            CodeValue::Constant(definition)     => {
+                const item: &HirItem = &this.item_defining(definition)?.item;
                 return Option::Some(CarriedAttributes { attributes: &item.attributes, directives: &item.directives });
             }
             _                                   => { return Option::None; }
@@ -436,8 +444,8 @@ type struct CodeQuestions {
 
     // ---- Of the whole program ----
 
-    /// Each function, or each type, as `question` asks for, that has the attribute `asked`
-    /// on it: module after module by their paths, and as they are written in each.
+    /// Each function, each type or each constant, as `question` asks for, that has the
+    /// attribute `asked` on it: module after module by their paths, and as they are written in each.
     private of_program(&this, question: CodeQuestion, asked: AttributeAsked, span: SourceSpan) -> CodeAnswer {
         // What is to run begins only once this is known; what it says here is taken back.
         if (this.ctx.generic_registry.contents.lacks_program(this.name_of(&asked))) { return CodeQuestions::never_given(); }
@@ -447,6 +455,7 @@ type struct CodeQuestions {
             const definition: DefId = this.ctx.program.owner(id).item.definition;
             pieces.push(this.values().held(match (CodeFunction::gives(question)) {
                 CodeKind::Function => { CodeValue::Function(this.piece_of(definition)) }
+                CodeKind::Constant => { CodeValue::Constant(definition) }
                 _                  => { CodeValue::Type(this.ctx.type_resolver.written_bare_template(&this.ctx.program, this.ctx.decl_index.type_of_def(definition))) }
             }));
         }
@@ -502,6 +511,7 @@ type struct CodeQuestions {
         const item: &HirItem = &this.ctx.program.owner(id).item;
         const is_of_kind: boolean = match (&item.kind) {
             HirItemKind::Function(_)                                              => { kind == CodeKind::Function }
+            HirItemKind::Global(_)                                                => { kind == CodeKind::Constant }
             HirItemKind::Struct(_) | HirItemKind::Union(_) | HirItemKind::Enum(_) => { kind == CodeKind::Type }
             _                                                                     => { false }
         };
@@ -552,10 +562,11 @@ type struct CodeQuestions {
     private shown_piece(&this, number: u64) -> String {
         const what: string = match (this.ctx.code_values.at(number)) {
             Option::Some(CodeValue::Type(held))     => { return f"the type `{this.written(held)}`"; }
-            Option::Some(CodeValue::Declared(held, _)) => { if (this.is_enum(held)) { "enum" } else { "struct" } }
+            Option::Some(CodeValue::Declared(held, _)) => { this.kind_declared(held).word() }
             Option::Some(CodeValue::Field(_, _))    => { "field" }
             Option::Some(CodeValue::Variant(_, _))  => { "variant" }
-            Option::Some(CodeValue::Function(_)) => { "function" }
+            Option::Some(CodeValue::Function(_))    => { "function" }
+            Option::Some(CodeValue::Constant(definition)) => { this.word_for(definition) }
             _                                       => { return String::from("this"); }
         };
         return match (this.answer(CodeQuestion::Name, number, 0, SourceSpan::none())) {
@@ -599,7 +610,7 @@ type struct CodeQuestions {
     private is_union(&this, ty: TypeRef) -> Option<boolean> { return Option::Some(StructShape::known(this.ctx, ty)?.is_union); }
 
     /// What `ty`, which an item declares, is declared as.
-    private kind_declared(&this, ty: TypeRef) -> CodeKind {
+    kind_declared(&this, ty: TypeRef) -> CodeKind {
         if (this.is_enum(ty)) { return CodeKind::Enum; }
         return if (this.is_union(ty) == Option::Some(true)) { CodeKind::Union } else { CodeKind::Struct };
     }
@@ -698,10 +709,10 @@ type struct CodeQuestions {
 
     /// The function `entry` as it is written; none for one no item writes.
     private written_as(&this, entry: OverloadId) -> Option<&HirOwner> {
-        return this.function_written(this.ctx.decl_index.entry_definition(entry));
+        return this.item_defining(this.ctx.decl_index.entry_definition(entry));
     }
 
-    private function_written(&this, definition: DefId) -> Option<&HirOwner> { return MethodHeads::new(this.ctx, &this.ctx.program).owner_defining(definition); }
+    private item_defining(&this, definition: DefId) -> Option<&HirOwner> { return MethodHeads::new(this.ctx, &this.ctx.program).owner_defining(definition); }
 
     /// Whether `ty` is `about`, or where that is a generic type itself, one of its
     /// instances.  A generic type is no instance of itself.
@@ -791,7 +802,7 @@ type struct CodeQuestions {
     private after(&this, definition: DefId, count: i64) -> TypeRef {
         mut held: [DefId] = [definition];
         loop {
-            match (this.function_written(held[held.length() - 1])) {
+            match (this.item_defining(held[held.length() - 1])) {
                 Option::Some(owner) if (owner.item.original.is_some()) => { held.push(owner.item.original.unwrap().definition); }
                 _                                                      => { break; }
             }
@@ -895,10 +906,47 @@ type struct CodeQuestions {
         };
     }
 
+    // ---- Of a constant ----
+
+    private of_constant(&this, question: CodeQuestion, definition: DefId) -> CodeAnswer {
+        const owner: &HirOwner = this.item_defining(definition).unwrap();
+        const visibility: Visibility = CodeQuestions::global_of(owner).visibility;
+        return match (question) {
+            CodeQuestion::Name          => { CodeAnswer::Text(this.ctx.resolve_str(owner.item.name)) }
+            CodeQuestion::Type          => { this.type_of_constant(owner) }
+            CodeQuestion::IsPrivate     => { CodeAnswer::Truth(visibility == Visibility::Private) }
+            CodeQuestion::IsInternal    => { CodeAnswer::Truth(visibility == Visibility::Internal) }
+            CodeQuestion::Documentation => { CodeAnswer::Text(CodeQuestions::said(owner.item.documentation)) }
+            _                           => { CodeQuestions::unasked() }
+        };
+    }
+
+    /// The type of the constant that `owner` declares: where none is written, its value's.
+    private type_of_constant(&this, owner: &HirOwner) -> CodeAnswer {
+        if (BodyChecker::is_untyped_value(&owner.item)) { BodyChecker::checked(this.ctx, &this.ctx.program, owner.id); }
+        const held: TypeRef = this.ctx.decl_index.global_entry_of_def(owner.item.definition).type_ref;
+        if (held.is_valid()) { return this.a_type(held); }
+        if (!owner.is_body_left && !this.ctx.checked_bodies.is_unfinished(owner.id)) { return CodeAnswer::Refused; }
+        const name: string = this.ctx.resolve_str(owner.item.name);
+        return CodeAnswer::None(f"the type of `{name}` is not known yet", f"write its type where it is declared, as in `{name}: i32`");
+    }
+
+    private static global_of(owner: &HirOwner) -> &HirGlobal {
+        return match (&owner.item.kind) {
+            HirItemKind::Global(declared) => { &declared }
+            _                             => { panic("a constant that holds no value", intrinsics::location()) }
+        };
+    }
+
+    /// What `definition`, a constant or a global variable, is called in a message.
+    word_for(&this, definition: DefId) -> string {
+        return if (CodeQuestions::global_of(this.item_defining(definition).unwrap()).mutable) { "global variable" } else { "constant" };
+    }
+
     // ---- Of a function ----
 
     private of_function(&this, question: CodeQuestion, piece: &FunctionPiece) -> CodeAnswer {
-        const function_: &HirOwner = this.function_written(piece.definition).unwrap();
+        const function_: &HirOwner = this.item_defining(piece.definition).unwrap();
         const signature: &HirSignature = CodeQuestions::signature_of(function_);
         return match (question) {
             CodeQuestion::Name          => { CodeAnswer::Text(this.ctx.resolve_str(function_.item.name)) }
@@ -992,7 +1040,7 @@ type struct CodeQuestions {
     }
 
     private of_parameter(&this, question: CodeQuestion, piece: &FunctionPiece, position: i64) -> CodeAnswer {
-        const function_: &HirOwner = this.function_written(piece.definition).unwrap();
+        const function_: &HirOwner = this.item_defining(piece.definition).unwrap();
         const parameter: &HirParameter = &CodeQuestions::signature_of(function_).parameters[position];
         return match (question) {
             CodeQuestion::Name => {

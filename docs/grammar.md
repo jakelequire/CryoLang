@@ -577,7 +577,7 @@ PatElem            ::= "_" | "mut"? Ident | Literal
    call of the program's own function where a value, a statement, a type, a
    declaration of a file or a member of one is, `#type T` as a value,
    `#block { ... }` and `#expression ...` too, what makes a text into code, the types `#field`, `#variant`,
-   `#function`, `#parameter`, `#type`, `#expression`, `#block` and `#loop` of
+   `#function`, `#parameter`, `#constant`, `#type`, `#expression`, `#block` and `#loop` of
    what code that runs while compiling holds, and the last four of a macro's parameters.  *)
 
 MacroDecl          ::= Visibility? "macro" MemberName Generics?

@@ -1316,7 +1316,7 @@ function main() -> i32 {
 | `#if (...) { ... } #else { ... }` | keeps one of two pieces of code | [3.2](#32-choosing-code) |
 | `#error("...")`, `#warning("...")` | reports something about the program while it is compiled | [3.2](#32-choosing-code) |
 | `fields_of(T)`, `#type T` | ask what the program declares | [3.3](#33-looking-at-the-program) |
-| `functions_with(![name])`, `types_with(![name])` | find everything in the program that an attribute is written on | [16.8](#168-finding-everything-with-an-attribute) |
+| `functions_with(![name])`, `types_with(![name])`, `constants_with(![name])` | find everything in the program that an attribute is written on | [16.8](#168-finding-everything-with-an-attribute) |
 | `#expression ...`, `#block { ... }` | a piece of code as a value, which a function may build and give back | [3.3](#33-looking-at-the-program) |
 | `$name`, `($name + "_x")` | puts a piece of code, a type or a name into the code around it | [3.3](#33-looking-at-the-program), [3.4](#34-repeating-code) |
 | `#for (item in items) { ... }` | writes its code once for each item | [3.4](#34-repeating-code) |
@@ -1680,7 +1680,7 @@ After the message, `at:` names what the report is about, which is then underline
 
 ### 3.3 Looking at the Program
 
-Code that runs while compiling may ask what the program declares. A piece of the program is a value to it, of one of the types `#field`, `#variant`, `#function`, `#parameter`, `#type`, `#expression`, `#block` and `#loop`, which copies as a number does and may be kept in a variable, a struct or an array, passed and returned:
+Code that runs while compiling may ask what the program declares. A piece of the program is a value to it, of one of the types `#field`, `#variant`, `#function`, `#parameter`, `#constant`, `#type`, `#expression`, `#block` and `#loop`, which copies as a number does and may be kept in a variable, a struct or an array, passed and returned:
 
 ```cryo
 type struct Player {
@@ -1702,7 +1702,7 @@ function main() -> i32 {
 }
 ```
 
-Five functions are there in every program, with nothing to import and without the standard library; a function of the program's own of the same name is called before them:
+Six functions are there in every program, with nothing to import and without the standard library; a function of the program's own of the same name is called before them:
 
 | Function | Gives |
 |---|---|
@@ -1711,8 +1711,9 @@ Five functions are there in every program, with nothing to import and without th
 | `methods_of(T)` | the methods `T` is declared with and those of its `implement` blocks that implement no trait, as `#function`s |
 | `functions_with(![name])` | the functions and methods of the whole program with the attribute `![name]`, as `#function`s |
 | `types_with(![name])` | the structs, unions and enums of the whole program with the attribute `![name]`, as `#type`s |
+| `constants_with(![name])` | the constants and global variables of the whole program with the attribute `![name]`, as `#constant`s |
 
-Each lists them in the order they are written, private ones among them. The last two are described in [section 16.8](#168-finding-everything-with-an-attribute). `T` is a type as it is written anywhere, or a `#type`. Everywhere else a type given as a value is written `#type T`: `#readable(#type Player)`.
+Each lists them in the order they are written, private ones among them. The last three are described in [section 16.8](#168-finding-everything-with-an-attribute). `T` is a type as it is written anywhere, or a `#type`. Everywhere else a type given as a value is written `#type T`: `#readable(#type Player)`.
 
 A piece answers these questions. A fact is asked without parentheses; what is done, and whether something is so, with them (`E0204`):
 
@@ -1722,6 +1723,7 @@ A piece answers these questions. A fact is asked without parentheses; what is do
 | `#variant` | `name`, `value`, `types` of what it holds, `documentation`, `declaration`, a `#block`, `has(![name])`, `get(![name])` |
 | `#function` | `name`, `parameters`, `result`, `type_parameters`, `documentation`, `is_private()`, `is_internal()`, `is_async()`, `is_method()`, `owner`, the `#type` a method belongs to, `has_body()`, `body`, a `#block`, `has(![name])`, `get(![name])` |
 | `#parameter` | `name`, `type` |
+| `#constant` | `name`, `type`, `documentation`, `is_private()`, `is_internal()`, `has(![name])`, `get(![name])` |
 | `#type` | `text()`, `size` in bytes, `arguments`, `is(T)`, `implements(Trait)`, `is_struct()`, `is_union()`, `is_enum()`, `has(![name])`, `get(![name])` |
 | `#expression` | `text()`, `type`, `is_comparison()`, `left`, `right`, `operator`, `is_call()`, `called`, `arguments`, `is_name()`, `is_literal()` |
 | `#block`, `#loop` | `text()`, `statements`, `expressions` |
@@ -7612,7 +7614,7 @@ function main() -> i32 {
 
 ### 16.8 Finding Everything With an Attribute
 
-`functions_with(![name])` gives every function and method of the program that the attribute is written on, and `types_with(![name])` every struct, union and enum. So a program can list its commands, its tests or its event handlers without a table that someone has to keep up to date:
+`functions_with(![name])` gives every function and method of the program that the attribute is written on, `types_with(![name])` every struct, union and enum, and `constants_with(![name])` every constant and global variable. So a program can list its commands, its settings or its event handlers without a table that someone has to keep up to date:
 
 ```cryo
 import std::fmt;
@@ -7720,6 +7722,44 @@ function main() -> i32 {
     return if (sum == 12) { 0 } else { 1 };
 }
 ```
+
+A constant that is found is a `#constant`, and `$setting` is that very one: its value where a value stands, and for a global variable the place that `$setting = 3;` changes. Those that a type declares are in the list too, and are put there with their type before them. A constant that is private to another module is refused where it is put (`E0353`), as it is by its name; `is_private()` leaves it out:
+
+```cryo
+import std::fmt;
+
+/// A value that the program is set up with.
+macro ![setting(help: string)];
+
+![setting("the most players in a game")]
+const PLAYERS: i32 = 8;
+
+![setting("how often the world is saved, in seconds")]
+mut save_every: i64 = 60;
+
+type struct Window {
+    title: string;
+    ![setting("how wide the window is")]
+    const WIDTH: i32 = 1280;
+}
+
+function main() -> i32 {
+    #for (setting in constants_with(![setting])) {
+        fmt::println(f"{setting.name} = {$setting}: {setting.get(![setting]).help}");
+    }
+    return 0;
+}
+```
+
+This prints:
+
+```text
+PLAYERS = 8: the most players in a game
+save_every = 60: how often the world is saved, in seconds
+WIDTH = 1280: how wide the window is
+```
+
+The `type` of one that is declared without a type is its value's. Where that value is worked out by the code that asks, it is not known yet, and is refused (`E0650`): write the type.
 
 **It is always the whole list.** Code that asks waits until all other code that is made while compiling is there, wherever in the program it is written: a function that a `#for`, a macro or another attribute declares is found like any other. The code that asks runs last, so it cannot add to what it asked for. A declaration that would have been in a list after code has read it is refused (`E0654`), at the declaration and with a note where the list was read:
 
