@@ -20,6 +20,8 @@ type enum NeedKind {
     Must;
     /// It lacks a name that may be declared there.
     Lacks;
+    /// Code in it may come to what is found there, though it names nothing that says so.
+    Reaches;
     /// It may be missing something: it asks for what may be found only there.
     May;
     /// It has all it names, and there a name may only get another meaning.
@@ -46,9 +48,11 @@ private:
     is_group:   [boolean];
     /// Whether code runs to say what each declares.
     is_run:     [boolean];
+    /// What each that is blocked comes from, once that has gone ahead.
+    sources:    [[i64]];
 
 public:
-    static new() -> RoundOrder { return RoundOrder { needs: [], is_blocked: [], is_group: [], is_run: [] }; }
+    static new() -> RoundOrder { return RoundOrder { needs: [], is_blocked: [], is_group: [], is_run: [], sources: [] }; }
 
     /// Add an item, which goes ahead only after this round where it `is_blocked`, and
     /// for which code runs where it `is_run`.  Its position.
@@ -57,6 +61,7 @@ public:
         this.is_blocked.push(is_blocked);
         this.is_group.push(false);
         this.is_run.push(is_run);
+        this.sources.push([]);
         return this.needs.length() - 1;
     }
 
@@ -73,24 +78,64 @@ public:
         if (need.kind == NeedKind::Must && need.is_before) { this.is_blocked[position] = true; }
     }
 
+    /// Say that what is blocked at `position` comes from the item at `on`.
+    comes_from(mut &this, position: i64, on: i64) -> void { this.sources[position].push(on); }
+
     /// Whether each goes ahead in this round, by its position.  What waits for one
     /// that is blocked, and could do without, does so only where no other work goes
     /// ahead, and what lacks a name that such a one may declare is the last to.
     go_ahead(mut &this) -> [boolean] {
         this.block_what_needs_blocked(NeedKind::Must);
         const cannot: [boolean] = this.is_blocked.clone();
-        this.block_what_needs_blocked(NeedKind::Lacks);
+        this.block_what_needs_blocked(NeedKind::Reaches);
         const going: [boolean] = this.going_ahead();
         if (this.has_work(&going)) { return going; }
+        this.is_blocked = cannot.clone();
+        // Those that wait for each other only for what they may reach go by what they name.
+        for (weakest in [NeedKind::Reaches, NeedKind::Lacks]) { this.hold_what_comes_after(weakest); }
+        const first: [boolean] = this.going_ahead();
+        if (this.has_work(&first)) { return first; }
         this.is_blocked = cannot;
         return this.going_ahead();
+    }
+
+    /// Block each that waits, for no less than `weakest`, for something which comes from an
+    /// item that does not wait for anything of it in turn: that one goes first, and what it
+    /// leaves may be all that is lacking.
+    private hold_what_comes_after(mut &this, weakest: NeedKind) -> void {
+        const knots: RoundKnots = this.find_knots(weakest, true);
+        mut is_after: [boolean] = [];
+        mut has_work: [boolean] = [];
+        for (mut k: i64 = 0; k < knots.all.length(); k++) {
+            mut after: boolean = false;
+            mut work: boolean = false;
+            for (member in knots.all[k].iter()) {
+                work = work || (!this.is_blocked[member] && !this.is_group[member]);
+                for (on in this.waited_for(member, weakest).iter()) {
+                    const other: i64 = knots.of[on];
+                    after = after || (other != k && (has_work[other] || is_after[other]));
+                }
+            }
+            is_after.push(after);
+            has_work.push(work);
+        }
+        for (mut i: i64 = 0; i < this.needs.length(); i++) { if (is_after[knots.of[i]]) { this.is_blocked[i] = true; } }
+        this.block_what_needs_blocked(NeedKind::Must);
+    }
+
+    /// What the one at `position` waits for, for no less than `weakest`, and what that comes
+    /// from.
+    private waited_for(&this, position: i64, weakest: NeedKind) -> [i64] {
+        mut waited: [i64] = this.sources[position].clone();
+        for (need in this.needs[position].iter()) { if (need.kind as i64 <= weakest as i64) { waited.push(need.on); } }
+        return waited;
     }
 
     /// Whether each of those that are not blocked goes ahead.
     private going_ahead(&this) -> [boolean] {
         mut levels: [RoundKnots] = [];
         for (weakest in [NeedKind::Told, NeedKind::Meaning, NeedKind::May]) {
-            levels.push(this.find_knots(weakest));
+            levels.push(this.find_knots(weakest, false));
             if (levels.length() > 1) { levels[levels.length() - 2].take_apart(&levels[levels.length() - 1]); }
         }
         const ready: [boolean] = this.ready(&levels, false);
@@ -143,8 +188,9 @@ public:
 
     /// The knots of those that are not blocked, each after every one that something
     /// in it waits for; one that waits for nothing that waits for it is a knot alone.
-    /// None waits for less than `weakest`.
-    private find_knots(&this, weakest: NeedKind) -> RoundKnots {
+    /// None waits for less than `weakest`.  Where it `follows_blocked`, those are in knots
+    /// too, each after what it comes from.
+    private find_knots(&this, weakest: NeedKind, follows_blocked: boolean) -> RoundKnots {
         const count: i64 = this.needs.length();
         // When each was met, and the first met that is reached from it and is in no
         // knot yet.
@@ -162,7 +208,7 @@ public:
         mut path: [i64] = [];
         mut time: i64 = 0;
         for (mut from: i64 = 0; from < count; from++) {
-            if (this.is_blocked[from] || met[from] >= 0) { continue; }
+            if ((this.is_blocked[from] && !follows_blocked) || met[from] >= 0) { continue; }
             path.push(from);
             while (!path.is_empty()) {
                 const at: i64 = path[path.length() - 1];
@@ -172,10 +218,12 @@ public:
                     time++;
                     open.push(at);
                 }
-                if (followed[at] < this.needs[at].length()) {
-                    const { on: on, kind: kind, is_before: _ }: RoundNeed = this.needs[at][followed[at]];
+                const needs: i64 = this.needs[at].length();
+                if (followed[at] < needs + (if (follows_blocked) { this.sources[at].length() } else { 0 })) {
+                    const next: i64 = followed[at];
+                    const on: i64 = if (next < needs) { this.needs[at][next].on } else { this.sources[at][next - needs] };
                     followed[at] += 1;
-                    if (this.is_blocked[on] || kind as i64 > weakest as i64) { continue; }
+                    if ((this.is_blocked[on] && !follows_blocked) || (next < needs && this.needs[at][next].kind as i64 > weakest as i64)) { continue; }
                     if (met[on] < 0) { path.push(on); } else { if (knot_of[on] < 0 && met[on] < first[at]) { first[at] = met[on]; } }
                     continue;
                 }
@@ -279,7 +327,7 @@ type struct RoundKnots {
     /// The least that they wait for each other for.
     weakest: NeedKind;
     all:     [[i64]];
-    /// Which of them each item is in, by its position; -1 for one that is blocked.
+    /// Which of them each item is in, by its position; -1 for one that is in none.
     of:      [i64];
     /// The knots that each is taken apart into where they wait for more alone.
     parts:   [[i64]];

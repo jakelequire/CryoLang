@@ -59,6 +59,8 @@ private:
     declare: HashMap<DefKey, [i64]>;
     /// The part that each form is, by the position of its node.
     forms:   HashMap<u64, i64>;
+    /// The parts that are what each type's constants run.
+    constants: HashMap<DefKey, [i64]>;
     /// The parts that are the forms which give each function its body.
     giving:  HashMap<DefKey, [i64]>;
     /// Those from which no ring is reached.
@@ -66,7 +68,7 @@ private:
 
 public:
     static new(defs: DefTable*, intern: InternTable*, open: OpenNames*) -> CircularWaits {
-        return CircularWaits { defs: defs, intern: intern, open: open, parts: [], declare: HashMap::<DefKey, [i64]>::new(), forms: HashMap::<u64, i64>::new(), giving: HashMap::<DefKey, [i64]>::new(), is_done: [] };
+        return CircularWaits { defs: defs, intern: intern, open: open, parts: [], declare: HashMap::<DefKey, [i64]>::new(), forms: HashMap::<u64, i64>::new(), constants: HashMap::<DefKey, [i64]>::new(), giving: HashMap::<DefKey, [i64]>::new(), is_done: [] };
     }
 
     /// Add what declares `declares`, names `names` and lacks `lacks`.
@@ -74,6 +76,14 @@ public:
         for (each in declares.iter()) { if (each.is_valid()) { this.declare.get_or_insert(this.defs.table_key(each), []).push(this.parts.length()); } }
         this.parts.push(WaitingPart { form: Option::None, names: names.clone(), lacks: lacks.clone() });
         this.is_done.push(false);
+    }
+
+    /// Add what the constants of `type_` run, which names `names`: code that names the type
+    /// may read one of them.
+    add_constants(mut &this, type_: DefId, names: &[DefId]) -> void {
+        if (!type_.is_valid() || names.is_empty()) { return; }
+        this.constants.get_or_insert(this.defs.table_key(type_), []).push(this.parts.length());
+        this.add(&[], names, &[]);
     }
 
     /// Add the form at `position`, written at `written`, whose code runs what is among
@@ -184,11 +194,12 @@ private:
         for (mut i: i64 = 0; i < reached.length(); i++) {
             const from: ReachedPart = reached[i];
             for (named in this.parts[from.part].names.iter()) {
-                if (!named.is_valid() || !this.is_run(named)) { continue; }
-                for (part in this.declaring(named).iter()) {
+                if (!named.is_valid()) { continue; }
+                // What the code of a macro or an attribute runs, the form that puts it
+                // there does.  A function that names an attribute asks what it holds.
+                const is_code: boolean = !from.runs.is_valid() && match (this.defs.kind_of(named)) { DefKind::Macro | DefKind::Attribute => { true } _ => { false } };
+                for (part in this.run_by(named, is_code).iter()) {
                     if (reached.iterate_references().any((each: &ReachedPart) -> boolean { return each.part == part; })) { continue; }
-                    // What the code of a macro runs, the form that puts it there does.
-                    const is_code: boolean = !from.runs.is_valid() && this.defs.kind_of(named) == DefKind::Macro;
                     reached.push(ReachedPart { part: part, runs: if (from.runs.is_valid() || is_code) { from.runs } else { named }, holder: if (is_code) { DefId::invalid() } else { named } });
                 }
             }
@@ -196,53 +207,60 @@ private:
         return reached;
     }
 
-    is_run(&this, named: DefId) -> boolean {
-        return match (this.defs.kind_of(named)) { DefKind::Function | DefKind::Method | DefKind::Value | DefKind::Macro => { true } _ => { false } };
+    /// The parts that code which names `named` runs.
+    run_by(&this, named: DefId, is_code: boolean) -> [i64] {
+        const parts: &HashMap<DefKey, [i64]> = match (this.defs.kind_of(named)) {
+            DefKind::Type                                                            => { &this.constants }
+            DefKind::Function | DefKind::Method | DefKind::Value | DefKind::Macro    => { &this.declare }
+            _ if (is_code)                                                           => { &this.declare }
+            _                                                                        => { return []; }
+        };
+        return match (parts.get_reference(&this.defs.table_key(named))) { Option::Some(parts) => { parts.clone() } Option::None => { [] } };
     }
 
-    declaring(&this, named: DefId) -> [i64] {
-        return match (this.declare.get_reference(&this.defs.table_key(named))) { Option::Some(parts) => { parts.clone() } Option::None => { [] } };
-    }
-
-    /// `definition`, as a message names it.
+    /// `definition`, as a message names it: a type runs what its constants do.
     shown(&this, definition: DefId) -> String {
         const leaf: string = this.intern.resolve(this.defs.leaf_of(definition).spelling());
-        return if (this.defs.kind_of(definition) == DefKind::Method) { f"{this.intern.resolve(this.defs.leaf_of(this.defs.parent_of(definition)).spelling())}::{leaf}" } else { String::from(leaf) };
+        return match (this.defs.kind_of(definition)) {
+            DefKind::Method => { f"`{this.intern.resolve(this.defs.leaf_of(this.defs.parent_of(definition)).spelling())}::{leaf}`" }
+            DefKind::Type   => { f"a constant of `{leaf}`" }
+            _               => { f"`{leaf}`" }
+        };
     }
 
     said_of(&this, ring: &[RingStep]) -> Diagnostic {
         const first: &RingStep = &ring[0];
         const what: String = this.shown(first.runs);
         const gives_body: boolean = ring.iterate_references().any((step: &RingStep) -> boolean { return match (&step.missing) { RingLack::Body => { true } _ => { false } }; });
-        mut refusal: Diagnostic = Diagnostic::error(ErrorCode::E0650_COMPILE_TIME_RUN_FAILED, f"`{what}` is not known yet when this code runs")
-            .at_with_label(this.parts[first.form].form.unwrap(), if (gives_body) { f"runs `{what}` first" } else { f"runs `{what}` to say what is declared" });
+        mut refusal: Diagnostic = Diagnostic::error(ErrorCode::E0650_COMPILE_TIME_RUN_FAILED, f"{what} is not known yet when this code runs")
+            .at_with_label(this.parts[first.form].form.unwrap(), if (gives_body) { f"runs {what} first" } else { f"runs {what} to say what is declared" });
         for (mut i: i64 = 0; i < ring.length(); i++) {
             const step: &RingStep = &ring[i];
             const is_last: boolean = i + 1 == ring.length();
-            const through: String = if (step.runs == step.holder) { String::new() } else { f", which `{this.shown(step.runs)}` comes to," };
+            const through: String = if (step.runs == step.holder) { String::new() } else { f", which {this.shown(step.runs)} comes to," };
             const missing: MissingName = match (&step.missing) {
                 RingLack::Name(lacked) => { lacked.clone() }
                 RingLack::Body         => {
                     const next: &RingStep = &ring[if (is_last) { 0 } else { i + 1 }];
-                    const after: String = if (is_last) { String::new() } else { f", and runs `{this.shown(next.runs)}` first" };
-                    refusal = refusal.with_note_at(f"this gives `{this.shown(step.holder)}`{through} its body{after}", this.parts[next.form].form.unwrap());
+                    const after: String = if (is_last) { String::new() } else { f", and runs {this.shown(next.runs)} first" };
+                    refusal = refusal.with_note_at(f"this gives {this.shown(step.holder)}{through} its body{after}", this.parts[next.form].form.unwrap());
                     continue;
                 }
             };
             const name: string = this.intern.resolve(missing.name);
             const where_: string = if (!is_last) { "which is not declared yet" } else if (i == 0) { "which the same code may declare" } else { "which the first code may declare" };
-            refusal = refusal.with_note_at(f"`{this.shown(step.holder)}`{through} uses `{name}`, {where_}", missing.written);
+            refusal = refusal.with_note_at(f"{this.shown(step.holder)}{through} uses `{name}`, {where_}", missing.written);
             if (!is_last) {
                 const next: &RingStep = &ring[i + 1];
-                refusal = refusal.with_note_at(f"this may declare `{name}`, and runs `{this.shown(next.runs)}` first", this.parts[next.form].form.unwrap());
+                refusal = refusal.with_note_at(f"this may declare `{name}`, and runs {this.shown(next.runs)} first", this.parts[next.form].form.unwrap());
             }
         }
         return refusal.help(if (ring.length() > 1) {
             f"each of these waits for the next, and the last for the first: give one of them a value that needs nothing the others {if (gives_body) { "decide" } else { "declare" }}"
         } else if (gives_body) {
-            f"what decides the body of `{this.shown(first.holder)}` runs before that can be called: put what both need in a function without the attribute"
+            f"what decides the body of {this.shown(first.holder)} runs before that can be called: put what both need in a function without the attribute"
         } else {
-            f"what `{what}` uses has to be declared without the code that runs it"
+            f"what {what} uses has to be declared without the code that runs it"
         });
     }
 }

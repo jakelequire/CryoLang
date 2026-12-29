@@ -5,7 +5,7 @@
 namespace compiler::resolver::name_context;
 
 import compiler::ast::{
-    AppliedAttribute, BlockStmt, CodeAnnotation, CodePass, CompileTimeForm, DeclarationNode, Directive, DirectiveArgKind, DirectiveNode, ExpressionNode, FormEntries, FunctionDecl, ImportDecl, ItemInPass, ItemsOfCode, MacroDecl, NamesToCome, NodeInPass, Stmt, Visibility,
+    AppliedAttribute, BlockStmt, CodeAnnotation, CodePass, CompileTimeForm, DeclarationNode, Directive, DirectiveArgKind, DirectiveNode, ExpressionNode, FormEntries, FunctionDecl, ImplBlock, ImportDecl, ItemInPass, ItemsOfCode, MacroDecl, MethodDecl, NamesToCome, NodeInPass, Stmt, Visibility,
 };
 import compiler::diag::{ Applicability, CheckAround, Diagnostic, DiagnosticSink, DiagnosticSnapshot, ErrorCode, find_best_candidate, ForPass, SourceSpan, Suggestion, SuggestionPart };
 import compiler::modules::{ ModuleGraph, ModuleInfo, ModulePath, ModuleSpellingMatch, SourceContext };
@@ -305,6 +305,12 @@ type struct LeftLine {
     put:          PutCode*;
 }
 
+/// A member that an implementation which waits gives a type, and where it is written.
+type struct MemberToCome {
+    name:    SymbolStr;
+    written: SourceSpan;
+}
+
 /// The types that forms which are not decided may give a method or a trait.
 type struct GivenLater {
     /// Whether it may be any type.
@@ -397,6 +403,8 @@ type struct NameContext {
     bodies_left:   [LeftBody];
     /// The definitions of the items that wait for a later round.
     waiting: HashSet<DefKey>;
+    /// What the implementations that wait for one give each type.
+    members_to_come: HashMap<DefKey, [MemberToCome]>;
     /// What code that ran while declaring needed, and was not declared yet.
     needed:  [DefId];
     /// What `This` means in each method that an attribute is on, whose code may give the
@@ -406,14 +414,14 @@ type struct NameContext {
     private library: LibraryNames*;
 
     static new(source: mut SourceContext*) -> NameContext {
-        const resolutions: mut Resolutions* = new Resolutions::new();
+        const resolutions: mut Resolutions* = new Resolutions::new(source.defs);
         return NameContext {
             source: source, diagnostics: source.diagnostics, module_graph: source.module_graph, intern_table: source.intern_table, defs: source.defs,
             resolutions: resolutions, declared: new Declared::new(source.defs, resolutions),
             resolver: new Resolver::new(source.intern_table, source.defs, source.module_graph), pass: CodePass::as_written(),
             entry_fn: DefId::invalid(), written_main: DefId::invalid(), test_starts: HashMap::<DefKey, DefId>::new(), lang_claims: [], alias_decls: [], alias_paths: [],
             open_imports: HashMap::<u64, [BoundImport]>::new(), left_lines: [], left_out: [], never_decided: OpenNames::new(), is_in_form: false, named_by_forms: HashMap::<u64, [DefId]>::new(), waiting_attributes: HashMap::<u64, WaitingAttribute>::new(), of_refused: OpenNames::new(), has_undecided: false, given_later: GivenLater::none(), unjudged: HashSet::<DefKey>::new(), unreplaced: HashSet::<DefKey>::new(), follow_ups: 0, undeclared_attributes: [], code_parameters: HashMap::<SymbolKey, CodeAnnotation*>::new(),
-            given_names: GivenNames::Known, blocks_given: [], leaves_bodies: false, bodies_left: [], waiting: HashSet::<DefKey>::new(), needed: [], this_in: HashMap::<DefKey, ThisMeaning>::new(), library: null,
+            given_names: GivenNames::Known, blocks_given: [], leaves_bodies: false, bodies_left: [], waiting: HashSet::<DefKey>::new(), members_to_come: HashMap::<DefKey, [MemberToCome]>::new(), needed: [], this_in: HashMap::<DefKey, ThisMeaning>::new(), library: null,
         };
     }
 
@@ -781,6 +789,36 @@ type struct NameContext {
     /// Whether `definition`, or what it is declared in, is that of an item that
     /// waits.
     is_waiting(&this, definition: DefId) -> boolean { return this.is_among(&this.waiting, definition); }
+
+    /// Say that `block`, as it is in `pass`, gives `type_` its methods and constants in a
+    /// later round.
+    note_members_to_come(mut &this, type_: DefId, block: ImplBlock*, pass: CodePass) -> void {
+        if (!type_.is_valid()) { return; }
+        const coming: mut &[MemberToCome] = this.members_to_come.get_or_insert(this.defs.table_key(type_), []);
+        for (listed in block.constants.iterate_references()) {
+            const (constant, within): (DeclarationNode*, CodePass) = listed.at(pass);
+            coming.push(MemberToCome { name: DeclarationNode::var_of(constant).name.spelling(within), written: within.at(constant.name_span) });
+        }
+        for (listed in block.methods.iterate_references()) {
+            const (method, within): (DeclarationNode*, CodePass) = listed.at(pass);
+            const written: MethodDecl* = DeclarationNode::method_of(method);
+            if (written == null || written.func == null) { continue; }
+            coming.push(MemberToCome { name: DeclarationNode::fn_of(written.func).name.spelling(within), written: within.at(written.func.name_span) });
+        }
+    }
+
+    /// Where the member `name` is written that an implementation which waits gives
+    /// `type_`; none for no such member.
+    member_to_come(&this, type_: DefId, name: SymbolStr) -> Option<SourceSpan> {
+        if (!type_.is_valid()) { return Option::None; }
+        match (this.members_to_come.get_reference(&this.defs.table_key(type_))) {
+            Option::Some(coming) => {
+                for (each in coming.iterate_references()) { if (each.name.id == name.id) { return Option::Some(each.written); } }
+            }
+            Option::None         => { }
+        }
+        return Option::None;
+    }
 
     /// Whether `definition`, or what it is declared in, is among `items`.
     is_among(&this, items: &HashSet<DefKey>, definition: DefId) -> boolean {

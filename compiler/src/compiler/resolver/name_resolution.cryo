@@ -6536,10 +6536,25 @@ type struct NameDeclarationPass {
 
 }
 
+/// What an implementation gives methods to.
+type struct MethodsFor with [Clone] {
+    /// The type; invalid for one that has no declaration, and for no implementation.
+    type_:       DefId;
+    /// Whether code may come to one of the methods and name nothing that says so: they
+    /// are given to a type that is written without a declaration, to any type, or
+    /// under another name for one.
+    is_for_unnamed: boolean;
+
+    static none() -> MethodsFor { return MethodsFor { type_: DefId::invalid(), is_for_unnamed: false }; }
+}
+
 /// The body of a function that is resolved apart from it, until it is lowered.
 type struct WaitingBody {
     body:        LeftBody;
+    /// The function, which is invalid for a method that an implementation of a trait
+    /// gives, and what the implementation is for.
     function_:   DefId;
+    given_to:    MethodsFor;
     /// Whether each name in it is answered; what it names, and what of that a form
     /// may still give another meaning, as in `OpenItem`.
     is_resolved: boolean = false;
@@ -6998,7 +7013,7 @@ type struct NameResolutionPass {
             if (is_known) { NameResolutionPass::keep_named(ctx, open, end, pass); }
             const is_left: boolean = is_known || leaves_bodies || (only_let_go && open.lacks_bodies);
             open.lacks_bodies = false;
-            if (!open.is_resolved && unknown == UnknownName::Waits && is_left) { NameResolutionPass::leave_bodies(ctx, &resolver, open, is_known, pass); }
+            if (!open.is_resolved && unknown == UnknownName::Waits && is_left) { NameResolutionPass::leave_bodies(ctx, &resolver, open, is_known, place, pass); }
             if (!is_known && unknown == UnknownName::Unsaid && open.is_wanted && !only_follows) {
                 resolver.resolve_item(open.item);
                 open.is_resolved = true;
@@ -7028,7 +7043,7 @@ type struct NameResolutionPass {
     /// it waits for: the rest of it is resolved for good, and each body when it can be.
     /// Where a form may give a name in the rest another meaning, one that `is_known`
     /// whole waits as it is, and any other without its bodies.
-    private static leave_bodies(ctx: mut NameContext*, resolver: mut &NameResolver, open: mut &OpenItem, is_known: boolean, pass: CodePass) -> void {
+    private static leave_bodies(ctx: mut NameContext*, resolver: mut &NameResolver, open: mut &OpenItem, is_known: boolean, place: Option<PlacedNames>, pass: CodePass) -> void {
         if (CompileTimeForm::in_place_of(open.item) != null) { return; }
         const trial: NameTrial = ctx.begin_trial();
         ctx.blocks_given.clear();
@@ -7044,9 +7059,10 @@ type struct NameResolutionPass {
         if (open.lacks_bodies) { return; }
         mut left: [LeftBody] = [];
         mem::swap(&left, &ctx.bodies_left);
+        const given_to: MethodsFor = NameResolutionPass::gives_methods_to(ctx, open.item, place, pass);
         for (body in left) {
             ctx.resolutions.leave_body(body.node());
-            mut waiting: WaitingBody = WaitingBody { body: body, function_: ctx.resolutions.definition(body.node()), named: NamedDefinitions::none() };
+            mut waiting: WaitingBody = WaitingBody { body: body, function_: ctx.resolutions.definition(body.node()), given_to: given_to, named: NamedDefinitions::none() };
             NameResolutionPass::resolve_left(ctx, &waiting, UnknownName::Waits);
             open.bodies.push(waiting);
         }
@@ -7147,7 +7163,22 @@ type struct NameResolutionPass {
     static implements_for(ctx: NameContext*, item: Node, place: Option<PlacedNames>, pass: CodePass) -> DefId {
         const declaration: DeclarationNode* = item.as_decl();
         const block: ImplBlock* = if (declaration == null) { null } else { DeclarationNode::impl_of(declaration) };
-        return if (block == null) { DefId::invalid() } else { NameResolutionPass::type_named(ctx, block.target_type.spelling(pass), place) };
+        if (block == null) { return DefId::invalid(); }
+        const target: SymbolStr = block.target_type.spelling(pass);
+        const named: DefId = NameResolutionPass::type_named(ctx, target, place);
+        return if (!named.is_valid() && ResBase::is_primitive_spelling(ctx.intern_table.resolve(target))) { ctx.defs.primitive(target) } else { named };
+    }
+
+    /// What `item`, of the module stood in, gives methods to in `pass`.
+    static gives_methods_to(ctx: NameContext*, item: Node, place: Option<PlacedNames>, pass: CodePass) -> MethodsFor {
+        const declaration: DeclarationNode* = item.as_decl();
+        const block: ImplBlock* = if (declaration == null) { null } else { DeclarationNode::impl_of(declaration) };
+        if (block == null) { return MethodsFor::none(); }
+        const declared: DefId = NameResolutionPass::type_named(ctx, block.target_type.spelling(pass), place);
+        return MethodsFor {
+            type_: NameResolutionPass::implements_for(ctx, item, place, pass),
+            is_for_unnamed: !declared.is_valid() || NameResolutionPass::alias_decl(ctx, declared) != null,
+        };
     }
 
     /// The type that `name` names at `place` in the module stood in; invalid where
