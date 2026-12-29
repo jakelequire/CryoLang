@@ -17,7 +17,7 @@ import compiler::names::{ DeclName, DefId, DefTable, InternTable, SymbolID, Symb
 import compiler::types::{
     ArrayType, AssocProjectionType, EnumType, EnumVariantInfo, FieldInfo, FloatKind, FunctionTemplateType, FunctionType, GenericParamType, InstantiatedType,
     IntegerKind, ObjectType, OptionalType, PointerType, ReferenceType, RefMutability, StructType, TraitType, TupleType, Type, TypeAliasType, TypeData, TypeKind,
-    TypeRef, TypeRefs,
+    TypeRef, TypeRefs, VolatileType,
 };
 import compiler::utils::{ Log, LogArea, LogLevel, OrderedJobs };
 import std::core::option::{ Option };
@@ -586,6 +586,43 @@ public:
         return ref;
     }
 
+    /// Get or create the type of a volatile place holding a `held`; `held`
+    /// itself where it is one already.
+    get_volatile_of(mut &this, held: TypeRef) -> TypeRef {
+        if (this.kind_of(held) == TypeKind::Volatile) { return held; }
+        mut ops: [TypeRef] = [held];
+
+        const hit: TypeRef = this.intern_find(TypeKind::Volatile, 0, 0, &ops);
+        if (hit.is_valid()) { return hit; }
+
+        const ref: TypeRef = this.alloc_type(TypeData::Volatile(VolatileType::new(held)));
+        this.intern_record(TypeKind::Volatile, 0, 0, &ops, ref);
+        return ref;
+    }
+
+    /// The type of the value a place of type `ty` holds: what a `volatile`
+    /// one was declared of, and `ty` for every other.
+    value_held(&this, ty: TypeRef) -> TypeRef {
+        const t: Type* = this.lookup(ty);
+        return if (t != null && t.kind == TypeKind::Volatile) { t.as_volatile().held } else { ty };
+    }
+
+    /// Whether one instruction reads or writes a value of type `held`, as a
+    /// volatile place requires; none where a type parameter or a type with no
+    /// parts yet says.
+    is_one_access(&this, held: TypeRef) -> Option<boolean> {
+        const t: Type* = this.lookup(this.concrete(held));
+        if (t == null) { return Option::None; }
+        return match (t.kind) {
+            TypeKind::Int       => { Option::Some(t.int_kind().widest_bit_width() <= 64) }
+            TypeKind::Float | TypeKind::Bool | TypeKind::Char | TypeKind::String | TypeKind::Pointer | TypeKind::Function => { Option::Some(true) }
+            TypeKind::Reference => { Option::Some(!t.is_wide_reference()) }
+            TypeKind::Enum      => { Option::Some(t.as_enum().is_simple_enum()) }
+            TypeKind::GenericParam | TypeKind::AssocProjection | TypeKind::InstantiatedType | TypeKind::Error => { Option::None }
+            _                   => { Option::Some(false) }
+        };
+    }
+
     /// Get or create an optional type wrapping the given type.
     get_optional_of(mut &this, wrapped: TypeRef) -> TypeRef {
         mut ops: [TypeRef] = [wrapped];
@@ -836,6 +873,12 @@ public:
                 if (inner == r.referent) { return ty; }
                 return this.get_reference_to(inner, r.mutability);
             }
+            TypeKind::Volatile => {
+                const held: TypeRef = t.as_volatile().held;
+                const inner: TypeRef = this.substitute_assoc_slot(held, trait_ty, trait_args, slot, repl);
+                if (inner == held) { return ty; }
+                return this.get_volatile_of(inner);
+            }
             TypeKind::Array => {
                 const a: ArrayType* = t.as_array();
                 const inner: TypeRef = this.substitute_assoc_slot(a.element, trait_ty, trait_args, slot, repl);
@@ -905,6 +948,7 @@ public:
             }
             TypeKind::Pointer   => { return this.mentions_this_outside_projection(t.as_pointer().pointee); }
             TypeKind::Reference => { return this.mentions_this_outside_projection(t.as_reference().referent); }
+            TypeKind::Volatile  => { return this.mentions_this_outside_projection(t.as_volatile().held); }
             TypeKind::Array     => { return this.mentions_this_outside_projection(t.as_array().element); }
             TypeKind::Optional  => { return this.mentions_this_outside_projection(t.as_optional().wrapped); }
             TypeKind::Tuple => {
@@ -1323,7 +1367,7 @@ public:
         const t: Type* = this.lookup(ty);
         if (t == null) { return 0; }
         return match (t.kind) {
-            TypeKind::Pointer | TypeKind::Reference | TypeKind::Array | TypeKind::Optional => { 1 }
+            TypeKind::Pointer | TypeKind::Reference | TypeKind::Volatile | TypeKind::Array | TypeKind::Optional => { 1 }
             TypeKind::Tuple    => { t.as_tuple().elements.length() }
             TypeKind::Function => { 1 + t.as_function().param_types.length() }
             TypeKind::Object   => { t.as_object().args.length() }
@@ -1338,6 +1382,7 @@ public:
         return match (t.kind) {
             TypeKind::Pointer   => { t.as_pointer().pointee }
             TypeKind::Reference => { t.as_reference().referent }
+            TypeKind::Volatile  => { t.as_volatile().held }
             TypeKind::Array     => { t.as_array().element }
             TypeKind::Optional  => { t.as_optional().wrapped }
             TypeKind::Tuple     => { t.as_tuple().elements[part] }
@@ -1449,8 +1494,9 @@ public:
     /// types, and a header's `char*` against another binding's `u8*`, are
     /// the same; an `i32` against an `i64` is not.
     same_at_the_c_boundary(&this, left: TypeRef, right: TypeRef) -> boolean {
-        const l: TypeRef = this.follow_alias(left);
-        const r: TypeRef = this.follow_alias(right);
+        // How a place is read and written is no part of what C is given.
+        const l: TypeRef = this.follow_alias(this.value_held(this.follow_alias(left)));
+        const r: TypeRef = this.follow_alias(this.value_held(this.follow_alias(right)));
         if (l.key() == r.key()) { return true; }
         const lt: Type* = this.lookup(l);
         const rt: Type* = this.lookup(r);
@@ -1576,6 +1622,10 @@ public:
             this.frame_borrowing_closures(t.as_reference().referent, out);
             return;
         }
+        if (t.kind == TypeKind::Volatile) {
+            this.frame_borrowing_closures(t.as_volatile().held, out);
+            return;
+        }
         if (t.kind == TypeKind::Array) {
             this.frame_borrowing_closures(t.as_array().element, out);
             return;
@@ -1631,6 +1681,7 @@ public:
         }
         if (t.kind == TypeKind::Pointer)   { return this.holds_thread_scope(t.as_pointer().pointee); }
         if (t.kind == TypeKind::Reference) { return this.holds_thread_scope(t.as_reference().referent); }
+        if (t.kind == TypeKind::Volatile)  { return this.holds_thread_scope(t.as_volatile().held); }
         if (t.kind == TypeKind::Array)     { return this.holds_thread_scope(t.as_array().element); }
         if (t.kind == TypeKind::Optional)  { return this.holds_thread_scope(t.as_optional().wrapped); }
         if (t.kind == TypeKind::Tuple) {
@@ -1700,6 +1751,9 @@ public:
         }
         if (t.kind == TypeKind::Reference) {
             return this.is_self_growing_instantiation(t.as_reference().referent, owner, inside_other);
+        }
+        if (t.kind == TypeKind::Volatile) {
+            return this.is_self_growing_instantiation(t.as_volatile().held, owner, inside_other);
         }
         if (t.kind == TypeKind::Array) {
             return this.is_self_growing_instantiation(t.as_array().element, owner, inside_other);
@@ -1901,7 +1955,7 @@ public:
     /// alone (`compound_spelled`).
     static is_compound(kind: TypeKind) -> boolean {
         return match (kind) {
-            TypeKind::Pointer | TypeKind::Reference | TypeKind::Array | TypeKind::Optional
+            TypeKind::Pointer | TypeKind::Reference | TypeKind::Volatile | TypeKind::Array | TypeKind::Optional
             | TypeKind::Tuple | TypeKind::Function => { true }
             _                                      => { false }
         };
@@ -1914,6 +1968,10 @@ public:
         return match (ty.kind) {
             TypeKind::Pointer   => { this.spell_pointer(ty.as_pointer(), parts[0]) }
             TypeKind::Reference => { "&" + parts[0] }
+            // `volatile u8*` points at a `volatile u8`: a pointer held in a
+            // volatile place is grouped.
+            TypeKind::Volatile if (this.kind_of(ty.as_volatile().held) == TypeKind::Pointer) => { "volatile (" + parts[0] + ")" }
+            TypeKind::Volatile  => { "volatile " + this.grouped(ty.as_volatile().held, parts[0]) }
             TypeKind::Array     => { ty.as_array().spelled(parts[0]) }
             TypeKind::Optional  => { this.grouped(ty.as_optional().wrapped, parts[0]) + "?" }
             TypeKind::Tuple     => { "(" + parts.join(", ").into_raw() + ")" }
@@ -1981,7 +2039,7 @@ public:
             if (t.kind.is_primitive()) { n_primitives += 1; }
             if (t.kind == TypeKind::Pointer || t.kind == TypeKind::Reference ||
                 t.kind == TypeKind::Array || t.kind == TypeKind::Function ||
-                t.kind == TypeKind::Tuple || t.kind == TypeKind::Optional) {
+                t.kind == TypeKind::Tuple || t.kind == TypeKind::Optional || t.kind == TypeKind::Volatile) {
                 n_compound += 1;
             }
             if (t.kind == TypeKind::Struct ||
@@ -2001,7 +2059,7 @@ public:
             }
         }
 
-        Log::trace(LogArea::Types, f"type summary: {n_primitives} primitive, {n_compound} compound (pointer, reference, array, function, tuple, optional), {n_user} user-defined (struct, enum, trait, alias), {n_generic} generic (parameters and function templates), {n_instantiated} instantiated ({n_resolved_inst} resolved), {this.types.length()} total");
+        Log::trace(LogArea::Types, f"type summary: {n_primitives} primitive, {n_compound} compound (pointer, reference, array, function, tuple, optional, volatile), {n_user} user-defined (struct, enum, trait, alias), {n_generic} generic (parameters and function templates), {n_instantiated} instantiated ({n_resolved_inst} resolved), {this.types.length()} total");
 
         // One structural interner covers ptr/ref/array/optional/fn/tuple/
         // assoc-projection/instantiation; per-kind counts are in the type
@@ -2120,6 +2178,7 @@ public:
             return r.mutability.to_string();
         }
         if (ty.kind == TypeKind::Array) { return "fixed"; }
+        if (ty.kind == TypeKind::Volatile) { return "volatile"; }
         if (ty.kind == TypeKind::Function) {
             const f: FunctionType* = ty.as_function();
             return if (f.is_variadic) { "variadic" } else { "" };
@@ -2148,6 +2207,10 @@ public:
             const o: OptionalType* = ty.as_optional();
             const inner: string = this.resolve_display_name(o.wrapped);
             return fmt::format("-> %s (#%lu)", inner, o.wrapped.key()).into_raw();
+        }
+        if (ty.kind == TypeKind::Volatile) {
+            const held: TypeRef = ty.as_volatile().held;
+            return fmt::format("-> %s (#%lu)", this.resolve_display_name(held), held.key()).into_raw();
         }
         if (ty.kind == TypeKind::Function) {
             const f: FunctionType* = ty.as_function();

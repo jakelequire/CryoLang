@@ -88,7 +88,7 @@ A member position is never a declaration or an operator, so the keyword is unamb
 
 The exceptions are the keywords a member position reads *first*: `public`, `internal` and `private` open a visibility label, `static` and `async` are member modifiers, and `protected`, `virtual` and `override` are read there to be refused (`E0117`). A field with one of those eight names cannot be declared, and a C struct carrying one still needs a `![repr(C)]` shadow struct.
 
-A **binding** is the other way round. A statement that begins with a keyword opening a declaration is parsed as that declaration, so a local named by one could never be assigned or called through: `module = q;` is not an assignment. The 21 keywords that open a declaration - `function`, `macro`, `const`, `mut`, `type`, `struct`, `class`, `enum`, `trait`, `import`, `module`, `extern`, `implement`, `public`, `internal`, `private`, `protected`, `namespace`, `intrinsic`, `static`, `async` - therefore cannot name a variable, a parameter, a pattern binding or a destructured local (`E0100`): a keyword is never an identifier. The same holds for the 23 keywords a statement or an expression begins with - `if`, `while`, `do`, `loop`, `for`, `match`, `return`, `break`, `continue`, `unsafe`, `asm`, `true`, `false`, `null`, `this`, `new`, `sizeof`, `alignof`, `typeof`, `delete`, `await`, `yield`, `move` - since every bare use of such a name reads as the keyword: `delete()` is the delete operator and `match;` the head of a match. A **free function** is named bare too, so neither group names one; a method, reached only after `.` or `::`, may take any of them (`Router.delete`). `this` stays a parameter name: it is the by-value receiver. A scalar type's name - `i8` through `i128`, `u8` through `u128`, `isize`, `usize`, `f32`, `f64`, `char`, `boolean` - names no variable, parameter, pattern binding or destructured local either (`E0100`): such a value would stand in front of the type wherever the type is written bare, so `i8::MIN` would look its path up in the value, and a type's name always means the type. The 4 words reserved for future use - `auto`, `unsigned`, `tuple`, `optional` - name nothing either (`E0100`): a program that named something by one would change meaning when the form it is kept for arrives. Keywords that open nothing and are kept for nothing (`default`, `string`) remain legal names, and so do the alias keywords (`int`, `float`, ...), which also name modules; a destructuring shorthand over a field named by one of these keywords needs a rename: `const { type: t }: S = s;`.
+A **binding** is the other way round. A statement that begins with a keyword opening a declaration is parsed as that declaration, so a local named by one could never be assigned or called through: `module = q;` is not an assignment. The 21 keywords that open a declaration - `function`, `macro`, `const`, `mut`, `type`, `struct`, `class`, `enum`, `trait`, `import`, `module`, `extern`, `implement`, `public`, `internal`, `private`, `protected`, `namespace`, `intrinsic`, `static`, `async` - therefore cannot name a variable, a parameter, a pattern binding or a destructured local (`E0100`): a keyword is never an identifier. The same holds for the 23 keywords a statement or an expression begins with - `if`, `while`, `do`, `loop`, `for`, `match`, `return`, `break`, `continue`, `unsafe`, `asm`, `true`, `false`, `null`, `this`, `new`, `sizeof`, `alignof`, `typeof`, `delete`, `await`, `yield`, `move` - since every bare use of such a name reads as the keyword: `delete()` is the delete operator and `match;` the head of a match. A **free function** is named bare too, so neither group names one; a method, reached only after `.` or `::`, may take any of them (`Router.delete`). `this` stays a parameter name: it is the by-value receiver. A scalar type's name - `i8` through `i128`, `u8` through `u128`, `isize`, `usize`, `f32`, `f64`, `char`, `boolean` - names no variable, parameter, pattern binding or destructured local either (`E0100`): such a value would stand in front of the type wherever the type is written bare, so `i8::MIN` would look its path up in the value, and a type's name always means the type. The 4 words reserved for future use - `auto`, `unsigned`, `tuple`, `optional` - name nothing either (`E0100`): a program that named something by one would change meaning when the form it is kept for arrives. `volatile` opens a type, which may stand where an argument does, and names nothing either (`E0100`). Keywords that open nothing and are kept for nothing (`default`, `string`) remain legal names, and so do the alias keywords (`int`, `float`, ...), which also name modules; a destructuring shorthand over a field named by one of these keywords needs a rename: `const { type: t }: S = s;`.
 
 ```cryo
 const module: i32 = 42;                  // error[E0100]: expected a variable name, found `module`, which is a reserved word
@@ -127,7 +127,7 @@ function main() -> i32 {
 | `return`     | `export`        |             | `unsafe`    |                   |                |                         |
 | `asm`        | `static_assert` |             | `move`      |                   |                |                         |
 |              | `union`         |             | `async`     |                   |                |                         |
-|              | `default`       |             |             |                   |                |                         |
+|              | `default`       |             | `volatile`  |                   |                |                         |
 
 `class`, `protected`, `virtual` (outside a trait object's type), `override` and `default` open
 no form of the language: they are reserved, so a declaration or member written with one is
@@ -6470,6 +6470,43 @@ function main() -> i32 {
     return 0;
 }
 ```
+
+### 14.5 Volatile Places
+
+Some memory answers when it is read or acts when it is written: a device's registers, a word an interrupt handler changes. The optimizer takes a program's memory to be the program's own, so it leaves out a write that a later one covers, reads once what is read twice, and drops a read nothing uses. `volatile`, written on the type of a place, says that every read and write of that place counts.
+
+```cryo
+type struct Uart {
+    data:   volatile u32;
+    status: volatile u32;
+}
+
+function send(uart: mut &Uart, byte: u32) -> void {
+    while ((uart.status & 1) == 0) { }   // reads the register on every turn
+    uart.data = byte;                    // one write, never left out
+}
+
+function clear(register: mut volatile u32*) -> void {
+    unsafe { *register = 0; }
+}
+
+function main() -> i32 {
+    mut uart: Uart = Uart { data: 0, status: 1 };
+    send(&uart, 65);
+    clear(&uart.data);
+    return uart.data as i32;
+}
+```
+
+**Where it stands.** `volatile T` is the type of a place, never of a value. It is written on a field, a `mut` global, the element of a fixed array (`[volatile u32; 4]`), and on what a pointer or a reference leads to. A local, a parameter, a result and a constant have no such type (`E0254`). A `*` binds after it: `volatile u32*` is a pointer to a volatile place, read-only as any `T*` is, `mut volatile u32*` one that is written through, and `volatile (u32*)` a volatile place holding a pointer.
+
+**What it is of.** One instruction reads or writes the place, so `T` is an integer of up to 64 bits, a float, a `boolean`, a `char`, a pointer, or an enum whose variants carry nothing. A struct, an array, a `u128` is refused (`E0254`); mark its fields or its elements. Of a type parameter, `volatile T` is judged for the types it is used with, at the read or write.
+
+**What an access is.** Reading the place gives a plain `T`, by one load, made even where nothing uses the value: the statement `*register;` reads. Writing it is one store. `place += x` and `place++` are one load and one store. Volatile accesses are made in the order the program makes them. A value with volatile places inside it is made, and moved, as any other value is: only an access that names the place is one of these, so the first contents of a struct literal are written like ordinary memory. Such a struct is not `Copy`.
+
+**Its address.** `&place` is a `&volatile T`. It is passed where a `&volatile T` or a `volatile T*` is taken, and never as a `&T` or a `T*`, through which the place would be read and written as ordinary memory (`E0214`, `E0200`); `as` makes such a pointer where the program means it. The other way is free: a `&T` or a `T*` is given where a volatile one is wanted. Passing `place` itself to a `&T` parameter reads it and lends the value read. A `mut &T` parameter or receiver would write to that value and not to the place, so it is refused (`E0254`), and so are a slice of volatile elements, a `for` loop over them, and a pattern that reads a volatile field.
+
+**What it is not.** A volatile access is not atomic, and orders nothing but the other volatile accesses: another thread, and ordinary memory a device reads by itself, need an atomic operation or a fence as well. While a program is interpreted, or run while compiling, nothing outside it changes its memory, so a volatile place is an ordinary one. A C header's `volatile` is not carried into the declarations made from it: declare the struct in Cryo, or cast the pointer.
 
 ---
 

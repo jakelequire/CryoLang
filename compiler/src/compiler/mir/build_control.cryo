@@ -12,7 +12,7 @@ import compiler::mir::{
     BuildLoop, MirAssembly, MirAssemblyOperand, MirAssemblyValue, MirBlockId, MirBuilder, MirLocalId, MirOperand, MirPlace, MirProjection, MirRvalue,
     MirStatementKind, MirStaticSwitch, MirStaticTarget, MirStaticTest, MirSwitch, MirSwitchTarget, MirTerminatorKind, ScheduledKind,
 };
-import compiler::types::{ TypeKind, TypeRef };
+import compiler::types::{ RefMutability, TypeKind, TypeRef };
 import std::core::intrinsics;
 
 implement struct MirBuilder {
@@ -117,6 +117,11 @@ implement struct MirBuilder {
             return;
         }
         const place: MirPlace = this.place(target, this.has_effect(value));
+        if (this.arena.kind_of(held) == TypeKind::Volatile) {
+            const given: MirOperand = this.operand(value, false);
+            this.write_volatile(place, held, given);
+            return;
+        }
         const computed: boolean = this.is_open(this.expression(value).scope) && match (&this.expression(value).kind) {
             ThirExpressionKind::Call(_) | ThirExpressionKind::Block(_) | ThirExpressionKind::If(_) | ThirExpressionKind::Match(_)
             | ThirExpressionKind::StaticMatch(_) => { false }
@@ -125,6 +130,12 @@ implement struct MirBuilder {
         // What a call or a choice makes is whole before any of it is stored.
         const stored: MirRvalue = if (computed) { this.rvalue(value) } else { MirRvalue::Use(this.operand(value, false)) };
         this.assign(place, stored);
+    }
+
+    /// Write `value` to `place`, a volatile place of type `held`.
+    private write_volatile(mut &this, place: MirPlace, held: TypeRef, value: MirOperand) -> void {
+        const address: MirOperand = this.computed(this.arena.get_pointer_to(held), MirRvalue::AddressOf(place));
+        this.push(MirStatementKind::VolatileWrite(address, value));
     }
 
     /// Whether a store in `place` releases what was there: in a local or a
@@ -371,10 +382,27 @@ implement struct MirBuilder {
 
     assembly(mut &this, written: &ThirAssembly) -> void {
         mut operands: [MirAssemblyOperand] = [];
+        // A volatile place gets what the assembly gives by a write of its own.
+        mut volatile_places: [MirPlace] = [];
+        mut results: [MirPlace] = [];
+        mut held_as: [TypeRef] = [];
         for (mut i: i64 = 0; i < written.operands.length(); i++) {
             const id: ExpressionId = written.operands[i].expression;
             const value: MirAssemblyValue = match (written.operands[i].direction) {
                 AsmOpDir::In    => { MirAssemblyValue::Read(this.operand(id, true)) }
+                _ if (this.arena.kind_of(this.type_of(id)) == TypeKind::Volatile) => {
+                    const place: MirPlace = this.place(id, true);
+                    const result: MirPlace = MirPlace::of(this.unscheduled(this.arena.value_held(this.type_of(id))));
+                    const is_read: boolean = match (written.operands[i].direction) { AsmOpDir::InOut => { true } _ => { false } };
+                    if (is_read) {
+                        const reference: TypeRef = this.arena.get_reference_to(this.type_of(id), RefMutability::Immutable);
+                        this.assign(result.same(), MirRvalue::VolatileRead(this.computed(reference, MirRvalue::AddressOf(place.same()))));
+                    }
+                    volatile_places.push(place);
+                    results.push(result.same());
+                    held_as.push(this.type_of(id));
+                    if (is_read) { MirAssemblyValue::ReadWrite(result) } else { MirAssemblyValue::Write(result) }
+                }
                 AsmOpDir::Out   => { MirAssemblyValue::Write(this.place(id, true)) }
                 AsmOpDir::InOut => { MirAssemblyValue::ReadWrite(this.place(id, true)) }
             };
@@ -386,5 +414,6 @@ implement struct MirBuilder {
             dialect: written.dialect, pieces: written.pieces.map((piece: &AssemblyPiece) -> AssemblyPiece { return *piece; }),
             operands: operands, clobbers: written.clobbers.map((clobber: &string) -> string { return *clobber; }),
         }));
+        for (mut i: i64 = 0; i < results.length(); i++) { this.write_volatile(volatile_places[i].same(), held_as[i], MirOperand::Copy(results[i].same())); }
     }
 }
