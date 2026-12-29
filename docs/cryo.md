@@ -7452,6 +7452,8 @@ function main() -> i32 { return exact() + both() - 15; }
 
 **Several of them.** They replace in the order they are written, so `#original()` of a lower one calls what the one above it left, and the lowest runs first: `both` gives `5 * 2 + 1`.
 
+**The order does not matter.** Code that runs while compiling and calls a function waits until its attributes have given it its body, wherever the two are written. There is no answer where what decides the body calls that function itself, through another function or through a constant, or where two attributes each call the function that the other is on. That is refused (`E0650`), with each step of the circle.
+
 **Changing the body.** `target.body` is the body the function is written with, as a `#block`. It can be looked at and changed like any other piece of code ([section 3.3](#33-looking-at-the-program)), and `($target.body)` puts it in the new one, where it reaches the function's own parameters by their names:
 
 ```cryo
