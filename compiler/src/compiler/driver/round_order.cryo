@@ -8,7 +8,8 @@
 /// code may only be told of, and then without what may only give a name another
 /// meaning.  Where each still waits for more, one that lacks a name goes after those
 /// that lack none, and the code in it runs in the order it is written: what the first
-/// declares is there for the next.
+/// declares is there for the next.  What waits for such a knot, and not the knot for it,
+/// is held until that is done.
 
 namespace compiler::driver::round_order;
 
@@ -44,6 +45,8 @@ private:
     needs:      [[RoundNeed]];
     /// Whether each cannot go ahead in this round, whatever else does.
     is_blocked: [boolean];
+    /// Whether each of those that are blocked could go ahead, and only comes after a knot.
+    is_held:    [boolean];
     /// Whether each stands for what it waits for, and is no work itself.
     is_group:   [boolean];
     /// Whether code runs to say what each declares.
@@ -52,13 +55,14 @@ private:
     sources:    [[i64]];
 
 public:
-    static new() -> RoundOrder { return RoundOrder { needs: [], is_blocked: [], is_group: [], is_run: [], sources: [] }; }
+    static new() -> RoundOrder { return RoundOrder { needs: [], is_blocked: [], is_held: [], is_group: [], is_run: [], sources: [] }; }
 
     /// Add an item, which goes ahead only after this round where it `is_blocked`, and
     /// for which code runs where it `is_run`.  Its position.
     add(mut &this, is_blocked: boolean, is_run: boolean) -> i64 {
         this.needs.push([]);
         this.is_blocked.push(is_blocked);
+        this.is_held.push(false);
         this.is_group.push(false);
         this.is_run.push(is_run);
         this.sources.push([]);
@@ -88,15 +92,26 @@ public:
         this.block_what_needs_blocked(NeedKind::Must);
         const cannot: [boolean] = this.is_blocked.clone();
         this.block_what_needs_blocked(NeedKind::Reaches);
-        const going: [boolean] = this.going_ahead();
-        if (this.has_work(&going)) { return going; }
+        const free: [boolean] = this.going_ahead(false);
+        if (this.has_work(&free)) { return free; }
+        // Those that wait for each other go before what waits for them and not they for it.
         this.is_blocked = cannot.clone();
-        // Those that wait for each other only for what they may reach go by what they name.
-        for (weakest in [NeedKind::Reaches, NeedKind::Lacks]) { this.hold_what_comes_after(weakest); }
-        const first: [boolean] = this.going_ahead();
-        if (this.has_work(&first)) { return first; }
+        this.hold_what_comes_after(NeedKind::May);
+        const held: [boolean] = this.is_blocked.clone();
+        for (without in [&held, &cannot]) {
+            for (mut i: i64 = 0; i < cannot.length(); i++) { this.is_held[i] = (*without)[i] && !cannot[i]; }
+            this.is_blocked = without.clone();
+            this.block_what_needs_blocked(NeedKind::Reaches);
+            const going: [boolean] = this.going_ahead(true);
+            if (this.has_work(&going)) { return going; }
+            this.is_blocked = without.clone();
+            // Those that wait for each other only for what they may reach go by what they name.
+            for (weakest in [NeedKind::Reaches, NeedKind::Lacks]) { this.hold_what_comes_after(weakest); }
+            const first: [boolean] = this.going_ahead(true);
+            if (this.has_work(&first)) { return first; }
+        }
         this.is_blocked = cannot;
-        return this.going_ahead();
+        return this.going_ahead(true);
     }
 
     /// Block each that waits, for no less than `weakest`, for something which comes from an
@@ -131,15 +146,15 @@ public:
         return waited;
     }
 
-    /// Whether each of those that are not blocked goes ahead.
-    private going_ahead(&this) -> [boolean] {
+    /// Whether each of those that are not blocked goes ahead, where one that waits for a
+    /// blocked one and could do without `ignores_blocked`.
+    private going_ahead(&this, ignores_blocked: boolean) -> [boolean] {
         mut levels: [RoundKnots] = [];
         for (weakest in [NeedKind::Told, NeedKind::Meaning, NeedKind::May]) {
             levels.push(this.find_knots(weakest, false));
             if (levels.length() > 1) { levels[levels.length() - 2].take_apart(&levels[levels.length() - 1]); }
         }
-        const ready: [boolean] = this.ready(&levels, false);
-        return if (this.has_work(&ready)) { ready } else { this.ready(&levels, true) };
+        return this.ready(&levels, ignores_blocked);
     }
 
     /// Whether any that is `ready` is work itself.
@@ -263,7 +278,8 @@ public:
                 if (need.kind as i64 > knots.weakest as i64) { return true; }
                 // What the knot around it waits for outside of that was asked there.
                 if (level > 0 && levels[level - 1].of[need.on] != levels[level - 1].of[*member]) { return true; }
-                if (this.is_blocked[need.on]) { return ignores_blocked; }
+                // What is held goes ahead later, and may give a name another meaning then.
+                if (this.is_blocked[need.on]) { return ignores_blocked && (need.kind == NeedKind::Told || !this.is_held[need.on]); }
                 return knots.of[need.on] == k || (!need.is_before && ready[need.on]);
             });
         });

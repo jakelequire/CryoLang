@@ -40,14 +40,14 @@
 
 namespace compiler::driver::rounds;
 
-import compiler::ast::{ AppliedAttribute, CodePass, CompileTimeForm, cryo_alloc_arena_is_active, cryo_alloc_arena_set_active, DeclarationNode, DirectiveNode, FunctionDecl, ImplBlock, ImplementationToCome, ItemsOfCode, Listed, MacroDecl, MethodDecl, NamesToCome, Node, NodeInPass, ProgramNode, Stmt, TraitDecl, VarDecl };
+import compiler::ast::{ AppliedAttribute, CodePass, CompileTimeForm, cryo_alloc_arena_is_active, cryo_alloc_arena_set_active, DeclarationNode, DirectiveNode, ExpressionNode, ExprKind, FunctionDecl, ImplBlock, ImplementationToCome, ItemsOfCode, Listed, MacroDecl, MethodDecl, NamesToCome, Node, NodeInPass, ProgramNode, Stmt, TraitDecl, VarDecl };
 import compiler::declarations::{ ContentDeclarations, FutureDeclarations };
 import compiler::diag::{ Diagnostic, DiagnosticMark, DiagnosticSnapshot, ErrorCode, SourceSpan };
 import compiler::driver::{ CircularWaits, CompilerInstance, CompileTimeRuns, NeedKind, ProgramModules, RoundNeed, RoundOrder };
 import compiler::hir::{ HirCarriedAttribute, HirEntriesOf, HirEnvironmentId, HirItemBeside, HirItemGroup, HirItemList, HirLeftItems, HirLowering, HirModule, HirPlacedEntries, HirProgram, OwnerId };
 import compiler::modules::{ ModulePath };
 import compiler::names::{ DefId, DefKey, DefKind, DefTable, Res, ResBase, ResSlot, SymbolID, SymbolStr };
-import compiler::resolver::{ AskedAs, AskedName, GivenBlock, GivenLater, GivenNames, LeftLine, LeftOutBy, MethodsFor, MissingName, NamedDefinitions, NamedType, NameResolutionPass, NameToCome, OpenItem, PlacedNames, PutCode, ScopeID, StampCheck, TrialEnd, UnknownName, WaitingAttribute, WaitingBody };
+import compiler::resolver::{ AskedAs, AskedName, GivenBlock, GivenLater, GivenNames, LeftLine, LeftOutBy, MethodsFor, MissingName, NamedDefinitions, NamedType, NameResolutionPass, NameToCome, OpenItem, PlacedNames, PutCode, ScopeID, StampCheck, TrialEnd, UnknownName, WaitingAttribute, WaitingBody, WrittenRuns };
 import compiler::typeck::{ BodyChecker, CheckedItems, CompilationContext };
 import compiler::types::{ AskedEarly, ContentsAsked, OpenContents };
 import compiler::utils::{ Log, LogArea, LogLevel, TimeTrace };
@@ -709,6 +709,9 @@ type struct Rounds {
     /// whose value it is made of.
     runs(&this, open: &OpenItem) -> boolean { return Rounds::runs_code(open) || this.names_any(&open.named.by_values, &this.asking); }
 
+    /// Whether code runs to say what `open` declares or, where it is a form, leaves.
+    runs_to_say(&this, open: &OpenItem) -> boolean { return if (CompileTimeForm::in_place_of(open.item) != null) { !this.only_puts(open) } else { this.runs(open) }; }
+
     private static runs_code(open: &OpenItem) -> boolean {
         const declaration: DeclarationNode* = open.item.as_decl();
         return declaration != null && declaration.runs_code;
@@ -978,6 +981,35 @@ type struct Rounds {
         if (attribute == null || !attribute.replaces) { return true; }
         const items: ItemsOfCode* = attribute.body.as_block().items;
         return items == null || !items.list.entries.iterate_references().all((entry: &Node) -> boolean { return entry.as_decl() != null && DeclarationNode::is_replacement(entry.as_decl()); });
+    }
+
+    /// Whether `open` only puts the code of a macro, or of an attribute: no code runs to say
+    /// what it leaves, and what it is given only names types.  So nothing that they are
+    /// given later changes what it leaves.
+    only_puts(&this, open: &OpenItem) -> boolean {
+        const form: CompileTimeForm* = CompileTimeForm::in_place_of(open.item);
+        const code: ExpressionNode* = if (form == null) { null } else { match (*form) { CompileTimeForm::Code(put, _) => { put } _ => { null } } };
+        if (code == null || !open.named.methods.is_empty()) { return false; }
+        const arguments: &[ExpressionNode*] = match (code.kind) {
+            ExprKind::Applied(applied)                       => { &applied.written.used.arguments }
+            ExprKind::Call(called) if (called.calls_macro()) => { &called.arguments }
+            _                                                => { return false; }
+        };
+        if (!arguments.iterate_references().all((argument: &ExpressionNode*) -> boolean { return match (argument.kind) { ExprKind::Identifier(_) | ExprKind::ScopeResolution(_) => { true } _ => { false } }; })) { return false; }
+        mut puts: boolean = false;
+        for (named in open.named.all.iter()) {
+            if (!named.is_valid()) { return false; }
+            match (this.ctx.defs.kind_of(named)) {
+                DefKind::Type | DefKind::Primitive  => { }
+                DefKind::Macro | DefKind::Attribute => {
+                    const runs: WrittenRuns = this.ctx.declared.runs_in(this.ctx.declared.pass_of(named).of(this.ctx.declared.declaration_of(named).id));
+                    if (runs.holds_one || runs.names_later || runs.asks_program) { return false; }
+                    puts = true;
+                }
+                _                                   => { return false; }
+            }
+        }
+        return puts;
     }
 
     /// Keep what the forms not lowered yet declare as left out, for nothing
@@ -2047,7 +2079,7 @@ type struct RoundWaits {
             NameResolutionPass::enter(rounds.ctx.names, held.place.module_index);
             for (open in held.items.iterate_references()) {
                 // One that lacks a name is blocked: whatever may declare it is not there.
-                const at: i64 = waits.order.add((!open.is_resolved && open.asked.is_empty()) || rounds.waits_for_all(open, &held.place), CompileTimeForm::in_place_of(open.item) != null || rounds.runs(open));
+                const at: i64 = waits.order.add((!open.is_resolved && open.asked.is_empty()) || rounds.waits_for_all(open, &held.place), rounds.runs_to_say(open));
                 for (declared in NameResolutionPass::declared_by(rounds.ctx.names, open.item, held.place.pass).iter()) { waits.declare.get_or_insert(rounds.ctx.defs.table_key(declared), []).push(at); }
                 const extended: DefId = NameResolutionPass::implements_for(rounds.ctx.names, open.item, held.place.names, held.place.pass);
                 if (extended.is_valid()) { waits.extend.get_or_insert(rounds.ctx.defs.table_key(extended), []).push(at); }
@@ -2065,7 +2097,7 @@ type struct RoundWaits {
                 waits.wait_for_implementation(at, open, held.place.pass);
                 if (open.is_held) { waits.wait_for_contents(rounds, at, rounds.ctx.resolutions.definition(held.place.pass.of(DeclarationNode::impl_of(open.item.as_decl()).asked_by.declared.id))); }
                 match (waits.given_any) {
-                    Option::Some(group) if (RoundWaits::asks(rounds, open) || RoundWaits::asks_of_types(open)) => { waits.order.wait(at, RoundNeed { on: group, kind: NeedKind::May, is_before: true }); }
+                    Option::Some(group) if (RoundWaits::asks(rounds, open) || RoundWaits::asks_of_types(rounds, open)) => { waits.order.wait(at, RoundNeed { on: group, kind: NeedKind::May, is_before: true }); }
                     _                                                       => { }
                 }
                 at++;
@@ -2133,7 +2165,7 @@ type struct RoundWaits {
 
     /// Whether `open` is a form in which code is given a type: that may ask what the
     /// type implements, or what methods it has.
-    private static asks_of_types(open: &OpenItem) -> boolean { return CompileTimeForm::in_place_of(open.item) != null && open.named.gives_type; }
+    private static asks_of_types(rounds: &Rounds, open: &OpenItem) -> boolean { return CompileTimeForm::in_place_of(open.item) != null && open.named.gives_type && !rounds.only_puts(open); }
 
     private add_blocks(mut &this, rounds: &Rounds) -> void {
         for (held in rounds.calls.iterate_references()) {
@@ -2157,9 +2189,11 @@ type struct RoundWaits {
     private add_item(mut &this, rounds: &Rounds, at: i64, open: &OpenItem) -> void {
         this.wait_for_names(rounds, at, &open.asked, !open.is_resolved);
         this.note_where_from(rounds, at, &open.lacks, open.is_resolved);
-        const runs: boolean = CompileTimeForm::in_place_of(open.item) != null || rounds.runs(open);
+        const puts: boolean = rounds.only_puts(open);
+        const runs: boolean = rounds.runs_to_say(open);
         for (named in open.named.all.iter()) {
             this.wait_for(rounds, at, named, &this.declare, NeedKind::Must, false);
+            if (puts) { continue; }
             // What names a type may ask for a method of it, and code that runs calls one.
             this.wait_for(rounds, at, named, &this.extend, if (runs) { NeedKind::Lacks } else { NeedKind::May }, false);
             if (!named.is_valid()) { continue; }
@@ -2182,6 +2216,7 @@ type struct RoundWaits {
         // A size is made of what the type holds, and a length may be made of a size.
         for (named in open.named.by_sizes.iter()) { this.wait_for_bodies(rounds, at, named); }
         for (named in open.named.by_values.iter()) { this.wait_for_bodies(rounds, at, named); }
+        if (puts) { for (waited in open.waits_for.iter()) { this.wait_for_contents(rounds, at, waited); } }
         if (!runs) { return; }
         for (named in open.named.all.iter()) { if (!open.named.told_of.contains(&named)) { this.wait_for_bodies(rounds, at, named); } }
         if (rounds.may_call(open)) { this.wait_for_methods(at, &open.named.methods); }
@@ -2247,11 +2282,19 @@ type struct RoundWaits {
     /// to, and for what may be implemented for each type it leads to.
     private add_bodies(mut &this, rounds: &Rounds) -> void {
         this.free = this.order.add_group();
+        mut at: i64 = 0;
         for (held in rounds.next.iterate_references()) {
-            for (open in held.items.iterate_references()) { for (left in open.bodies.iterate_references()) { this.add_body(rounds, left, &open.inserted); } }
+            for (open in held.items.iterate_references()) {
+                for (left in open.bodies.iterate_references()) {
+                    this.add_body(rounds, left, &open.inserted);
+                    // A method of an implementation has no definition that says which item it is in.
+                    this.order.wait(this.bodies[this.bodies.length() - 1], RoundNeed { on: at, kind: NeedKind::Must, is_before: false });
+                }
+                at++;
+            }
         }
         for (held in rounds.bodies.iterate_references()) { this.add_body(rounds, &held.waiting, &held.inserted); }
-        mut at: i64 = 0;
+        at = 0;
         for (held in rounds.next.iterate_references()) {
             NameResolutionPass::enter(rounds.ctx.names, held.place.module_index);
             for (open in held.items.iterate_references()) {
