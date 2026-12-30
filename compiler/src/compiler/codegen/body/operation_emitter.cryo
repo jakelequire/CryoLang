@@ -5,7 +5,7 @@ namespace compiler::codegen::body::operation_emitter;
 import compiler::ast::{ AsmConstraintKind, AsmOpDir };
 import compiler::codegen::{ LBasicBlock, LIntPredicate, llvm, LRealPredicate, LType, LTypeKind, LValue };
 import compiler::codegen::body::{ BodyEmitter, Held };
-import compiler::codegen::ops::{ AssemblyArgument, AssemblyEmitter };
+import compiler::codegen::ops::{ AssemblyArgument, AssemblyEmitter, DeclarationEmitter };
 import compiler::diag::{ SourceSpan };
 import compiler::typeck::{ Conversion };
 import compiler::thir::{ BinaryOperation, UnaryOperation };
@@ -63,7 +63,8 @@ implement struct BodyEmitter {
     /// The address of `place`, as a reference of type `held`.
     private borrowed(mut &this, place: &MirPlace, held: TypeRef) -> LValue {
         const reached: Held = this.reach(place);
-        if (this.arena.lookup(this.arena.concrete(held)).is_wide_reference()) { return this.loaded(reached, held); }
+        const address: Type* = this.arena.lookup(this.arena.concrete(held));
+        if (address.is_wide_reference() || address.kind == TypeKind::Object) { return this.loaded(reached, held); }
         return this.address_of(reached, this.type_of(place));
     }
 
@@ -81,8 +82,8 @@ implement struct BodyEmitter {
     private binary(mut &this, written: BinaryOperation, left: &MirOperand, right: &MirOperand) -> LValue {
         const held: TypeRef = this.type_of_operand(left);
         const operation: BinaryOperation = this.instance.operation_between(written, held);
-        const x: LValue = this.scalar(left);
-        const y: LValue = this.scalar(right);
+        const x: LValue = this.compared_part(left);
+        const y: LValue = this.compared_part(right);
         match (operation) {
             BinaryOperation::StringEqual    => { return this.cg.expr_ops.codegen_string_compare(x, y, true); }
             BinaryOperation::StringNotEqual => { return this.cg.expr_ops.codegen_string_compare(x, y, false); }
@@ -109,6 +110,13 @@ implement struct BodyEmitter {
             BinaryOperation::ShiftRight => { this.cg.builder.build_lshr(x, this.resized(y, x.type_of(), false), "shifted") }
             _ => { LValue::null() }
         };
+    }
+
+    /// `operand` as an operator reads it: a trait object by the address it
+    /// holds.
+    private compared_part(mut &this, operand: &MirOperand) -> LValue {
+        const value: LValue = this.scalar(operand);
+        return if (this.kind_of(this.type_of_operand(operand)) == TypeKind::Object) { this.cg.builder.build_extract_value(value, 0, "object.data") } else { value };
     }
 
     private float_operation(&this, operation: BinaryOperation, x: LValue, y: LValue) -> LValue {
@@ -249,9 +257,25 @@ implement struct BodyEmitter {
         return LType::const_int(this.mapped(held), if (bytes == 0) { 1 } else { bytes }, false);
     }
 
+    /// The size or the alignment of the value `address` points at, which the
+    /// table of a trait object holds in the word `word`.
+    private measured(mut &this, address: &MirOperand, word: i64) -> LValue {
+        const held: TypeRef = this.arena.concrete(this.type_of_operand(address));
+        if (this.kind_of(held) == TypeKind::Object) {
+            return this.cg.builder.build_ptr_to_int(this.cg.decl.object_table_entry(this.scalar(address), word), LType::i64(), "measured");
+        }
+        const reached: TypeRef = this.arena.pointee_of(held);
+        return if (word == DeclarationEmitter::OBJECT_TABLE_SIZE) { this.cg.expr_ops.codegen_sizeof(reached) } else { this.cg.expr_ops.codegen_alignof(reached) };
+    }
+
     // ---- Operations of the compiler's ----
 
     private intrinsic(mut &this, kind: IntrinsicKind, operands: &[MirOperand], held: TypeRef, span: SourceSpan) -> LValue {
+        match (kind) {
+            IntrinsicKind::SizeOfValue      => { return this.size(this.measured(&operands[0], DeclarationEmitter::OBJECT_TABLE_SIZE), held); }
+            IntrinsicKind::AlignmentOfValue => { return this.size(this.measured(&operands[0], DeclarationEmitter::OBJECT_TABLE_ALIGNMENT), held); }
+            _                               => { }
+        }
         mut given: [LValue] = [];
         for (mut i: i64 = 0; i < operands.length(); i++) { given.push(this.scalar(&operands[i])); }
         return match (this.cg.intrinsics.try_emit(kind, given)) {
