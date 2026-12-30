@@ -1,0 +1,129 @@
+/// The levels of warnings that a file writes: `![allow(...)]`, `![warn(...)]` and
+/// `![deny(...)]` on the file, a declaration or a block, each naming warnings by
+/// their codes and, where it is given, why (`reason = "..."`).
+
+namespace compiler::passes::lint_scopes;
+
+import compiler::ast::{ BlockStmt, DeclarationNode, Directive, DirectiveArgument, DirectiveArgumentKind, DirectiveNode, DirectiveValue, ModuleDecl, Node, ProgramNode, Stmt, Walk };
+import compiler::diag::{ Diagnostic, DiagnosticSink, ErrorCode, LintLevel, LintScope, SourceSpan, Suggestion };
+import compiler::modules::{ SourceContext };
+import std::collections::str::{ Str };
+
+type struct LintScopes {
+    diagnostics: mut DiagnosticSink*;
+    /// All of the file: what is written on its `namespace` line holds for it.
+    whole:       SourceSpan;
+    found:       [LintScope];
+
+    /// Tell the build the levels that the file being read writes, once what is not
+    /// for the target is left out of it.
+    static run(ctx: mut SourceContext*) -> void {
+        const file: ProgramNode* = ctx.tree;
+        mut scopes: LintScopes = LintScopes { diagnostics: ctx.diagnostics, whole: file.span, found: [] };
+        if (file.has_lint_levels) {
+            for (item in file.items().iter()) {
+                match (item) {
+                    Node::Directive(written) => { scopes.add(written, scopes.whole); }
+                    _                        => { scopes.walk_node(item); }
+                }
+            }
+        }
+        ctx.diagnostics.lint_levels.set(ctx.source_file, &scopes.found);
+    }
+
+    /// Note what `written`, on what stands at `part`, says of the warnings in it.
+    private add(mut &this, written: DirectiveNode*, part: SourceSpan) -> void {
+        const directive: Directive = Directive::of(written);
+        const level: LintLevel = match (LintLevel::given_by(directive.name.as_string())) {
+            Option::Some(given) => { given }
+            Option::None        => { return; }
+        };
+        for (argument in directive.arguments.iterate_references()) {
+            match (LintScopes::warning_of(argument)) {
+                Option::Some(code) => { this.found.push(LintScope { level: level, code: code, part: part, given: written.span }); }
+                Option::None       => { }
+            }
+        }
+    }
+
+    private static warning_of(argument: &DirectiveArgument) -> Option<ErrorCode> {
+        return ErrorCode::warning_named(Str::new(argument.identifier()?));
+    }
+
+    /// Refuse (E0150, E0152) what is wrong in `directive`, one that gives a level: it
+    /// names a warning at least, by its code, and at most one reason, which says something.
+    static check(directive: &Directive, diagnostics: mut DiagnosticSink*) -> void {
+        const name: string = directive.name.as_string();
+        if (directive.arguments.is_empty()) {
+            diagnostics.error_at(ErrorCode::E0150_DIRECTIVE_BAD_ARITY, f"directive `![{name}]` expects the code of a warning, `![{name}(W0001)]`", directive.span);
+            return;
+        }
+        mut warnings: i64 = 0;
+        mut reasons: i64 = 0;
+        for (argument in directive.arguments.iterate_references()) {
+            const wrong: Option<String> = match (&argument.kind) {
+                DirectiveArgumentKind::Keyed(key, _) if (key != "reason") => { Option::Some(f"directive `![{name}]`: unknown key `{key}` (the only key is `reason`)") }
+                DirectiveArgumentKind::Keyed(_, value)                    => {
+                    reasons += 1;
+                    match (&value) {
+                        DirectiveValue::Text(reason) if (Str::new(reason).trim().is_empty()) => {
+                            Option::Some(f"directive `![{name}]`: `reason` is empty; say why the level is this one here")
+                        }
+                        DirectiveValue::Text(_) => { Option::None }
+                        _                       => { Option::Some(f"directive `![{name}]`: `reason` must be a string literal") }
+                    }
+                }
+                _ => {
+                    warnings += 1;
+                    LintScopes::refuse_code(argument, name, diagnostics);
+                    Option::None
+                }
+            };
+            match (wrong) {
+                Option::Some(message) => { diagnostics.error_at(ErrorCode::E0152_DIRECTIVE_BAD_ARG, message, argument.span); }
+                Option::None          => { }
+            }
+        }
+        if (warnings == 0) { diagnostics.error_at(ErrorCode::E0152_DIRECTIVE_BAD_ARG, f"directive `![{name}]` names no warning", directive.span); }
+        if (reasons > 1) { diagnostics.error_at(ErrorCode::E0152_DIRECTIVE_BAD_ARG, f"directive `![{name}]` carries {reasons} reasons; write one", directive.span); }
+    }
+
+    /// Refuse (E0152) `argument` of the attribute `name` where it is not the code of a
+    /// warning.
+    private static refuse_code(argument: &DirectiveArgument, name: string, diagnostics: mut DiagnosticSink*) -> void {
+        const written: string = match (argument.identifier()) {
+            Option::Some(code) => { code }
+            Option::None       => {
+                diagnostics.error_at(ErrorCode::E0152_DIRECTIVE_BAD_ARG, f"directive `![{name}]` takes the codes of warnings and `reason = \"...\"`", argument.span);
+                return;
+            }
+        };
+        if (LintScopes::warning_of(argument).is_some()) { return; }
+        const code: Str = Str::new(written);
+        const is_code: boolean = code.length() == 5 && code[1..].parse::<u16>().is_ok();
+        const refusal: Diagnostic = Diagnostic::error(ErrorCode::E0152_DIRECTIVE_BAD_ARG, f"`{written}` is not the code of a warning");
+        diagnostics.emit(if (is_code && code.starts_with("E")) {
+            refusal.at_with_label(argument.span, "an error, which no attribute changes")
+        } else if (is_code && code.starts_with("W")) {
+            refusal.at_with_label(argument.span, "the compiler gives no warning with this code")
+        } else {
+            refusal.at_with_label(argument.span, "not a code").help(f"a warning is named by its code, which its message starts with: `![{name}(W0001)]`")
+        });
+    }
+}
+
+implement trait Walk for struct LintScopes {
+    walk_directive_on(mut &this, d: DeclarationNode*, n: DirectiveNode*) -> void {
+        const module_: ModuleDecl* = DeclarationNode::module_of(d);
+        this.add(n, if (module_ != null && module_.is_namespace) { this.whole } else { d.outer_span() });
+    }
+
+    walk_block(mut &this, s: Stmt*, n: BlockStmt*) -> void {
+        for (written in n.attached_directives.iter()) {
+            const directive: Directive = Directive::of(written);
+            if (LintLevel::given_by(directive.name.as_string()).is_some()) { LintScopes::check(&directive, this.diagnostics); }
+            this.add(written, s.outer_span());
+        }
+        BlockStmt::walk_children(n, this);
+    }
+}

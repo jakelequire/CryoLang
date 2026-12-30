@@ -107,8 +107,9 @@ implement struct BodyChecker {
         return this.assignment_type(id, held);
     }
 
-    /// Check `place op= value`, which stores `place op value` back into the
-    /// place, so the place holds every value that gives.
+    /// Check `place op= value`: a call of the method that does it to the place
+    /// itself where its type has one (`AddAssign`), and otherwise the store of
+    /// `place op value` back into the place, which holds every value that gives.
     compound_assignment(mut &this, id: HirExpressionId, operator: BinaryOperator, place: HirExpressionId, value: HirExpressionId,
                         expected: TypeRef) -> TypeRef {
         const held: TypeRef = this.expression(place, expected);
@@ -127,28 +128,46 @@ implement struct BodyChecker {
         this.check_written_place(place, "");
         this.write_through(place);
         if (!given.is_valid() || (this.ctx.diagnostics.errors_since(before) == 0 && this.refuse_no_value(value, given))) { return this.assignment_type(id, held); }
-        if (this.is_open_operation(held, given)) {
-            this.open_operator(id, op, place, held, value, given, TypeRef::invalid());
+        const is_open: boolean = this.is_open_operation(held, given);
+        const result: TypeCheckResult = this.checker.check_binary_op(op, held, given);
+        if ((is_open || !result.success) && this.is_done_in_place(op, place, held, given)) {
+            match (this.operator_method(id, op, &OperatorTraitMap::for_assignment(op), place, held, value, given, false)) {
+                OperatorAnswer::Waits                            => { return this.wait(id, "operator method"); }
+                OperatorAnswer::Gives(_)                         => { this.results.in_place.insert(id.index); }
+                OperatorAnswer::Refused | OperatorAnswer::BuiltIn => { }
+            }
             return this.assignment_type(id, held);
         }
-        const result: TypeCheckResult = this.checker.check_binary_op(op, held, given);
+        if (is_open) {
+            const made: TypeRef = this.open_operator(id, op, place, held, value, given, TypeRef::invalid());
+            this.refuse_stored(id, op, made, place, held);
+            return this.assignment_type(id, held);
+        }
         if (result.success && !this.checker.can_assign(result.result_type, held)) {
             this.operators().stored_narrower(op, result.result_type, held, span);
             return this.assignment_type(id, held);
         }
-        match (this.operator_method(id, op, place, held, value, given, result.success)) {
-            OperatorAnswer::Waits                             => { return this.wait(id, "operator method"); }
-            OperatorAnswer::Gives(_) | OperatorAnswer::Refused => { }
-            OperatorAnswer::BuiltIn                           => {
+        match (this.operator_method(id, op, &OperatorTraitMap::for_binary(op), place, held, value, given, result.success)) {
+            OperatorAnswer::Waits       => { return this.wait(id, "operator method"); }
+            OperatorAnswer::Gives(made) => { this.refuse_stored(id, op, made, place, held); }
+            OperatorAnswer::Refused     => { }
+            OperatorAnswer::BuiltIn     => {
                 if (result.success) {
                     if (this.refuse_joining_without_string(op, held, given, span)) { return this.assignment_type(id, held); }
                     this.refuse_shift(operator, held, value);
-                } else if (!this.operators().missing_implementation(held, &OperatorTraitMap::for_binary(op), op, span)) {
+                } else if (!this.operators().missing_assignment(held, op, span)) {
                     this.operators().assignment(&result, op, &this.written_operand(place, held), &this.written_operand(value, given), span);
                 }
             }
         }
         return this.assignment_type(id, held);
+    }
+
+    /// Refuse `id`, `place op= value`, where the method of `op` `made` a value
+    /// that is of another type than `place`, a `held`.
+    private refuse_stored(&this, id: HirExpressionId, op: TokenType, made: TypeRef, place: HirExpressionId, held: TypeRef) -> void {
+        if (!made.is_valid() || this.checker.can_assign(this.as_bounds_give(made), held)) { return; }
+        this.operators().stored_elsewhere(op, made, &this.written_operand(place, held), this.owner.expression(id).span);
     }
 
     /// The type of `id`, an assignment to a place of type `held`: `held`

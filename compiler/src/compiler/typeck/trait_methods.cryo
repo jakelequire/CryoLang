@@ -18,7 +18,7 @@ import compiler::typeck::{
     Adjustment, AdjustmentStep, ArgumentPlace, BodyChecker, BorrowOrigin, BoundsAnswer, CallInference, CheckedReceiver, Coercion, MethodCandidate, MethodChoice,
     NamedMethods, OperatorTraitMap,
 };
-import compiler::types::{ RefMutability, TypeArena, TypeCheckResult, TypeKind, TypeRef };
+import compiler::types::{ RefMutability, TraitChecker, TypeArena, TypeCheckResult, TypeKind, TypeRef };
 
 /// What a type has of a trait's method.
 type enum TraitAnswer {
@@ -223,8 +223,28 @@ implement struct BodyChecker {
 
     // ---- Operators ----
 
-    /// What `left op right` is, between operands of the types `first` and
-    /// `second` that the built-in operator `takes` or not.
+    /// Whether `place op= value`, of the types `held` and `given`, is what a
+    /// method of the operator's trait does to the place itself: where `held`
+    /// implements that trait for `given`, or for something else and not `op`
+    /// for `given` either.
+    is_done_in_place(&this, op: TokenType, place: HirExpressionId, held: TypeRef, given: TypeRef) -> boolean {
+        const in_place: OperatorTraitMap = OperatorTraitMap::for_assignment(op);
+        if (!in_place.valid || this.ctx.type_arena.kind_of(held) == TypeKind::Reference || this.is_volatile(place)) { return false; }
+        const assigns: DefId = this.ctx.declared.wellknown(in_place.lang);
+        if (!assigns.is_valid()) { return false; }
+        if (this.is_bounded_subject(held)) { return this.results.has_bound(this.ctx, held, assigns); }
+        const operand: TypeRef = this.behind_references(given);
+        const traits: TraitChecker = this.ctx.traits();
+        if (traits.recorded_implementation(assigns, &[operand], &[], held, 0)) { return true; }
+        // What a number is changed by, the built-in operator says.
+        if (!this.is_of_declared_kind(held) || !this.ctx.generic_registry.has_head_for(assigns, held, this.ctx.intern_table)) { return false; }
+        const whole: DefId = this.ctx.declared.wellknown(OperatorTraitMap::for_binary(op).lang);
+        return !whole.is_valid() || !traits.recorded_implementation(whole, &[operand], &[], held, 0);
+    }
+
+    /// What `left op right` is by the trait `map` names, between operands of
+    /// the types `first` and `second` that the built-in operator `takes` or
+    /// not.
     ///
     /// Two references are compared by the values they refer to, through the
     /// referent's implementation whatever kind of type it is, and refused
@@ -235,10 +255,9 @@ implement struct BodyChecker {
     /// `boolean`'s for the right operand's type, and a comparison a
     /// `string`'s with another type of text.
     /// Which of two strings comes first is what `string`'s own says.
-    operator_method(mut &this, id: HirExpressionId, op: TokenType, left: HirExpressionId, first: TypeRef,
+    operator_method(mut &this, id: HirExpressionId, op: TokenType, map: &OperatorTraitMap, left: HirExpressionId, first: TypeRef,
                     right: HirExpressionId, second: TypeRef, takes: boolean) -> OperatorAnswer {
         const arena: mut TypeArena* = this.ctx.type_arena;
-        const map: OperatorTraitMap = OperatorTraitMap::for_binary(op);
         const operator_trait: DefId = if (map.valid) { this.ctx.declared.wellknown(map.lang) } else { DefId::invalid() };
         if (!operator_trait.is_valid()) { return OperatorAnswer::BuiltIn; }
         const is_lent: boolean = arena.kind_of(second) == TypeKind::Reference;
@@ -263,7 +282,7 @@ implement struct BodyChecker {
         const lent: TypeRef = if (is_lent) { second } else { arena.get_reference_to(second, RefMutability::Immutable) };
         match (this.trait_method(operator_trait, this.ctx.intern(map.method), value, &[operand], &[right], &[lent])) {
             TraitAnswer::Method(method) => {
-                return OperatorAnswer::Gives(this.operator_call(id, &map, &this.receiver_of(left, first, value),
+                return OperatorAnswer::Gives(this.operator_call(id, map, &this.receiver_of(left, first, value),
                     right, second, &method));
             }
             TraitAnswer::Unfit(offered) => {
@@ -281,7 +300,7 @@ implement struct BodyChecker {
             return OperatorAnswer::Refused;
         }
         if (!compares_referents) { return OperatorAnswer::BuiltIn; }
-        this.operators().reference_comparison(&this.written_operand(left, first), &this.written_operand(right, second), first, &map, op,
+        this.operators().reference_comparison(&this.written_operand(left, first), &this.written_operand(right, second), first, map, op,
             this.owner.expression(id).span);
         return OperatorAnswer::Refused;
     }
