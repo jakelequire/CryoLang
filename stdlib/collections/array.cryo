@@ -18,7 +18,9 @@ namespace std::collections::array;
 import std::core::intrinsics;
 import std::core::option::{ Option };
 import std::core::result::{ Result };
-import std::core::slice::{ AsMutableSlice, AsSlice, ReferenceIterator, Slice, SliceIndex, SliceIterator, SliceRange };
+import std::core::slice::{
+    AsMutableSlice, AsSlice, ChunkIterator, ReferenceIterator, Slice, SliceIndex, SliceIterator, SliceRange, WindowIterator
+};
 import std::core::mem;
 import std::core::pointer;
 import std::core::pointer::{ NonNull };
@@ -399,6 +401,64 @@ public type struct Array<T, A = GlobalAllocator> where A: Allocator {
         return this.as_slice().index_of(value);
     }
 
+    /// The first element `accept` answers true for, in place, or `None`, as
+    /// `Slice::find` finds it.
+    ///
+    /// ```cryo
+    /// import std::collections::array::{ Array };
+    /// import std::collections::string::{ String };
+    ///
+    /// function short_name(names: &Array<String>) -> Option<&String> {
+    ///     return names.find((name: &String) -> boolean { return name.length() < 4; });
+    /// }
+    /// ```
+    public find<F>(&this, accept: F) -> Option<&T> where F: (&T) -> boolean {
+        return this.as_slice().find(accept);
+    }
+
+    /// The index of the first element `accept` answers true for, or `None`.
+    /// `index_of` finds an element equal to a value.
+    public position<F>(&this, accept: F) -> Option<i64> where F: (&T) -> boolean {
+        return this.as_slice().position(accept);
+    }
+
+    /// True when `accept` answers true for some element; false for an empty
+    /// array. No element after that one is looked at.
+    public any<F>(&this, accept: F) -> boolean where F: (&T) -> boolean {
+        return this.as_slice().any(accept);
+    }
+
+    /// True when `accept` answers true for every element; true for an empty
+    /// array. No element after one it is false for is looked at.
+    public all<F>(&this, accept: F) -> boolean where F: (&T) -> boolean {
+        return this.as_slice().all(accept);
+    }
+
+    /// The elements in pieces of `size`, in order, each a slice of them in
+    /// place; the last piece may be shorter. Panics when `size` is below 1.
+    /// The slices are invalidated as the references of
+    /// `iterate_references` are.
+    ///
+    /// ```cryo
+    /// import std::collections::array::{ Array };
+    ///
+    /// const days: Array<i64> = [1, 2, 3, 4, 5];
+    /// const rows: i64 = days.chunks(2).count();   // [1, 2], [3, 4], [5]
+    /// ```
+    ![caller_location]
+    public chunks(&this, size: i64) -> implement Iterator<&Slice<T>> {
+        if (size < 1) { panic("Array::chunks: the size is below 1", intrinsics::location()); }
+        return ChunkIterator::<T> { ptr: this.ptr, remaining: this.length, size: size };
+    }
+
+    /// Every run of `size` neighbours, in order, each a slice of them in
+    /// place, as `Slice::windows` gives them. Panics when `size` is below 1.
+    ![caller_location]
+    public windows(&this, size: i64) -> implement Iterator<&Slice<T>> {
+        if (size < 1) { panic("Array::windows: the size is below 1", intrinsics::location()); }
+        return WindowIterator::<T> { ptr: this.ptr, remaining: this.length, size: size };
+    }
+
     /// True if some element equals `value`. `T: Eq`.
     public contains(&this, value: &T) -> boolean where T: Eq {
         return this.as_slice().index_of(value).is_some();
@@ -487,6 +547,56 @@ public type struct Array<T, A = GlobalAllocator> where A: Allocator {
         }
         this.length = this.length - 1;
         return removed;
+    }
+
+    /// Take the elements from `index` on out of the array and return them, in
+    /// order, as an array of their own; this one keeps the elements before
+    /// `index` and its capacity. Panics on an index outside `[0, length]`.
+    ///
+    /// ```cryo
+    /// import std::collections::array::{ Array };
+    ///
+    /// mut days: Array<i64> = [1, 2, 3, 4];
+    /// const late: Array<i64> = days.split_off(3);   // days is [1, 2, 3], late [4]
+    /// ```
+    ![caller_location]
+    public split_off(mut &this, index: i64) -> Array<T> {
+        if (index < 0 || index > this.length) {
+            panic("Array::split_off: index out of range", intrinsics::location());
+        }
+        const count: i64 = this.length - index;
+        mut taken: Array<T> = Array::<T>::with_capacity(count);
+        if (count > 0) {
+            mem::copy::<T>(taken.ptr, mem::offset(this.ptr, index), count as u64);
+            taken.length = count;
+            this.length = index;
+        }
+        return taken;
+    }
+
+    /// Take the elements `range` names out of the array and hand them out, in
+    /// order, each as a value of its own; the ones after them move up. The
+    /// elements not asked for are released, and the array is whole again,
+    /// when the iterator goes away: until then the array holds only the
+    /// elements before the range, and is not to be used. Panics on a range
+    /// outside the array, as `array[range]` does.
+    ///
+    /// ```cryo
+    /// import std::fmt;
+    /// import std::collections::array::{ Array };
+    ///
+    /// mut waiting: Array<i64> = [1, 2, 3, 4, 5];
+    /// for (job in waiting.drain(0..2)) { fmt::println(f"running {job}"); }
+    /// // waiting is [3, 4, 5]
+    /// ```
+    ![caller_location]
+    public drain<R>(mut &this, range: R) -> implement Iterator<T> where R: SliceRange {
+        const (start, end): (i64, i64) = this.as_slice().range_bounds(&range);
+        const length: i64 = this.length;
+        // An iterator that never goes away leaves a shorter array, and not one
+        // that owns what was handed out.
+        this.length = start;
+        return DrainIterator::<T, A> { array: &*this, start: start, next: start, end: end, length: length };
     }
 
     /// Shorten to at most `new_length`, releasing the truncated elements
@@ -621,6 +731,22 @@ public type struct Array<T, A = GlobalAllocator> where A: Allocator {
             }
         }
         this.length = kept;
+    }
+
+    /// Add every value `source` yields after the last element, in order. A
+    /// slice of `Copy` elements is added faster by `append`, which copies it
+    /// in one step. Panics on allocation failure.
+    ///
+    /// ```cryo
+    /// import std::collections::array::{ Array };
+    /// import std::core::iter::{ Iterable };
+    ///
+    /// mut all: Array<i64> = [1, 2];
+    /// const more: Array<i64> = [3, 4];
+    /// all.extend(more.iterate());   // all is [1, 2, 3, 4]
+    /// ```
+    public extend<I>(mut &this, source: I) -> void where I: Iterator<T> {
+        for (value in source) { this.push(value); }
     }
 
     /// Append every element of `source` to the end of this array.
@@ -1212,6 +1338,46 @@ where A: Allocator {
             this.handed_out = this.handed_out + 1;
         }
         this.array.length = 0;
+    }
+}
+
+/// What `Array::drain` hands out: the elements from `next` to `end` of
+/// `array`, which held `length` of them and holds the ones before `start`
+/// meanwhile.
+private type struct DrainIterator<T, A> where A: Allocator {
+    private array:  mut Array<T, A>*;
+    private start:  i64;
+    private next:   i64;
+    private end:    i64;
+    private length: i64;
+}
+
+implement<T, A> trait Iterator<T> for struct DrainIterator<T, A>
+where A: Allocator {
+    next(mut &this) -> Option<T> {
+        if (this.next >= this.end) { return Option::None; }
+        const at: i64 = this.next;
+        this.next = at + 1;
+        return Option::Some(this.array.ptr[at]);
+    }
+}
+
+/// Release the elements not handed out, then move the ones after the range up
+/// to where it started.
+implement<T, A> trait Drop for struct DrainIterator<T, A>
+where A: Allocator {
+    drop(mut &this) -> void {
+        while (this.next < this.end) {
+            pointer::drop_in_place::<T>(&this.array.ptr[this.next]);
+            this.next += 1;
+        }
+        const after: i64 = this.length - this.end;
+        if (after > 0 && this.end != this.start) {
+            mem::copy_overlapping::<T>(
+                mem::offset(this.array.ptr, this.start), mem::offset(this.array.ptr, this.end), after as u64
+            );
+        }
+        this.array.length = this.start + after;
     }
 }
 
