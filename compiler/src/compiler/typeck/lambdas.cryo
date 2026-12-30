@@ -17,7 +17,7 @@ import compiler::diag::{ DiagnosticSnapshot, SourceSpan };
 import compiler::hir::{ HirExpression, HirExpressionId, HirExpressionKind, HirLambda, HirLocal, HirLocalId, HirLocalKind, HirRun, HirTypeId };
 import compiler::names::{ DeclName, DefId, SymbolStr };
 import compiler::typeck::{ BodyChecker, Capture, ClosureRefusals, DeclaredType, ExecutedBlock, GivenTo };
-import compiler::types::{ FieldInfo, MethodInfo, RefMutability, StructType, TemplateKind, TypeArena, TypeKind, TypeRef };
+import compiler::types::{ FieldInfo, FunctionType, MethodInfo, RefMutability, StructType, TemplateKind, TypeArena, TypeKind, TypeRef };
 import std::collections::string::{ String };
 
 implement struct BodyChecker {
@@ -25,20 +25,21 @@ implement struct BodyChecker {
 
     // ---- A lambda ----
 
-    /// Check the lambda `id`.  One whose signature or whose captures are not
-    /// all known waits.
-    lambda(mut &this, id: HirExpressionId, lambda: &HirLambda) -> TypeRef {
+    /// Check the lambda `id`, where one of type `expected` is wanted.  One whose
+    /// signature or whose captures are not all known waits.
+    lambda(mut &this, id: HirExpressionId, lambda: &HirLambda, expected: TypeRef) -> TypeRef {
         const arena: mut TypeArena* = this.ctx.type_arena;
         mut parameters: [TypeRef] = [];
         for (mut i: i64 = 0; i < lambda.parameters.length(); i++) {
             parameters.push(this.parameter_type(&lambda.parameters[i], false));
             this.results.locals[lambda.parameters[i].local.index as i64] = parameters[i];
         }
-        const result: TypeRef = match (lambda.result) {
-            Option::Some(written) => { this.written_type(written) }
-            Option::None          => { arena.get_void() }
+        const said: TypeRef = match (lambda.result) {
+            Option::Some(written)                => { this.written_type(written) }
+            Option::None if (lambda.leaves_result()) => { this.result_wanted(expected, parameters.length()) }
+            Option::None                         => { arena.get_void() }
         };
-        this.lambda_body(id, lambda, result);
+        const result: TypeRef = this.lambda_body(id, lambda, said);
         if (!result.is_valid() || parameters.contains(&TypeRef::invalid())) { return this.wait(id, "lambda"); }
         const signature: TypeRef = arena.get_function(result, &parameters, false);
         const captures: [Capture] = this.captures_of(lambda);
@@ -51,10 +52,19 @@ implement struct BodyChecker {
         return made;
     }
 
-    /// Check the body of the lambda `id`, which returns a `result`: a body of
+    /// What a function of type `expected`, with `count` parameters, returns, where
+    /// that is one type; invalid where a function is not what is wanted.
+    private result_wanted(&this, expected: TypeRef, count: i64) -> TypeRef {
+        if (this.ctx.type_arena.kind_of(expected) != TypeKind::Function) { return TypeRef::invalid(); }
+        const wanted: FunctionType* = this.ctx.type_arena.lookup(expected).as_function();
+        return if (wanted.param_types.length() == count && this.checker.arg_type_names_one_type(wanted.return_type)) { wanted.return_type } else { TypeRef::invalid() };
+    }
+
+    /// Check the body of the lambda `id`, which returns a `result`, or where that
+    /// is not said what its value is, and what it returns: a body of
     /// its own, whose `return` and `?` leave it and not the one around it,
     /// and in which what it captures is not written.
-    private lambda_body(mut &this, id: HirExpressionId, lambda: &HirLambda, result: TypeRef) -> void {
+    private lambda_body(mut &this, id: HirExpressionId, lambda: &HirLambda, result: TypeRef) -> TypeRef {
         const returned: TypeRef = this.returned;
         const returned_as: Option<HirTypeId> = this.returned_as;
         const decides_result: boolean = this.decides_result;
@@ -64,21 +74,22 @@ implement struct BodyChecker {
         const has_undecided_end: boolean = this.has_undecided_end;
         this.returned = result;
         this.returned_as = lambda.result;
-        this.decides_result = false;
+        this.decides_result = lambda.leaves_result() && !result.is_valid();
         this.lambda_depth = lambda.depth;
         this.executed = Option::None;
         this.has_undecided_end = false;
         const completes: boolean = this.comes_out(lambda.body);
         const is_undecided: boolean = this.has_undecided_end;
         this.has_undecided_end = has_undecided_end;
+        const given: TypeRef = this.returned;
         this.returned = returned;
         this.returned_as = returned_as;
         this.decides_result = decides_result;
         this.reached = reached;
         this.lambda_depth = lambda_depth;
         this.executed = executed;
-        if (!completes || is_undecided) { return; }
-        this.refuse_missing_return(String::from_str("the closure"), this.owner.expression(id).span, result, lambda.body);
+        if (completes && !is_undecided) { this.refuse_missing_return(String::from_str("the closure"), this.owner.expression(id).span, given, lambda.body); }
+        return given;
     }
 
     /// What `lambda` captures: each local from outside it that it names, or

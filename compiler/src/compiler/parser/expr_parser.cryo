@@ -1412,12 +1412,15 @@ implement struct Parser {
                 "expression nesting too deep (parenthesis recursion limit exceeded)");
             return null;
         }
+        // The `=>` after a group of a guard written without parentheses,
+        // `n if n == (a) =>`, is the arm's.
+        const is_guard: boolean = this.no_struct_lit_depth == this.paren_depth + this.bracket_depth;
         const start: Token = this.advance(); // consume '('
 
         // Empty parens: () -> could be void or lambda params
         if (this.check(TokenType::RParen)) {
             this.advance();
-            if (this.check(TokenType::Arrow)) {
+            if (this.check(TokenType::Arrow) || (!is_guard && this.check(TokenType::FatArrow))) {
                 // Lambda with no parameters: () -> body
                 return this.parse_lambda_after_params([], start);
             }
@@ -1448,8 +1451,8 @@ implement struct Parser {
         // because the user clearly meant a lambda.  Cryo has no `->`
         // operator, so a `( ... ) ->` shape is unambiguously a lambda
         // parameter list; route it to the lambda parser, which reports the
-        // missing annotations precisely and recovers.
-        if (name_length > 0 && this.looks_like_lambda_params()) {
+        // missing annotations precisely and recovers.  So is `( ... ) =>`.
+        if (name_length > 0 && this.looks_like_lambda_params(is_guard)) {
             return this.parse_lambda_expression(start);
         }
 
@@ -1490,10 +1493,11 @@ implement struct Parser {
     /// consumed, so `pos` sits at the first token inside) close with a
     /// matching `)` immediately followed by `->`?  That shape is only ever
     /// a lambda parameter list - Cryo has no `->` operator, so no valid
-    /// parenthesized expression or tuple can be followed by `->`.  Scans by
+    /// parenthesized expression or tuple can be followed by `->`.  Nor can one
+    /// be by `=>`, but where it ends the guard of an arm (`is_guard`).  Scans by
     /// paren depth (nested function-pointer type params balance correctly)
     /// with a hard bound so a pathological unbalanced stream can't spin.
-    looks_like_lambda_params(&this) -> boolean {
+    looks_like_lambda_params(&this, is_guard: boolean) -> boolean {
         mut depth: int = 1;   // account for the already-consumed '('
         mut off:   int = 0;
         while (off < 4096) {
@@ -1504,7 +1508,8 @@ implement struct Parser {
             } else if (k == TokenType::RParen) {
                 depth -= 1;
                 if (depth == 0) {
-                    return this.peek_at(off + 1).kind == TokenType::Arrow;
+                    const after: TokenType = this.peek_at(off + 1).kind;
+                    return after == TokenType::Arrow || (!is_guard && after == TokenType::FatArrow);
                 }
             }
             off += 1;
@@ -1617,7 +1622,7 @@ implement struct Parser {
         if (!this.is_field_form(0)) { return false; }
         mut at: i64 = 0;
         while (this.peek_at(at).kind != TokenType::RParen && this.peek_at(at).kind != TokenType::EOF) { at = this.after_group(at); }
-        return this.peek_at(at + 1).kind == TokenType::Arrow;
+        return this.peek_at(at + 1).kind == TokenType::Arrow || this.peek_at(at + 1).kind == TokenType::FatArrow;
     }
 
     /// Parse a lambda starting from the parameter list (after '(' was consumed).
@@ -1653,7 +1658,7 @@ implement struct Parser {
                     ErrorCode::E0104_EXPECTED_TYPE,
                     "lambda parameters need explicit type annotations");
                 diag = diag.at(name.span);
-                diag = diag.with_note("annotate each parameter, e.g. `(x: T) -> ...`; Cryo does not infer lambda parameter types");
+                diag = diag.with_note("annotate each parameter, e.g. `(x: T) => ...`; Cryo does not infer lambda parameter types");
                 this.ctx.diagnostics.emit(diag);
                 reported_untyped = true;
             }
@@ -1669,12 +1674,14 @@ implement struct Parser {
     }
 
     /// Parse the rest of a lambda after its parameter list has been parsed.
-    /// Handles both expression bodies and block bodies:
-    ///   () -> T { return value; }   (block body)
-    ///   () -> T expr                (expression body)
-    ///   (x: A) -> C { ... }         (block body with params)
+    /// Its body is a block, or one value after `=>`, whose type is the
+    /// result's where none is written:
+    ///   () -> T { return value; }
+    ///   (x: A) -> T => value
+    ///   (x: A) => value
     parse_lambda_after_params(mut &this, params: [DeclarationNode*], start: Token) -> mut ExpressionNode* {
-        this.consume(TokenType::Arrow, "`->`");
+        const has_arrow: boolean = this.check(TokenType::Arrow);
+        if (has_arrow || !this.check(TokenType::FatArrow)) { this.consume(TokenType::Arrow, "`->`"); }
 
         mut lambda_e: mut ExpressionNode* = ExpressionNode::lambda_expr(this.span_from_token(start));
         mut lambda: mut LambdaExpr* = Expansion::writable(ExpressionNode::lambda_of(lambda_e));
@@ -1687,21 +1694,25 @@ implement struct Parser {
         // expression start.  We parse a type annotation if the next token
         // looks like a type (identifier, keyword, paren for tuple/fn types).
         // If the next token is '{', there's no explicit return type.
-        if (!this.check(TokenType::LBrace)) {
+        if (!this.check(TokenType::LBrace) && !this.check(TokenType::FatArrow)) {
             // There's a return type before the body; store it for codegen.
             const ret_ann: TypeAnnotation* = this.parse_type_annotation();
             lambda.set_return_type_ann(ret_ann);
         }
 
-        // Body: block body { ... }.  Cryo v1.0 requires a braced body for
-        // every lambda.  A brace-less, single-expression form like
-        // `(n: i32) -> i32 n * 2` is rejected: codegen would wrap the body
-        // in an ExprStmt rather than a return - so the lambda would evaluate
-        // the expression and discard it, leaving a void-returning function
-        // in a non-void return slot and producing a SIGSEGV at the first
-        // call.  Until the form is properly desugared to `{ return expr; }`,
-        // reject it with a clear diagnostic pointing at the braced form.
-        if (this.check(TokenType::LBrace)) {
+        if (this.match_tok(TokenType::FatArrow)) {
+            const in_execute: boolean = this.in_execute;
+            this.in_execute = false;
+            const value: mut ExpressionNode* = this.parse_expression();
+            this.in_execute = in_execute;
+            if (value != null) {
+                const returned: Stmt* = Stmt::return_stmt(value, value.span);
+                const block: Stmt* = Stmt::block(value.span);
+                Expansion::writable(block.as_block()).add_statement(returned);
+                lambda.set_body(block);
+                lambda.gives_value = true;
+            }
+        } else if (this.check(TokenType::LBrace)) {
             const in_execute: boolean = this.in_execute;
             this.in_execute = false;
             const block: Stmt* = this.parse_inner_block(BlockUse::Lambda);
@@ -1709,7 +1720,7 @@ implement struct Parser {
             lambda.set_body(block);
         } else {
             this.report_error(ErrorCode::E0108_EXPECTED_BRACE,
-                "expected `{` to begin lambda body; the brace-less single-expression form is not supported in v1.0 - wrap the body in `{ return expr; }`");
+                "expected `{` or `=>` before the body of this closure; a body that is one value is written `=> value`");
             // Consume the candidate expression so we don't cascade into a
             // parse-recovery storm.  Wrap it as a discarded statement; the
             // E0108 above is the user-facing error.

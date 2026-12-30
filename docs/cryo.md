@@ -576,8 +576,8 @@ This is how `Option::map`, `Result::and_then`, and the iterator combinators take
 A call through a function value - a parameter, a local, a global, or a value an expression computes, `pick()(x)` - supplies the arguments its type declares and is checked against them as a call of a function by its name is: too few or too many is refused (`E0216`, `E0215`), and so is an argument its parameter does not accept (`E0214`).
 
 A function value can be a named function or a **lambda expression**:
-`(params) -> Ret { body }`. The body is always brace-delimited; each parameter
-and the return type are written out explicitly. A lambda whose return type is
+`(params) -> Ret { body }`. Each parameter is written with its type, and so is
+the return type of a body in braces. A lambda whose return type is
 not `void` returns on every path through its body, as a function does; one
 that can reach the end of its body is refused (`E0403`).
 
@@ -593,6 +593,27 @@ function main() -> i32 {
     return first - second + add(0, 0);
 }
 ```
+
+A body that is one value may be written `=> value`, without braces and `return`.
+The return type may then be left out: it is the one wanted where the lambda
+stands, and otherwise the type of the value.
+
+```cryo
+function main() -> i32 {
+    const prices: [i64] = [3, 5, 8];
+    const doubled: [i64] = prices.iter().map((price: i64) => price * 2).collect();
+    const large: i64 = prices.iter().filter((price: &i64) => *price > 4).count();
+    const exact: (i32) -> i64 = (n: i32) => n;             // an `i64`, as the type of `exact` says
+    const half = (n: i64) -> i64 => n / 2;                 // the type written
+    return (doubled[0] + large + exact(1) - half(18)) as i32;
+}
+```
+
+The value goes on as far as an expression does, to the `,` or the `)` after it.
+One that has no value, such as a call of a function that returns `void`, makes a
+lambda that returns `void`. Where a function that returns `void` is wanted, a
+lambda that gives any other value is refused, and its value is not dropped: such
+a body is written in braces.
 
 A lambda that references a binding from the enclosing scope **captures** it,
 becoming a closure. How the closure holds what it captures is decided by

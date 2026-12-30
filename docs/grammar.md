@@ -467,12 +467,15 @@ ImplQualPath       ::= "(" Type "for" Type ")" "::" MemberName TurbofishArgs?
                           head's target is.  Decided by the `for` at the
                           group's own depth, which no expression carries. *)
 
-Lambda             ::= "move"? "(" (LambdaParam ("," LambdaParam)*)? ")" "->" Type
-                       ValueBlock                (* function literal; captures
+Lambda             ::= "move"? "(" (LambdaParam ("," LambdaParam)*)? ")"
+                       ("->" Type Block          (* function literal; captures
                                                     its environment by value-copy
                                                     for Copy types and by move
                                                     otherwise.  `move` makes the
                                                     move-capture explicit. *)
+                       | ("->" Type)? "=>" Expr) (* a body that is one value,
+                                                    and its type where none is
+                                                    written *)
 LambdaParam        ::= Ident (":" Type)?
 
 StructLit          ::= Ident TurbofishArgs?
