@@ -19,7 +19,7 @@ import compiler::lex::{ TokenType };
 import compiler::names::{ DefId, ResBase, SymbolStr };
 import compiler::types::{ EnumType, OverloadId, TupleType, TypeArena, TypeKind, TypeRef };
 import compiler::typeck::{
-    Alternative, BodyChecker, BoundName, ConvertedText, InstanceParts, MemberAnswer, OperatorTraitMap, PatternAnswer, PatternRefusals, PlaceAccess, RangeEnd, StructShape,
+    Alternative, BodyChecker, BodyRefusals, BoundName, ConvertedText, InstanceParts, MemberAnswer, OperatorTraitMap, PatternAnswer, PatternRefusals, PlaceAccess, RangeEnd, StructShape,
     TestedPattern, TraitAnswer, WrittenConstant, WrittenValue,
 };
 import std::fmt;
@@ -49,11 +49,13 @@ implement struct BodyChecker {
     /// What waits in it waits as part of `at`.
     private pattern(mut &this, at: HirExpressionId, pattern: HirPatternId, value: TypeRef, writable: boolean) -> void {
         const written: &HirPattern = this.owner.pattern(pattern);
-        mut answer: PatternAnswer = PatternAnswer { value: value, named: Option::None, text: Option::None };
+        mut answer: PatternAnswer = PatternAnswer { value: value, named: Option::None, field: Option::None, text: Option::None };
         match (&written.kind) {
             HirPatternKind::Binding(local) => {
                 this.results.locals[local.index as i64] = value;
-                this.written_through[local.index as i64] = writable;
+                // A name in a condition is `const` unless `mut` is written.
+                const is_const: boolean = this.owner.expression(at).origin == HirOrigin::PatternTest && !this.owner.local(local).mutable;
+                this.written_through[local.index as i64] = writable && !is_const;
             }
             HirPatternKind::Constant(path)          => {
                 this.know_given(&path, path.name_span);
@@ -64,6 +66,11 @@ implement struct BodyChecker {
                 answer.named = this.variant_pattern(at, &path, path.span, &elements, value, writable);
             }
             HirPatternKind::Tuple(elements)         => { this.tuple_pattern(at, written.span, &elements, value, writable); }
+            HirPatternKind::Struct(path, fields, has_rest) => {
+                this.know_given(&path, path.name_span);
+                // One that was refused tests no value.
+                if (!this.struct_pattern(at, &path, written.span, &fields, has_rest, value, writable)) { answer.value = TypeRef::invalid(); }
+            }
             HirPatternKind::Error(elements)         => { this.unmatched(at, &elements); }
             _ => { }
         }
@@ -72,12 +79,12 @@ implement struct BodyChecker {
 
     /// Check `pattern`, which tests one part, of type `value`, of what the
     /// pattern around it takes apart; that part may be written where
-    /// `writable`.  What a variant holds behind an address in the part may
-    /// be written where that address lets it.
+    /// `writable`.  What a variant or a struct holds behind an address in the
+    /// part may be written where that address lets it.
     private part_pattern(mut &this, at: HirExpressionId, pattern: HirPatternId, value: TypeRef, writable: boolean) -> void {
         const behind: Option<PlaceAccess<HirExpressionId>> = match (&this.owner.pattern(pattern).kind) {
-            HirPatternKind::Variant(_, _) => { PlaceAccess::<HirExpressionId>::through(this.ctx.type_arena, value, at, false) }
-            _                             => { Option::None }
+            HirPatternKind::Variant(_, _) | HirPatternKind::Struct(_, _, _) => { PlaceAccess::<HirExpressionId>::through(this.ctx.type_arena, value, at, false) }
+            _                                                               => { Option::None }
         };
         this.pattern(at, pattern, value, match (behind) {
             Option::Some(access) => { access.is_writable() }
@@ -247,6 +254,63 @@ implement struct BodyChecker {
         for (mut i: i64 = 0; i < count; i++) { this.part_pattern(at, elements[i], held.elements[i], writable); }
     }
 
+    /// Check the struct pattern at `span`, whose path `path` names the struct
+    /// and `fields` those of its fields it takes; whether it takes a value of
+    /// type `value` apart.  A struct is looked for behind every address in
+    /// front of it, as a variant's enum is.
+    private struct_pattern(mut &this, at: HirExpressionId, path: &HirPath, span: SourceSpan, fields: &[HirFieldPattern], has_rest: boolean,
+                           value: TypeRef, writable: boolean) -> boolean {
+        const shape: StructShape = match (this.struct_matched(at, path, value)) {
+            Option::Some(found) => { found }
+            Option::None        => {
+                for (field in fields.iterate_references()) { this.pattern(at, field.pattern, TypeRef::invalid(), false); }
+                return false;
+            }
+        };
+        const held: TypeRef = this.checker.behind_indirections(value);
+        const missing: [string] = this.take_fields(at, fields, &shape, held, writable, true);
+        if (!has_rest && !missing.is_empty()) { this.patterns().fields_unnamed(held, &missing, span); }
+        return true;
+    }
+
+    /// The shape of the struct that `path` names, where a value of type
+    /// `value` is one; none where it is refused or not known yet.
+    private struct_matched(mut &this, at: HirExpressionId, path: &HirPath, value: TypeRef) -> Option<StructShape> {
+        if (!value.is_valid() || this.refuse_piece_in_path(path)) { return Option::None; }
+        const written: string = this.path_text(path);
+        if (!path.relative.is_empty()) {
+            this.patterns().fields_of_no_struct(written, path.span);
+            return Option::None;
+        }
+        const named: TypeRef = this.declared_by(path);
+        if (!named.is_valid()) {
+            match (path.base) {
+                ResBase::Def(_) => { this.wait(at, "pattern"); }
+                _ if (this.owner.type_given(path).is_none()) => { this.patterns().fields_of_no_struct(written, path.span); }
+                _               => { }
+            }
+            return Option::None;
+        }
+        const declared: TypeRef = this.template_or_own(named);
+        const shape: StructShape = match (StructShape::of(this.ctx, declared)) {
+            Option::Some(found) => { found }
+            Option::None        => {
+                this.patterns().fields_of_no_struct(written, path.span);
+                return Option::None;
+            }
+        };
+        if (shape.is_union) {
+            this.patterns().union_taken_apart(written, path.span);
+            return Option::None;
+        }
+        const held: TypeRef = this.checker.behind_indirections(value);
+        if (this.template_or_own(held) != declared) {
+            this.patterns().other_struct(written, value, path.span);
+            return Option::None;
+        }
+        return StructShape::of(this.ctx, held);
+    }
+
     // ---- A declaration that takes a value apart ----
 
     /// Check `pattern`, by which the declaration at `span` takes apart what
@@ -268,21 +332,32 @@ implement struct BodyChecker {
                 return;
             }
         };
+        const missing: [string] = this.take_fields(at, fields, &shape, value, false, false);
+        if (!missing.is_empty()) { this.patterns().fields_left_out(value, shape.fields.length(), &missing, span); }
+    }
+
+    /// Check `fields`, which take those of a value of type `value`, of the
+    /// shape `shape`: the names of the fields none of them takes.  `in_match`
+    /// says they are written in a struct pattern.
+    private take_fields(mut &this, at: HirExpressionId, fields: &[HirFieldPattern], shape: &StructShape, value: TypeRef, writable: boolean,
+                        in_match: boolean) -> [string] {
         mut positions: [i64] = [];
         for (mut i: i64 = 0; i < fields.length(); i++) {
             const field: &HirFieldPattern = &fields[i];
-            const bound_at: SourceSpan = this.owner.pattern(field.pattern).span;
+            const bound_at: SourceSpan = field.span;
             if (BodyChecker::binds_before(fields, i)) {
-                this.patterns().field_bound_twice(field.field, this.owner.pattern(fields[i - 1].pattern).span, bound_at);
+                this.patterns().field_bound_twice(field.field, fields[i - 1].span, bound_at, in_match);
+                this.pattern(at, field.pattern, TypeRef::invalid(), false);
                 continue;
             }
             const position: i64 = shape.position(field.field);
             if (position < 0) {
-                if (!this.waits_for_field(&shape, field.field)) { this.patterns().no_field(field.field, value, this.field_names(&shape), bound_at); }
+                if (!this.waits_for_field(shape, field.field)) { this.patterns().no_field(field.field, value, this.field_names(shape), bound_at); }
+                this.pattern(at, field.pattern, TypeRef::invalid(), false);
                 continue;
             }
             positions.push(position);
-            this.is_reachable(&shape, position, bound_at, false);
+            this.is_reachable(shape, position, bound_at, false);
             const held: TypeRef = shape.field_type(this.ctx, position);
             if (this.ctx.type_arena.kind_of(held) == TypeKind::Volatile) {
                 match (&this.owner.pattern(field.pattern).kind) {
@@ -290,17 +365,18 @@ implement struct BodyChecker {
                     _                        => { this.places().volatile_field(this.ctx.resolve_str(field.field), bound_at); }
                 }
             }
-            this.pattern(at, field.pattern, this.ctx.type_arena.value_held(held), false);
-            this.results.patterns.insert(field.pattern.index, PatternAnswer {
-                value: this.ctx.type_arena.value_held(held), named: Option::Some(MemberAnswer::Field(position)), text: Option::None,
-            });
+            this.part_pattern(at, field.pattern, this.ctx.type_arena.value_held(held), writable);
+            const checked: mut &PatternAnswer = this.results.patterns.get_mutable(&field.pattern.index).unwrap();
+            checked.field = Option::Some(position);
         }
-        if (fields.length() >= shape.fields.length() || InstanceParts::are_refused(this.ctx, shape.definition)) { return; }
         mut missing: [string] = [];
+        // Where as many fields are written as the struct has, one that no field
+        // takes is behind a mistake refused above.
+        if (fields.length() >= shape.fields.length() || InstanceParts::are_refused(this.ctx, shape.definition)) { return missing; }
         for (mut i: i64 = 0; i < shape.fields.length(); i++) {
             if (!positions.contains(&i)) { missing.push(this.ctx.resolve_str(shape.fields[i].decl_name().spelling())); }
         }
-        this.patterns().fields_left_out(value, shape.fields.length(), &missing, span);
+        return missing;
     }
 
     /// Whether one of `fields` before the one at `position` names the same
@@ -354,12 +430,14 @@ implement struct BodyChecker {
             HirPatternKind::Variant(_, elements) | HirPatternKind::Tuple(elements) | HirPatternKind::Error(elements) => {
                 for (mut i: i64 = 0; i < elements.length(); i++) { this.names_bound(elements[i], names); }
             }
+            HirPatternKind::Struct(_, fields, _) => { for (field in fields.iterate_references()) { this.names_bound(field.pattern, names); } }
             _ => { }
         }
     }
 
     /// Refuse each of `arms` after the first that takes every value by `_`.
-    private refuse_second_default(&this, arms: &[HirArm]) -> void {
+    private refuse_second_default(&this, id: HirExpressionId, arms: &[HirArm]) -> void {
+        if (this.owner.expression(id).origin == HirOrigin::PatternTest) { return; }
         mut is_taken: boolean = false;
         for (mut i: i64 = 0; i < arms.length(); i++) {
             if (arms[i].guard.is_some()) { continue; }
@@ -409,7 +487,7 @@ implement struct BodyChecker {
         match (this.equality_of(subject, tested)) {
             TraitAnswer::Method(method) => {
                 this.results.patterns.insert(pattern.index, PatternAnswer {
-                    value: tested, named: Option::None, text: Option::Some(ConvertedText { converted_by: by, compared_by: method.called }),
+                    value: tested, named: Option::None, field: Option::None, text: Option::Some(ConvertedText { converted_by: by, compared_by: method.called }),
                 });
             }
             TraitAnswer::None => {
@@ -432,6 +510,7 @@ implement struct BodyChecker {
             HirPatternKind::Tuple(elements) | HirPatternKind::Variant(_, elements) => {
                 for (mut i: i64 = 0; i < elements.length(); i++) { this.check_test(id, elements[i], false); }
             }
+            HirPatternKind::Struct(_, fields, _) => { for (field in fields.iterate_references()) { this.check_test(id, field.pattern, false); } }
             _ => { }
         }
     }
@@ -475,8 +554,9 @@ implement struct BodyChecker {
             this.arm_head(id, &arms[i], tested, writable);
             if (this.comes_out(arms[i].body)) { completes = true; }
         }
-        this.refuse_second_default(arms);
+        this.refuse_second_default(id, arms);
         this.check_tests(id, subject, arms, tested);
+        this.refuse_no_test(id, arms, tested);
         return this.completed(!this.covers(id, subject, arms, tested) || completes);
     }
 
@@ -501,6 +581,12 @@ implement struct BodyChecker {
             }
             HirPatternKind::Tuple(elements)      => {
                 for (mut i: i64 = 0; i < elements.length(); i++) { if (this.is_refused(elements[i])) { return true; } }
+            }
+            HirPatternKind::Struct(_, fields, _) => {
+                if (!this.tested_by(pattern).is_valid()) { return true; }
+                for (field in fields.iterate_references()) {
+                    if (this.results.patterns.get_reference(&field.pattern.index).unwrap().field.is_none() || this.is_refused(field.pattern)) { return true; }
+                }
             }
             // The constant a path names by itself has no answer to record.
             HirPatternKind::Constant(path)       => { return is_unanswered && !path.relative.is_empty(); }
@@ -544,7 +630,22 @@ implement struct BodyChecker {
         return false;
     }
 
+    /// Refuse the pattern of the condition that the `match` `id` stands for
+    /// where it takes every value of type `tested`.
+    private refuse_no_test(&this, id: HirExpressionId, arms: &[HirArm], tested: TypeRef) -> void {
+        if (this.owner.expression(id).origin != HirOrigin::PatternTest || !tested.is_valid() || this.results.waits_for(id).is_some() || this.any_refused(arms)) { return; }
+        if (this.lacks_variants(this.checker.behind_indirections(tested))) { return; }
+        const alone: [HirArm] = [HirArm { patterns: arms[0].patterns.clone(), guard: Option::None, body: arms[0].body, span: arms[0].span }];
+        if (this.missing_patterns(&alone).is_empty()) { this.patterns().always_fits(arms[0].span); }
+    }
+
     // ---- As a value ----
+
+    /// Why the arms of the `match` `id` agree on their type: those of one that
+    /// stands for an `if` are its branches.
+    private agree_as(&this, id: HirExpressionId, arms: string) -> string {
+        return if (this.owner.expression(id).origin == HirOrigin::PatternTest) { BodyRefusals::branches_must_agree() } else { arms };
+    }
 
     /// Check a `match` that gives a value where one of type `expected` is
     /// expected: its arms' values, which agree on their type.  A number made
@@ -553,7 +654,7 @@ implement struct BodyChecker {
     match_value(mut &this, id: HirExpressionId, subject: HirExpressionId, arms: &[HirArm], expected: TypeRef) -> TypeRef {
         const tested: TypeRef = this.expression(subject, TypeRef::invalid());
         const writable: boolean = this.binds_writable(subject);
-        this.refuse_second_default(arms);
+        this.refuse_second_default(id, arms);
         mut given: [Option<HirExpressionId>] = [];
         mut constants: [Option<WrittenConstant>] = [];
         mut any_typed: boolean = false;
@@ -577,7 +678,7 @@ implement struct BodyChecker {
                 match (given[i]) {
                     Option::Some(value) => {
                         const sibling: Option<WrittenConstant> = if (waits) { constants[i] } else { Option::None };
-                        this.arm_value(arms[i].body, value, &sibling, beside, expected, &made);
+                        this.arm_value(id, arms[i].body, value, &sibling, beside, expected, &made);
                     }
                     Option::None => {
                         if (!this.is_never(this.expression(arms[i].body, TypeRef::invalid()))) {
@@ -590,13 +691,14 @@ implement struct BodyChecker {
         const agreed: TypeRef = this.agreed_type(id, &made);
         this.covers(id, subject, arms, tested);
         this.check_tests(id, subject, arms, tested);
+        this.refuse_no_test(id, arms, tested);
         return agreed;
     }
 
-    /// Check the arm whose body `body` gives `value`, and add that to `made`.
+    /// Check the arm of the `match` `id` whose body `body` gives `value`, and add that to `made`.
     /// `constant` is the number it is where it is typed beside the type
     /// `beside` that the other arms agree on.
-    private arm_value(mut &this, body: HirExpressionId, value: HirExpressionId, constant: &Option<WrittenConstant>, beside: TypeRef,
+    private arm_value(mut &this, id: HirExpressionId, body: HirExpressionId, value: HirExpressionId, constant: &Option<WrittenConstant>, beside: TypeRef,
                       expected: TypeRef, made: mut &ArmValues) -> void {
         const entered: boolean = this.reached;
         match (&this.owner.expression(body).kind) {
@@ -622,7 +724,7 @@ implement struct BodyChecker {
         }
         if (!this.checker.branches_agree(this.as_bounds_give(made.agreed), this.as_bounds_give(typed))) {
             this.refusals.mismatch(ErrorCode::E0238_BRANCH_TYPE_MISMATCH, this.owner.expression(value).span, made.agreed,
-                this.ctx.type_resolver.message_display(made.agreed), typed, PatternRefusals::arms_must_agree(),
+                this.ctx.type_resolver.message_display(made.agreed), typed, this.agree_as(id, PatternRefusals::arms_must_agree()),
                 this.owner.expression(made.agreed_by).span, &Option::Some(this.written_value(value)));
         }
         const unified: TypeRef = this.checker.branch_type(made.agreed, this.owner.is_null(made.agreed_by), typed);
@@ -661,7 +763,7 @@ implement struct BodyChecker {
         if (this.is_never(agreed) || agreed == nothing) { return nothing; }
         for (mut i: i64 = 0; i < made.valueless.length(); i++) {
             this.refusals.mismatch(ErrorCode::E0238_BRANCH_TYPE_MISMATCH, made.valueless[i], agreed, this.ctx.type_resolver.message_display(agreed),
-                nothing, PatternRefusals::arms_must_give(), this.owner.expression(made.agreed_by).span, &no_value);
+                nothing, this.agree_as(id, PatternRefusals::arms_must_give()), this.owner.expression(made.agreed_by).span, &no_value);
         }
         return agreed;
     }

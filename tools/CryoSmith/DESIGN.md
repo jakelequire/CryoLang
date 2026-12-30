@@ -43,12 +43,14 @@ generated as text.
   an instance's spelling its type argument the same three ways; an enum's
   variant (`E0::V1`); a `match` expression. A `match`, expression or
   statement, names a run of **arms** in an arena of its own, each a
-  pattern (a variant, or `_`) and a body (an expression, or a block).
+  pattern (a variant, a struct's fields, or `_`) and a body (an
+  expression, or a block). A pattern in a condition is a `match` too, its
+  first arm marked as one that is printed as an `if`.
 - **Statement nodes:** a declaration (`const` / `mut`), an assignment (plain
   or compound) to a place - a `mut` local, or a field reached from one or
   from a `mut &this` - an observation (`observed = mix(observed, ...)`), a
   call evaluated for its effect (a method that writes its receiver), `if` /
-  `else`, a loop (three shapes, below), a loop exit (`if (c) { break; }`,
+  `else`, a loop (four shapes, below), a loop exit (`if (c) { break; }`,
   `if (c) { continue; }`) and a return, early (`if (c) { return e; }`) or
   final.
 - **Structs** `S<N>` have fields `f<N>` of an integer type, `boolean` or an
@@ -268,6 +270,36 @@ so an arm holding one is refutable, and its `match` then ends with `_`
 (section 3.2) even when every variant has an arm. The printer's
 observation folds a payload value of an enum through that value's own
 variant number. Every binding is still observed; a `_` binds nothing.
+
+**Struct patterns.** With `struct-patterns`, 35 in a hundred of the
+`match`es are over a struct, a declared one or an instance (every one in a
+program with no enum), and an arm's pattern has an element for each field, in
+declared order (`Generator::field_elements`): `S1 { f0: b0, f1: true,
+f2: E0::V1(b1), .. }`. A quarter of the fields are left out, for which `..`
+stands at the end, or are `_`; an array always is. Otherwise a `boolean` is
+tested for a value or an enum for a variant a third of the time, a struct is
+taken apart by a pattern of its own half the time, and everything else is
+bound. A struct is bound whole only where a block observes it, since an
+expression's arm folds scalars and enums. The path is the struct's name with
+no type argument, `B0 { f0: b0 }`. A struct has one form, so its `match` ends
+with the first arm that every value fits, or with `_` when none of its one or
+two arms is (section 3.2).
+
+**Patterns in conditions.** With `pattern-conditions`, 40 in a hundred of the
+`match`es are written as a condition, `if const E0::V1(b0) = v2 && (b0 > 3) {
+.. } else { .. }`, as a statement (with `branches`) and as an expression (with
+`if-expressions`), and 30 in a hundred of the loops test one (with `enums`).
+In the model each is still a `match` of two arms, the second `_`, so the
+rules and the audits for arms hold for them. The pattern is one that some
+value does not fit: a variant, or a struct's with one field that is always
+tested. A subject written as a variant is tested for that variant four times
+in five, so the branch runs. Half of them have a plain condition after the
+pattern, which reads the bindings. Every second one is in parentheses. A loop
+keeps its counter, `mut i2: u8 = 0; while const E0::V1(b0) = v2 && i2 < 3 {
+i2 = i2 + 1; .. }`, so it ends however often its pattern fits, and its
+subject is made again before each trip. What a subject makes is released at
+the end of the branch and before an `else`, so a borrowed owned temporary in
+one puts that order in the hash.
 
 **Inferred type arguments.** With `inferred-type-arguments`, a generic
 call or an instance's literal leaves its type argument to inference four
@@ -914,7 +946,10 @@ both, because no plain `+`, `-`, `*` or negation can overflow:
   (`guarantees/exhaustiveness.cryo`) or an arm's pattern nests a variant
   pattern, which leaves the rest of its variant to `_`
   (`Program::elements_refutable`): no variant is uncovered, no arm
-  follows `_`, and no variant has two arms.
+  follows `_`, and no variant has two arms. An arm over a struct is the
+  last when every value fits it, and is followed by another or by `_`
+  when some value does not. A condition's pattern is one that some value
+  does not fit, since the compiler refuses another (`E0408`).
 - **Overload resolution is certain.** A call of an overloaded name
   selects the member its arguments fit, and no implicit conversion makes
   one fit: a narrower integer is not widened, and a literal where the
@@ -1124,6 +1159,7 @@ every feature of the current stage; `no-<name>` removes one.
 | 7 | `moves`: owned structs with a destructor that folds into the hash, moved between locals, into calls and out of returns (section 2); `subject-assignments`: `match` arms assigning their subject another variant, then observing their bindings; `references`: `&D0` and `mut &D0` parameters, `&D0` returns, kept shared or exclusive per statement; `drops`: `mem::drop`, discarded results, borrowed temporaries and whole stores through `mut &D0`; `boxes`: `Box<D0>` read and written through, `Rc<D0>` cloned and counted; `options`: `Option<D0>` and `Result<D0, u32>` matched, unwrapped where certainly holding a value, and propagated with `?`; `sibling-variants`: a `?`'s `if` operand leaving a variant's type arguments to its sibling arm (section 2); `owning-parts`: tuples, structs and enum payloads holding two or three owned values, moved whole, a struct's also a part at a time |
 | 8 | `arrays`: fixed arrays of integers built by a literal, a repeat or a copy, their elements read and written at an index reduced into the length, and `&Slice<E>` parameters given `&v` of one, each observed by a `for` over its elements (section 2); `strings`: `String` locals built from a literal, an integer's digits or nothing, appended to, compared and measured, observed by their length and bytes; `dynamic-arrays`: `[E]` locals built by a literal, a repeat, empty or as a clone, pushed, popped, indexed below the fewest elements they hold and given `&v` for a slice, observed by their length and elements; `maps`: `HashMap<K, V>` locals inserted into, removed from, looked up and asked for keys below 8, measured, and observed by their length and a sum over their entries that no iteration order changes. The stage is complete |
 | 9 | `checksums`: a `checksum` method on every declared struct, declared enum and owned struct, and identity checks comparing a value's checksum before and after a copy, a move, a call, a return, a generic function, a capture, its formula written out, or a container's round trip (section 2); `enum-fields`: struct fields holding a declared enum; `aggregate-elements`: fixed arrays, dynamic arrays and maps of declared structs and enums, their elements read, written, pushed, popped, looked up and observed through their fields or their checksum; `aggregate-values`: fixed arrays of integers as struct fields, array elements, free functions' parameters and return values |
+| 10 | `struct-patterns`: `match` over structs, their fields bound, tested, taken apart or left out (section 2); `pattern-conditions`: a pattern in the condition of an `if`, of an `if` that gives a value and of a `while`, half of them with a plain condition after it |
 
 Later stages wait until after 1.0: exact floats, recursion bounded by
 fuel, more control flow and patterns (`loop`, guards, range patterns),
@@ -1334,6 +1370,10 @@ statement budget of one function, default 24), `--no-header`,
   opens its body with that assignment, gives the `mut` local it matches on
   another variant, and observes each of its bindings after it; with the
   feature off, no arm assigns its subject.
+- **The condition audit** reads the model of 100 programs: a condition with a
+  pattern has one arm and `_`, and its pattern is one that some value does not
+  fit; a `match` over a struct ends with the first arm that every value fits;
+  each form is written by some program, and by none with its feature off.
 - **The loan audit** reads every function of 200 programs as the move
   audit does, from the same list of uses in printed order (`UseWalk`): no
   local holds a reference; within one statement a variable borrowed

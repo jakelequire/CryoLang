@@ -1,0 +1,133 @@
+///! An audit of the patterns that take a struct apart and of those written in
+///! the condition of an `if` or a `while`: a condition's pattern is one that
+///! some value does not fit, since the compiler refuses another, and the arms
+///! of a `match` over a struct end with the first that every value fits.
+
+namespace cryosmith::selftest::conditions;
+
+import std::collections::str::{ Str };
+import std::collections::string::{ String };
+import std::core::option::{ Option };
+import std::core::result::{ Result };
+
+import cryosmith::configuration::{ FeatureSet, GenerationOptions };
+import cryosmith::generate::{ Generator };
+import cryosmith::model::{ ExpressionKind, MatchArm, Program, StatementKind, ValueType };
+import cryosmith::selftest::runner::{ SelfTest };
+
+/// How many programs the audit reads with the features on, and with them off.
+const CONDITION_AUDITED_PROGRAMS: u64 = 100;
+
+/// How many of each form some programs hold.
+internal type struct ConditionCount {
+    /// The conditions with a pattern.
+    internal conditions: i64;
+    /// Those of them with a plain condition after the pattern.
+    internal guarded: i64;
+    /// Those of them that test a struct.
+    internal over_structures: i64;
+    /// The loops with one.
+    internal loops: i64;
+    /// The `match`es over a struct that are no condition.
+    internal structure_matches: i64;
+}
+
+implement struct ConditionCount {
+    /// Nothing counted yet.
+    internal static none() -> ConditionCount {
+        return ConditionCount { conditions: 0, guarded: 0, over_structures: 0, loops: 0, structure_matches: 0 };
+    }
+
+    /// Count `program`'s conditions and its `match`es over structs, or give
+    /// the first rule one of them breaks.
+    internal add(mut &this, program: &Program) -> Option<String> {
+        for (node in program.expressions.iter()) {
+            const broken: Option<String> = match (node.kind) {
+                ExpressionKind::Match(subject, first, count) => { this.add_match(program, program.expression_at(subject).value_type, first, count) }
+                _                                            => { Option::None }
+            };
+            if (broken.is_some()) { return broken; }
+        }
+        for (node in program.statements.iter()) {
+            const broken: Option<String> = match (node.kind) {
+                StatementKind::Match(subject, first, count) => { this.add_match(program, program.expression_at(subject).value_type, first, count) }
+                StatementKind::Loop(shape, _, _, body)      => {
+                    if (program.loop_test(shape, body).is_some()) { this.loops = this.loops + 1; }
+                    Option::None
+                }
+                _ => { Option::None }
+            };
+            if (broken.is_some()) { return broken; }
+        }
+        return Option::None;
+    }
+
+    /// Count the `match` of the `count` arms from `first` over a value of the
+    /// type `matched`, or give the rule it breaks.
+    private add_match(mut &this, program: &Program, matched: ValueType, first: i64, count: i64) -> Option<String> {
+        mut arm: i64 = first;
+        while (arm < first + count) {
+            const taken: MatchArm = program.arm_at(arm);
+            const is_last: boolean = arm == first + count - 1;
+            const fits_all: boolean = taken.pattern < 0 || (matched.is_record() && !program.elements_refutable(taken.first_element, taken.element_count));
+            if (fits_all && !is_last) { return Option::Some(f"arm {arm} fits every value and is not the last"); }
+            if (taken.in_condition && arm != first) { return Option::Some(f"arm {arm} is a condition and not the first"); }
+            if (taken.guard >= 0 && !taken.in_condition) { return Option::Some(f"arm {arm} has a condition after its pattern and is none"); }
+            arm = arm + 1;
+        }
+        const head: MatchArm = program.arm_at(first);
+        if (!head.in_condition) {
+            if (matched.is_record()) { this.structure_matches = this.structure_matches + 1; }
+            return Option::None;
+        }
+        if (count != 2 || program.arm_at(first + 1).pattern >= 0) { return Option::Some(f"the condition at arm {first} has no `_` after it alone"); }
+        this.conditions = this.conditions + 1;
+        if (head.guard >= 0) { this.guarded = this.guarded + 1; }
+        if (matched.is_record()) { this.over_structures = this.over_structures + 1; }
+        return Option::None;
+    }
+
+    /// The counts of the programs of the first seeds with the features
+    /// `list`, or the first rule one of them breaks.
+    internal static of(list: Str) -> Result<ConditionCount, String> {
+        mut counted: ConditionCount = ConditionCount::none();
+        mut seed: u64 = 1;
+        while (seed <= CONDITION_AUDITED_PROGRAMS) {
+            mut options: GenerationOptions = GenerationOptions::new(seed);
+            options.features = FeatureSet::parse(list).unwrap();
+            match (counted.add(&Generator::generate(options))) {
+                Option::Some(reason) => { return Result::Err(f"seed {seed}: {reason.as_str()}"); }
+                Option::None         => { }
+            }
+            seed = seed + 1;
+        }
+        return Result::Ok(counted);
+    }
+}
+
+implement struct SelfTest {
+    /// Every condition with a pattern keeps the rules and every form of one is
+    /// written; with a feature off, none of its forms is.
+    internal condition_audit(mut &this) -> void {
+        match (ConditionCount::of(Str::new("default"))) {
+            Result::Ok(on) => {
+                this.expect(on.conditions > on.guarded && on.guarded > 0 && on.over_structures > 0 && on.loops > 0 && on.structure_matches > 0,
+                    f"{on.conditions} conditions with a pattern, {on.guarded} with another after it, {on.over_structures} over a struct, {on.loops} loops, {on.structure_matches} `match`es over a struct");
+            }
+            Result::Err(reason) => { this.expect(false, reason); }
+        }
+        match (ConditionCount::of(Str::new("default,no-pattern-conditions"))) {
+            Result::Ok(off) => {
+                this.expect(off.conditions == 0 && off.loops == 0, f"`pattern-conditions` off: {off.conditions} conditions and {off.loops} loops still have a pattern");
+            }
+            Result::Err(reason) => { this.expect(false, reason); }
+        }
+        match (ConditionCount::of(Str::new("default,no-struct-patterns"))) {
+            Result::Ok(off) => {
+                this.expect(off.over_structures == 0 && off.structure_matches == 0,
+                    f"`struct-patterns` off: {off.over_structures + off.structure_matches} patterns still take a struct apart");
+            }
+            Result::Err(reason) => { this.expect(false, reason); }
+        }
+    }
+}

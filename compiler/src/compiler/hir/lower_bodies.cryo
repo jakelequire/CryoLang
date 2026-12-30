@@ -16,13 +16,13 @@ namespace compiler::hir::lower_bodies;
 
 import compiler::ast::{
     AsmBlockStmt, AsmOperand, BlockStmt, CompileTimeFor, CompileTimeForm, DecidesCode, DeclarationNode, DeclKind, DestructureBinding, DestructureDecl,
-    ExpressionNode, ForInStmt, FormEntries, ListKind, LiteralKind, Stmt, StmtKind, VarDecl,
+    ExpressionNode, ForInStmt, FormEntries, ListKind, LiteralKind, PatternTestExpr, Stmt, StmtKind, VarDecl,
 };
 import compiler::diag::{ Diagnostic, ErrorCode, SourceSpan };
 import compiler::hir::{
     BinaryOperator, HirArm, HirAssembly, HirAssemblyOperand, HirBlock, HirChange, HirChosenCode, HirExpression, HirExpressionId, HirExpressionKind,
     HirFieldPattern, HirLiteral, HirLocalId, HirLocalKind, HirLoop, HirLoopId, HirLowering, HirMeaning, HirMethodCall, HirOrigin, HirPath, HirPattern,
-    HirPatternId, HirPatternKind, HirPlace, HirPlacedEntries, HirRun, HirRunPlace, HirSegment, HirStatement, HirStatementId, HirStatementKind, HirTypeId, HirTypeKind,
+    HirPatternId, HirPatternKind, HirPatternTest, HirPlace, HirPlacedEntries, HirRun, HirRunPlace, HirSegment, HirStatement, HirStatementId, HirStatementKind, HirTypeId, HirTypeKind,
     UnaryOperator,
 };
 import compiler::names::{ DefId, LangItem, Res, ResBase, ResSlot, SymbolID };
@@ -243,6 +243,15 @@ implement struct HirLowering {
                 if (r.expression != null) { value = Option::Some(this.lower_expression(r.expression)); }
                 into.push(this.statement_of(this.leaving(HirExpressionKind::Return(value), "`return`", s.span, origin), s.span, origin));
             }
+            StmtKind::If(n) if (ExpressionNode::pattern_test_of(n.condition) != null) => {
+                const test: HirPatternTest = this.lower_pattern_test(ExpressionNode::pattern_test_of(n.condition));
+                const around: HirPlace = this.guard();
+                const chosen: HirExpressionId = this.lower_block_statement(n.then_stmt, HirOrigin::Written);
+                const other: HirExpressionId = if (n.else_stmt == null) { this.block_of([], s.span, HirOrigin::PatternTest) }
+                    else { this.lower_block_statement(n.else_stmt, HirOrigin::Written) };
+                this.place = around;
+                into.push(this.statement_of(this.tested(test, chosen, other, s.span), s.span, origin));
+            }
             StmtKind::If(n) => {
                 const condition: HirExpressionId = this.lower_expression(n.condition);
                 const around: HirPlace = this.guard();
@@ -373,10 +382,42 @@ implement struct HirLowering {
     /// `if (condition) body else break id`: a pass of the loop `id`, written
     /// at `span`, or its end.
     guarded(mut &this, id: HirLoopId, condition: ExpressionNode*, body: Stmt*, span: SourceSpan) -> HirExpressionId {
+        const tested: PatternTestExpr* = ExpressionNode::pattern_test_of(condition);
+        if (tested != null) {
+            const test: HirPatternTest = this.lower_pattern_test(tested);
+            const taken: HirExpressionId = this.loop_body(id, body);
+            const ends: HirExpressionId = this.add_expression(HirExpressionKind::Break(Option::Some(id)), span, HirOrigin::PatternTest);
+            return this.block_of([this.statement_of(this.tested(test, taken, ends, span), span, HirOrigin::While)], span, HirOrigin::While);
+        }
         const test: HirExpressionId = this.lower_expression(condition);
         const pass: HirExpressionId = this.loop_body(id, body);
         const leave: HirExpressionId = this.add_expression(HirExpressionKind::Break(Option::Some(id)), span, HirOrigin::While);
         return this.add_expression(HirExpressionKind::If(test, pass, Option::Some(leave)), span, HirOrigin::While);
+    }
+
+    /// What the condition `test` tests, in the order it is worked out.
+    lower_pattern_test(mut &this, test: PatternTestExpr*) -> HirPatternTest {
+        const value: HirExpressionId = this.lower_expression(test.value);
+        const around: HirPlace = this.guard();
+        this.place.tested = test;
+        mut patterns: [HirPatternId] = [];
+        for (pattern in test.patterns.iter()) { patterns.push(this.lower_pattern(pattern)); }
+        this.place.tested = null;
+        const rest: Option<HirExpressionId> = if (test.rest == null) { Option::None } else { Option::Some(this.lower_expression(test.rest)) };
+        this.place = around;
+        const first: SourceSpan = test.patterns[0].span;
+        return HirPatternTest { value: value, patterns: patterns, rest: rest, span: this.here(SourceSpan::covering(first, test.patterns[test.patterns.length() - 1].span)) };
+    }
+
+    /// The match that chooses `chosen` where `test` holds and `other` where it
+    /// does not, written at `span`.
+    tested(mut &this, test: HirPatternTest, chosen: HirExpressionId, other: HirExpressionId, span: SourceSpan) -> HirExpressionId {
+        const anything: HirPatternId = this.add_pattern(HirPatternKind::Wildcard, span, HirOrigin::PatternTest);
+        const arms: [HirArm] = [
+            HirArm { patterns: test.patterns, guard: test.rest, body: chosen, span: test.span },
+            HirArm { patterns: [anything], guard: Option::None, body: other, span: this.here(span) },
+        ];
+        return this.add_expression(HirExpressionKind::Match(test.value, arms), span, HirOrigin::PatternTest);
     }
 
     loop_statement(mut &this, repeated: HirLoop, span: SourceSpan, origin: HirOrigin) -> HirStatementId {
@@ -599,7 +640,7 @@ implement struct HirLowering {
         if (t.tuples.length() == 0) {
             mut fields: [HirFieldPattern] = [];
             for (mut i: i64 = 0; i < t.bindings.length(); i++) {
-                fields.push(HirFieldPattern { field: t.bindings[i].source_field.spelling(this.pass()), pattern: parts[i], is_renamed: t.bindings[i].renamed });
+                fields.push(HirFieldPattern { field: t.bindings[i].source_field.spelling(this.pass()), pattern: parts[i], span: t.bindings[i].span, is_renamed: t.bindings[i].renamed });
             }
             return this.add_pattern(HirPatternKind::Fields(fields), SourceSpan::none(), HirOrigin::Written);
         }

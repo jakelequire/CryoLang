@@ -15,12 +15,13 @@ import compiler::ast::{
     Expansion, ExpressionNode, ExprKind, FieldInit, FormatPiece, FunctionAnnotation, GenericAnnotation, IdentifierExpr, ImplTraitAnnotation,
     InferredAnnotation, InsertedPart, InsertionExpr, LambdaExpr, ListKind, LiteralKind, LiteralPattern, MatchArmNode, MatchExpr, MatchStmt, MemberAccessExpr,
     NamedAnnotation, NameInPass, NewExpr, Node, NodeId, NodeNumbering, ObjectAnnotation, ObjectForm, OptionalAnnotation, Parentheses, PathSegment, Pattern,
-    PatternBinding, PatternElement, PatternKind, PatternLiteralFloat, PatternLiteralInt, PatternSub, PatternWildcard, PointerAnnotation, PointerMark,
+    PatternBinding, PatternElement, PatternField, PatternKind, PatternLiteralFloat, PatternLiteralInt, PatternSub, PatternTestExpr, PatternWildcard, PointerAnnotation,
+    PointerMark,
     PrimitiveAnnotation, ProjectionAnnotation, RangePattern, ReferenceAnnotation, ScopeResolutionExpr, StaticMatchArmNode, StaticMatchExpr, Stmt, StmtKind,
-    StructExpr, ThisTypeAnnotation, TupleAnnotation, TupleExpr, TuplePattern, TypeAnnotation, TypeofAnnotation, UnaryExpr, VarDecl, VolatileAnnotation, WrittenName,
-    WrittenPath,
+    StructExpr, StructPattern, ThisTypeAnnotation, TupleAnnotation, TupleExpr, TuplePattern, TypeAnnotation, TypeofAnnotation, UnaryExpr, VarDecl, VolatileAnnotation,
+    WrittenName, WrittenPath,
 };
-import compiler::parser::{ BlockUse, Parser, ReadName };
+import compiler::parser::{ BlockUse, ConditionUse, Parser, ReadName };
 import compiler::utils::{ Keyword, Log, LogArea, LogLevel };
 import compiler::names::{ LangItem, SymbolStr };
 import std::fmt;
@@ -828,6 +829,10 @@ implement struct Parser {
             const ptok: Token = this.advance();
             const name: SymbolStr = this.intern_lexeme(ptok);
             return ExpressionNode::identifier_expr(name, this.span_from_token(ptok));
+        }
+
+        if (this.at_misplaced_pattern_test()) {
+            return this.refuse_pattern_test("write the pattern first, and other conditions after it with `&&`; test a second pattern with an `if` inside the first");
         }
 
         // Any remaining keyword used as identifier (for built-in function names, etc.)
@@ -1949,23 +1954,120 @@ implement struct Parser {
     }
 
     /// Parse a condition, with the surrounding `()` OPTIONAL.
-    /// Shared by if, match, while, switch, do-while, and pattern guards.
+    /// Shared by if, match, while, do-while, `#if` and pattern guards, as
+    /// `use_` says: an `if` and a `while` may start with a pattern.
     ///   `if (cond) { .. }` - parens present: any expression, no restriction.
     ///   `if cond { .. }` - parens omitted: a bare struct literal at the
     ///                         condition's own bracketing depth is suppressed so
     ///                         the following `{` is unambiguously the body; wrap
     ///                         a genuine struct-valued condition in `()`.
-    parse_paren_condition(mut &this) -> mut ExpressionNode* {
+    parse_paren_condition(mut &this, use_: ConditionUse) -> mut ExpressionNode* {
         if (this.check(TokenType::LParen)) {
             this.consume(TokenType::LParen, "`(`");
-            const expr: mut ExpressionNode* = this.parse_expression();
+            const expr: mut ExpressionNode* = this.parse_bare_condition(use_);
             if (!this.match_tok(TokenType::RParen)) {
                 this.error_expected("`)`");
                 this.leave_condition();
             }
             return expr;
         }
-        return this.parse_expr_no_struct_lit();
+        const saved: int = this.no_struct_lit_depth;
+        this.no_struct_lit_depth = this.paren_depth + this.bracket_depth;
+        const expr: mut ExpressionNode* = this.parse_bare_condition(use_);
+        this.no_struct_lit_depth = saved;
+        return expr;
+    }
+
+    private parse_bare_condition(mut &this, use_: ConditionUse) -> mut ExpressionNode* {
+        if (!this.begins_pattern_test()) { return this.parse_expression(); }
+        return match (use_) {
+            ConditionUse::Choice      => { this.parse_pattern_test() }
+            ConditionUse::Subject     => { this.refuse_pattern_test("a `match` tests a value, and its arms hold the patterns") }
+            ConditionUse::Guard       => { this.refuse_pattern_test("the pattern of an arm stands before its guard; test another value with an `if` in the arm") }
+            ConditionUse::Repeat      => { this.refuse_pattern_test("the body of a `do` loop runs before the test that would give it the names; write `while`, or `loop` with an `if` in it") }
+            ConditionUse::CompileTime => { this.refuse_pattern_test("`#if` is decided while compiling, by a condition with no pattern in it") }
+        };
+    }
+
+    /// Whether `const` or `mut` is at the cursor, where a condition or a value
+    /// starts.
+    private begins_pattern_test(&this) -> boolean { return this.check(TokenType::KwConst) || this.check(TokenType::KwMut); }
+
+    /// Parse `const pattern = value`, or `mut` for `const`, and what may follow
+    /// it after an `&&`.  The value ends where that stands: one written with an
+    /// operator that binds no tighter needs parentheses.
+    private parse_pattern_test(mut &this) -> mut ExpressionNode* {
+        const start: Token = this.advance();
+        mut patterns: [Pattern*] = [];
+        while (true) {
+            const pattern: mut Pattern* = this.parse_pattern_internal();
+            if (pattern == null) { return null; }
+            patterns.push(pattern);
+            if (!this.match_tok(TokenType::Pipe)) { break; }
+        }
+        if (!this.match_tok(TokenType::Equal)) {
+            this.error_expected("`=`");
+            return null;
+        }
+        const joins: int = TokenType::AmpAmp.binary_precedence();
+        const value: mut ExpressionNode* = this.parse_binary_expression(joins + 1);
+        if (value == null) { return null; }
+        this.refuse_looser_operator("the value a pattern is tested against ends before", "the whole value", "=");
+        mut rest: mut ExpressionNode* = null;
+        if (this.match_tok(TokenType::AmpAmp)) {
+            rest = this.parse_binary_expression(joins);
+            if (rest == null) { return null; }
+            this.refuse_looser_operator("what follows a pattern in a condition ends before", "what stands after the `&&`", "&&");
+        }
+        return ExpressionNode::of(ExprKind::PatternTest(new PatternTestExpr {
+            is_mutable: start.kind == TokenType::KwMut, keyword: this.span_from_token(start), patterns: patterns, value: value, rest: rest,
+        }), this.span_from(start));
+    }
+
+    /// Refuse the operator at the cursor, where it would join more than what
+    /// stands before it in the test of a pattern: what `ends` there, and what
+    /// is to be put in parentheses, `grouped`, written after `sign`.  What
+    /// follows it is read and left out.
+    private refuse_looser_operator(mut &this, ends: string, grouped: string, sign: string) -> void {
+        const operator_: Token = this.current();
+        const is_choice: boolean = operator_.kind == TokenType::Question;
+        const is_looser: boolean = is_choice || operator_.kind == TokenType::QuestionQuestion || operator_.kind == TokenType::PipeGreater
+            || operator_.kind == TokenType::LessPipe || (operator_.kind.binary_precedence() > 0 && operator_.kind != TokenType::AmpAmp);
+        if (!is_looser || this.panic_mode) { return; }
+        this.error_count += 1;
+        const joined: string = if (is_choice) { "a ? b : c" } else { f"a {operator_.lexeme} b".into_raw() };
+        this.ctx.diagnostics.emit(Diagnostic::error(ErrorCode::E0111_INVALID_SYNTAX, f"{ends} `{operator_.lexeme}`").at(this.span_from_token(operator_))
+            .help(f"put {grouped} in parentheses, as in `{sign} ({joined})`"));
+        this.advance();
+        this.parse_expression();
+        if (is_choice && this.match_tok(TokenType::Colon)) { this.parse_expression(); }
+    }
+
+    /// Refuse the test of a pattern at the cursor, which stands where `help`
+    /// says none may.  Its value stands for it, so that reading goes on.
+    private refuse_pattern_test(mut &this, help: string) -> mut ExpressionNode* {
+        this.error_count += 1;
+        this.ctx.diagnostics.emit(Diagnostic::error(ErrorCode::E0111_INVALID_SYNTAX, "a pattern stands only at the start of the condition of an `if` or a `while`")
+            .at(this.current_span()).help(help));
+        const refused: PatternTestExpr* = ExpressionNode::pattern_test_of(this.parse_pattern_test());
+        return if (refused == null) { null } else { Expansion::writable(refused.value) };
+    }
+
+    /// Whether what is at the cursor, where a value stands, is the test of a
+    /// pattern: a pattern and a `=` follow.
+    private at_misplaced_pattern_test(&this) -> boolean {
+        if (!this.begins_pattern_test()) { return false; }
+        mut ahead: i64 = 1;
+        loop {
+            match (this.peek_at(ahead).kind) {
+                TokenType::Equal => { return true; }
+                TokenType::Identifier | TokenType::ColonColon | TokenType::LParen | TokenType::LBrace | TokenType::Pipe | TokenType::KwMut
+                    | TokenType::KwThisType | TokenType::NumericConstant | TokenType::StringLiteral | TokenType::CharConstant | TokenType::Minus => {
+                    ahead = this.after_group(ahead);
+                }
+                _ => { return false; }
+            }
+        }
     }
 
     /// Go on after the `)` of the condition the cursor is in, where one stands
@@ -2064,7 +2166,7 @@ implement struct Parser {
     /// where another `if` may stand after `else`.
     parse_if_expression(mut &this) -> mut ExpressionNode* {
         const start: Token = this.advance(); // consume 'if'
-        const condition: mut ExpressionNode* = this.parse_paren_condition();
+        const condition: mut ExpressionNode* = this.parse_paren_condition(ConditionUse::Choice);
         const then_expr: ExpressionNode* = this.parse_value_branch();
         mut else_expr: ExpressionNode* = null;
         if (this.match_tok(TokenType::KwElse)) {
@@ -2078,7 +2180,7 @@ implement struct Parser {
     /// Parse match expression: match (subject) { arms }
     parse_match_expression(mut &this) -> mut ExpressionNode* {
         const start: Token = this.advance(); // consume 'match'
-        const subject: mut ExpressionNode* = this.parse_paren_condition();
+        const subject: mut ExpressionNode* = this.parse_paren_condition(ConditionUse::Subject);
         this.consume(TokenType::LBrace, "`{`");
 
         mut match_expr: mut ExpressionNode* = ExpressionNode::match_expr(subject, this.span_from_token(start));
@@ -2182,7 +2284,7 @@ implement struct Parser {
         // the next arm.
         if (this.check(TokenType::KwIf)) {
             this.advance(); // consume 'if'
-            const guard: mut ExpressionNode* = this.parse_paren_condition();
+            const guard: mut ExpressionNode* = this.parse_paren_condition(ConditionUse::Guard);
             arm.set_guard(guard);
         }
 
@@ -2317,9 +2419,10 @@ implement struct Parser {
             return Pattern::wildcard(this.span_from(start));
         }
 
-        // Enum pattern: EnumName::Variant or EnumName::Variant(bindings)
+        // A path: `EnumName::Variant`, `EnumName::Variant(bindings)` or
+        // `StructName { fields }`
         if (this.at_path_pattern()) {
-            return this.parse_enum_pattern_internal();
+            return this.parse_path_pattern();
         }
 
         if (this.insertion_length(0) > 0) {
@@ -2374,10 +2477,12 @@ implement struct Parser {
     }
 
     /// Whether a path pattern starts here: a name or a primitive type
-    /// (`u32::MAX`) followed by `::`.
+    /// (`u32::MAX`) followed by `::`, or a name followed by the fields of a
+    /// struct pattern.
     at_path_pattern(&this) -> boolean {
         const length: i64 = if (this.is_primitive_type_token() || this.check(TokenType::KwThisType)) { 1 } else { this.name_length(0) };
-        return length > 0 && this.peek_at(length).kind == TokenType::ColonColon;
+        const after: TokenType = this.peek_at(length).kind;
+        return length > 0 && (after == TokenType::ColonColon || (after == TokenType::LBrace && !this.is_primitive_type_token()));
     }
 
     /// If the next token is `..=`, extend a just-parsed literal pattern into
@@ -2467,15 +2572,18 @@ implement struct Parser {
         this.ctx.diagnostics.emit(diag);
     }
 
-    /// Parse an enum pattern: EnumName::Variant or EnumName::Variant(bindings)
+    /// Parse a pattern that begins with a path: a struct pattern where the
+    /// path is followed by `{`, and an enum pattern or a constant elsewhere,
+    /// `EnumName::Variant` or `EnumName::Variant(bindings)`.
     /// Also accepts namespace-qualified enum paths like
     /// `Protocol::JsonRpc::IncomingMessage::Request(req)`: every segment but
     /// the last is the enum's path, and the final identifier becomes the
     /// variant name.
-    parse_enum_pattern_internal(mut &this) -> mut Pattern* {
+    parse_path_pattern(mut &this) -> mut Pattern* {
         const start: Token = this.current();
         const first: ReadName = this.take_name_or_code();
         this.note_path_head(&first);
+        if (this.check(TokenType::LBrace)) { return this.parse_struct_pattern(WrittenPath::single(first.name, first.span), start); }
         this.consume(TokenType::ColonColon, "`::`");
         mut variant: ReadName = this.read_name_or_code("variant name");
 
@@ -2494,6 +2602,11 @@ implement struct Parser {
             this.advance(); // consume '::'
             variant = this.read_name_or_code("variant name");
         }
+        if (this.check(TokenType::LBrace)) {
+            this.note_inserted_name(&variant, InsertedPart::Member);
+            enum_path.push(variant.name, variant.span, []);
+            return this.parse_struct_pattern(enum_path, start);
+        }
 
         mut node: mut Pattern* = Pattern::enum_variant(variant.name, this.span_from_token(start));
         mut pat: mut EnumPattern* = Expansion::writable(node.enum_payload());
@@ -2505,14 +2618,7 @@ implement struct Parser {
         if (this.check(TokenType::LParen)) {
             this.advance();
             while (!this.check(TokenType::RParen) && !this.is_at_end()) {
-                // Optional `mut` modifier on a binding: the binding itself
-                // is mutable when the matched arm value is mutable; the
-                // marker is kept only so an arm's alternatives can be held
-                // to writing it alike.
-                const bind_mut: boolean = this.check(TokenType::KwMut);
-                if (bind_mut) {
-                    this.advance();
-                }
+                const keyword: SourceSpan = this.binding_keyword();
                 if (this.current().lexeme == "_") {
                     const ws: SourceSpan = this.current_span();
                     this.advance();
@@ -2523,13 +2629,13 @@ implement struct Parser {
                     // `Branch(Leaf(x), r)`. A qualified `Ident::...` element is
                     // itself a path pattern; recurse and store it as a Sub
                     // element.
-                    const sub: mut Pattern* = this.parse_enum_pattern_internal();
+                    const sub: mut Pattern* = this.parse_path_pattern();
                     const ps: PatternSub* = new PatternSub {
                         pattern: sub,
                         span:    sub.span,
                     };
                     pat.add_element(PatternElement::Sub(ps));
-                } else if (if (this.insertion_length(0) > 0) { !bind_mut } else { this.check(TokenType::LParen) }) {
+                } else if (if (this.insertion_length(0) > 0) { !keyword.has_location() } else { this.check(TokenType::LParen) }) {
                     const sub: mut Pattern* = this.parse_pattern_internal();
                     pat.add_element(PatternElement::Sub(new PatternSub { pattern: sub, span: sub.span }));
                 } else if (this.member_name_length(0) > 0) {
@@ -2538,7 +2644,7 @@ implement struct Parser {
                     const pb: mut PatternBinding* = new PatternBinding {
                         id: NodeNumbering::take(),
                         name: binding.name, span: binding.span,
-                        written_mut: bind_mut,
+                        keyword: keyword,
                         generated: false
                     };
                     pat.add_element(PatternElement::Binding(pb));
@@ -2597,29 +2703,12 @@ implement struct Parser {
         mut trailing_comma: boolean = false;
         mut refused: boolean = false;
         while (!this.check(TokenType::RParen) && !this.is_at_end()) {
-            if (this.check(TokenType::LParen) || this.at_literal_pattern() || this.at_path_pattern() || this.insertion_length(0) > 0) {
-                const sub: mut Pattern* = this.parse_pattern_internal();
-                tuple_pattern.add_element(PatternElement::Sub(new PatternSub { pattern: sub, span: sub.span }));
-            } else {
-                const element_mut: boolean = this.match_tok(TokenType::KwMut);
-                const name_tok: Token = this.current();
-                if (this.member_name_length(0) == 0) {
-                    this.refuse_tuple_pattern_element(name_tok, true);
+            match (this.parse_pattern_element()) {
+                Option::Some(element) => { tuple_pattern.add_element(element); }
+                Option::None          => {
+                    this.refuse_tuple_pattern_element(this.current(), true);
                     refused = true;
                     break;
-                }
-                if (name_tok.kind == TokenType::Identifier && name_tok.lexeme == "_") {
-                    this.advance();
-                    tuple_pattern.add_element(PatternElement::Wildcard(new PatternWildcard { span: this.span_from_token(name_tok) }));
-                } else {
-                    this.refuse_value_name(name_tok, "a binding name");
-                    const binding: ReadName = this.take_name(InsertedPart::Value);
-                    tuple_pattern.add_element(PatternElement::Binding(new PatternBinding {
-                        id: NodeNumbering::take(),
-                        name: binding.name, span: binding.span,
-                        written_mut: element_mut,
-                        generated: false
-                    }));
                 }
             }
             trailing_comma = this.match_tok(TokenType::Comma);
@@ -2629,6 +2718,125 @@ implement struct Parser {
         const span: SourceSpan = this.span_from(start);
         if (!refused) { this.check_tuple_pattern_arity(tuple_pattern.elements.length(), trailing_comma, span); }
         return Pattern::of(PatternKind::Tuple(tuple_pattern), span);
+    }
+
+    /// Pass the `mut` that may stand before a name in a pattern: where it is
+    /// written, nowhere where there is none.
+    private binding_keyword(mut &this) -> SourceSpan {
+        if (!this.check(TokenType::KwMut)) { return SourceSpan::none(); }
+        const written: SourceSpan = this.current_span();
+        this.advance();
+        return written;
+    }
+
+    /// Parse what takes one element of a tuple or one field of a struct: a
+    /// name, `mut` and a name, `_`, or a pattern of its own.  None where what
+    /// is there begins none of them, which the caller refuses.
+    private parse_pattern_element(mut &this) -> Option<PatternElement> {
+        if (this.check(TokenType::LParen) || this.at_literal_pattern() || this.at_path_pattern() || this.insertion_length(0) > 0) {
+            const nested: mut Pattern* = this.parse_pattern_internal();
+            return Option::Some(PatternElement::Sub(new PatternSub { pattern: nested, span: nested.span }));
+        }
+        const keyword: SourceSpan = this.binding_keyword();
+        const name: Token = this.current();
+        if (this.member_name_length(0) == 0) { return Option::None; }
+        if (name.kind == TokenType::Identifier && name.lexeme == "_") {
+            this.advance();
+            return Option::Some(PatternElement::Wildcard(new PatternWildcard { span: this.span_from_token(name) }));
+        }
+        this.refuse_value_name(name, "a binding name");
+        const binding: ReadName = this.take_name(InsertedPart::Value);
+        return Option::Some(PatternElement::Binding(new PatternBinding {
+            id: NodeNumbering::take(), name: binding.name, span: binding.span, keyword: keyword, generated: false,
+        }));
+    }
+
+    /// Parse the fields of a struct pattern, at its `{`: `Point { x: 0, mut y,
+    /// .. }`, whose path `path` began at `start`.  A field is its name and the
+    /// pattern that takes it, or the name alone, which binds it to a local of
+    /// that name whatever else has the name.  `..`, after the last, stands for
+    /// the fields that are not named.
+    private parse_struct_pattern(mut &this, path: WrittenPath, start: Token) -> mut Pattern* {
+        const is_of_this_type: boolean = start.kind == TokenType::KwThisType && path.length() == 1;
+        const taken: mut StructPattern* = StructPattern::new(path, is_of_this_type);
+        this.consume(TokenType::LBrace, "`{`");
+        while (!this.check(TokenType::RBrace) && !this.is_at_end()) {
+            if (this.match_tok(TokenType::DotDot)) {
+                taken.has_rest = true;
+                if (!this.check(TokenType::RBrace)) {
+                    this.refuse_in_struct_pattern("`..` is the last thing in a struct pattern", "write the fields before `..`, which stands for every one that is not named");
+                }
+                break;
+            }
+            if (!this.parse_field_pattern(taken)) { break; }
+            if (!this.match_tok(TokenType::Comma)) {
+                if (!this.check(TokenType::RBrace)) {
+                    this.refuse_in_struct_pattern(f"expected `,` or `}}` after a field of a pattern, found {this.found(this.current())}".into_raw(),
+                        "separate the fields with `,`");
+                }
+                break;
+            }
+        }
+        this.consume(TokenType::RBrace, "`}`");
+        return Pattern::of(PatternKind::Struct(taken), this.span_from(start));
+    }
+
+    /// Parse one field of a struct pattern into `taken`; whether it is one.
+    private parse_field_pattern(mut &this, taken: mut StructPattern*) -> boolean {
+        const start: Token = this.current();
+        if (this.is_field_form(0) || this.is_unmarked_field_form(0)) {
+            this.refuse_in_struct_pattern("a struct pattern holds fields only", "name each field here: what chooses or repeats code cannot stand among them");
+            return false;
+        }
+        const keyword: SourceSpan = this.binding_keyword();
+        if (this.member_name_length(0) == 0) {
+            this.refuse_in_struct_pattern(f"expected a field's name, found {this.found(this.current())}".into_raw(),
+                "a struct pattern names each field, `Point { x: 0, y }`, and may end with `..` for the rest");
+            return false;
+        }
+        const field: ReadName = this.take_name_or_code();
+        const is_renamed: boolean = this.match_tok(TokenType::Colon);
+        if (is_renamed && keyword.has_location()) {
+            this.refuse_in_struct_pattern("`mut` is written before the new name, and not before the field's", "write `field: mut name`");
+            return false;
+        }
+        mut element: Option<PatternElement> = Option::None;
+        if (is_renamed) {
+            element = this.parse_pattern_element();
+        } else if (field.name.inserted(CodePass::as_written()) != null) {
+            this.refuse_in_struct_pattern("a field whose name `$` inserts needs a pattern", "write the pattern that takes it, `$name: value`");
+            return false;
+        } else {
+            this.refuse_value_name(field.token, "a binding name");
+            element = Option::Some(PatternElement::Binding(new PatternBinding {
+                id: NodeNumbering::take(), name: field.name, span: field.span, keyword: keyword, generated: false,
+            }));
+        }
+        return match (element) {
+            Option::Some(taken_by) => {
+                taken.add_field(PatternField { name: field.name, name_span: field.span, span: this.span_from(start), is_renamed: is_renamed }, taken_by);
+                true
+            }
+            Option::None           => {
+                this.refuse_in_struct_pattern(f"expected a pattern for the field, found {this.found(this.current())}".into_raw(),
+                    "a field is taken by a name, `_`, a literal, a constant, or a pattern of its own");
+                false
+            }
+        };
+    }
+
+    /// Refuse what is at the cursor in a struct pattern, and go on at the end
+    /// of the pattern.
+    private refuse_in_struct_pattern(mut &this, message: string, help: string) -> void {
+        this.error_count += 1;
+        this.ctx.diagnostics.emit(Diagnostic::error(ErrorCode::E0113_INVALID_PATTERN, message)
+            .at_with_label(this.span_from_token(this.current()), "in this pattern").help(help));
+        mut depth: i64 = 0;
+        while (!this.is_at_end() && (depth > 0 || !this.check(TokenType::RBrace))) {
+            if (this.check(TokenType::LBrace)) { depth += 1; }
+            if (this.check(TokenType::RBrace)) { depth -= 1; }
+            this.advance();
+        }
     }
 
 

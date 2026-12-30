@@ -24,11 +24,11 @@ import compiler::ast::{
     AlignofExpr, annotation_span, AppliedAttribute, ArrayAnnotation, ArrayExpr, AssociatedTypeBinding, AssocTypeDeclNode, BinaryExpr, BindingPattern, BlockStmt, CallExpr, CastExpr, CoalesceExpr, CodeAnnotation,
     CodeExpr, CodeFunction, CodePass, CompileTimeFor, CompileTimeForm, DecidesCode, DeclarationNode, DeclKind, DeclStmt, DestructureBinding, DestructureDecl, DirectiveNode,
     DoWhileStmt, EnumDecl, EnumPattern, EnumVariant, ExpressionNode, ExprKind, ExternBlock, FieldDecl, ForInStmt, FormatStringExpr, FormEntries, ForStmt,
-    FunctionDecl, GenericAnnotation, GenericParamDecl, IdentifierExpr, ImplBlock, ImportDecl, ImportStyle, InsertionExpr, IntrinsicDecl, ItemInPass, ItemsOfCode,
+    FunctionDecl, GenericAnnotation, GenericParamDecl, IdentifierExpr, IfExpr, IfStmt, ImplBlock, ImportDecl, ImportStyle, InsertionExpr, IntrinsicDecl, ItemInPass, ItemsOfCode,
     KindKeyword, LambdaExpr, Listed, LoopStmt, MacroDecl, MatchArmNode, MatchExpr, MatchStmt, MemberAccessExpr, MethodDecl, NamedAnnotation, NamedArgumentExpr,
-    NameInPass, NewExpr, Node, NodeId, NodeInPass, ObjectAnnotation, Pattern, PatternBinding, PieceOfCode, PipeExpr, ProgramNode, ProjectionAnnotation,
+    NameInPass, NewExpr, Node, NodeId, NodeInPass, ObjectAnnotation, Pattern, PatternBinding, PatternTestExpr, PieceOfCode, PipeExpr, ProgramNode, ProjectionAnnotation,
     RangeExpr, ReportedAs, ReturnStmt, RunExpr, ScopeResolutionExpr, SizeofExpr, StaticAssertItem, StaticMatchArmNode, StaticMatchExpr, StaticMatchStmt, Stmt,
-    StmtKind, StructDecl, StructExpr, ThreeWayComparisonExpr, TraitBound, TraitDecl, TraitRef, TryExpr, TuplePattern, TypeAliasDecl, TypeAnnotation, UnionDecl, VarDecl,
+    StmtKind, StructDecl, StructExpr, StructPattern, ThreeWayComparisonExpr, TraitBound, TraitDecl, TraitRef, TryExpr, TuplePattern, TypeAliasDecl, TypeAnnotation, UnionDecl, VarDecl,
     Visibility, Walk, WhileStmt, WrittenName, WrittenPath,
 };
 import compiler::modules::{ CRecordRef, ModuleGraph, ModuleInfo, ModulePath, ModuleSpellingMatch };
@@ -3248,6 +3248,33 @@ type struct NameResolver {
         this.ctx.resolutions.defer(outside);
     }
 
+    /// Resolve the condition of what ends at the end of `chosen`.  Whether it
+    /// tests a pattern, whose names then have a scope of their own that the
+    /// caller ends: what the condition chooses sees them, and an `else` does
+    /// not.
+    private open_choice(mut &this, condition: ExpressionNode*, chosen: SourceSpan) -> boolean {
+        const test: PatternTestExpr* = ExpressionNode::pattern_test_of(condition);
+        if (test == null) {
+            this.walk_expr(condition);
+            return false;
+        }
+        this.walk_expr(test.value);
+        this.resolver.enter_scope(ScopeKind::Block, "<condition>", SourceSpan::covering(condition.span, chosen));
+        this.walk_alternatives(&test.patterns);
+        this.walk_expr(test.rest);
+        return true;
+    }
+
+    /// Resolve `patterns`, the ones a `|` stands between: each binds the same
+    /// names.
+    private walk_alternatives(mut &this, patterns: &[Pattern*]) -> void {
+        for (mut i: i64 = 0; i < patterns.length(); i++) {
+            this.in_alternative = i > 0;
+            this.walk_node(Node::Pattern(patterns[i]));
+        }
+        this.in_alternative = false;
+    }
+
     /// Resolve what `repeated` goes through, and stand where its names are seen
     /// (`close_repeated`).
     private open_repeated(mut &this, repeated: CompileTimeFor*) -> void {
@@ -3920,28 +3947,34 @@ type struct NameResolver {
     /// Answer the struct literal `e` with the type its path names where it is
     /// written.
     answer_struct_literal(mut &this, e: ExpressionNode*, node: StructExpr*) -> void {
-        this.asks_at(e.span);
-        match (this.given_by_head(&node.type_path, node.type_path.length() - 1)) {
+        this.answer_fields_owner(e.id, &node.type_path, e.span, true);
+    }
+
+    /// Answer the node `id`, a struct literal or a struct pattern at `span`,
+    /// with the type `path` names there.  `builds` says it is a literal.
+    private answer_fields_owner(mut &this, id: NodeId, path: &WrittenPath, span: SourceSpan, builds: boolean) -> void {
+        this.asks_at(span);
+        match (this.given_by_head(path, path.length() - 1)) {
             Option::Some(given) => {
-                this.ctx.resolutions.answer(this.pass.of(e.id), given);
+                this.ctx.resolutions.answer(this.pass.of(id), given);
                 return;
             }
             Option::None        => { }
         }
         // Resolve struct type name
         const type_sym: SymbolID = this.resolver.type_binding(
-            node.type_path.spelling(this.resolver.intern_table, this.pass), this.resolver.current_scope);
+            path.spelling(this.resolver.intern_table, this.pass), this.resolver.current_scope);
         if (type_sym.is_valid()) {
             this.resolver.note_use(type_sym);
         }
-        // The literal names a TYPE, and its spelling may be qualified, so it
+        // What takes fields names a TYPE, and its spelling may be qualified, so it
         // is the annotation's question rather than the single-segment scope
         // lookup a bare value name gets - `type_sym` above answers whether the
         // leaf binds here, which is not the same thing.
-        match (this.type_spelling_res(&node.type_path, e.span)) {
+        match (this.type_spelling_res(path, span)) {
             ResSlot::Answered(r) => {
-                // An enum's variant is refused as one, where the literal is
-                // checked.
+                // An enum's variant is refused as one, where the literal or
+                // the pattern is checked.
                 const of_member: boolean = match (r) {
                     Res::TypeRelative(ResBase::Def(d), _) => {
                         const owner: DeclarationNode* = this.ctx.declared.declaration_of(d);
@@ -3951,20 +3984,20 @@ type struct NameResolver {
                     _                                     => { false }
                 };
                 if (this.names_generic_alias(r)) {
-                    NameResolutionPass::refuse_generic_alias_literal(this.ctx, node, e.span, this.pass);
-                    this.ctx.resolutions.answer(this.pass.of(e.id), Res::Err);
+                    NameResolutionPass::refuse_generic_alias_fields(this.ctx, path, span, builds, this.pass);
+                    this.ctx.resolutions.answer(this.pass.of(id), Res::Err);
                 } else if (of_member) {
-                    // A member of a type is no type a literal builds.
-                    this.refuse_unbound_type(&node.type_path, e.span);
-                    this.ctx.resolutions.answer(this.pass.of(e.id), Res::Err);
+                    // A member of a type is no type that has fields.
+                    this.refuse_unbound_type(path, span);
+                    this.ctx.resolutions.answer(this.pass.of(id), Res::Err);
                 } else {
-                    this.refuse_module_arguments(&node.type_path, node.type_path.length() - 1);
-                    this.ctx.resolutions.answer(this.pass.of(e.id), r);
+                    this.refuse_module_arguments(path, path.length() - 1);
+                    this.ctx.resolutions.answer(this.pass.of(id), r);
                 }
             }
             _                    => {
-                if (this.refuse_unbound_type(&node.type_path, e.span)) {
-                    this.ctx.resolutions.answer(this.pass.of(e.id), Res::Err);
+                if (this.refuse_unbound_type(path, span)) {
+                    this.ctx.resolutions.answer(this.pass.of(id), Res::Err);
                 }
             }
         }
@@ -4129,25 +4162,43 @@ type struct NameResolver {
         return this.resolver.declare_variable(name, span, false, SymbolVisibility::Private);
     }
 
-    /// The elements of an enum or tuple pattern `p`.  Each name is a binding
+    /// The elements of an enum, a tuple or a struct pattern `p`.  Each name is a binding
     /// or a constant by the rule a bare pattern name follows
     /// (`pattern_constant`); a constant is kept as a nested pattern
     /// comparing that element against it.  A nested pattern (`Some(Some(n))`,
     /// `(a, (b, c))`) binds in the same arm scope and is walked as a pattern
     /// of its own.
     walk_pattern_elements(mut &this, p: Pattern*) -> void {
-        for (mut i: i64 = 0; i < p.element_count(); i++) {
-            mut pb: PatternBinding* = p.binding_element(i);
-            if (pb != null) {
-                match (this.pattern_constant(pb.name.spelling(this.pass), pb.span)) {
-                    ResSlot::Answered(r) => { this.ctx.resolutions.read_as(this.pass.of(pb.id), Reading::ConstantElement(r)); }
-                    _ => { this.ctx.resolutions.bind(this.pass.of(pb.id), this.declare_pattern_binding(pb.name.spelling(this.pass), pb.span)); }
+        for (mut i: i64 = 0; i < p.element_count(); i++) { this.walk_pattern_element(p, i); }
+    }
+
+    private walk_pattern_element(mut &this, p: Pattern*, i: i64) -> void {
+        const pb: PatternBinding* = p.binding_element(i);
+        if (pb != null) {
+            match (this.pattern_constant(pb.name.spelling(this.pass), pb.span)) {
+                ResSlot::Answered(r) => {
+                    this.ctx.resolutions.read_as(this.pass.of(pb.id), Reading::ConstantElement(r));
+                    if (pb.written_mut()) { this.refuse_mutable_constant(pb); }
                 }
-                continue;
+                _                    => { this.bind_pattern_element(pb); }
             }
-            const sub: Pattern* = p.sub_element(i);
-            if (sub != null) { this.walk_node(Node::Pattern(sub)); }
+            return;
         }
+        const sub: Pattern* = p.sub_element(i);
+        if (sub != null) { this.walk_node(Node::Pattern(sub)); }
+    }
+
+    /// Refuse (E0113) the `mut` before a name in a pattern that is a constant's:
+    /// the pattern compares against the constant and gives no name.
+    private refuse_mutable_constant(&this, element: PatternBinding*) -> void {
+        const name: string = this.resolver.intern_table.resolve(element.name.spelling(this.pass));
+        this.ctx.diagnostics.emit(Diagnostic::error(ErrorCode::E0113_INVALID_PATTERN, f"`{name}` is a constant, so `mut` before it means nothing")
+            .at_with_label(element.keyword, f"the pattern compares the value with `{name}`")
+            .help("leave the `mut` out to compare with the constant, or give the variable a name that no constant has"));
+    }
+
+    private bind_pattern_element(mut &this, element: PatternBinding*) -> void {
+        this.ctx.resolutions.bind(this.pass.of(element.id), this.declare_pattern_binding(element.name.spelling(this.pass), element.span));
     }
 
     /// Resolve the names of the signature of the function `node_decl`: where
@@ -6251,8 +6302,23 @@ implement trait Walk for struct NameResolver {
     walk_loop(mut &this, s: Stmt*, node: LoopStmt*) -> void { this.walk_repeated(node.body); }
 
     walk_while(mut &this, s: Stmt*, node: WhileStmt*) -> void {
-        this.walk_expr(node.condition);
+        const names: boolean = this.open_choice(node.condition, node.body.span);
         this.walk_repeated(node.body);
+        if (names) { this.resolver.exit_scope(); }
+    }
+
+    walk_if(mut &this, s: Stmt*, node: IfStmt*) -> void {
+        const names: boolean = this.open_choice(node.condition, node.then_stmt.span);
+        this.walk_stmt(node.then_stmt);
+        if (names) { this.resolver.exit_scope(); }
+        this.walk_stmt(node.else_stmt);
+    }
+
+    walk_if_expr(mut &this, e: ExpressionNode*, node: IfExpr*) -> void {
+        const names: boolean = this.open_choice(node.condition, if (node.then_expr == null) { node.condition.span } else { node.then_expr.span });
+        this.walk_expr(node.then_expr);
+        if (names) { this.resolver.exit_scope(); }
+        this.walk_expr(node.else_expr);
     }
 
     walk_do_while(mut &this, s: Stmt*, node: DoWhileStmt*) -> void {
@@ -6406,11 +6472,7 @@ implement trait Walk for struct NameResolver {
         this.resolver.enter_scope(ScopeKind::Block, "<match-arm>", node.span);
 
         // Visit patterns (may introduce bindings)
-        for (mut i: i64 = 0; i < node.patterns.length(); i++) {
-            this.in_alternative = i > 0;
-            this.walk_node(Node::Pattern(node.patterns[i]));
-        }
-        this.in_alternative = false;
+        this.walk_alternatives(&node.patterns);
 
         // The guard is an expression of this arm's scope: it reads the
         // pattern's bindings and anything the module can see, so it is
@@ -6526,6 +6588,26 @@ implement trait Walk for struct NameResolver {
 
     walk_tuple_pattern(mut &this, p: Pattern*, node: TuplePattern*) -> void {
         this.walk_pattern_elements(p);
+    }
+
+    /// The struct a pattern takes apart, and what takes each field.  A field
+    /// that is only named binds a local of that name, a constant's or not:
+    /// the name is the field's.
+    walk_struct_pattern(mut &this, p: Pattern*, node: StructPattern*) -> void {
+        if (node.is_of_this_type && this.this_means.owner_decl.is_some()) {
+            this.resolver.note_use(this.this_means.owner_sym);
+            this.ctx.resolutions.answer(this.pass.of(p.id), this.this_means.owner.answer());
+        } else {
+            this.answer_fields_owner(p.id, &node.path, node.path.span(), false);
+        }
+        for (mut i: i64 = 0; i < node.fields.length(); i++) {
+            if (node.fields[i].is_renamed) {
+                this.walk_inserted_name(node.fields[i].name.inserted(this.pass), NameOwner::BeforeIt);
+                this.walk_pattern_element(p, i);
+            } else {
+                this.bind_pattern_element(p.binding_element(i));
+            }
+        }
     }
 }
 
@@ -6895,13 +6977,17 @@ type struct NameResolutionPass {
     /// ... }` with `type Keyed<T> = Pair<T, i64>;`: like a path through one,
     /// the literal would name the target over the alias's arguments, which
     /// nothing substitutes, so it is refused where it is written.
-    static refuse_generic_alias_literal(ctx: mut NameContext*, node: StructExpr*, span: SourceSpan, pass: CodePass) -> void {
-        const written: string = node.type_path.text(ctx.resolver.intern_table, pass);
+    static refuse_generic_alias_fields(ctx: mut NameContext*, path: &WrittenPath, span: SourceSpan, builds: boolean, pass: CodePass) -> void {
+        const written: string = path.text(ctx.resolver.intern_table, pass);
         mut d: Diagnostic = Diagnostic::error(ErrorCode::E0233_UNDEFINED_SYMBOL,
-            fmt::format("cannot build a `%s` literal: `%s` is a generic type alias, and a struct literal through one is not supported",
-                written, written));
-        d = d.at_with_label(span, "a generic alias used as a struct literal's type");
-        d = d.help("write the literal through the type the alias names, with its type arguments");
+            if (builds) {
+                fmt::format("cannot build a `%s` literal: `%s` is a generic type alias, and a struct literal through one is not supported",
+                    written, written)
+            } else {
+                f"cannot take a value apart as `{written}`: it is a generic type alias, and a struct pattern through one is not supported"
+            });
+        d = d.at_with_label(span, if (builds) { "a generic alias used as a struct literal's type" } else { "a generic alias used as a struct pattern's type" });
+        d = d.help(if (builds) { "write the literal through the type the alias names, with its type arguments" } else { "write the pattern with the name of the type the alias stands for" });
         ctx.diagnostics.emit(d);
     }
 

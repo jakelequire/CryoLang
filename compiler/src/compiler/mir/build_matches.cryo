@@ -57,13 +57,18 @@ type struct MatchBuild {
     result:  Option<MirPlace>*;
     after:   MirBlockId;
     /// The block an arm's body starts in, for one whose patterns give no
-    /// names and share it; none until one of them is reached.
+    /// names and share it, and for the last of a condition; none until one of
+    /// them is reached.
     shared:  [Option<MirBlockId>];
 }
 
 implement struct MirBuilder {
     match_of(mut &this, choice: &ThirMatch, result: &Option<MirPlace>) -> void {
         const held: TypeRef = this.type_of(choice.subject);
+        match (choice.subject_scope) {
+            Option::Some(scope) => { this.enter(scope); }
+            Option::None        => { }
+        }
         const subject: MirPlace = this.place(choice.subject, true);
         mut build: MatchBuild = MatchBuild {
             choice: choice, subject: subject, held: held, result: result, after: this.new_block(false), shared: [],
@@ -77,6 +82,9 @@ implement struct MirBuilder {
                 candidates.push(candidate);
             }
         }
+        // What every other value takes begins once the subject is released.
+        const last: i64 = choice.arms.length() - 1;
+        if (choice.subject_scope.is_some()) { build.shared[last] = Option::Some(this.new_block(false)); }
         const none: MirBlockId = this.new_block(false);
         this.decide(&build, &candidates, none);
         this.fill(none);
@@ -86,6 +94,7 @@ implement struct MirBuilder {
             match (build.shared[a]) {
                 Option::Some(start) => {
                     this.fill(start);
+                    if (choice.subject_scope.is_some() && a == last) { this.leave(); }
                     this.enter(choice.arms[a].scope);
                     this.finish_arm(&build, a);
                 }
@@ -288,7 +297,7 @@ implement struct MirBuilder {
         const arm: &ThirArm = &build.choice.arms[candidate.arm];
         mut bindings: [MatchBinding] = [];
         this.find_bindings(candidate.pattern, build.subject.same(), &bindings);
-        if (bindings.is_empty() && arm.guard.is_none() && arm.patterns.length() > 1) {
+        if (bindings.is_empty() && arm.guard.is_none() && (arm.patterns.length() > 1 || build.shared[candidate.arm].is_some())) {
             const start: MirBlockId = match (build.shared[candidate.arm]) {
                 Option::Some(made) => { made }
                 Option::None       => { this.new_block(false) }
@@ -327,7 +336,7 @@ implement struct MirBuilder {
             Option::None => { }
         }
         // What lies behind an address is its owner's to release.
-        if (!arm.given.is_empty() && !build.subject.is_behind_address() && this.needs_release(build.held)) {
+        if (arm.releases_rest() && !build.subject.is_behind_address() && this.needs_release(build.held)) {
             this.schedule(arm.scope, ScheduledKind::Release(build.subject.same()));
         }
         this.finish_arm(build, candidate.arm);
@@ -339,6 +348,8 @@ implement struct MirBuilder {
         const body: ExpressionId = build.choice.arms[arm].body;
         this.branch_value(body, build.result);
         this.leave();
+        // The subject's scope stays open for the arms that are still to be built.
+        if (build.choice.subject_scope.is_some() && arm != build.choice.arms.length() - 1) { this.exit_to(this.scopes.length() - 1); }
         this.terminate(MirTerminatorKind::Goto(build.after));
     }
 }

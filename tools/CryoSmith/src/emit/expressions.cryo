@@ -4,10 +4,11 @@ namespace cryosmith::emit::expressions;
 
 import std::collections::str::{ Str };
 import std::collections::string::{ String };
+import std::core::option::{ Option };
 
 import cryosmith::emit::printer::{ Printer };
 import cryosmith::model::{
-    Closure, ExpressionKind, ExpressionNode, Function, GroupShape, MatchArm, Omission, OwnedGroup, PatternElement, Program, TypeArgumentSpelling, ValueType
+    Closure, ExpressionKind, ExpressionNode, Function, GroupShape, MatchArm, Omission, OwnedGroup, PatternElement, Program, Structure, TypeArgumentSpelling, ValueType
 };
 
 implement struct Printer {
@@ -71,6 +72,17 @@ implement struct Printer {
                 this.text.append(Str::new(")"));
             }
             ExpressionKind::Match(subject, first, count) => {
+                if (program.is_condition(first)) {
+                    this.text.append(Str::new("(if "));
+                    this.pattern_condition(program, subject, first, Option::None);
+                    this.text.append(Str::new("{ "));
+                    this.inline_observations(program, program.arm_at(first).observations);
+                    this.expression(program, program.arm_at(first).body);
+                    this.text.append(Str::new(" } else { "));
+                    this.expression(program, program.arm_at(first + 1).body);
+                    this.text.append(Str::new(" })"));
+                    return;
+                }
                 this.text.append(Str::new("(match ("));
                 this.expression(program, subject);
                 this.text.append(Str::new(") { "));
@@ -438,13 +450,95 @@ implement struct Printer {
 
     /// A `match` arm's pattern over a value of `matched`: `_`, or the
     /// arm's variant with its payload's elements, `E0::V0`,
-    /// `E0::V1(b0, _)`.
+    /// `E0::V1(b0, _)`, or a struct's fields, `S0 { f0: b0, .. }`.
     internal pattern(mut &this, program: &Program, matched: ValueType, arm: MatchArm) -> void {
         if (arm.pattern < 0) {
             this.text.append(Str::new("_"));
             return;
         }
+        if (matched.is_record()) {
+            this.structure_pattern(program, matched, arm.first_element, arm.element_count);
+            return;
+        }
         this.variant_pattern(program, matched, arm.pattern, arm.first_element, arm.element_count);
+    }
+
+    /// `const E0::V1(b0) = v2 && (b0 > 3) `, the condition that the arms from
+    /// `first`, over the value `subject`, stand for.  A loop's has its
+    /// `bound` after it, the counter and the trip count, `i2 < 3`.  It is written
+    /// in parentheses for every second one.  The value and the condition
+    /// after it are in parentheses of their own unless they end where the
+    /// `&&` or the `{` after them begins.
+    internal pattern_condition(mut &this, program: &Program, subject: i64, first: i64, bound: Option<(i64, u64)>) -> void {
+        const arm: MatchArm = program.arm_at(first);
+        const wrapped: boolean = first % 2 == 0;
+        this.text.append(if (wrapped) { Str::new("(const ") } else { Str::new("const ") });
+        this.pattern(program, program.expression_at(subject).value_type, arm);
+        this.text.append(Str::new(" = "));
+        this.condition_part(program, subject);
+        if (arm.guard >= 0) {
+            this.text.append(Str::new(" && "));
+            this.condition_part(program, arm.guard);
+        }
+        match (bound) {
+            Option::Some((counter, trips)) => {
+                this.text.append(Str::new(" && "));
+                this.name(program, counter);
+                this.text.append(f" < {trips}");
+            }
+            Option::None => { }
+        }
+        this.text.append(if (wrapped) { Str::new(") ") } else { Str::new(" ") });
+    }
+
+    /// The expression at `index` in a condition with a pattern: a call and a
+    /// variant as they are, anything else as a receiver.
+    private condition_part(mut &this, program: &Program, index: i64) -> void {
+        match (program.expression_at(index).kind) {
+            ExpressionKind::Call(_, _, _) | ExpressionKind::GenericCall(_, _, _, _, _) | ExpressionKind::MethodCall(_, _, _, _)
+                | ExpressionKind::Variant(_, _, _, _) => { this.expression(program, index); }
+            _ => { this.receiver(program, index); }
+        }
+    }
+
+    /// The struct type `matched` with `count` elements from `first` in the
+    /// index lists, one for each of its fields: `S0 { f0: b0, f2: true, .. }`.
+    /// A field that is printed nowhere has no place in it.
+    private structure_pattern(mut &this, program: &Program, matched: ValueType, first: i64, count: i64) -> void {
+        const declared: Structure = program.structure_at(matched.structure());
+        this.text.append(f"{program.literal_path(matched.structure(), TypeArgumentSpelling::Omitted).as_str()} {{ ");
+        mut left_out: boolean = false;
+        mut written: i64 = 0;
+        mut index: i64 = 0;
+        while (index < count) {
+            const field: i64 = declared.first_field + index;
+            const element: PatternElement = program.pattern_element_at(program.list_at(first + index));
+            index = index + 1;
+            if (program.omits(Omission::Field(field))) { continue; }
+            if (element.is_left_out()) {
+                left_out = true;
+                continue;
+            }
+            if (written > 0) { this.text.append(Str::new(", ")); }
+            this.text.append(f"{program.field_name(matched, field).as_str()}: ");
+            this.pattern_element(program, element);
+            written = written + 1;
+        }
+        if (left_out || written == 0) { this.text.append(if (written > 0) { Str::new(", ..") } else { Str::new("..") }); }
+        this.text.append(Str::new(" }"));
+    }
+
+    /// One element of a variant's or a struct's pattern.
+    private pattern_element(mut &this, program: &Program, element: PatternElement) -> void {
+        match (element) {
+            PatternElement::Binding(variable) => { this.name(program, variable); }
+            PatternElement::Wildcard | PatternElement::LeftOut => { this.text.append(Str::new("_")); }
+            PatternElement::Boolean(tested) => { this.text.append(if (tested) { Str::new("true") } else { Str::new("false") }); }
+            PatternElement::Variant(inner, inner_variant, inner_first, inner_count) => {
+                this.variant_pattern(program, inner, inner_variant, inner_first, inner_count);
+            }
+            PatternElement::Structure(inner, inner_first, inner_count) => { this.structure_pattern(program, inner, inner_first, inner_count); }
+        }
     }
 
     /// Variant `variant` of `matched` with `count` payload elements from
@@ -456,13 +550,7 @@ implement struct Printer {
         mut index: i64 = 0;
         while (index < count) {
             if (index > 0) { this.text.append(Str::new(", ")); }
-            match (program.pattern_element_at(program.list_at(first + index))) {
-                PatternElement::Binding(variable) => { this.name(program, variable); }
-                PatternElement::Wildcard => { this.text.append(Str::new("_")); }
-                PatternElement::Variant(inner, inner_variant, inner_first, inner_count) => {
-                    this.variant_pattern(program, inner, inner_variant, inner_first, inner_count);
-                }
-            }
+            this.pattern_element(program, program.pattern_element_at(program.list_at(first + index)));
             index = index + 1;
         }
         this.text.append(Str::new(")"));

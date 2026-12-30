@@ -17,8 +17,8 @@ import compiler::ast::{
     annotation_span, ArrayAnnotation, ArrayExpr, AssociatedTypeBinding, BinaryExpr, BindingPattern, BlockStmt, CallExpr, CodeAnnotation, CodeExpr, CodeKind, CodePass,
     CompileTimeForm, DeclarationNode, DeclKind, DeclStmt, Directive, DestructureBinding, DestructureDecl, DirectiveNode, DoWhileStmt, EnumDecl, EnumPattern, ExpressionNode, ExprKind, ExprStmt, FieldDecl,
     FieldInit, ForInStmt, FormatStringExpr, FormEntries, ForStmt, FunctionDecl, IdentifierExpr, IfExpr, IfStmt, ImplBlock, ImportDecl, InsertionExpr, ItemInPass, LambdaExpr, Listed, ListKind, LoopStmt, MacroDecl,
-    MatchArmNode, MatchExpr, MatchStmt, MethodDecl, NamedArgumentExpr, NewExpr, Node, NodeId, Pattern, PatternElement, PieceOfCode, PipeExpr, ProgramNode, ReturnStmt, RunExpr,
-    ScopeResolutionExpr, StaticMatchArmNode, Stmt, StmtKind, StructDecl, StructExpr, TraitBound, TypeAnnotation, UnaryExpr, UnionDecl, VarDecl, Visibility, Walk, WhileStmt, WrittenName,
+    MatchArmNode, MatchExpr, MatchStmt, MethodDecl, NamedArgumentExpr, NewExpr, Node, NodeId, Pattern, PatternBinding, PatternElement, PatternField, PatternTestExpr, PieceOfCode, PipeExpr, ProgramNode, ReturnStmt, RunExpr,
+    ScopeResolutionExpr, StaticMatchArmNode, Stmt, StmtKind, StructDecl, StructExpr, StructPattern, TraitBound, TypeAnnotation, UnaryExpr, UnionDecl, VarDecl, Visibility, Walk, WhileStmt, WrittenName,
     WrittenPath,
 };
 import compiler::analysis::{
@@ -1159,7 +1159,33 @@ type struct CodeFiller {
     private bind_in_pattern(mut &this, id: NodeId, name: string, span: &SourceSpan) -> void {
         const symbol: SymbolID = this.program.ctx.resolutions.binding(this.place.nodes.of(id));
         if (!symbol.is_valid()) { return; }
-        this.mark(this.end(span), TextPiece::Declares(this.name_local(symbol, name, span, "")));
+        this.mark(this.declared_from(span), TextPiece::Declares(this.name_local(symbol, name, span, "")));
+    }
+
+    /// Name what `field` of a struct pattern, written as its name alone, binds:
+    /// a local of another name than the field's is written after it.
+    private bind_field(mut &this, element: PatternBinding*, field: &PatternField) -> void {
+        const symbol: SymbolID = this.program.ctx.resolutions.binding(this.place.nodes.of(element.id));
+        const name: string = element.name.text(this.program.ctx.intern_table, this.place.nodes);
+        if (!symbol.is_valid()) { return; }
+        mut local: i64 = 0;
+        if (element.written_mut()) {
+            local = this.program.declare(this.place.code, symbol, name);
+            this.put(this.start(&field.span), this.end(&field.span),
+                [TextPiece::Named(LocalUse { local: local, shorthand: name, before: "mut " })]);
+        } else {
+            local = this.name_local(symbol, name, &field.name_span, name);
+        }
+        this.mark(this.declared_from(&field.span), TextPiece::Declares(local));
+    }
+
+    /// Where the name that the pattern at `span` gives is in scope from.
+    private declared_from(&this, span: &SourceSpan) -> i64 { return if (this.declares_at >= 0) { this.declares_at } else { this.end(span) }; }
+
+    /// End the scope of the names that `condition` gives, where it has a pattern,
+    /// with what it chooses at `chosen`.
+    private end_choice(mut &this, condition: ExpressionNode*, chosen: &SourceSpan) -> void {
+        if (ExpressionNode::pattern_test_of(condition) != null) { this.close(chosen); }
     }
 
     // ---- Loops ----
@@ -3137,15 +3163,33 @@ implement trait Walk for CodeFiller {
 
     // ---- Conditions ----
 
+    /// The names a pattern in a condition gives are in scope after its value, up
+    /// to the end of what the condition chooses (`end_choice`).
+    walk_pattern_test(mut &this, e: ExpressionNode*, n: PatternTestExpr*) -> void {
+        this.open(&e.span);
+        const (_, named): (i64, i64) = this.extent(n.value);
+        this.declares_at = named;
+        for (pattern in n.patterns.iter()) { this.walk_node(Node::Pattern(pattern)); }
+        this.declares_at = -1;
+        this.walk_expr(n.value);
+        this.walk_expr(n.rest);
+    }
+
     walk_if(mut &this, s: Stmt*, n: IfStmt*) -> void {
         const opened: i64 = this.open_condition(n.condition);
-        IfStmt::walk_children(n, this);
+        this.walk_expr(n.condition);
+        this.walk_stmt(n.then_stmt);
+        this.end_choice(n.condition, &n.then_stmt.span);
+        this.walk_stmt(n.else_stmt);
         this.close_condition(opened, n.condition);
     }
 
     walk_if_expr(mut &this, e: ExpressionNode*, n: IfExpr*) -> void {
         const opened: i64 = this.open_condition(n.condition);
-        IfExpr::walk_children(n, this);
+        this.walk_expr(n.condition);
+        this.walk_expr(n.then_expr);
+        this.end_choice(n.condition, &n.then_expr.span);
+        this.walk_expr(n.else_expr);
         this.close_condition(opened, n.condition);
     }
 
@@ -3207,6 +3251,7 @@ implement trait Walk for CodeFiller {
         const around: LoopsAround = this.enter_loop(&s.span);
         const opened: i64 = this.open_condition(n.condition);
         WhileStmt::walk_children(n, this);
+        this.end_choice(n.condition, &n.body.span);
         this.close_condition(opened, n.condition);
         this.leave_loop(&s.span, around);
     }
@@ -3402,6 +3447,24 @@ implement trait Walk for CodeFiller {
         }
         this.walk_name(&n.variant_name);
         this.walk_elements(&n.elements);
+    }
+
+    walk_struct_pattern(mut &this, p: Pattern*, n: StructPattern*) -> void {
+        match (this.program.ctx.resolutions.name(this.place.nodes.of(p.id))) {
+            _ if (this.write_inserted_head(&n.path, PathPlace::Pattern)) => { }
+            ResSlot::Answered(Res::GenericParam(symbol)) => { this.write_path_head(symbol, &n.path.segments[0].span, PathPlace::Pattern); }
+            ResSlot::Answered(Res::Def(d))               => { this.rename_type(&n.path, d); }
+            _                                            => { }
+        }
+        for (mut i: i64 = 0; i < n.fields.length(); i++) {
+            const field: &PatternField = &n.fields[i];
+            if (field.is_renamed) {
+                this.walk_name(&field.name);
+                this.walk_elements(&[n.elements[i]]);
+                continue;
+            }
+            this.bind_field(n.elements[i].as_binding(), field);
+        }
     }
 
     // ---- Names ----

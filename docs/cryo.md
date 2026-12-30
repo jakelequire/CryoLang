@@ -3041,7 +3041,7 @@ function main() -> i32 {
 
 ### 6.1 If / Else
 
-Conditions are parenthesised and bodies are always braced; there is no single-statement form.
+Bodies are always braced; there is no single-statement form. The parentheses around a condition may be left out. A condition may also test a pattern, `if const Option::Some(n) = find() { ... }` ([section 7.8](#78-patterns-in-conditions)).
 
 ```cryo
 import std::fmt::{ println };
@@ -3093,6 +3093,8 @@ function main() -> i32 {
     return 0;
 }
 ```
+
+A `while` runs its body as long as its condition holds. It may test a pattern as an `if` does, on a new value before each pass ([section 7.8](#78-patterns-in-conditions)).
 
 ### 6.3 For Loops
 
@@ -3465,9 +3467,10 @@ A pattern describes the shape of a value. When a value matches, any variables in
 | Enum (with payload) | `Shape::Circle(r)`             | That variant; binds the payload to `r`. |
 | Range               | `'0'..='9'`                    | Any value in the range, both bounds included. |
 | Tuple               | `(a, _, (b, c))`, `(0, x)`, `(LIMIT, x)` | A tuple of that arity whose tested elements match; binds its elements. |
+| Struct              | `Point { x: 0, y }`, `Point { x, .. }` | A struct whose tested fields match; binds its fields. |
 | Or                  | `pat \| pat \| pat`            | Any of the listed patterns.             |
 
-A name in a pattern - on its own or in a payload position - is a constant pattern when it names a constant where the pattern is written, wherever the constant is declared: in the same module, brought in by an import, or reached through a module path (`codes::NOT_FOUND`, `C::NOT_FOUND` through `import codes as C;`). It compares the subject against the constant. Any other name, including a local spelled like a constant, binds. A path naming a function or a `mut` global is refused (`E0113`), and a constant the writer cannot reach is refused as it is anywhere else (`E0353`).
+A name in a pattern - on its own or in a payload position - is a constant pattern when it names a constant where the pattern is written, wherever the constant is declared: in the same module, brought in by an import, or reached through a module path (`codes::NOT_FOUND`, `C::NOT_FOUND` through `import codes as C;`). It compares the subject against the constant. Any other name, including a local spelled like a constant, binds. A path naming a function or a `mut` global is refused (`E0113`), and a constant the writer cannot reach is refused as it is anywhere else (`E0353`). `mut` before a constant's name is refused (`E0113`), since the pattern makes no name that could be changed.
 
 A payload-less path whose leading segments name a type means what the same path means as a value. A constant the type declares (`u32::MAX`, `Limits::TOP`, an enum's own constant, one reached through an alias of the type) is a constant pattern; a variant of an enum stays that variant. A type cannot declare a constant and another member by one name, so the two never compete. Through a type that is not an enum, a leaf naming no constant is refused: a method is not a constant (`E0113`), and a leaf the type does not declare names nothing (`E0201`). A type parameter may stand for any type, so a path through one is no pattern (`E0113`), but in a generic function that is checked for each type it is used with ([section 3.2](#32-choosing-code)), where it is that type.
 
@@ -3567,6 +3570,33 @@ function main() -> i32 {
 If you don't need a payload, use `_`: `Option::Some(_) => { ... }`. A name an arm's pattern binds - a payload's, a tuple element's, or the whole subject's - that neither the arm nor its guard reads is warned about as an unused local is (`W0001`), with `_` in its place as the fix, in every alternative of the arm; a name written `mut` is renamed `_name` instead. A name that begins with `_` is not warned about. A name for the whole subject is the value matched: in a `match` on a `&Kind`, `other => { weight(other) }` gives that `&Kind` on, while a variant beside it is looked for in the `Kind` it leads to.
 
 **An arm that gives away a value its pattern bound takes the subject apart.** A payload that is not `Copy` lies in the subject, so when an arm moves one out - passes it to a function that takes it by value, returns it, stores it - the subject is moved there, and using it afterwards is refused (`E0452`). The arm then owns every element its pattern reaches: each one it does not give away, whether a name binds it or a `_` stands for it, nested patterns included, is released when the arm ends, on whichever path it ends by, in element order, as the subject's own release would release it. An arm that only reads what it bound leaves the subject whole, released where it goes out of scope. A value whose type implements `Drop` is never taken apart, as a field is never moved out of a struct whose type does: its `drop` runs over the whole value, so giving away a name a pattern bound inside such a value, at any depth the pattern reaches, is refused (`E0453`). Read the payload where it lies, clone it, or match on a borrow (`match (&value)`); a name that binds the whole value may still be given away.
+
+An arm that assigns the subject a new value, or assigns what the subject is a field of, leaves it with that value. What the arm did not give away is then released by the assignment, and on a path without one where the variable is released:
+
+```cryo
+import std::collections::string::{ String };
+
+type struct Job { name: String; next: i32; }
+
+function load(id: i32) -> Option<Job> {
+    return if (id > 0) { Option::Some(Job { name: String::from("job"), next: id - 1 }) } else { Option::None };
+}
+
+function run(name: String) -> void { }
+
+function run_all(first: i32) -> void {
+    mut job: Option<Job> = load(first);
+    loop {
+        match (job) {
+            Option::Some(Job { name, next }) => {
+                run(name);
+                job = load(next);
+            }
+            Option::None => { return; }
+        }
+    }
+}
+```
 
 A payload reached through a borrow or a pointer is not the arm's to give away: its owner still releases it, so moving one out is refused (`E0453`) whether the value matched is itself a borrow (`match (&value)`, `match (this)` in a `&this` method), a reference lies on the way to the name inside it, or the name is one such a pattern gave and another `match` takes apart. A payload with nothing to release may be passed on.
 
@@ -3703,6 +3733,110 @@ function column_of(square: (i32, i32)) -> i32 {
 ```
 
 The names bind in place as a variant's payload does ([section 7.2](#72-enum-destructuring)), each one on its own: a `Copy` element bound by a name not written `mut` is a copy taken when the arm is entered, and any other names the element where it lies in the subject. An arm that gives away an element it bound takes the subject apart, and the elements it does not give away, `_` included, are released when the arm ends, in element order.
+
+### 7.7 Struct Patterns
+
+A struct pattern takes a struct apart by its fields. It is an arm's pattern, an element of a variant's payload or of a tuple pattern, or another field's pattern.
+
+```cryo
+type struct Point { x: i32; y: i32; }
+type enum Shape { Dot(Point); Line(Point, Point); Empty; }
+
+function describe(p: Point) -> string {
+    return match (p) {
+        Point { x: 0, y: 0 }       => { "the origin" }
+        Point { x: 0, .. }         => { "on the y axis" }
+        Point { x, y } if (x == y) => { "on the diagonal" }
+        Point { .. }               => { "elsewhere" }
+    };
+}
+
+function width(shape: &Shape) -> i32 {
+    return match (shape) {
+        Shape::Line(Point { x: from, .. }, Point { x: to, .. }) => { to - from }
+        Shape::Dot(_)                                           => { 1 }
+        Shape::Empty                                            => { 0 }
+    };
+}
+```
+
+| Field               | Meaning                                                              |
+| ------------------- | -------------------------------------------------------------------- |
+| `x`, `mut x`        | Binds the field to a new local of the field's name.                  |
+| `x: left`, `x: mut left` | Binds the field to `left`.                                      |
+| `x: 0`, `x: 1..=5`, `x: LIMIT` | Tests the field.                                          |
+| `x: Point { .. }`, `x: Option::Some(n)` | Takes the field apart by a pattern of its own.   |
+| `x: _`              | Names the field and discards it.                                     |
+| `..`                | Leaves out every field not named. It is written last.                |
+
+- Every field is named once, or the pattern ends with `..`. Leaving a field out without it is an error (`E0362`), so a field added to a struct shows each pattern that has to consider it. A field named twice is `E0356`, and one the struct does not have is `E0350`.
+- A field written alone always binds a new local, also where a constant has the same name. After `:`, a name that names a constant is that constant ([section 7.1](#71-pattern-forms)).
+- The struct is written without type arguments; they are those of the value. `This` names the struct inside its own `implement` block, and an alias of the struct may be written for it. A generic alias may not (`E0233`).
+- A private field is named only where it can be read (`E0353`). `..` covers the ones that cannot.
+- A value behind a reference or a pointer is taken apart in place, as an enum's is: a `mut` name changes the field it stands for, and a name that owns something cannot be given away (`E0453`). Neither can a field of a struct that implements `Drop`, whose `drop` runs over the whole value.
+- A union is not taken apart (`E0113`), since nothing in it says which field it holds.
+
+### 7.8 Patterns in Conditions
+
+The condition of an `if` or a `while` may test a value against a pattern. It is written as a declaration is: `const` or `mut`, the pattern, `=` and the value. The branch runs when the value fits the pattern, and may use the names the pattern gives.
+
+```cryo
+import std::fmt::{ println };
+
+type struct Player { name: string; health: i32; }
+
+function find_player(id: i32) -> Option<Player> {
+    return if (id == 1) { Option::Some(Player { name: "Ann", health: 3 }) } else { Option::None };
+}
+
+function main() -> i32 {
+    if const Option::Some(player) = find_player(1) && player.health > 0 {
+        println(player.name);
+    } else {
+        println("nobody");
+    }
+
+    mut waiting: [i32] = [1, 2, 3];
+    while const Option::Some(next) = waiting.pop() {
+        println(f"{next}");
+    }
+
+    const health: i32 = if const Option::Some(player) = find_player(2) { player.health } else { 0 };
+    return health;
+}
+```
+
+- Every pattern of a `match` arm may stand there, several with `|` between them included. A pattern that every value fits tests nothing and is refused (`E0408`): declare the names before the `if`, or write `loop`.
+- Plain conditions may follow the value, each after `&&`. They run only when the value fits, and may use the names. The whole condition may stand in parentheses, `if (const Option::Some(n) = find() && n > 2)`.
+- The value ends before the first `&&`, and what follows ends before any operator that binds looser than `&&`. Where the value or a condition after it holds such an operator (`||`, `??`, `?:`) or an `&&` of its own, put it in parentheses: `if const true = (ready && open) { ... }`. Without them it is refused (`E0111`).
+- The names are known after the value and in the branch, or the body of the `while`. The value itself, an `else` and what follows the statement do not see them, so `if const Option::Some(id) = id { ... }` tests the `id` outside and names its content `id` inside.
+- A name after `const` is not assigned to (`E0218`), unless the pattern writes `mut` before that name. After `mut`, every name may be. As in a `match`, such a name stands for the part of the value where it lies, so `if mut Option::Some(n) = slot { n = 5; }` changes `slot`, which has to be `mut` itself.
+- One pattern stands in a condition, and it comes first. A second one is tested by an `if` inside the first. The condition of a `do`-`while`, of a `for`, of `? :`, of `#if` and of an arm's guard takes no pattern (`E0111`).
+
+What the value makes is released when the branch ends, on whichever path it ends, and before an `else` begins. A lock taken to test a value is therefore held in the branch and free again in the `else`:
+
+```cryo
+import std::sync::{ Mutex };
+
+function start(count: &Mutex<i32>) -> i32 {
+    if const 0 = *count.lock().as_pointer() {
+        return 0;                                   // the lock is held until here
+    } else {
+        mut held = count.lock();                    // it was released before
+        *held.as_mutable_pointer() -= 1;
+    }
+    return 1;
+}
+
+function main() -> i32 {
+    const count: Mutex<i32> = Mutex::<i32>::new(2);
+    return start(&count) - 1;
+}
+```
+
+A `while` makes the value again for each pass and releases it after each. An `if` that gives a value cannot give a borrow of what its condition made (`E0460`), since that is gone when the value is used.
+
+A branch that gives away what the pattern names takes the value apart as an arm does ([section 7.2](#72-enum-destructuring)). A `while` that takes a variable apart assigns it a new value before the next pass (`E0452`).
 
 ---
 
@@ -5365,7 +5499,7 @@ implement struct Pair<T> {
 }
 ```
 
-A pattern names the enclosing type the same way: `This::Low` is the variant or the constant `Low` of the type it is written in, and `This::High(n)` takes the variant apart. As with an enum's own name, a generic enum's arguments are those of the value matched. In a trait's own declaration `This` is no type yet, so a pattern that names a member of it is refused (`E0113`).
+A pattern names the enclosing type the same way: `This::Low` is the variant or the constant `Low` of the type it is written in, and `This::High(n)` takes the variant apart, and in a struct's own block `This { x, .. }` takes the struct apart ([section 7.7](#77-struct-patterns)). As with an enum's own name, a generic enum's arguments are those of the value matched. In a trait's own declaration `This` is no type yet, so a pattern that names a member of it is refused (`E0113`).
 
 ```cryo
 type enum Level { Low; High(i32); }
@@ -6556,7 +6690,7 @@ Implementing `Drop` declares "I own resources that must be released." The compil
 - **Scope exit**, in reverse declaration order, at every exit from the declaring scope (block end, early `return`, `break`, `continue`). Within one value the parts are released in order: a struct's fields as its type declares them, a fixed-size array's elements by index. A local declared without an initialiser and given its fields or elements one at a time is released in that same order, whatever order they were given in.
 - **Assignment over a live value**: `x = new_value` releases whatever `x` held. Without this every reassignment of an owning type leaks the previous value, without bound in a loop.
 - **A discarded result**: an expression statement whose value is owning - a call result nobody binds, such as the option `o.replace(v)` hands back - releases it at the end of the statement.
-- **A borrowed temporary**: a call result or struct literal that is only borrowed - `f(&make())`, `make()` passed to a `&T` parameter, `make().len()` with a borrowing receiver, an f-string hole `f"{make()}"`, a `Copy` field read off it through any number of fields `make().inner.tag` - releases it at the end of the statement that made it, after every call that borrows it has returned. The condition of an `if`, `while`, `do`-`while` or `for` is a statement of its own for this rule: its temporaries are released before the branch, at every test of a loop. So is each arm of a `match` or `static match`, as an expression as well as a statement: the temporaries an arm's value borrows are released when the arm ends, before the arm's own locals (a temporary may borrow one) and before the statement holding the `match` goes on, so in `take(match (k) { A => { peek(&make()) } ... })` the temporary is released before `take` runs. An `if` expression's branch is not a statement: its value's temporaries are released with the enclosing statement's, after `take(if (c) { peek(&make()) } else { 0 })` has called `take`. A `match` statement keeps its subject's temporaries until the whole `match` ends, a macro's code keeps those of the values it is given until it ends ([section 4.7](#47-macros)), and a `for (x in <expr>)` loop keeps its iterable's until the loop ends: the iterator may borrow one (`for (word in make().iterate_references())`), so they are released after the loop, on every way out of it - in an `async` function too, where a body that suspends runs the loop across several polls and the function's frame holds them until the loop ends. A `return`, `break` or `continue` that leaves a statement early releases the temporaries made so far, and one made on a path that was not taken (`ready && f(&make())`) is not released at all.
+- **A borrowed temporary**: a call result or struct literal that is only borrowed - `f(&make())`, `make()` passed to a `&T` parameter, `make().len()` with a borrowing receiver, an f-string hole `f"{make()}"`, a `Copy` field read off it through any number of fields `make().inner.tag` - releases it at the end of the statement that made it, after every call that borrows it has returned. The condition of an `if`, `while`, `do`-`while` or `for` is a statement of its own for this rule: its temporaries are released before the branch, at every test of a loop. A condition that tests a pattern keeps them until the end of the branch it chooses, and releases them before an `else` ([section 7.8](#78-patterns-in-conditions)). So is each arm of a `match` or `static match`, as an expression as well as a statement: the temporaries an arm's value borrows are released when the arm ends, before the arm's own locals (a temporary may borrow one) and before the statement holding the `match` goes on, so in `take(match (k) { A => { peek(&make()) } ... })` the temporary is released before `take` runs. An `if` expression's branch is not a statement: its value's temporaries are released with the enclosing statement's, after `take(if (c) { peek(&make()) } else { 0 })` has called `take`. A `match` statement keeps its subject's temporaries until the whole `match` ends, a macro's code keeps those of the values it is given until it ends ([section 4.7](#47-macros)), and a `for (x in <expr>)` loop keeps its iterable's until the loop ends: the iterator may borrow one (`for (word in make().iterate_references())`), so they are released after the loop, on every way out of it - in an `async` function too, where a body that suspends runs the loop across several polls and the function's frame holds them until the loop ends. A `return`, `break` or `continue` that leaves a statement early releases the temporaries made so far, and one made on a path that was not taken (`ready && f(&make())`) is not released at all.
 
 The last three are released at the statement that performs them, and every statement counts as one wherever it stands: a braceless loop body or `if` branch, and a `for` loop's update clause, release exactly as they would inside braces.
 

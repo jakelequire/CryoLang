@@ -130,7 +130,7 @@ type struct PatternRefusals {
         mut candidates: [string] = [];
         for (mut i: i64 = 0; i < matched.variants.length(); i++) { candidates.push(matched.variants[i].display_name(this.ctx.intern_table)); }
         diag = diag.did_you_mean(written, candidates, "variant", span, true);
-        diag = diag.with_note("a pattern naming a variant that does not exist never matches, so the arm is dead code");
+        diag = diag.with_note("a pattern naming a variant that does not exist never matches, so what it chooses never runs");
         this.ctx.emit_diagnostic(diag);
     }
 
@@ -256,10 +256,12 @@ type struct PatternRefusals {
 
     /// Refuse (E0356) the binding at `span` of the field `name`, which
     /// another before it binds; `previous` is the binding just before it.
-    field_bound_twice(&this, name: SymbolStr, previous: SourceSpan, span: SourceSpan) -> void {
+    /// `in_match` says it is in a struct pattern.
+    field_bound_twice(&this, name: SymbolStr, previous: SourceSpan, span: SourceSpan, in_match: boolean) -> void {
         const field: string = this.ctx.resolve_str(name);
         mut diag: Diagnostic = Diagnostic::error(ErrorCode::E0356_DUPLICATE_FIELD,
-            fmt::format("field `%s` bound more than once in destructure", field));
+            if (in_match) { f"field `{field}` is named more than once in a pattern".into_raw() }
+            else { fmt::format("field `%s` bound more than once in destructure", field).into_raw() });
         diag = diag.at_with_label(span, fmt::format("duplicate binding for `%s`", field));
         if (previous.has_location() && span.has_location()) {
             const removal: SourceSpan = span.part(previous.end_line, previous.end_col, span.end_line, span.end_col);
@@ -290,6 +292,41 @@ type struct PatternRefusals {
             fmt::format("destructure of `%s` must bind all %lld field(s); missing: %s", this.shown(value), total, listed));
         diag = diag.at_with_label(span, fmt::format("missing %lld field%s", missing.length(), if (missing.length() == 1) { "" } else { "s" }));
         this.ctx.emit_diagnostic(diag);
+    }
+
+    /// Refuse (E0362) the struct pattern at `span`, which names none of the
+    /// fields `missing` of a value of type `value` and does not say so.
+    fields_unnamed(&this, value: TypeRef, missing: &[string], span: SourceSpan) -> void {
+        const count: i64 = missing.length();
+        this.ctx.emit_diagnostic(Diagnostic::error(ErrorCode::E0362_DESTRUCTURE_INCOMPLETE,
+                f"the pattern leaves out {count} field{if (count == 1) { "" } else { "s" }} of `{this.shown(value)}`: {missing.join(", ")}")
+            .at_with_label(span, "names some of the fields only")
+            .help("name each field, with `_` for one the arm does not read, or end the pattern with `..` to leave out the rest"));
+    }
+
+    /// Refuse (E0200) a pattern that takes the struct `written` apart, at
+    /// `span`, where a value of type `value` is tested.
+    other_struct(&this, written: string, value: TypeRef, span: SourceSpan) -> void {
+        this.ctx.emit_diagnostic(Diagnostic::error(ErrorCode::E0200_TYPE_MISMATCH,
+                f"pattern names struct `{written}`, but the value matched is `{this.shown(value)}`")
+            .at_with_label(span, f"the value is `{this.shown(value)}`"));
+    }
+
+    /// Refuse (E0113) a pattern that writes fields after `written`, at `span`,
+    /// which names no struct.
+    fields_of_no_struct(&this, written: string, span: SourceSpan) -> void {
+        this.ctx.emit_diagnostic(Diagnostic::error(ErrorCode::E0113_INVALID_PATTERN, f"`{written}` is not a struct, so no value is taken apart by its fields")
+            .at_with_label(span, "not a struct")
+            .with_note("a pattern with fields in braces takes a struct apart; a variant's values are written in parentheses, `Shape::Circle(radius)`"));
+    }
+
+    /// Refuse (E0113) a pattern that takes the union `written`, at `span`,
+    /// apart.
+    union_taken_apart(&this, written: string, span: SourceSpan) -> void {
+        this.ctx.emit_diagnostic(Diagnostic::error(ErrorCode::E0113_INVALID_PATTERN, f"a pattern cannot take the union `{written}` apart")
+            .at_with_label(span, "a union")
+            .with_note("the fields of a union share one place, and nothing in the value says which of them it holds")
+            .help("read the field that is known to be the one held"));
     }
 
     // ---- Literals and ranges ----
@@ -340,7 +377,7 @@ type struct PatternRefusals {
         diag = diag.with_note(if (pattern.whole_subject) {
             "a string pattern compares a `string` subject by content, and a subject of another type through its `Eq`, with the literal converted to that type by the converter declared for it"
         } else {
-            "a string pattern inside a tuple pattern compares a `string` element by content"
+            "a string pattern inside another pattern compares a `string` element by content"
         });
         this.ctx.emit_diagnostic(diag);
     }
@@ -471,6 +508,14 @@ type struct PatternRefusals {
             "the arm's body runs whichever alternative matched, so every alternative binds `%s` alike: the same name, the same type, and `mut` written alike",
             this.ctx.resolve_str(name)));
         this.ctx.emit_diagnostic(diag);
+    }
+
+    /// Refuse (E0408) the pattern at `span` of a condition, which every value
+    /// fits.
+    always_fits(&this, span: SourceSpan) -> void {
+        this.ctx.emit_diagnostic(Diagnostic::error(ErrorCode::E0408_PATTERN_ALWAYS_FITS, "this pattern always fits, so the condition does not test it")
+            .at_with_label(span, "every value fits this")
+            .help("take the value apart in a declaration before the condition, `const name = value;`, or write a pattern that some value does not fit"));
     }
 
     /// Why the arms of a `match` that gives a value agree on its type.
