@@ -1408,6 +1408,8 @@ Such code runs before the declaration is there, once all that it uses is: `Heade
 
 **What it gives.** A value of any type made of numbers, addresses and values that own nothing, by whatever path the function computed it: a pointer, a slice or a string in it leads to a copy of what it led to, which lies in the program and lasts as long as it does. A borrow that only reads it, `&#table()`, is of the value that lies in the program, and may be returned; a writable one, where a `mut &T` is taken, is of a copy of its own. One that leads to something that does not outlive the call is no constant (`E0651`), and one that owns something is where its type allows it, as text and arrays do.
 
+**What is changed where it lies.** An `Atomic` is changed through a shared borrow, so a constant with one in it - itself, or in a field, an element or a variant - is not shared by those who read it. Given to a global as its whole initializer it is that global, which lies in memory that may be written whether it is `const` or `mut`: `const NEXT: Atomic<u64> = #Atomic::<u64>::new(1);` needs nothing to run before `main`. Anywhere else each use is a value of its own, a borrow's too, which ends with its block. What an address in a constant leads to is never written, so an atomic there is refused (`E0651`): it is given a global of its own, and the address leads to that.
+
 **What owns something.** A constant is never released, so a type with a destructor says whether its values may be constants by implementing `Constant` (`std::core::constant`). In the standard library these do: `String`, `Array`, `Box`, `Deque`, `BinaryHeap`, `BTreeMap`, `BTreeSet`, `HashMap`, `HashSet` and `PathBuf`, `Rc`, `Arc` and their `Weak`, a parsed `Value` or `Object` of `std::encoding` with the errors of its parsers, `Headers` and `WeightedIndex`. A type that is released only through its fields is one where each of them is. Anything else is refused (`E0651`), naming the part and its type. Given to a `const` global as its whole initializer, the value is the one that lies in the program, and it stays there: like any `const` global that owns something it is borrowed, and never moved out (`E0453`, [section 15.3](#153-move-checking)). Everywhere else - a local, an argument, a field's default, a part of a larger initializer, a `mut` global - each use is a copy, made with `clone()` when it is reached, which may be changed and is released like any other; its type has to implement `Clone` (`E0651`), a tuple or an array of a fixed length copying as its parts do. A use that only borrows it to read, as a `&this` method, `[]`, a borrow written `&` and an interpolation do, reads the one in the program and copies nothing.
 
 ```cryo
@@ -10498,7 +10500,8 @@ declaration of a `kernel32` function on Windows. A freestanding program runs no
 code before `main`, so nothing could compute a module-level value whose initializer
 is not a constant expression: such a global is refused (`E0648`). Initialize it with
 a constant and assign the computed value at the start of `main`. An `Atomic` that
-starts at zero is declared with no value: `mut ticks: Atomic<u64>;`.
+starts at zero is declared with no value, `mut ticks: Atomic<u64>;`, and any other
+with a value made while compiling, `mut next: Atomic<u64> = #Atomic::<u64>::new(1);`.
 
 The runtime itself is built this way. It never imports the standard library, in
 any configuration (its cryoconfig sets `no_core`), so a hosted program's panic path
