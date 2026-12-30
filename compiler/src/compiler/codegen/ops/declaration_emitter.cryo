@@ -38,13 +38,12 @@ import compiler::declarations::{ FunctionEffects, Inlining };
 import compiler::diag::{ PastedFrom, SourceSpan };
 
 
-/// A module's DWARF builder and file, both null unless `-g`.
+/// A module's DWARF builder, null unless `-g`.
 type struct DebugInfoState {
     builder: mut void*;
-    file:    mut void*;
 
     static off() -> DebugInfoState {
-        return DebugInfoState { builder: null, file: null };
+        return DebugInfoState { builder: null };
     }
 
     is_on(&this) -> boolean {
@@ -52,9 +51,10 @@ type struct DebugInfoState {
     }
 }
 
-/// A macro as a debugger knows it: a function whose code stands in line at
-/// each call.
-type struct DebuggedMacro {
+/// A macro, or a function put where it is called, as a debugger knows it: a
+/// function whose code stands in line at each call.
+type struct DebuggedInLine {
+    name:     String;
     declared: SourceSpan;
     program:  mut void*;
 }
@@ -102,7 +102,7 @@ type struct DeclarationEmitter {
     blocks:      HashMap<i64, LValue>;
     /// The macros whose code the module holds, once a debugger is told of
     /// them.
-    macros:      [DebuggedMacro];
+    in_line:     [DebuggedInLine];
 
     /// While a `![caller_location]` function's body is emitted, the trailing
     /// parameter its callers pass the address of their `Location` in; null
@@ -121,7 +121,7 @@ type struct DeclarationEmitter {
         return DeclarationEmitter {
             started:     [],
             blocks:      HashMap::<i64, LValue>::new(),
-            macros:      [],
+            in_line:     [],
             caller_location: LValue::null(),
             llvm_module: null,
             builder:     null,
@@ -267,7 +267,7 @@ type struct DeclarationEmitter {
             FunctionForm::Instance => { this.fold_definitions(declared, linked_as, LLinkage::WeakODR); }
             _                      => { }
         }
-        if (is_wrapped) { DeclarationEmitter::emit_main_unwind_wrapper(this.llvm_module, this.builder, declared, plan.llvm_fn_type); }
+        if (is_wrapped) { DeclarationEmitter::emit_main_unwind_wrapper(this.llvm_module, this.builder, declared, plan.llvm_fn_type, this.debugged_start(function_)); }
         this.abi.apply_signature_attributes(declared, if (plan.sret_slot) { plan.return_plan.pointee_ty } else { LType::null() }, &plan.param_plans);
         if (function_.is_defined()) { this.apply_effects(declared, linked_as, &function_.effects); }
         this.functions.register(symbol, declared);
@@ -454,41 +454,52 @@ type struct DeclarationEmitter {
         libc::free(one);
     }
 
-    /// The name a debugger shows `function_` by: its own below the module
-    /// it is written in, which for an instance is its template's, so that
-    /// functions of one name are told apart in a backtrace.  One that is
-    /// named with its path keeps that.
-    private debug_name(&this, written: string, file: string) -> String {
-        if (QualifiedName::segment_count(written) > 1) { return String::from_string(written); }
-        mut home: ModulePath = this.ctx.names.module_of_file(file);
+    /// The name a debugger shows the macro that `pasted` calls by: its own below
+    /// the module it is written in, or the path it is named with.
+    private macro_name(&this, pasted: &PastedFrom) -> String {
+        if (QualifiedName::segment_count(pasted.name) > 1) { return String::from_string(pasted.name); }
+        mut home: ModulePath = this.ctx.names.module_of_file(pasted.declared.file);
         if (!home.is_valid()) { home = this.ctx.module_graph.modules[this.module_index].namespace_path(); }
-        return if (home.is_valid()) { f"{this.ctx.intern_table.shown(home.decl_name())}::{written}" } else { String::from_string(written) };
+        return if (home.is_valid()) { f"{this.ctx.intern_table.shown(home.decl_name())}::{pasted.name}" } else { String::from_string(pasted.name) };
     }
 
     /// What a debugger knows the code `name` as, declared at `line` of `file`
     /// and holding the symbol `linkage`, which is empty for a macro's.
-    private debugged_program(&this, name: String, linkage: string, linkage_length: u64, file: mut void*, line: u32) -> mut void* {
+    private debugged_program(&this, name: string, linkage: string, linkage_length: u64, file: mut void*, line: u32, flags: i32) -> mut void* {
         const builder: mut void* = this.debug_info.builder;
         return llvm::LLVMDIBuilderCreateFunction(
-            builder, file, name.as_c_string() as string, name.length() as u64, linkage, linkage_length, file, line,
+            builder, file, name, name.length() as u64, linkage, linkage_length, file, line,
             llvm::LLVMDIBuilderCreateSubroutineType(builder, file, null, 0, 0),
             0,        // IsLocalToUnit
             1,        // IsDefinition
             line,     // ScopeLine
-            0,        // Flags
+            flags,
             // IsOptimized: a debugger warns of locals and lines that
             // optimization dropped or moved.
             this.ctx.options.opt_level > 0 ? 1 : 0);
     }
 
     /// What a debugger knows the macro that `pasted` calls as.
-    debugged_macro(mut &this, pasted: &PastedFrom) -> mut void* {
-        for (known in this.macros.iterate_references()) {
-            if (known.declared == pasted.declared) { return known.program; }
+    debugged_macro(mut &this, pasted: &PastedFrom) -> mut void* { return this.debugged_in_line(this.macro_name(pasted), pasted.declared, false); }
+
+    /// What a debugger knows a function put where it is called as, which its
+    /// places name `name` and which is declared at `written`.
+    debugged_put(mut &this, name: string, written: SourceSpan) -> mut void* {
+        return this.debugged_in_line(String::from_string(name), DeclarationEmitter::in_a_file(written), true);
+    }
+
+    /// What a debugger knows the code `name` as, declared at `declared`, where it
+    /// stands in line.  `is_function` says it is no macro: it is linked then, as
+    /// far as a debugger is told, by its path, since the code may be of the
+    /// function at any of its types.
+    private debugged_in_line(mut &this, name: String, declared: SourceSpan, is_function: boolean) -> mut void* {
+        for (known in this.in_line.iterate_references()) {
+            if (known.declared == declared && known.name == name) { return known.program; }
         }
-        const program: mut void* = this.debugged_program(this.debug_name(pasted.name, pasted.declared.file), "", 0,
-            this.debugged_file(pasted.declared.file), pasted.declared.start_line);
-        this.macros.push(DebuggedMacro { declared: pasted.declared, program: program });
+        const shown: string = name.as_c_string() as string;
+        const program: mut void* = this.debugged_program(shown, if (is_function) { shown } else { "" }, if (is_function) { name.length() as u64 } else { 0 },
+            this.debugged_file(declared.file), declared.start_line, 0);
+        this.in_line.push(DebuggedInLine { name: name, declared: declared, program: program });
         return program;
     }
 
@@ -498,6 +509,18 @@ type struct DeclarationEmitter {
         return llvm::LLVMDIBuilderCreateFile(this.debug_info.builder, name, name.length() as u64, ".", 1);
     }
 
+    /// Where a debugger finds what is declared at `span`: a text made while
+    /// compiling is in no file it could show, so what one declares is where the
+    /// program places that.
+    private static in_a_file(span: SourceSpan) -> SourceSpan {
+        const from: PastedFrom* = span.placed_by();
+        return if (from != null && from.is_text) { DeclarationEmitter::in_a_file(from.call) } else { span };
+    }
+
+    /// Say that `fn_val` is the function `name`, declared at `written`, which is
+    /// what the places in it name: a method by its type too, and the code of a
+    /// closure or of an `async` function by the function that is written.
+    ///
     /// Attach a DWARF DISubprogram to `fn_val` and set the builder's
     /// current debug location to the function's declaration line, scoped
     /// to that subprogram. Called from the prologue once the builder is at
@@ -505,11 +528,12 @@ type struct DeclarationEmitter {
     /// location. No-op unless `-g`. The subroutine type carries no
     /// parameter list (sufficient for function-level file:line backtraces;
     /// per-argument types and per-statement line granularity are follow-ups).
-    emit_debug_subprogram(mut &this, fn_val: LValue, function_: &ModuleFunction) -> void {
+    emit_debug_subprogram(mut &this, fn_val: LValue, name: string, written: SourceSpan) -> void {
         if (!this.debug_info.is_on()) { return; }
         if (!fn_val.is_valid()) { return; }
+        const span: SourceSpan = DeclarationEmitter::in_a_file(written);
 
-        mut line: u32 = function_.span.start_line;
+        mut line: u32 = span.start_line;
         if (line == 0) { line = 1; }
 
         // Idempotent: if `fn_val` already carries a DISubprogram, REUSE it. A
@@ -532,12 +556,11 @@ type struct DeclarationEmitter {
             // symbol, not the source name, or the bridge never matches.
             mut link_len: u64 = 0;
             const linkage: string = llvm::LLVMGetValueName2(fn_val.raw, &link_len);
-            sp = this.debugged_program(this.debug_name(this.resolve(function_.name), function_.span.file), linkage, link_len,
-                this.debug_info.file, line);
+            sp = this.debugged_program(name, linkage, link_len, this.debugged_file(span.file), line, 0);
             llvm::LLVMSetSubprogram(fn_val.raw, sp);
         }
 
-        mut col: u32 = function_.span.start_col;
+        mut col: u32 = span.start_col;
         if (col == 0) { col = 1; }
         // Debug metadata is context-scoped; build it in the same per-target
         // context as the module/builder (LContext::current()), not the global
@@ -609,6 +632,16 @@ type struct DeclarationEmitter {
         return llvm_module.add_function(MangledName::new("__cryo_panic_finish"), fty);
     }
 
+    /// What a debugger knows the `main` that calls the program's, `written`, as;
+    /// null where it needs none.  The optimizer keeps the names of what it puts
+    /// in line only in a function that has one.  This says that the compiler
+    /// made it.
+    private debugged_start(&this, written: &ModuleFunction) -> mut void* {
+        const ARTIFICIAL: i32 = 1 << 6;
+        if (!this.debug_info.is_on() || this.ctx.options.opt_level == 0) { return null; }
+        return this.debugged_program("main", "main", 4, this.debugged_file(DeclarationEmitter::in_a_file(written.span).file), 0, ARTIFICIAL);
+    }
+
     /// Synthesize the `--panic=unwind` root-catch wrapper in `llvm_module`.
     /// `user_main` is the program's `main`, or the `main` `cryo test`
     /// synthesizes, declared under the internal symbol `__cryo_user_main` with
@@ -628,8 +661,9 @@ type struct DeclarationEmitter {
     /// phase-1 handler makes phase 2 run every intermediate frame's cleanup pad
     /// first, so destructors execute before the process ends.  The catch is
     /// catch-all + unconditional (the selector is never inspected).
+    /// `debugged` is what a debugger knows it as, or null.
     static emit_main_unwind_wrapper(llvm_module: LModule*, builder: LBuilder*,
-                                    user_main: LValue, fn_type: LType) -> void {
+                                    user_main: LValue, fn_type: LType, debugged: mut void*) -> void {
         const wrapper: LValue = llvm_module.add_function(MangledName::new("main"), fn_type);
         if (!wrapper.is_valid()) { return; }
 
@@ -643,6 +677,10 @@ type struct DeclarationEmitter {
         const lpad_bb:  LBasicBlock = LBasicBlock::append(wrapper, "lpad");
 
         builder.position_at_end(entry_bb);
+        if (debugged != null) {
+            llvm::LLVMSetSubprogram(wrapper.raw, debugged);
+            llvm::LLVMSetCurrentDebugLocation2(builder.raw, llvm::LLVMDIBuilderCreateDebugLocation(LContext::current().raw, 0, 0, debugged, null));
+        }
 
         // Forward every parameter (argc/argv/envp, or the user signature) to
         // __cryo_user_main.
@@ -678,6 +716,7 @@ type struct DeclarationEmitter {
         builder.build_call(finish_ty, finish_fn, null, 0, "");
         builder.build_unreachable();
 
+        if (debugged != null) { llvm::LLVMSetCurrentDebugLocation2(builder.raw, null); }
         if (saved_bb.is_valid()) { builder.position_at_end(saved_bb); }
     }
 
