@@ -965,31 +965,7 @@ that).
 > **Note:** a leading `[` in a type starts an array type, `[T]` or `[T; N]`,
 > so `[T, U]` is refused (E0104). Write `(T, U)`.
 
-A tuple of up to 12 elements has `Eq`, `Ord`, `Hash`, `Clone`, `Default`,
-`Display` and `Debug` where every element has them. The elements are compared in
-order and the first that differs decides:
-
-```cryo
-import std::fmt;
-
-function main() -> i32 {
-    const version = (2, 0, "beta");
-    if (version == (2, 0, "beta") && version < (2, 1, "alpha")) {
-        fmt::println(f"{version}");      // (2, 0, beta)
-        fmt::println(f"{version:?}");    // (2, 0, "beta")
-    }
-    return 0;
-}
-```
-
-So a tuple can be the key of a `HashMap`, a list of tuples can be sorted, and a
-type with a tuple field can derive these traits
-([section 10.8](#108-derived-implementations-with-)). A comparison one element has no trait
-for is refused with that element named (`E0358`): `(1.5, 2) < (2.5, 3)`, since a
-float has no `Ord`. Two tuples of different types are not compared (`E0229`). A
-generic body that compares or copies a tuple of its own type parameters bounds
-them, as it does for any other value: `where T: Eq` for `(T, i32)`. A trait of
-your own is implemented for tuples as for any other type
+A trait is implemented for tuples as for any other type
 ([section 10.2](#102-implementing-a-trait)).
 
 #### Tuple patterns
@@ -1079,20 +1055,29 @@ A function's parameter and return types written as aliases are the types they na
 
 A path through an alias names what the same path through its target names, type arguments included: with `type PI = Pl<i32>;`, `PI::plain(8)` is `Pl::<i32>::plain(8)`, and with `type Hue = Color;`, `Hue::Green` is `Color::Green`. An alias of an alias is followed. An alias with no parameters of its own fixes its target's arguments, so arguments written on it, `PI::<u8>::size()`, are too many and refused (`E0307`); a path with other arguments is written through the target, `Pl::<u8>::size()`. An alias of a type that has no members (`Callback`) names no path (`E0233`).
 
-**An alias with type parameters** is written in a path with its own arguments, and the path is the one through the type they make: with `type Pairs<K> = Stack<(K, i64)>;`, `Pairs::<string>::new()` is `Stack::<(string, i64)>::new()`. This holds for a method called or taken as a value, a variant, a struct literal and a pattern.
+**An alias with type parameters** is written in a path with its own arguments, and the path is the one through the type they make: with `type Pairs<K> = Deque<(K, i64)>;`, `Pairs::<string>::new()` is `Deque::<(string, i64)>::new()`. This holds for a method called or taken as a value, a variant, a struct literal and a pattern.
 
 ```cryo
+import std::collections::deque::{ Deque };
+
+type struct Pair<A, B> { first: A; second: B; }
+
 type Keyed<T>  = Pair<T, i64>;
-type Pairs<K>  = Stack<(K, i64)>;
+type Pairs<K>  = Deque<(K, i64)>;
 type Maybe<T>  = Option<T>;
 
-mut pairs = Pairs::<string>::new();
-mut more: Pairs<string> = Pairs::new();          // by the type expected
-const flag = Keyed { first: true, second: 3 };   // by the fields: a `Pair<boolean, i64>`
-const some = Maybe::Some(4);                     // by what it holds
+function main() -> i32 {
+    mut pairs = Pairs::<string>::new();
+    mut more: Pairs<string> = Pairs::new();          // by the type expected
+    const flag = Keyed { first: true, second: 3 };   // by the fields: a `Pair<boolean, i64>`
+    const some = Maybe::Some(4);                     // by what it holds
+    pairs.push_back(("one", 1));
+    more.push_back(("two", 2));
+    return pairs.length() as i32 + more.length() as i32 + flag.second as i32 + some.unwrap() - 9;
+}
 ```
 
-Its arguments may be left out, or one of them written `_`, where a path through the target could leave out its own ([section 4.2](#42-generic-functions)): they are found from the arguments, the fields or the type expected, beside what the alias itself says. So the numbers of `flag` above are an `i64`, and `const s: Stack<i32> = Pairs::new();` is a type mismatch (`E0200`). A parameter with a default that nothing else says is its default. What nothing says is refused with the alias's own parameters named (`E0307`), and so are too many or too few arguments.
+Its arguments may be left out, or one of them written `_`, where a path through the target could leave out its own ([section 4.2](#42-generic-functions)): they are found from the arguments, the fields or the type expected, beside what the alias itself says. So the numbers of `flag` above are an `i64`, and `const s: Deque<i32> = Pairs::new();` is a type mismatch (`E0200`). A parameter with a default that nothing else says is its default. What nothing says is refused with the alias's own parameters named (`E0307`), and so are too many or too few arguments.
 
 ### 2.9 Casting with `as`
 
