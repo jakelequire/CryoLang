@@ -5255,7 +5255,7 @@ function main() -> i32 {
 - The pointer form puts the function type in parentheses, `virtual ((i32) -> i32)*`: without them the `*` belongs to the result.
 - An object of a function type satisfies a callable bound of the same signature, so `&*f` goes to a parameter of type `F` with `where F: (i32) -> i32`. It has no methods. It is not a function pointer and is not given where `(i32) -> i32` or a C callback is wanted.
 
-**A box that can go to another thread.** `Box<virtual Shape + Send>` and `Box<virtual (i32) -> i32 + Send>` own a value that is `Send` too, so the box is `Send` whatever its trait requires. That is what a closure needs to go with a task or a thread:
+**A box that threads can have.** What the value must be beside its trait is written after `where`. `Box<virtual Shape where Send>` and `Box<virtual (i32) -> i32 where Send>` own a value that is `Send`, so the box is `Send` whatever its trait requires. That is what a closure needs to go with a task or a thread:
 
 ```cryo
 import std::alloc::box::{ Box };
@@ -5263,7 +5263,7 @@ import std::fmt::{ println };
 import std::core::marker::{ Send };
 import std::future::{ JoinHandle, Task };
 
-type struct Job { run: Box<virtual (i32) -> i32 + Send>; }
+type struct Job { run: Box<virtual (i32) -> i32 where Send>; }
 
 async function work(job: Job) -> i32 { return job.run(2); }
 
@@ -5276,13 +5276,35 @@ async function main() -> i32 {
 }
 ```
 
-- What goes in must be `Send` (`E0315`: "this closure is not `Send`, so it cannot become `Box<virtual () -> i32 + Send>`"). A type parameter needs the bound, and a value made of parameters is asked in each copy.
-- `Send` is the only trait that may follow (`E0316`), and only where the value is owned: `virtual &Shape` is written without it. For two traits of your own, declare one that inherits from both.
-- A `Box<virtual Shape + Send>` becomes a `Box<virtual Shape>` where one is expected, and `&*shape` of it a `virtual &Shape`. A box that does not say `Send` never becomes one that does (`E0200`).
+A box that several threads use at once must be `Sync`, and `where Send + Sync` asks for both:
+
+```cryo
+import std::alloc::arc::{ Arc };
+import std::alloc::box::{ Box };
+import std::fmt::{ println };
+import std::core::marker::{ Send, Sync };
+import std::thread;
+
+type Rule = Box<virtual (i32) -> i32 where Send + Sync>;
+
+function main() -> i32 {
+    const by: i32 = 3;
+    const rule: Arc<Rule> = Arc::new(Box::new(move (x: i32) -> i32 { return x * by; }));
+    const other: Arc<Rule> = rule.clone();
+    const there: thread::JoinHandle<i32> = thread::spawn(move () -> i32 { return (*other)(2); });
+    println(f"{(*rule)(1) + there.join().unwrap()}");   // 3 + 6 = 9
+    return 0;
+}
+```
+
+- What goes in must be what the box says (`E0315`: "this closure is not `Send`, so it cannot become `Box<virtual () -> i32 where Send>`"). A type parameter needs the bounds, and a value made of parameters is asked in each copy.
+- A box that says only `Send` is not `Sync`, so a reference to it does not go to another thread, and one that says only `Sync` is not `Send`. That holds for a task too, which keeps what it lends across an `await`: `job.run(await next())` lends `job.run` while it waits, so the task is `Send` where the box says `where Send + Sync`. A box whose trait inherits from either of them is both.
+- `Send` and `Sync` are the only traits that may follow (`E0316`), in either order, and only where the value is owned: `virtual &Shape` is written without them. For two traits of your own, declare one that inherits from both.
+- A box becomes one that says less where that is expected: a `Box<virtual Shape where Send + Sync>` a `Box<virtual Shape where Send>` or a `Box<virtual Shape>`. `&*shape` of any of them becomes a `virtual &Shape`. A box never becomes one that says more (`E0200`).
 
 **Type arguments.** The trait's arguments are written after its name, `virtual &Conv<i64>`: its type parameters first, then its associated types, each in the order the trait declares it, so `virtual mut &Iterator<i32>` binds `Iterator`'s `Item`. An object writes one argument for each of them, no more and no fewer (`E0317`, the wrong number of trait arguments, as for a bound that writes too many: "`Iterator` takes 1 type argument in an object type, and 0 are written"). A generic function's parameter is inferred through an object's arguments as through an instantiation's.
 
-**Conversion.** A value becomes an object wherever it is checked against a declared object type - an initializer, an assignment, a return, a struct-literal field, an array element, and an argument, whatever the call's callee is: a function, a method, a function value held in a local or computed by an expression, or an enum variant whose payload is the object: `&c` becomes a `virtual &Shape` or a `virtual mut &Shape`, as it becomes a `&Circle` or a `mut &Circle` parameter; a pointer `c_ptr: Circle*` becomes a `virtual Shape*`. The object holds the value's address and the table of its type's implementation of the trait. An object converts to no other object, but for one that requires `Send` to the same one that does not; a reference to no `virtual Shape*`, and a pointer to no borrowed object (`E0200`).
+**Conversion.** A value becomes an object wherever it is checked against a declared object type - an initializer, an assignment, a return, a struct-literal field, an array element, and an argument, whatever the call's callee is: a function, a method, a function value held in a local or computed by an expression, or an enum variant whose payload is the object: `&c` becomes a `virtual &Shape` or a `virtual mut &Shape`, as it becomes a `&Circle` or a `mut &Circle` parameter; a pointer `c_ptr: Circle*` becomes a `virtual Shape*`. The object holds the value's address and the table of its type's implementation of the trait. An object converts to no other object, but for one that requires `Send` or `Sync` to the same one that requires less; a reference to no `virtual Shape*`, and a pointer to no borrowed object (`E0200`).
 
 - The value's type must implement the trait, at the object's arguments: its implementation's trait arguments and associated types must be the ones the object writes (`E0315`: "`Square` does not implement `Shape`, so `&Square` cannot become `virtual &Shape`"; "`Square` does not implement `Conv<i32>`, ..." for a `Square` implementing only `Conv<i64>`).
 - A value whose implementation is generic converts at the instantiation it has: `&b` with `b: Tank<i64>` and `implement<T> trait Sink for struct Tank<T>` becomes a `virtual mut &Sink` whose table holds `Tank<i64>`'s copies of the methods, and a `Tank<i32>` has a table of its own. So does an implementation written for one instantiation, `implement trait Meter for struct Gauge<i64>`, and the standard library's `String` as a `virtual mut &FormatWrite`.

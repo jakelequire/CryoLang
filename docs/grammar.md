@@ -768,16 +768,16 @@ Type               ::= Type "*"                            (* pointer, read-only
                      | "virtual" BaseType "*"              (* trait object pointer; the `*`
                                                               belongs to the object, so
                                                               `virtual T**` points at one *)
-                     | "virtual" BaseType ("+" QualName)*  (* the value behind a trait object,
-                                                              the argument of a `Box`; the
-                                                              trait after `+` is `Send` *)
+                     | "virtual" BaseType ObjectBounds?    (* the value behind a trait object,
+                                                              the argument of a `Box` *)
                      | "virtual" "mut"? "&" FunctionType   (* an object of a value that is
                                                               called so *)
                      | "virtual" "(" FunctionType ")" "*"
-                     | "virtual" FunctionType ("+" QualName)*
+                     | "virtual" FunctionType ObjectBounds?
                      | CodeKind | Insertion | Run          (* see Macros *)
                      | BaseType
 FunctionType       ::= "(" (Type ("," Type)*)? ")" "->" Type
+ObjectBounds       ::= "where" QualName ("+" QualName)*    (* `Send` and `Sync` only *)
 PointerMark        ::= "const"                             (* the pointee is only read, as
                                                               with no mark *)
                      | "mut"                               (* the pointee is written *)

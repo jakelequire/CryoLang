@@ -121,8 +121,8 @@ does.  For a closure it is the closure's own call, which takes the
 address of what the closure keeps.  For a function pointer it is a
 function internal to the table's module, `__cryo.table.` then the
 table's symbol, that calls the function at the address.  An object that
-requires `Send` as well has the same table and words as one that does
-not.
+requires `Send` or `Sync` as well has the same table and words as one
+that does not.
 
 For `type trait Named { name(&this) -> string; }` and
 `type trait Shape : Named { area(&this) -> i32; scale(mut &this, by: i32) -> void; }`,
