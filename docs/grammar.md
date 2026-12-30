@@ -248,9 +248,8 @@ NameKeyword        ::= (* a Keyword that opens no declaration, statement
                           `from`, `in`, the primitive type names, ... *)
 
 (* A type's constant, reached as `Type::NAME`.  It is written with a
-   value (E0248).  Refused in a trait (E0245), a trait implementation
-   (E0246), on a generic type (E0247) and on a type declared in a
-   function body (E0249).                                              *)
+   value (E0248), and with its type on a generic type (E0245).  Refused on
+   a type declared in a function body (E0249).                         *)
 MemberConstant     ::= "const" Ident (":" Type)? "=" Expr ";"
 
 Field              ::= MemberName ":" Type ("=" Expr)? ";"
@@ -306,6 +305,10 @@ TraitMember        ::= "static"? "async"? Ident Generics?
                        "(" ParamList? ")" ("->" Type)?
                        ("where" WhereClause)?
                        (Block | ";")     (* body = default impl    *)
+                     | "const" Ident ":" Type ("=" Expr)? ";"
+                                       (* a constant of every type that
+                                          implements the trait; with a value,
+                                          an implementation may leave it out *)
                      | AssocTypeDecl
 AssocTypeDecl      ::= "type" Ident (":" TraitBound ("+" TraitBound)*)? ";"
                        (* `type Item;` or `type Item: Copy;`.  A projection
@@ -351,7 +354,8 @@ MethodImpl         ::= Directive* Visibility? "static"? "async"?
                        "(" ParamList? ")" ("->" Type)?
                        ("where" WhereClause)? Block
                      | "type" Ident "=" Type ";"   (* binds a trait's associated type *)
-                     | Visibility? MemberConstant  (* an inherent block's constant *)
+                     | Visibility? MemberConstant  (* the type's own constant, or one
+                                                       the trait declares *)
 
 Generics           ::= "<" GenericParam ("," GenericParam)* ">"
 GenericParam       ::= Ident (":" BoundEntry ("+" BoundEntry)*)? ("=" Type)?
@@ -550,6 +554,9 @@ Pattern            ::= "_"
                                                              is written in *)
                      | Primitive "::" Ident               (* a primitive's
                                                              constant, `u32::MAX` *)
+                     | QualName TurbofishArgs "::" Ident  (* a generic type's
+                                                             constant,
+                                                             `Ring::<u8>::SLOTS` *)
                      | RangeBound "..=" RangeBound        (* range, both bounds
                                                              included and the
                                                              same kind: char or
@@ -567,6 +574,7 @@ MatchTupleElement  ::= "mut"? BindingName | "_" | Literal
                      | RangeBound "..=" RangeBound
                      | (QualName | "This" "::" Ident) ("(" PatElem ("," PatElem)* ")")?
                      | Primitive "::" Ident
+                     | QualName TurbofishArgs "::" Ident
                      | MatchTuplePattern
                      | StructPattern
 (* A struct pattern names every field once, or ends with `..`.  A field
@@ -583,6 +591,7 @@ PatElem            ::= "_" | "mut"? Ident | Literal
                      | RangeBound "..=" RangeBound
                      | (QualName | "This" "::" Ident) ("(" PatElem ("," PatElem)* ")")?  (* nested *)
                      | Primitive "::" Ident
+                     | QualName TurbofishArgs "::" Ident
                      | MatchTuplePattern
                      | StructPattern
 

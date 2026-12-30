@@ -16,13 +16,13 @@
 namespace compiler::codegen::ops::declaration_emitter;
 
 import compiler::codegen::{
-    AbiClassifier, FunctionForm, LBasicBlock, LBuilder, LContext, LLinkage, llvm, LModule, LType, LTypeKind, LValue, ModuleContents, ModuleDeclaration,
-    ModuleFunction, ModuleGlobal, SignaturePlan, StartingValue, TypeMapper,
+    AbiClassifier, FunctionForm, LBasicBlock, LBuilder, LContext, LLinkage, llvm, LModule, LType, LTypeKind, LValue, ModuleConstant, ModuleContents,
+    ModuleDeclaration, ModuleFunction, ModuleGlobal, SignaturePlan, StartingValue, TypeMapper,
 };
 import std::fmt;
 import compiler::typeck::{ CompilationContext };
 import compiler::types::{
-    DeclarationIndex, FunctionType, GlobalEntry, MangledName, MethodInfo, ObjectType, StaticAddress, StaticBlock, StaticBlockId, StaticBytes, StaticData, StaticForm, StaticRun, Type, TypeArena, TypeKind, TypeRef,
+    DeclarationIndex, FunctionType, GlobalEntry, MangledName, MethodInfo, ObjectType, OverloadId, StaticAddress, StaticBlock, StaticBlockId, StaticBytes, StaticData, StaticForm, StaticRun, Type, TypeArena, TypeKind, TypeRef,
 };
 import compiler::modules::{ ModulePath };
 import compiler::project::{ PrebuiltStdlib };
@@ -212,6 +212,7 @@ type struct DeclarationEmitter {
                 ModuleDeclaration::Function(function_) if (function_.is_archived()) => { }
                 ModuleDeclaration::Function(function_)                              => { this.declare_function(&function_); }
                 ModuleDeclaration::Global(global)                                   => { this.declare_global(&global); }
+                ModuleDeclaration::Constant(constant)                               => { this.define_constant(&constant); }
             }
         }
     }
@@ -402,9 +403,8 @@ type struct DeclarationEmitter {
         const held: LType = this.type_mapper.map_type(entry.type_ref);
         if (!held.is_valid()) { return; }
         const stored: LType = match (&global.start) {
-            StartingValue::Data(StaticData::Bytes(contents)) => { this.bytes_type(&contents) }
-            StartingValue::Data(StaticData::Contents(block)) => { this.bytes_type(&this.ctx.const_table.blocks[block.index].contents) }
-            _                                                => { held }
+            StartingValue::Data(data) => { this.stored_as(&data, held) }
+            _                         => { held }
         };
         const storage: LValue = this.llvm_module.add_global(stored, this.resolver.global_symbol(&entry));
         storage.raise_alignment(this.ctx.global_alignment(global.definition));
@@ -430,6 +430,48 @@ type struct DeclarationEmitter {
         };
         if (!global.is_mutable && !is_computed && !this.ctx.holds_atomic(entry.type_ref)) { storage.set_global_constant(true); }
         if (entry.thread_local) { storage.set_thread_local(true); }
+    }
+
+    /// Define the constant `constant`, which every module that reads it finds
+    /// under its symbol.
+    private define_constant(mut &this, constant: &ModuleConstant) -> void {
+        const storage: LValue = this.held_constant(constant.entry);
+        match (constant.form) {
+            FunctionForm::Instance => { this.fold_definitions(storage, this.resolve(this.ctx.decl_index.entry_symbol(constant.entry).spelling()), LLinkage::WeakODR); }
+            _                      => { storage.set_linkage(LLinkage::External); }
+        }
+    }
+
+    /// The storage of the constant whose value `entry` gives.  Where its value
+    /// is known here the optimizer may read it, though another module, or the
+    /// library archive, defines it.
+    held_constant(mut &this, entry: OverloadId) -> LValue {
+        const symbol: SymbolStr = this.ctx.decl_index.entry_symbol(entry).spelling();
+        const named: MangledName = MangledName::new(this.resolve(symbol));
+        const known: LValue = this.llvm_module.get_named_global(named);
+        if (known.is_valid()) { return known; }
+        const type_ref: TypeRef = this.ctx.type_arena.concrete(this.arena_type(this.ctx.decl_index.entry_signature(entry)).as_function().return_type);
+        const held: LType = this.type_mapper.map_type(type_ref);
+        const value: StaticData* = match (this.ctx.const_table.held.get_reference(&entry)) {
+            Option::Some(computed) => { computed }
+            Option::None           => { return this.llvm_module.add_global(held, named); }
+        };
+        const storage: LValue = this.llvm_module.add_global(this.stored_as(value, held), named);
+        storage.raise_alignment(this.arena_type(type_ref).alignment());
+        storage.set_initializer(this.static_data(value, type_ref, held));
+        if (!this.ctx.holds_atomic(type_ref)) { storage.set_global_constant(true); }
+        storage.set_linkage(LLinkage::AvailableExternally);
+        return storage;
+    }
+
+    /// The LLVM type of the storage that starts as `data`, a value of the type
+    /// `held`.
+    private stored_as(&this, data: &StaticData, held: LType) -> LType {
+        return match (data) {
+            StaticData::Bytes(contents) => { this.bytes_type(&contents) }
+            StaticData::Contents(block) => { this.bytes_type(&this.ctx.const_table.blocks[block.index].contents) }
+            _                           => { held }
+        };
     }
 
     /// The function that computes the module's started globals, opened with

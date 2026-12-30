@@ -20,10 +20,10 @@ namespace compiler::declarations::refusals;
 
 import compiler::ast::{ KindKeyword, Visibility };
 import compiler::diag::{ Diagnostic, ErrorCode, SourceSpan, Suggestion };
-import compiler::hir::{ HirItem };
+import compiler::hir::{ HirItem, OwnerId };
 import compiler::typeck::{ CompilationContext };
 import compiler::names::{ DefId, SymbolStr };
-import compiler::types::{ FamilyOwner, Type, TypeArena, TypeKind, TypeRef };
+import compiler::types::{ FamilyOwner, OverloadId, Type, TypeArena, TypeKind, TypeRef };
 import std::collections::string::{ String };
 import std::fmt;
 
@@ -107,12 +107,25 @@ type struct EntryPoint {
 type struct DeclarationRefusals {
     ctx: mut CompilationContext*;
 
+    /// E0245 for the constant `declared`, in a trait or for a type with type
+    /// parameters, whose type is not written.
+    constant_without_type(&this, declared: &HirItem) -> void {
+        const name: string = this.ctx.resolve_str(declared.name);
+        this.ctx.emit_diagnostic(Diagnostic::error(ErrorCode::E0245_CONSTANT_WITHOUT_TYPE, f"the constant `{name}` must say its type")
+            .at_with_label(declared.name_span, "each type that has it has a value of its own, and nothing else says of what type")
+            .help_with_example("write it after the name", f"const {name}: i32"));
+    }
+
     /// E0205 at `at`, the constant `name` of the type `owner`, when `owner`
     /// has another member of that name: a field, a method, static or not and
     /// in any `implement` block, or an enum's variant.  `T::NAME` and a
     /// member reached any other way never name two things.  Asked once
     /// every block's methods are registered.
-    constant_member_clash(&this, name: SymbolStr, owner: TypeRef, at: SourceSpan) -> void {
+    /// Another block's constant is refused where it is the second of the two,
+    /// and a trait's stands beside the type's own, as a method does.
+    constant_member_clash(&this, constant: &HirItem, owner: TypeRef) -> void {
+        const name: SymbolStr = constant.name;
+        const at: SourceSpan = constant.name_span;
         const t: Type* = this.ctx.type_arena.lookup(owner);
         if (t == null) { return; }
         mut clash: string = "";
@@ -120,8 +133,23 @@ type struct DeclarationRefusals {
             clash = "a field";
         } else if (t.kind == TypeKind::Enum && t.as_enum().variant_index(name) >= 0) {
             clash = "a variant";
-        } else if (this.ctx.decl_index.lookup_family_entries(FamilyOwner::Type(owner), name).length() > 0) {
-            clash = "a method";
+        } else {
+            const beside: [OverloadId] = this.ctx.decl_index.lookup_family_entries(FamilyOwner::Type(owner), name);
+            mut is_before: boolean = true;
+            for (mut i: i64 = 0; i < beside.length(); i++) {
+                const definition: DefId = this.ctx.decl_index.entry_definition(beside[i]);
+                if (definition == constant.definition) { is_before = false; }
+                const other: OwnerId = match (this.ctx.program.owner_of(this.ctx.defs.table_key(definition))) {
+                    Option::Some(found) => { found }
+                    Option::None        => { continue; }
+                };
+                if (!this.ctx.program.owner(other).item.is_constant_function()) {
+                    clash = "a method";
+                } else if (is_before && !this.ctx.program.is_given_by_trait(other)) {
+                    this.ctx.emit_error_at(ErrorCode::E0205_REDEFINED_SYMBOL, f"the constant `{this.ctx.resolve_str(name)}` is declared twice on this type", at);
+                    return;
+                }
+            }
         }
         if (clash == "") { return; }
         this.ctx.emit_error_at(ErrorCode::E0205_REDEFINED_SYMBOL,

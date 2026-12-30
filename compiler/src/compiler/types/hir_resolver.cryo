@@ -21,8 +21,8 @@ namespace compiler::types::hir_resolver;
 import compiler::ast::{ ObjectForm };
 import compiler::diag::{ Diagnostic, ErrorCode, SourceSpan };
 import compiler::hir::{
-    HirArrayLength, HirBound, HirGenericParameter, HirItemKind, HirOwner, HirParameterBound, HirPath, HirProgram, HirProjection, HirTraitReference, HirType,
-    HirTypeId, HirTypeKind,
+    HirArrayLength, HirBound, HirGenericParameter, HirImplementation, HirItemKind, HirOwner, HirParameterBound, HirPath, HirProgram, HirProjection, HirSignature, HirTraitReference, HirType,
+    HirTypeId, HirTypeKind, OwnerId,
 };
 import compiler::names::{ DefId, LangItem, ResBase, SymbolID, SymbolStr };
 import compiler::types::{
@@ -30,7 +30,53 @@ import compiler::types::{
     TypeSubstitution, WrittenRun,
 };
 
+/// The type written for what a function gives, and the declaration that
+/// writes it.
+type struct WrittenResult {
+    owner:  OwnerId;
+    result: HirTypeId;
+}
+
 implement struct TypeResolver {
+    /// What the function `owner`, of `signature`, is written to give: for a
+    /// constant of an implementation that says no type, what the trait says of
+    /// it.  None where nothing is written.
+    written_result(&this, program: &HirProgram, owner: &HirOwner, signature: &HirSignature) -> Option<WrittenResult> {
+        if (signature.result.is_some() || !signature.is_constant) {
+            return signature.result.map((written: HirTypeId) -> WrittenResult { return WrittenResult { owner: owner.id, result: written }; });
+        }
+        const declared: &HirImplementation = match (&program.owner(program.holder_of(owner.id)?).item.kind) {
+            HirItemKind::Implementation(found) => { &found }
+            _                                  => { return Option::None; }
+        };
+        const implemented: DefId = match (&declared.implemented) {
+            Option::Some(named) => { named.definition }
+            Option::None        => { return Option::None; }
+        };
+        if (!implemented.is_valid()) { return Option::None; }
+        const required: OwnerId = match (&program.owner(program.owner_of(this.const_table.defs.table_key(implemented))?).item.kind) {
+            HirItemKind::Trait(declaring) => { program.owner_named(&declaring.methods, owner.item.name)? }
+            _                             => { return Option::None; }
+        };
+        return match (&program.owner(required).item.kind) {
+            HirItemKind::Function(asked) if (asked.is_constant && asked.result.is_some()) => {
+                Option::Some(WrittenResult { owner: required, result: asked.result.unwrap() })
+            }
+            _ => { Option::None }
+        };
+    }
+
+    /// The type of what the function `owner`, of `signature`, gives, with the
+    /// parameters `ctx` binds: `void` for one that gives nothing, and invalid
+    /// for a constant whose type nothing says.
+    resolve_result(&this, program: &HirProgram, owner: &HirOwner, signature: &HirSignature, ctx: ResolutionContext*) -> TypeRef {
+        return match (this.written_result(program, owner, signature)) {
+            Option::Some(written)                  => { this.resolve_written(program, program.owner(written.owner), written.result, ctx) }
+            Option::None if (signature.is_constant) => { TypeRef::invalid() }
+            Option::None                           => { this.arena.get_void() }
+        };
+    }
+
     /// The type `id`, written in `owner` as that of a place - a field, a
     /// global, a fixed array's element, what a pointer or a reference leads
     /// to - denotes: `volatile T` is a type there, and is the type `T` of a

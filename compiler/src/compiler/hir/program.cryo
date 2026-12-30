@@ -8,7 +8,7 @@ namespace compiler::hir::program;
 
 import compiler::ast::{ Directive, LiteralKind };
 import compiler::diag::{ SourceSpan };
-import compiler::hir::{
+import compiler::hir::{ HirBlock, HirImplementation,
     HirBound, HirContents, HirExpression, HirExpressionId, HirExpressionKind, HirField, HirFieldPattern, HirGivenType, HirItem, HirItemKind, HirLocal, HirLocalId, HirNodeList, HirNodes, HirOrigin, HirPattern,
     HirPatternId, HirPatternKind, HirRun, HirRunPlace, HirStatement, HirStatementId, HirStatementKind, HirTraitReference, HirType, HirTypeId, HirTypeKind, OwnerId,
     UnmarkedArguments, WrittenExpression, WrittenPattern,
@@ -17,6 +17,7 @@ import compiler::names::{ DefId, DefKey, ResBase, SymbolID, SymbolKey, SymbolStr
 import std::alloc::allocator::{ GlobalAllocator };
 import std::alloc::box::{ Box };
 import std::collections::hashmap::{ HashMap };
+import std::collections::hashset::{ HashSet };
 import std::core::hash::{ FnvHasher };
 import std::core::intrinsics;
 
@@ -241,6 +242,23 @@ type struct HirOwner {
         return if (this.is_statement(last)) { Option::None } else { Option::Some(last) };
     }
 
+    /// What the item's body, all of it one `return`, gives; none for a body
+    /// that does anything else.
+    returned_whole(&this) -> Option<HirExpressionId> {
+        const body: &HirBlock = match (&this.expression(this.body?).kind) {
+            HirExpressionKind::Block(block) if (block.statements.length() == 1) => { &block }
+            _                                                                   => { return Option::None; }
+        };
+        const only: HirExpressionId = match (&this.statement(body.statements[0]).kind) {
+            HirStatementKind::Expression(expression) => { expression }
+            _                                        => { return Option::None; }
+        };
+        return match (&this.expression(only).kind) {
+            HirExpressionKind::Return(value) => { value }
+            _                                => { Option::None }
+        };
+    }
+
     /// Whether `id` is written as a statement alone, and so gives no value.
     private is_statement(&this, id: HirExpressionId) -> boolean {
         return match (&this.expression(id).kind) {
@@ -330,6 +348,9 @@ private:
     by_parameter:  HashMap<SymbolKey, [HirParameterBound], GlobalAllocator, FnvHasher>;
     /// The item that holds each method or constant, by the member's number.
     holders:       HashMap<u32, OwnerId, GlobalAllocator, FnvHasher>;
+    /// The constants that traits and generic types have (`HirSignature.is_constant`), by
+    /// the number of their name.
+    held_constants: HashMap<u32, [OwnerId], GlobalAllocator, FnvHasher>;
 
 public:
     static new() -> HirProgram {
@@ -338,6 +359,7 @@ public:
             attribute_code: HashMap::<DefKey, OwnerId, GlobalAllocator, FnvHasher>::new(),
             by_parameter: HashMap::<SymbolKey, [HirParameterBound], GlobalAllocator, FnvHasher>::new(),
             holders: HashMap::<u32, OwnerId, GlobalAllocator, FnvHasher>::new(),
+            held_constants: HashMap::<u32, [OwnerId], GlobalAllocator, FnvHasher>::new(),
         };
     }
 
@@ -437,6 +459,97 @@ public:
     /// The type, trait or implementation whose body holds `member`; none for
     /// an item of a module.
     holder_of(&this, member: OwnerId) -> Option<OwnerId> { return this.holders.get(&member.index); }
+
+    /// Whether a trait or a generic type anywhere has a constant named `name`.
+    holds_constant_named(&this, name: SymbolStr) -> boolean { return this.held_constants.contains_key(&name.id); }
+
+    /// The constant `name` of the type `named`, where a trait or a generic type
+    /// has it: the type's own, else what the one trait with such a constant
+    /// that is implemented for `named` itself gives.  None where the type has
+    /// none, or where two traits give it one.
+    held_constant(&this, named: &ResBase, name: SymbolStr) -> Option<OwnerId> {
+        mut given: Option<OwnerId> = Option::None;
+        for (member in this.held_constants.get_reference(&name.id)?.iter()) {
+            const holder: OwnerId = this.holder_of(member)?;
+            match (&this.owner(holder).item.kind) {
+                HirItemKind::Trait(_)                 => {
+                    if (this.owner(member).body.is_none() || !this.takes_default(holder, named, name)) { continue; }
+                }
+                HirItemKind::Implementation(declared) => {
+                    if (!this.is_for(holder, &declared, named)) { continue; }
+                    if (declared.implemented.is_none()) { return Option::Some(member); }
+                }
+                _                                     => {
+                    if (!HirProgram::is_same_base(&ResBase::Def(this.owner(holder).item.definition), named)) { continue; }
+                    return Option::Some(member);
+                }
+            }
+            if (given.is_some()) { return Option::None; }
+            given = Option::Some(member);
+        }
+        return given;
+    }
+
+    /// Whether the trait `key` declares a constant `name`.
+    trait_constant(&this, key: DefKey, name: SymbolStr) -> boolean {
+        const declared: Option<OwnerId> = this.owner_of(key);
+        return match (this.held_constants.get_reference(&name.id)) {
+            Option::Some(named) => { named.iterate_references().any((member: &OwnerId) -> boolean { return this.holder_of(*member) == declared; }) }
+            Option::None        => { false }
+        };
+    }
+
+    /// Whether `named` takes the constant `name` from the trait `trait_` as that
+    /// declares it.
+    private takes_default(&this, trait_: OwnerId, named: &ResBase, name: SymbolStr) -> boolean {
+        const wanted: DefId = this.owner(trait_).item.definition;
+        for (id in this.written.iter()) {
+            match (&this.owner(id).item.kind) {
+                HirItemKind::Implementation(declared) => {
+                    match (&declared.implemented) {
+                        Option::Some(implemented) if (implemented.definition == wanted && this.is_for(id, &declared, named)) => {
+                            return this.owner_named(&declared.methods, name).is_none();
+                        }
+                        _                                                                                                    => { }
+                    }
+                }
+                _                                     => { }
+            }
+        }
+        return false;
+    }
+
+    /// Whether the implementation `id` is written for `named`, at whatever
+    /// types.
+    private is_for(&this, id: OwnerId, declared: &HirImplementation, named: &ResBase) -> boolean {
+        return match (&this.owner(id).type_at(declared.target).kind) {
+            HirTypeKind::Path(path) => { path.relative.is_empty() && HirProgram::is_same_base(&path.base, named) }
+            _                       => { false }
+        };
+    }
+
+    private static is_same_base(left: &ResBase, right: &ResBase) -> boolean {
+        return match ((left, right)) {
+            (ResBase::Def(first), ResBase::Def(second))       => { first == second }
+            (ResBase::PrimTy(first), ResBase::PrimTy(second)) => { first == second }
+            _                                                 => { false }
+        };
+    }
+
+    /// Whether a trait gives `member`: one a trait declares, or that an
+    /// implementation of one writes.
+    is_given_by_trait(&this, member: OwnerId) -> boolean {
+        return match (this.holder_of(member)) {
+            Option::Some(holder) => {
+                match (&this.owner(holder).item.kind) {
+                    HirItemKind::Trait(_)                 => { true }
+                    HirItemKind::Implementation(declared) => { declared.implemented.is_some() }
+                    _                                     => { false }
+                }
+            }
+            Option::None         => { false }
+        };
+    }
 
     /// Whether the types in `id` may name the type parameter `symbol`, its own or that
     /// of what holds it.
@@ -542,6 +655,12 @@ public:
         if (owner.item.original_of.is_none()) { this.index_bounds(&owner, id); }
         const members: &Slice<OwnerId> = owner.item.members();
         for (mut i: i64 = 0; i < members.length(); i++) { this.holders.insert(members[i].index, id); }
+        if (owner.item.is_constant_function()) {
+            match (this.held_constants.get_mutable(&owner.item.name.id)) {
+                Option::Some(named) => { named.push(id); }
+                Option::None        => { this.held_constants.insert(owner.item.name.id, [id]); }
+            }
+        }
         this.owners.push(Box::new(owner));
         this.written.push(id);
         return id;

@@ -1,0 +1,130 @@
+/// What the value of a constant of a trait or of a generic type is made of.  It is known while
+/// the program is compiled, whatever the types: it calls no function without
+/// `#`, reads nothing that changes or that the program computes as it starts,
+/// and allocates nothing.
+
+namespace compiler::mir::constant_check;
+
+import compiler::diag::{ Diagnostic, ErrorCode, SourceSpan };
+import compiler::hir::{ HirExpression, HirExpressionKind, HirOwner };
+import compiler::mir::{ MirBody, MirCallee, MirConstantValue, MirOperand, MirOperands, MirRvalue, MirStatement, MirStatementKind, MirTerminatorKind };
+import compiler::names::{ DefId };
+import compiler::thir::{ BodyOwner };
+import compiler::typeck::{ CompilationContext };
+import compiler::types::{ GlobalEntry };
+import std::collections::str::{ Str };
+import std::fmt;
+import std::fmt::{ Display };
+
+type struct ConstantCheck {
+    private ctx:     mut CompilationContext*;
+    private body:    MirBody*;
+    private owner:   HirOwner*;
+    /// The globals the program computes as it starts.
+    private started: &[DefId];
+    private refused: mut &[Diagnostic];
+
+    /// Add to `refused` what the value that `body` gives may not be made of,
+    /// where that is a constant's; `started` are the globals the program
+    /// computes as it starts.
+    static run(ctx: mut CompilationContext*, body: MirBody*, started: &[DefId], refused: mut &[Diagnostic]) -> void {
+        const definition: DefId = match (body.owner) {
+            BodyOwner::Function(entry)      => { ctx.decl_index.entry_definition(entry) }
+            BodyOwner::TraitDefault(method) => { method }
+            _                               => { return; }
+        };
+        const owner: HirOwner* = match (ctx.program.owner_of(ctx.defs.table_key(definition))) {
+            Option::Some(id) => { ctx.program.owner(id) }
+            Option::None     => { return; }
+        };
+        if (!owner.item.is_constant_function()) { return; }
+        mut check: ConstantCheck = ConstantCheck { ctx: ctx, body: body, owner: owner, started: started, refused: refused };
+        for (mut b: i64 = 0; b < body.blocks.length(); b++) { if (!body.blocks[b].cleanup) { check.block(b); } }
+    }
+
+    private block(mut &this, position: i64) -> void {
+        const statements: &[MirStatement] = &this.body.blocks[position].statements;
+        for (mut s: i64 = 0; s < statements.length(); s++) {
+            const at: SourceSpan = statements[s].origin.span;
+            this.values(&statements[s].kind.operands(), at);
+            match (&statements[s].kind) {
+                MirStatementKind::Assign(_, MirRvalue::VolatileRead(_)) | MirStatementKind::VolatileWrite(_, _) => {
+                    this.refuse(at, "a volatile access, made while the program runs", Option::None);
+                }
+                MirStatementKind::Assembly(_)                                                                   => {
+                    this.refuse(at, "assembly, which the program runs", Option::None);
+                }
+                _                                                                                               => { }
+            }
+        }
+        const at: SourceSpan = this.body.blocks[position].terminator.origin.span;
+        this.values(&this.body.blocks[position].terminator.kind.operands(), at);
+        match (&this.body.blocks[position].terminator.kind) {
+            MirTerminatorKind::Call(call) => {
+                match (&call.callee) {
+                    _ if (this.is_growing_array(at))            => {
+                        this.refuse(at, "a growing array takes its memory while the program runs",
+                            Option::Some("write how many elements it has, `[T; 2]`, or make it in a function and call that with `#`: `#f()`"));
+                    }
+                    MirCallee::Allocate | MirCallee::Deallocate => { this.refuse(at, "memory the program allocates", Option::None); }
+                    _                                           => {
+                        this.refuse(at, "this call is made while the program runs", Option::Some("write `#` before a call to run it while the program is compiled: `#f()`"));
+                    }
+                }
+            }
+            _                             => { }
+        }
+    }
+
+    /// Whether an array is written at `at`: one that is made by a call grows.
+    private is_growing_array(&this, at: SourceSpan) -> boolean {
+        for (mut i: i64 = 0; i < this.owner.expressions.length(); i++) {
+            const written: &HirExpression = &this.owner.expressions[i];
+            match (&written.kind) {
+                HirExpressionKind::Array(_) if (written.span.is_where(&at)) => { return true; }
+                _                                                           => { }
+            }
+        }
+        return false;
+    }
+
+    /// Refuse the globals among `read` whose value the program gives.
+    private values(mut &this, read: &MirOperands, at: SourceSpan) -> void {
+        for (mut i: i64 = 0; i < read.length(); i++) {
+            match (read.at(i)) {
+                MirOperand::Constant(constant) => {
+                    match (constant.value) {
+                        MirConstantValue::Global(definition) => { this.global(definition, at); }
+                        _                                    => { }
+                    }
+                }
+                _                              => { }
+            }
+        }
+    }
+
+    private global(mut &this, definition: DefId, at: SourceSpan) -> void {
+        const read: GlobalEntry = this.ctx.decl_index.global_entry_of_def(definition);
+        const name: string = this.ctx.names.shown_path(definition);
+        if (read.mutable || read.extern_symbol.is_valid()) {
+            this.refuse(at, f"`{name}` may change while the program runs", Option::Some("read a `const` here"));
+        } else if (this.started.contains(&definition)) {
+            this.refuse(at, f"`{name}` is computed when the program starts",
+                Option::Some("write `#` before the call that gives that constant its value, which runs it while the program is compiled"));
+        }
+    }
+
+    /// One reason is enough for each place.
+    private refuse<T>(mut &this, at: SourceSpan, label: T, help: Option<Str>) -> void where T: Display {
+        for (given in this.refused.iterate_references()) { if (given.span == at) { return; } }
+        const name: string = this.ctx.resolve_str(this.owner.item.name);
+        mut diagnostic: Diagnostic = Diagnostic::error(ErrorCode::E0255_CONSTANT_NOT_KNOWN, f"the value of the constant `{name}` is not known while the program is compiled")
+            .at_with_label(at, label)
+            .with_note("a constant of a trait or of a generic type is made of literals, arithmetic, `sizeof`, other constants, and what a call marked `#` gives");
+        match (help) {
+            Option::Some(text) => { diagnostic = diagnostic.help(text); }
+            Option::None       => { }
+        }
+        this.refused.push(diagnostic);
+    }
+}

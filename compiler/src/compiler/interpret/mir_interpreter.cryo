@@ -64,6 +64,8 @@ type struct MirInterpreter {
     private codes: HashMap<u64, Box<Code>>;
     /// Where the constant blocks met so far lie, by their numbers.
     private blocks: HashMap<i64, Address>;
+    /// Where the constants of traits and of generic types reached so far lie.
+    private constants: HashMap<OverloadId, Address>;
 
     /// An interpreter over `program`, stopping after `step_limit` steps.
     static new(ctx: mut CompilationContext*, program: mut MirProgram*, step_limit: u64) -> MirInterpreter {
@@ -71,7 +73,8 @@ type struct MirInterpreter {
         mut tables: HashMap<u32, ObjectTable*> = HashMap::<u32, ObjectTable*>::new();
         const placed: &[PlacedTable] = &program.instances.tables;
         for (mut i: i64 = 0; i < placed.length(); i++) { tables.insert(placed[i].table.symbol.id, &placed[i].table); }
-        return MirInterpreter { machine: Machine::new(ctx, step_limit), program: program, tables: tables, codes: HashMap::<u64, Box<Code>>::new(), blocks: HashMap::<i64, Address>::new() };
+        return MirInterpreter { machine: Machine::new(ctx, step_limit), program: program, tables: tables, codes: HashMap::<u64, Box<Code>>::new(), blocks: HashMap::<i64, Address>::new(),
+            constants: HashMap::<OverloadId, Address>::new() };
     }
 
     /// Run the program to its end: the exit code `main` gives, if any, or
@@ -187,10 +190,11 @@ type struct MirInterpreter {
 
     /// Give the library the program's arguments, where it takes them: what the
     /// program's entry is given.  The environment is given to a whole program
-    /// alone: code that asks for it asks C, and is seen to.
+    /// alone: code that asks for it asks C, and is seen to.  Code that is shut
+    /// off from the machine can ask for neither.
     private begin(mut &this, span: SourceSpan) -> Result<[MachineArgument], Stop> {
         const given: [MachineArgument] = this.machine.entry_arguments(span)?;
-        if (!this.machine.ctx.options.freestanding()) { this.publish(LangItem::SetArgs, [given[0], given[1]], span)?; }
+        if (!this.machine.ctx.options.freestanding() && !this.machine.is_shut_off) { this.publish(LangItem::SetArgs, [given[0], given[1]], span)?; }
         return Result::Ok(given);
     }
 
@@ -512,19 +516,44 @@ type struct MirInterpreter {
         const place: Address = this.machine.add_global(definition, &variable);
         const body: MirInstance* = this.program.bodies.global_body(definition);
         if (body == null) { Machine::checked(this.machine.memory.fill(place, 0, this.machine.layout.bytes(held)), span)?; }
-        else {
-            this.machine.begin_global(place);
-            const first: Result<Option<Scalar>, Stop> = this.call_body(body, &[], span);
-            this.machine.end_global(place);
-            match (first?) {
-                Option::Some(Scalar::Pointer(made)) if (this.machine.layout.is_aggregate(held)) => {
-                    Machine::checked(this.machine.memory.copy(place, made, this.machine.layout.bytes(held)), span)?;
-                    this.machine.memory.end(made.allocation);
-                }
-                Option::Some(value)                                                             => { this.machine.store(place, value, span)?; }
-                Option::None                                                                    => { }
+        else { this.first_value(place, body, held, span)?; }
+        return Result::Ok(place);
+    }
+
+    /// Put at `place` the value of type `held` that `body` gives.
+    private first_value(mut &this, place: Address, body: MirInstance*, held: TypeRef, span: SourceSpan) -> Result<(), Stop> {
+        this.machine.begin_global(place);
+        const first: Result<Option<Scalar>, Stop> = this.call_body(body, &[], span);
+        this.machine.end_global(place);
+        match (first?) {
+            Option::Some(Scalar::Pointer(made)) if (this.machine.layout.is_aggregate(held)) => {
+                Machine::checked(this.machine.memory.copy(place, made, this.machine.layout.bytes(held)), span)?;
+                this.machine.memory.end(made.allocation);
             }
+            Option::Some(value)                                                             => { this.machine.store(place, value, span)?; }
+            Option::None                                                                    => { }
         }
+        return Result::Ok(());
+    }
+
+    /// The storage of the constant that the function `entry` gives the value
+    /// of, computed the first time it is reached and read-only from then on.
+    held(mut &this, entry: OverloadId, span: SourceSpan) -> Result<Address, Stop> {
+        match (this.constants.get(&entry)) {
+            Option::Some(made) => {
+                this.machine.await_global(made, span)?;
+                if (this.machine.is_unmade(made)) { return Result::Err(Machine::violation("a constant is given by its own value", span)); }
+                return Result::Ok(made);
+            }
+            Option::None       => { }
+        }
+        const body: MirInstance* = this.program.bodies.function_body(entry);
+        if (body == null) { return Result::Err(Machine::violation("a constant whose value has no body", span)); }
+        const held: TypeRef = body.local_type(MirLocalId { index: 0 });
+        const place: Address = this.machine.allocate(held, AllocationKind::Stack);
+        this.constants.insert(entry, place);
+        this.first_value(place, body, held, span)?;
+        this.machine.memory.seal(place.allocation);
         return Result::Ok(place);
     }
 

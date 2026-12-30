@@ -3545,7 +3545,7 @@ A pattern describes the shape of a value. When a value matches, any variables in
 
 A name in a pattern - on its own or in a payload position - is a constant pattern when it names a constant where the pattern is written, wherever the constant is declared: in the same module, brought in by an import, or reached through a module path (`codes::NOT_FOUND`, `C::NOT_FOUND` through `import codes as C;`). It compares the subject against the constant. Any other name, including a local spelled like a constant, binds. A path naming a function or a `mut` global is refused (`E0113`), and a constant the writer cannot reach is refused as it is anywhere else (`E0353`). `mut` before a constant's name is refused (`E0113`), since the pattern makes no name that could be changed.
 
-A payload-less path whose leading segments name a type means what the same path means as a value. A constant the type declares (`u32::MAX`, `Limits::TOP`, an enum's own constant, one reached through an alias of the type) is a constant pattern; a variant of an enum stays that variant. A type cannot declare a constant and another member by one name, so the two never compete. Through a type that is not an enum, a leaf naming no constant is refused: a method is not a constant (`E0113`), and a leaf the type does not declare names nothing (`E0201`). A type parameter may stand for any type, so a path through one is no pattern (`E0113`), but in a generic function that is checked for each type it is used with ([section 3.2](#32-choosing-code)), where it is that type.
+A payload-less path whose leading segments name a type means what the same path means as a value. A constant the type declares (`u32::MAX`, `Limits::TOP`, an enum's own constant, one reached through an alias of the type, one of a generic type, `Ring::<u8>::BLOCK`, or of a trait the type implements) is a constant pattern; a variant of an enum stays that variant. A type cannot declare a constant and another member by one name, so the two never compete. Through a type that is not an enum, a leaf naming no constant is refused: a method is not a constant (`E0113`), and a leaf the type does not declare names nothing (`E0201`). A type parameter may stand for any type, so a path through one is no pattern (`E0113`), but in a generic function that is checked for each type it is used with ([section 3.2](#32-choosing-code)), where it is that type.
 
 ```cryo
 // src/errors.cryo
@@ -4270,17 +4270,41 @@ implement enum Level {
 }
 ```
 
-**What a constant is.** A type's constant follows the rules of a module-level constant ([section 3](#3-variables-and-constants)): its initializer is folded into the program when it is a constant expression, and otherwise computed once, before `main`; its type annotation may be left to the initializer. It is one global with an address, so `&Point::ORIGIN` is a pointer to it. An integer constant folds wherever a compile-time integer is wanted, so it may size an array. A constant is reached through an alias of its type as through the type (`Int::ANSWER` with `type Int = i32;`), as an array length too.
+**What a constant is.** The constant of a type without type parameters follows the rules of a module-level constant ([section 3](#3-variables-and-constants)): its initializer is folded into the program when it is a constant expression, and otherwise computed once, before `main`; its type annotation may be left to the initializer. It is one global with an address, so `&Point::ORIGIN` is a pointer to it. An integer constant folds wherever a compile-time integer is wanted, so it may size an array. A constant is reached through an alias of its type as through the type (`Int::ANSWER` with `type Int = i32;`), as an array length too.
 
 **Names.** Inside the type, in its methods and in its constants' initializers, `This::ORIGIN` names the constant as `Point::ORIGIN` does. A constant is reached only through its type: `p.ORIGIN` on a value `p` is refused (`E0204`), with a help line giving `Point::ORIGIN`. A module-level constant of the same name is a different constant. A constant shares its name with no other member of its type - another constant, a field, a method in any `implement` block, or an enum variant (`E0205`).
 
 **Visibility.** A constant is public by default; `private` (inline, or a `private:` block) confines it to the module that declares it, and reading it from another module is refused (`E0353`).
 
+**On a generic type.** The constant of a generic type says its type (`E0245`), and has a value for each set of types the type is used with:
+
+```cryo
+type struct Ring<T> {
+    items: [T];
+
+    const BLOCK: i64 = 4096 / sizeof(T) as i64;
+    const EMPTY: string = "nothing here";
+}
+
+function is_full(count: i64) -> boolean {
+    return match (count) {
+        Ring::<i64>::BLOCK => { true }
+        _                  => { false }
+    };
+}
+```
+
+The type arguments are written after the type, `Ring::<i64>::BLOCK`, and may be left out where they are known: `This::BLOCK` in the type itself, an alias, `type Bytes = Ring<u8>;` with `Bytes::BLOCK`, and a constant whose type or place says them. `Ring::BLOCK` alone is refused, since it does not say which `T` (`E0307`).
+
+Each value is worked out once while compiling, so reading it costs nothing when the program runs, and `&Ring::<i64>::BLOCK` is one address for the whole program. Everything in it must therefore be known while compiling (`E0255`): numbers, text, other constants, `sizeof`, tuples, structs, enums and fixed arrays of these, and calls of your own functions written with `#` ([section 3.1](#31-running-code-while-compiling)). A variable, a call without `#` and a growing array are not. A value that cannot be computed is refused (`E0650`) with the place that first used that constant: one that needs itself, or a division that is by zero for one of the types.
+
+An array's length may be such a constant, `[u8; Table::<i32>::SLOTS]` with `const SLOTS: i64 = 16;`. Lengths are settled before the sizes of types are known, so one whose value has a `sizeof` in it is refused there (`E0239`), as the `sizeof` itself is.
+
+A trait declares constants for its types the same way ([section 10.1](#101-declaring-a-trait)).
+
 **Where a constant may not be written.**
 
 - A constant is written with a value: `const EMPTY: Gauge;` is refused (`E0248`).
-- A trait declares no constants (`E0245`), and a trait implementation therefore supplies none (`E0246`).
-- A generic type declares no constants, in its body or in a generic `implement` block (`E0247`).
 - A type declared inside a function body declares no constants (`E0249`); declare the type at module level.
 
 ---
@@ -4450,6 +4474,40 @@ type trait Read {
 ```
 
 A default body is written over `This`, bounded by its trait alone, and a method call in it on a value of type `This` (`this.read(...)`, or `other.compare(...)` with `other: &This`) names the trait's method. Each implementation's copy of the default calls that implementation's own: not a method of the type's own of the same name, and, for a trait implemented at several arguments (`Measure<i64>` and `Measure<i32>` for `Square`), not another of its implementations'.
+
+**Constants.** A trait may declare constants, which each type that implements it has. One written without a value is given by every implementation, and one with a value may be left out by an implementation, which then has the trait's:
+
+```cryo
+import std::fmt;
+
+type trait Limited {
+    const LIMIT: i64;
+    const NAME: string = "value";
+    const HALF: i64 = This::LIMIT / 2;
+}
+
+type struct Speed { value: i64; }
+
+implement trait Limited for Speed {
+    const LIMIT = 120;
+    const NAME = "speed";
+}
+
+function told<T>(value: i64) -> void
+where T: Limited {
+    match (value) {
+        T::LIMIT => { fmt::println(f"{T::NAME}: at the limit"); }
+        _        => { fmt::println(f"{T::NAME}: {value} of {T::LIMIT}, half is {T::HALF}"); }
+    }
+}
+
+function main() -> i32 {
+    told::<Speed>(100);              // speed: 100 of 120, half is 60
+    return (Speed::HALF - 60) as i32;
+}
+```
+
+The trait says the type of each (`E0245`); an implementation may leave it out, and one it writes must be the trait's. An implementation that leaves out a constant without a value, or gives one the trait does not declare, is refused (`E0312`). A constant is read through a type, `Speed::LIMIT`, `This::LIMIT` or `T::LIMIT` with `T` bounded by the trait; `Limited::LIMIT` names no type's (`E0233`). Where two traits give a type a constant of one name, `(Limited for Speed)::LIMIT` says which. What the value may be is said in [section 8.8](#88-constants). A value behind a trait object does not say its type, so its constants are not read through it.
 
 A trait declares each method name once: its methods are found by name alone, so a second method of a name the trait already declares is refused at its name (`E0205`: "the method `area` is declared twice in this trait"), whatever its parameters.
 

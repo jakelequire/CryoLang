@@ -10,7 +10,7 @@ import compiler::analysis::{ Analysis, Target };
 import compiler::typeck::{ CalledFunction, CheckedProgram, CompilationContext, MemberAnswer, PlacedExpression, PlacedLocal, StructShape, TypeckResults };
 import compiler::ast::{ CodePass, DeclarationNode, DeclKind, ExpressionNode, MacroDecl, Pattern, WrittenName };
 import compiler::hir::{ HirExpressionId, HirExpressionKind, HirItem, HirItemKind, HirLocalId, HirMethodCall, HirOwner, HirProgram, OwnerId };
-import compiler::types::{ OverloadId, Type, TypeArena, TypeKind, TypeRef };
+import compiler::types::{ HirConstants, OverloadId, Type, TypeArena, TypeKind, TypeRef };
 import compiler::names::{ DefId, SymbolID, SymbolStr };
 import compiler::resolver::{ CalledMacro, MacroCall };
 
@@ -48,7 +48,7 @@ type struct CheckedAnswers {
     path_member(&this, e: ExpressionNode*) -> Target {
         const at: DecidedExpression = match (this.decided(e)) {
             Option::Some(found) => { found }
-            Option::None        => { return Target::Nothing; }
+            Option::None        => { return this.constant_folded(e); }
         };
         match (at.called(at.expression)) {
             Option::Some(function_) => { return Target::of_def(this.body_run(&function_)); }
@@ -57,7 +57,27 @@ type struct CheckedAnswers {
         return match (at.member(at.expression)) {
             Option::Some(MemberAnswer::Variant(position)) => { this.analysis.variant_target(this.analysis.name_target(e, null).def_id(), position) }
             Option::Some(MemberAnswer::Constant(constant)) => { Target::of_def(constant) }
-            _                                              => { Target::Nothing }
+            _                                              => { this.constant_folded(e) }
+        };
+    }
+
+    /// The constant that the path `e` names in the length of an array or the
+    /// value of a variant, which are worked out before any body is checked.
+    private constant_folded(&this, e: ExpressionNode*) -> Target {
+        if (this.checked == null) { return Target::Nothing; }
+        const ctx: CompilationContext* = this.analysis.ctx;
+        const at: PlacedExpression = match (this.checked.expression_of(CodePass::as_written().of(e.id))) {
+            Option::Some(found) => { found }
+            Option::None        => { return Target::Nothing; }
+        };
+        const owner: &HirOwner = this.checked.owner(at.owner);
+        const constant: Option<OwnerId> = match (&owner.expression(at.expression).kind) {
+            HirExpressionKind::Path(path) => { HirConstants::new(&ctx.program, ctx.const_table, ctx.intern_table).declared_by(owner, &path) }
+            _                             => { Option::None }
+        };
+        return match (constant) {
+            Option::Some(id) => { Target::of_def(ctx.program.owner(id).item.definition) }
+            Option::None     => { Target::Nothing }
         };
     }
 
@@ -153,6 +173,10 @@ type struct CheckedAnswers {
                     Option::Some(results) => {
                         match (CheckedAnswers::deciding_pattern(results, at.pattern.index).patterns.get_reference(&at.pattern.index)) {
                             Option::Some(answer) => {
+                                match (&answer.held) {
+                                    Option::Some(held) => { return Target::of_def(this.body_run(&held.called)); }
+                                    Option::None       => { }
+                                }
                                 match (answer.named) {
                                     Option::Some(MemberAnswer::Variant(position))  => { return this.analysis.variant_target(owner, position); }
                                     Option::Some(MemberAnswer::Constant(constant)) => { return Target::of_def(constant); }

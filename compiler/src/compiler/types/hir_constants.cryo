@@ -105,6 +105,8 @@ type struct HirConstants {
     /// What the type parameters are where the constants are written; null where
     /// that is not known.
     around:      ResolutionContext* = null;
+    /// The type that `This` is in the trait whose constant is being read.
+    implementor: Option<ResBase> = Option::None;
 
     static new(program: &HirProgram, table: mut ConstantTable*, intern: InternTable*) -> HirConstants {
         return HirConstants { program: program, table: table, intern: intern, reads_names: true, layouts: Option::None };
@@ -127,6 +129,10 @@ type struct HirConstants {
     /// What has the constants and the variants of the type that `path`, written in
     /// `owner`, begins with.
     private base_meant(&this, owner: &HirOwner, path: &HirPath) -> ResBase {
+        match ((&path.base, &this.implementor)) {
+            (ResBase::TraitThis(_), Option::Some(type_)) => { return type_; }
+            _                                            => { }
+        }
         const none: ResolutionContext = ResolutionContext::new();
         return this.table.types_meant.base_meant(this.program, owner, path, if (this.around == null) { &none } else { this.around });
     }
@@ -459,7 +465,14 @@ type struct HirConstants {
         if (declared.is_valid()) { return this.constant(declared); }
         if (path.relative.length() != 1) { return Option::None; }
         const member: SymbolStr = path.relative[0].name;
-        const enum_definition: DefId = match (this.base_meant(writer, path)) {
+        const base: ResBase = this.base_meant(writer, path);
+        if (this.program.holds_constant_named(member)) {
+            match (this.program.held_constant(&base, member)) {
+                Option::Some(constant) => { return this.held_value(constant, base); }
+                Option::None           => { }
+            }
+        }
+        const enum_definition: DefId = match (base) {
             ResBase::Def(definition) => { definition }
             _                        => { return Option::None; }
         };
@@ -491,6 +504,23 @@ type struct HirConstants {
             _ => { }
         }
         return Option::None;
+    }
+
+    /// The value of `constant`, which the type `named` has from a trait or as a
+    /// generic type.  It is folded for each path: what `This` is differs.
+    private held_value(&this, constant: OwnerId, named: ResBase) -> Option<ConstantValue> {
+        const owner: &HirOwner = this.program.owner(constant);
+        if (this.table.folding.contains(&owner.item.definition)) { return Option::None; }
+        const within: HirConstants = HirConstants {
+            program: this.program, table: this.table, intern: this.intern, reads_names: this.reads_names, layouts: this.layouts, implementor: Option::Some(named),
+        };
+        this.table.folding.push(owner.item.definition);
+        const value: Option<ConstantValue> = match (&owner.item.kind) {
+            HirItemKind::Function(signature) => { within.initial_value(owner, signature.result, owner.returned_whole()) }
+            _                                => { Option::None }
+        };
+        this.table.folding.pop();
+        return value;
     }
 
     /// The integer that `id` of `owner` gave while compiling; none for what
@@ -582,6 +612,10 @@ type struct HirConstants {
                 LacksConstant::Other
             }
             HirExpressionKind::Path(path) => {
+                match (this.lacks_named(owner, &path)) {
+                    Option::Some(lacks) => { return lacks; }
+                    Option::None        => { }
+                }
                 match (this.unknown_member(owner, &path, written.span)) {
                     Option::Some(unknown) => { LacksConstant::Unknown(unknown) }
                     Option::None          => { LacksConstant::Other }
@@ -589,6 +623,31 @@ type struct HirConstants {
             }
             _ => { LacksConstant::Other }
         };
+    }
+
+    /// The constant that `path`, written in `writer`, names; none where it names
+    /// none that is declared.
+    declared_by(&this, writer: &HirOwner, path: &HirPath) -> Option<OwnerId> {
+        const declared: DefId = this.constant_named(writer, path);
+        if (declared.is_valid()) { return this.program.owner_of(this.table.defs.table_key(declared)); }
+        return if (path.relative.length() == 1) { this.program.held_constant(&this.base_meant(writer, path), path.relative[0].name) } else { Option::None };
+    }
+
+    /// What keeps the constant that `path`, written in `writer`, names from
+    /// being known; none where it names none that is declared.
+    private lacks_named(&this, writer: &HirOwner, path: &HirPath) -> Option<LacksConstant> {
+        const owner: &HirOwner = this.program.owner(this.declared_by(writer, path)?);
+        const value: HirExpressionId = match (&owner.item.kind) {
+            HirItemKind::Global(constant) if (!constant.mutable) => { constant.initializer? }
+            HirItemKind::Function(_)                             => { owner.returned_whole()? }
+            _                                                    => { return Option::None; }
+        };
+        // One that is given by its own value is known by nothing.
+        if (this.table.folding.contains(&owner.item.definition)) { return Option::Some(LacksConstant::Other); }
+        this.table.folding.push(owner.item.definition);
+        const lacks: LacksConstant = this.lacks(owner, value);
+        this.table.folding.pop();
+        return Option::Some(lacks);
     }
 
     /// What `path`, written in `writer` at `span`, asks a type for that the type does not

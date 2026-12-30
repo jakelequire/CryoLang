@@ -294,7 +294,7 @@ type struct SignatureDeclarations {
     private static function(ctx: mut CompilationContext*, program: &HirProgram, owner: &HirOwner,
                             signature: &HirSignature, waiting: mut i64*) -> OverloadId {
         const item: &HirItem = &owner.item;
-        if (SignatureDeclarations::waits(ctx, owner, signature)) {
+        if (SignatureDeclarations::waits(ctx, program, owner, signature)) {
             *waiting = *waiting + 1;
             return OverloadId::invalid();
         }
@@ -377,7 +377,7 @@ type struct SignatureDeclarations {
             const owner: &HirOwner = program.owner(methods[i]);
             match (&owner.item.kind) {
                 HirItemKind::Function(signature) => {
-                    if (SignatureDeclarations::waits(ctx, owner, &signature)) {
+                    if (SignatureDeclarations::waits(ctx, program, owner, &signature)) {
                         *waiting = *waiting + 1;
                         continue;
                     }
@@ -406,7 +406,7 @@ type struct SignatureDeclarations {
                                 signature.receiver != ReceiverForm::NotReceiver, signature.receiver == ReceiverForm::ByValue,
                                 !signature.generics.is_empty(), &types.arguments, result);
                             if (!owner.has_body() && reason.length() > 0 && recorded.as_trait().object_blocker.is_none()) {
-                                recorded.as_trait().object_blocker = Option::Some(ObjectBlocker { method: owner.item.name, declared_by: item.name, reason: reason });
+                                recorded.as_trait().object_blocker = Option::Some(ObjectBlocker { method: owner.item.name, declared_by: item.name, reason: reason, is_constant: signature.is_constant });
                             }
                             if (reason.length() > 0) { recorded.as_trait().outside_tables.push(owner.item.name); }
                             recorded.as_trait().add_required_method(required);
@@ -484,7 +484,7 @@ type struct SignatureDeclarations {
             const owner: &HirOwner = program.owner(members[i]);
             match (&owner.item.kind) {
                 HirItemKind::Function(signature) if (signature.is_async) => {
-                    if (SignatureDeclarations::waits(ctx, owner, &signature)) {
+                    if (SignatureDeclarations::waits(ctx, program, owner, &signature)) {
                         *waiting = *waiting + 1;
                         continue;
                     }
@@ -543,7 +543,7 @@ type struct SignatureDeclarations {
             const owner: &HirOwner = program.owner(offered[i]);
             match (&owner.item.kind) {
                 HirItemKind::Function(signature) => {
-                    if (SignatureDeclarations::waits(ctx, owner, &signature)) {
+                    if (SignatureDeclarations::waits(ctx, program, owner, &signature)) {
                         ctx.decl_index.mark_method_signature_waiting(read.owner_type, owner.item.name);
                     } else {
                         taken.push(offered[i]);
@@ -639,7 +639,7 @@ type struct SignatureDeclarations {
             const item: &HirItem = &owner.item;
             match (&item.kind) {
                 HirItemKind::Function(signature) => {
-                    if (SignatureDeclarations::waits(ctx, owner, &signature)) {
+                    if (SignatureDeclarations::waits(ctx, program, owner, &signature)) {
                         *waiting = *waiting + 1;
                         ctx.decl_index.mark_method_signature_waiting(methods.owner_type, item.name);
                         continue;
@@ -804,12 +804,11 @@ type struct SignatureDeclarations {
         const item: &HirItem = &owner.item;
         mut res_ctx: ResolutionContext = scope.clone();
         ctx.type_resolver.bind_written_generics(&signature.generics, &res_ctx);
-        mut result: TypeRef = ctx.type_arena.get_void();
+        const is_opaque: boolean = OpaqueResult::is_written(owner, signature);
+        const result: TypeRef = if (is_opaque) { OpaqueResult::type_in(ctx, program, owner, &res_ctx) }
+            else { ctx.type_resolver.resolve_result(program, owner, signature, &res_ctx) };
         match (signature.result) {
             Option::Some(written) => {
-                const is_opaque: boolean = OpaqueResult::is_written(owner, signature);
-                result = if (is_opaque) { OpaqueResult::type_in(ctx, program, owner, &res_ctx) }
-                    else { ctx.type_resolver.resolve_written(program, owner, written, &res_ctx) };
                 if (!result.is_valid() && (!is_opaque || !OpaqueResult::is_said(ctx, owner)) && !ctx.type_resolver.written_refused(program, owner, written)) {
                     ctx.emit_error_at(ErrorCode::E0203_UNDEFINED_TYPE,
                         fmt::format("cannot resolve %s for `%s`", "return type", ctx.resolve_str(item.name)), item.span);
@@ -849,9 +848,16 @@ type struct SignatureDeclarations {
     }
 
     /// Whether a type of the signature holds a part a later stage answers.
-    private static waits(ctx: CompilationContext*, owner: &HirOwner, signature: &HirSignature) -> boolean {
+    private static waits(ctx: CompilationContext*, program: &HirProgram, owner: &HirOwner, signature: &HirSignature) -> boolean {
         const is_opaque: boolean = OpaqueResult::is_written(owner, signature);
         if (is_opaque && OpaqueResult::waits(ctx, owner)) { return true; }
+        // What an implementation's constant leaves to its trait waits there.
+        match (ctx.type_resolver.written_result(program, owner, signature)) {
+            Option::Some(given) if (given.owner != owner.id) => {
+                if (ctx.type_resolver.written_by_later_stage(program.owner(given.owner), given.result)) { return true; }
+            }
+            _ => { }
+        }
         // The result is written first.
         const written: [HirTypeId] = signature.written_types();
         for (mut i: i64 = if (is_opaque) { 1 } else { 0 }; i < written.length(); i++) {

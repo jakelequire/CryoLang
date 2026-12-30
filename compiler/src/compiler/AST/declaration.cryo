@@ -14,7 +14,7 @@ namespace compiler::ast::declaration;
 
 import compiler::diag::{ PastedFrom, SourceSpan };
 import compiler::ast::{
-    AssociatedTypeBinding, AwaitedImplementation, CodeAnnotation, CodeKind, CodePass, CompileTimeForm, cryo_ast_arena_alloc, DirectiveNode, ExpressionNode, ImportStyle,
+    AssociatedTypeBinding, AwaitedImplementation, BlockStmt, CodeAnnotation, CodeKind, CodePass, CompileTimeForm, cryo_ast_arena_alloc, DirectiveNode, ExpressionNode, ImportStyle,
     Listed, MacroDecl, Node, NodeId, NodeNumbering, NodeRun, Stmt, StmtKind, TraitBound, TraitRef, TypeAnnotation, Visibility, Walk, WrittenName,
 };
 import std::collections::str::{ Str };
@@ -176,6 +176,52 @@ type struct DeclarationNode {
         };
         item.attached_directives.append(&d.attached_directives);
         return item;
+    }
+
+    /// Whether each constant among the members of `d` has a value for every
+    /// type it is reached through: those of a trait, of an implementation of
+    /// one, and of a type with type parameters.
+    static has_constant_instances(d: DeclarationNode*) -> boolean {
+        return match (d.kind) {
+            DeclKind::Trait(_) => { true }
+            DeclKind::Impl(b)  => {
+                b.trait_annotation != null || b.target_reference || b.target_tuple || !b.target_args.is_empty() || !b.generic_params.is_empty()
+            }
+            _                  => { !DeclarationNode::type_parameters_of(d).is_empty() }
+        };
+    }
+
+    /// The constant `d` as a function that gives its value (see
+    /// `FunctionDecl.is_constant`): a method's declaration for a member of a
+    /// type, a function's for one of a trait.  It is the same node, declared
+    /// once more: what a form leaves may be held by another type as well.
+    static constant_function(d: DeclarationNode*, is_of_trait: boolean) -> DeclarationNode* {
+        const constant: VarDecl* = DeclarationNode::var_of(d);
+        const func: mut FunctionDecl* = FunctionDecl::new(constant.name);
+        func.is_constant = true;
+        func.set_static(true);
+        func.set_visibility(constant.visibility);
+        func.set_return_type_annotation(constant.type_annotation);
+        if (constant.initializer != null) {
+            const body: BlockStmt* = new BlockStmt {
+                statements: [Stmt::return_stmt(constant.initializer, constant.initializer.span)], attached_directives: [], ends_in_value: false,
+            };
+            func.set_body(Stmt::of(StmtKind::Block(body), constant.initializer.span));
+        }
+        const declared: mut DeclarationNode* = new DeclarationNode {
+            id: d.id, span: d.span, generated: d.generated, documentation: d.documentation, source_file: d.source_file, name_span: d.name_span,
+            attached_directives: [], modifier_span: d.modifier_span, runs_code: d.runs_code, kind: DeclKind::Function(func),
+        };
+        if (!is_of_trait) {
+            const held: mut DeclarationNode* = DeclarationNode::of(declared.kind, d.span);
+            held.set_name_span(d.name_span);
+            const method: mut MethodDecl* = MethodDecl::new(held);
+            method.set_visibility(constant.visibility);
+            method.set_static(true);
+            declared.kind = DeclKind::Method(method);
+        }
+        declared.attached_directives.append(&d.attached_directives);
+        return declared;
     }
 
     /// The type parameters of the type that `d` declares, or of the block that
@@ -397,6 +443,15 @@ type struct DeclarationNode {
             DeclKind::Function(f) => { f }
             _                     => { null }
         };
+    }
+
+    /// Whether `d` is a constant with a value for every type it is reached
+    /// through (`FunctionDecl.is_constant`): a function, or a method, that
+    /// gives it.
+    static is_constant_function(d: DeclarationNode*) -> boolean {
+        const method: MethodDecl* = DeclarationNode::method_of(d);
+        const given_by: FunctionDecl* = DeclarationNode::fn_of(if (method != null) { method.func } else { d });
+        return given_by != null && given_by.is_constant;
     }
 
     /// Where the function is declared that `d` is, or that it has as a method; null where
@@ -878,6 +933,10 @@ type struct FunctionDecl {
     body:                   Stmt*;
     visibility:             Visibility;
     is_static:              boolean;
+    /// `const NAME: T = value;` was written, in a trait, in an implementation
+    /// of one or for a type with type parameters: a function of no parameters
+    /// that gives the value, of which each instance holds what it gave.
+    is_constant:            boolean;
     /// `async function` was written.  A call makes a future, which
     /// runs the body when it is polled.
     is_async:               boolean;
@@ -911,6 +970,7 @@ type struct FunctionDecl {
             body:                      null,
             visibility:                Visibility::Private,
             is_static:                 false,
+            is_constant:               false,
             is_async:                  false,
             is_variadic:               false,
             is_intrinsic:              false,
@@ -955,6 +1015,16 @@ type struct FunctionDecl {
     set_async(mut &this, v: boolean) -> void                           { this.is_async = v; }
     set_variadic(mut &this, v: boolean) -> void                        { this.is_variadic = v; }
     set_intrinsic(mut &this, v: boolean) -> void                       { this.is_intrinsic = v; }
+    /// The value of a constant that is given by this function
+    /// (`constant_function`); null where it has none.
+    constant_value(&this) -> ExpressionNode* {
+        if (!this.is_constant || this.body == null) { return null; }
+        return match (this.body.as_block().statements[0].kind) {
+            StmtKind::Return(returned) => { returned.expression }
+            _                          => { null }
+        };
+    }
+
     set_return_type_annotation(mut &this, a: TypeAnnotation*) -> void { this.return_type_annotation = a; }
     static walk_children<V>(n: FunctionDecl*, v: mut &V) -> void where V: Walk {
         v.walk_name(&n.name);

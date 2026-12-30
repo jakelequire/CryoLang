@@ -6,6 +6,9 @@
 /// the one the path writes, or that the function type expected of the value
 /// binds.  Of several methods it is the one of the type expected.
 ///
+/// A constant of a trait or of a generic type is named the same way, and is
+/// the value and not the function that gives it.
+///
 /// Waiting: a method of a generic enum, several methods of a generic type
 /// where none has type parameters or the instance is not written, a method
 /// that is `async`, and a path whose type is a parameter or a trait.
@@ -15,7 +18,7 @@ namespace compiler::typeck::method_values;
 import compiler::diag::{ SourceSpan };
 import compiler::hir::{ HirExpressionId, HirPath, HirTypeId };
 import compiler::names::{ DefId, SymbolStr };
-import compiler::typeck::{ BodyChecker, BoundsAnswer, CalledFunction, GenericFunction, MethodCandidate, NamedMethods, PathOwner, TraitMethodOn, TypeArguments };
+import compiler::typeck::{ HeldAnswer, BodyChecker, BoundsAnswer, CalledFunction, GenericFunction, MethodCandidate, NamedMethods, PathOwner, TraitMethodOn, TypeArguments };
 import compiler::types::{ InferCtx, TypeArena, TypeKind, TypeRef };
 import std::fmt;
 
@@ -32,7 +35,8 @@ implement struct BodyChecker {
     method_value(mut &this, id: HirExpressionId, path: &HirPath, expected: TypeRef) -> TypeRef {
         // A trait's own path selects by the first argument of a call.
         if (this.trait_of_path(path).is_valid()) {
-            this.members().no_value(this.path_text(path), this.owner.expression(id).span);
+            if (this.refuse_constant_of_trait(path, this.span_read(id))) { return TypeRef::invalid(); }
+            this.members().no_value(this.path_text(path), this.span_read(id));
             return TypeRef::invalid();
         }
         if (path.relative.is_empty()) { return this.wait(id, "path"); }
@@ -58,7 +62,7 @@ implement struct BodyChecker {
             Option::Some(found) => { found }
             Option::None        => {
                 if (this.is_of_nameless(path)) {
-                    this.members().no_value(this.path_text(path), this.owner.expression(id).span);
+                    this.members().no_value(this.path_text(path), this.span_read(id));
                     return TypeRef::invalid();
                 }
                 return if (this.refuse_owner_count(path, &path.arguments)) { TypeRef::invalid() } else { this.wait(id, "path") };
@@ -74,19 +78,19 @@ implement struct BodyChecker {
         this.note_named_alone(&path.relative[0], owner.value);
         if (this.is_bounded_subject(owner.value)) { return this.value_on_parameter(id, path, owner, required, asked, expected); }
         if (!this.has_declared_methods(owner.value)) { return this.wait(id, "path"); }
-        if (this.refuse_undecided_method(owner.declared, name, this.owner.expression(id).span)) { return TypeRef::invalid(); }
+        if (this.refuse_undecided_method(owner.declared, name, this.span_read(id))) { return TypeRef::invalid(); }
         mut named: NamedMethods = this.methods_named(owner.value, owner.declared, name, required, asked, true);
         named.only(this.method_named(&path.relative[0]));
         const shown: string = this.path_text(path);
-        mut offered: [MethodCandidate] = [];
-        offered.append(&named.own);
-        offered.append(&named.given);
+        mut offered: [MethodCandidate] = this.offered_to_path(name, &named);
+        if (offered.is_empty() && !named.is_partial) { offered = this.methods_for_every_type(owner.value, name, required, asked, true); }
         if (named.is_partial || NamedMethods::any_waits(&offered)) {
             const refused: boolean = this.refuse_withheld(required, name, owner.value, path.relative[0].span);
             return if (refused) { TypeRef::invalid() } else { this.wait(id, "path") };
         }
         if (offered.is_empty() && owner.template != null) {
-            const of_some: [TraitMethodOn] = this.methods_of_some(owner, name, required);
+            mut of_some: [TraitMethodOn] = this.methods_of_some(owner, name, required);
+            if (of_some.is_empty()) { of_some = this.methods_for_every_instance(owner, name, required, asked); }
             if (!of_some.is_empty()) {
                 match (this.instance_of_value(id, path, owner, shown, &of_some[0].method, of_some[0].signature, &[], expected)) {
                     Option::Some(meant) => { return this.value_on(id, path, &meant.owner, required, asked, expected); }
@@ -98,26 +102,126 @@ implement struct BodyChecker {
             const is_refused: boolean = this.ctx.decl_index.method_signature_refused(owner.declared, name)
                 || this.refuse_unmet_method(name, owner.value, &named, path.relative[0].span);
             if (!is_refused) {
-                this.members().no_member_value(shown, owner.value, this.owner.expression(id).span);
+                mut constants: [string] = this.heads().names_called(owner.declared, owner.value, true);
+                constants.retain((held: &string) -> boolean { return this.program.holds_constant_named(this.ctx.intern_table.intern(*held)); });
+                this.members().no_member_value(shown, name, owner.value, constants, path.relative[0].span, this.span_read(id));
             }
             return TypeRef::invalid();
         }
 
         if (offered.length() > 1) { return this.value_of_several(id, path, owner, shown, &offered, expected); }
+        const is_constant: boolean = this.is_held_constant(&offered[0].called);
         if (owner.template != null || offered[0].is_generic) { return this.method_instance(id, path, owner, shown, &offered[0], expected); }
         const arguments: &[HirTypeId] = &path.relative[0].arguments;
         if (!arguments.is_empty()) {
-            this.type_arguments().excess(shown, 0, arguments.length(), this.owner.expression(id).span);
+            this.type_arguments().excess(shown, 0, arguments.length(), this.span_read(id));
             return TypeRef::invalid();
         }
-        if (!expected.is_valid()) { this.results.only_ones.insert(id.index); }
+        if (!expected.is_valid() && !is_constant) { this.results.only_ones.insert(id.index); }
         return this.method_as_value(id, owner, name, &offered[0]);
+    }
+
+    /// Where what `id` is by its path is written: the pattern being checked,
+    /// which is part of the `match` `id`.
+    private span_read(&this, id: HirExpressionId) -> SourceSpan { return this.pattern_read.unwrap_or(this.owner.expression(id).span); }
+
+    /// Check the pattern at `span`, a part of `at`, whose path `path` may name
+    /// a constant of a trait or of a generic type, against a value of type
+    /// `value`: what the pattern is where it does name one, and is not refused.
+    constant_read(mut &this, at: HirExpressionId, path: &HirPath, span: SourceSpan, value: TypeRef) -> Option<HeldAnswer> {
+        this.pattern_read = Option::Some(span);
+        const given: TypeRef = this.value_by_path(at, path, DefId::invalid(), &[], value);
+        this.pattern_read = Option::None;
+        // A `match` has none of these of its own.
+        const is_held: boolean = this.results.constants.remove(&at.index);
+        const called: Option<CalledFunction> = this.results.functions.remove(&at.index);
+        const owner: Option<TypeRef> = this.results.owners.remove(&at.index);
+        const arguments: Option<[TypeRef]> = this.results.arguments.remove(&at.index);
+        if (!given.is_valid() || !is_held) { return Option::None; }
+        return Option::Some(HeldAnswer { called: called?, owner: owner?, arguments: arguments.unwrap_or([]), held: given });
+    }
+
+    /// Whether `path` names a constant of a trait or of a generic type.
+    names_held_constant(mut &this, path: &HirPath) -> boolean {
+        if (path.relative.length() != 1 || !this.program.holds_constant_named(path.relative[0].name)) { return false; }
+        return match (this.path_owner(path)) {
+            Option::Some(owner) => { this.calls_constant(&owner, path.relative[0].name, DefId::invalid(), &[]) }
+            Option::None        => { false }
+        };
+    }
+
+    /// Refuse the path `path` at `span` where it names a constant by the trait
+    /// that declares it, which each type has its own of; whether it was.
+    refuse_constant_of_trait(&this, path: &HirPath, span: SourceSpan) -> boolean {
+        const named: DefId = this.trait_of_path(path);
+        if (!named.is_valid() || path.relative.is_empty() || !this.program.trait_constant(this.ctx.defs.table_key(named), path.relative[0].name)) { return false; }
+        this.trait_path_refusals().constant_of_no_type(path.relative[0].name, named, span);
+        return true;
+    }
+
+    /// Why what the body gives has the type it has, where a function's return
+    /// type is not all there is to say.
+    why_returned(&this) -> Option<string> {
+        if (this.lambda_depth > 0 || !this.owner.item.is_constant_function()) { return this.why_hidden(); }
+        return Option::Some(if (this.returned_as.is_none()) { "the trait declares the constant with this type" } else { "the constant is declared with this type" });
+    }
+
+    /// Whether `called` is a constant of a trait or of a generic type.
+    private is_held_constant(&this, called: &CalledFunction) -> boolean {
+        return match (this.declaration_called(called)) {
+            Option::Some(declared) => { declared.item.is_constant_function() }
+            Option::None           => { false }
+        };
+    }
+
+    /// Those of `named`, which are named `name`, that a path may mean: a
+    /// constant a trait gives stands behind what the type itself has, and a
+    /// constant the type itself has before all a trait gives.
+    private offered_to_path(&this, name: SymbolStr, named: &NamedMethods) -> [MethodCandidate] {
+        mut offered: [MethodCandidate] = [];
+        offered.append(&named.own);
+        if (named.own.is_empty() || !this.program.holds_constant_named(name)) {
+            offered.append(&named.given);
+            return offered;
+        }
+        if (this.is_held_constant(&named.own[0].called)) { return offered; }
+        for (given in named.given.iterate_references()) { if (!this.is_held_constant(&given.called)) { offered.push(*given); } }
+        return offered;
+    }
+
+    /// Whether `name`, called on the type `owner`, or by its implementation of
+    /// the trait `required` at the arguments `asked`, is a constant: the call is
+    /// then one of the value it holds.
+    calls_constant(mut &this, owner: &PathOwner, name: SymbolStr, required: DefId, asked: &[TypeRef]) -> boolean {
+        if (!this.program.holds_constant_named(name)) { return false; }
+        const named: NamedMethods = if (this.is_bounded_subject(owner.value)) { this.bounded_methods(owner.value, name, required, asked, true) } else {
+            this.methods_named(owner.value, owner.declared, name, required, asked, true)
+        };
+        mut offered: [MethodCandidate] = this.offered_to_path(name, &named);
+        if (offered.is_empty() && !named.is_partial) { offered = this.methods_for_every_type(owner.value, name, required, asked, true); }
+        if (!offered.is_empty()) { return this.is_held_constant(&offered[0].called); }
+        mut of_some: [TraitMethodOn] = this.methods_of_some(owner, name, required);
+        if (of_some.is_empty()) { of_some = this.methods_for_every_instance(owner, name, required, asked); }
+        return !of_some.is_empty() && this.is_generic_constant(&of_some[0].method);
+    }
+
+    is_generic_constant(&this, method: &GenericFunction) -> boolean {
+        return match (&method.called) {
+            Option::Some(called) => { this.is_held_constant(called) }
+            Option::None         => { false }
+        };
     }
 
     /// Check `id`, the path `path` of one of `offered`, methods of `owner`,
     /// written as `shown`, where a value of type `expected` is.
     private value_of_several(mut &this, id: HirExpressionId, path: &HirPath, owner: &PathOwner, shown: string, offered: &[MethodCandidate],
                              expected: TypeRef) -> TypeRef {
+        for (each in offered.iterate_references()) {
+            if (this.is_held_constant(&each.called)) {
+                this.refuse_given(path.relative[0].name, owner, offered, Option::None, this.span_read(id));
+                return TypeRef::invalid();
+            }
+        }
         if (owner.template != null || NamedMethods::any_generic(offered)) { return this.value_among(id, path, owner, shown, offered, expected); }
         const name: SymbolStr = path.relative[0].name;
         return match (this.method_expected(id, name, owner, shown, offered, expected)) {
@@ -166,7 +270,7 @@ implement struct BodyChecker {
                         }
                         Option::Some(method) => {
                             if (!arguments.is_empty() && arguments.length() != method.variables.length()) { continue; }
-                            match (this.written_arguments(&method, shown, arguments, this.owner.expression(id).span)) {
+                            match (this.written_arguments(&method, shown, arguments, this.span_read(id))) {
                                 TypeArguments::Bound(written) => { given = this.value_type(&method, &written, wanted); }
                                 TypeArguments::Waits          => { return this.wait(id, "path"); }
                                 TypeArguments::Refused        => { return TypeRef::invalid(); }
@@ -192,7 +296,7 @@ implement struct BodyChecker {
         }
         mut overloads: [SourceSpan] = [];
         for (mut i: i64 = 0; i < fitting.length(); i++) { overloads.push(this.declared_at(&fitting[i].called)); }
-        this.calls().undecided_value(shown, this.owner.expression(id).span, &overloads, this.initialized_by(id), example);
+        this.calls().undecided_value(shown, this.span_read(id), &overloads, this.initialized_by(id), example);
         return TypeRef::invalid();
     }
 
@@ -202,7 +306,7 @@ implement struct BodyChecker {
     /// where several traits each give one of the type.
     private method_expected(&this, id: HirExpressionId, name: SymbolStr, owner: &PathOwner, shown: string, offered: &[MethodCandidate],
                             expected: TypeRef) -> Option<MethodCandidate> {
-        const span: SourceSpan = this.owner.expression(id).span;
+        const span: SourceSpan = this.span_read(id);
         mut signature: TypeRef = offered[0].signature;
         mut differ: boolean = false;
         for (mut i: i64 = 0; i < offered.length(); i++) {
@@ -229,9 +333,10 @@ implement struct BodyChecker {
         return Option::Some(given[0]);
     }
 
-    /// Record that `id` is `method`, named `name`, of `owner`; its type.
+    /// Record that `id` is `method`, named `name`, of `owner`; its type, or
+    /// that of what it holds where it is a constant.
     private method_as_value(mut &this, id: HirExpressionId, owner: &PathOwner, name: SymbolStr, method: &MethodCandidate) -> TypeRef {
-        const span: SourceSpan = this.owner.expression(id).span;
+        const span: SourceSpan = this.span_read(id);
         match (method.called) {
             CalledFunction::Declared(entry) => { if (this.refuse_located(entry, span)) { return TypeRef::invalid(); } }
             _                               => { }
@@ -240,7 +345,9 @@ implement struct BodyChecker {
         this.results.functions.insert(id.index, method.called);
         this.lend(id, method);
         this.results.owners.insert(id.index, owner.value);
-        return method.signature;
+        if (!this.is_held_constant(&method.called)) { return method.signature; }
+        this.results.constants.insert(id.index);
+        return this.signature_rules().function(method.signature).return_type;
     }
 
     /// Check `id`, the path `path` of `candidate`, which is written as
@@ -248,7 +355,7 @@ implement struct BodyChecker {
     /// `owner`, as the instance the path writes or `expected` binds.
     private method_instance(mut &this, id: HirExpressionId, path: &HirPath, owner: &PathOwner, shown: string, candidate: &MethodCandidate,
                             expected: TypeRef) -> TypeRef {
-        const span: SourceSpan = this.owner.expression(id).span;
+        const span: SourceSpan = this.span_read(id);
         const method: GenericFunction = match (this.generic_method(candidate, owner.value)) {
             Option::Some(found) => { found }
             Option::None        => { return this.wait(id, "path"); }
@@ -291,17 +398,18 @@ implement struct BodyChecker {
         own.append(&instance.arguments);
         own.append(&meant.lent);
         this.results.arguments.insert(id.index, own);
-        return signature;
+        return if (this.is_held_constant(&chosen.called)) { this.signature_rules().function(signature).return_type } else { signature };
     }
 
     /// The instance of `owner`, and the arguments of `method`, of type
     /// `signature` on it, that the path `path` of `id`, shown as `shown`,
-    /// means: those `written`, and those a function of type `expected` binds.
+    /// means: those `written`, and those a function, or a constant, of type
+    /// `expected` binds.
     /// None, refused, where one is left open.
     private instance_of_value(mut &this, id: HirExpressionId, path: &HirPath, owner: &PathOwner, shown: string, method: &GenericFunction,
                               signature: TypeRef, written: &[TypeRef], expected: TypeRef) -> Option<MethodInstance> {
         const arena: mut TypeArena* = this.ctx.type_arena;
-        const span: SourceSpan = this.owner.expression(id).span;
+        const span: SourceSpan = this.span_read(id);
         // The parameters of the type still to be found, then the method's.
         mut variables: [TypeRef] = [];
         mut known: [TypeRef] = [];
@@ -318,7 +426,9 @@ implement struct BodyChecker {
         mut bound: InferCtx = InferCtx::for_template(arena, variables);
         bound.write(&owner.written);
         for (mut i: i64 = 0; i < known.length(); i++) { bound.bind_slot(i, known[i]); }
-        if (arena.kind_of(expected) == TypeKind::Function) { bound.unify(signature, expected); }
+        if (expected.is_valid() && this.is_generic_constant(method)) {
+            bound.unify(this.signature_rules().function(signature).return_type, expected);
+        } else if (arena.kind_of(expected) == TypeKind::Function) { bound.unify(signature, expected); }
         bound.take_defaults();
         mut of_owner: [TypeRef] = [];
         mut own: [TypeRef] = [];
@@ -327,7 +437,7 @@ implement struct BodyChecker {
                 const with_arguments: string = if (i < of_type) {
                     fmt::format("%s::<...>::%s", this.head_text(path), this.ctx.resolve_str(path.relative[0].name)).into_raw()
                 } else { fmt::format("%s::<...>", shown).into_raw() };
-                this.type_arguments().undecided_value(named[i], shown, with_arguments, span);
+                this.type_arguments().undecided_value(named[i], shown, with_arguments, this.is_generic_constant(method), span);
                 return Option::None;
             }
             if (i < of_type) { of_owner.push(bound.bindings[i]); } else { own.push(bound.bindings[i]); }

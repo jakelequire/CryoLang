@@ -15,7 +15,7 @@ import compiler::types::{
 };
 import compiler::names::{ DefId, DefKind, LangItem, ResBase, SymbolStr };
 import compiler::typeck::{
-    Adjustment, AdjustmentStep, BodyChecker, CalledFunction, CompilationContext, InstanceParts, MemberAnswer, MemberRefusals, MissingMember, NamesInstead, ReachedValue, ReadMethod, StructShape,
+    Adjustment, AdjustmentStep, BodyChecker, CalledFunction, CompilationContext, InstanceParts, MemberAnswer, MemberRefusals, MissingMember, NamesInstead, PathOwner, ReachedValue, ReadMethod, StructShape,
 };
 
 implement struct BodyChecker {
@@ -185,7 +185,7 @@ implement struct BodyChecker {
             TypeKind::Object | TypeKind::VirtualValue => {
                 // One over a parameter is refused where its type is settled.
                 if (this.is_unsettled(value)) { return this.wait(id, "member"); }
-                this.members().field_of_object(name, value, span);
+                if (!this.refuse_constant_of(value, name, false, span)) { this.members().field_of_object(name, value, span); }
                 return TypeRef::invalid();
             }
             TypeKind::Array => {
@@ -242,6 +242,7 @@ implement struct BodyChecker {
     private no_field(mut &this, id: HirExpressionId, written: TypeRef, value: TypeRef, name: SymbolStr, span: SourceSpan) -> TypeRef {
         const arena: TypeArena* = this.ctx.type_arena;
         const parameter: GenericParamType* = arena.generic_param_or_null(value);
+        if (this.refuse_constant_of(value, name, false, span)) { return TypeRef::invalid(); }
         if (parameter != null && !arena.is_this_placeholder(parameter)) {
             const is_bounded: boolean = this.program.is_bounded(parameter.param_sym);
             this.members().field_of_parameter(name, this.ctx.resolve_str(parameter.param_name), is_bounded,
@@ -265,16 +266,30 @@ implement struct BodyChecker {
             }, type_name, span);
             return TypeRef::invalid();
         }
-        const definition: DefId = this.ctx.decl_index.def_of(value, arena);
-        const is_constant: boolean = this.ctx.declared.type_constant(definition, name).is_valid();
         const macros: [&HirItem] = this.visible_macros(true);
         mut is_macro: boolean = false;
         for (mut i: i64 = 0; i < macros.length(); i++) { is_macro = is_macro || macros[i].name == name; }
-        const missing: MissingMember = if (is_constant) { MissingMember::Constant } else {
-            if (is_macro) { MissingMember::Macro } else { MissingMember::Unknown(this.member_names(value, owner)) }
-        };
+        const missing: MissingMember = if (is_macro) { MissingMember::Macro } else { MissingMember::Unknown(this.member_names(value, owner)) };
         this.members().unknown(name, value, type_name, missing, span, object);
         return TypeRef::invalid();
+    }
+
+    /// Refuse `name`, asked of a value of type `value` at `span`, as a method
+    /// where it `is_called`, where a constant of that type has the name;
+    /// whether it was.
+    refuse_constant_of(mut &this, value: TypeRef, name: SymbolStr, is_called: boolean, span: SourceSpan) -> boolean {
+        const arena: TypeArena* = this.ctx.type_arena;
+        mut is_constant: boolean = this.ctx.declared.type_constant(this.ctx.decl_index.def_of(value, arena), name).is_valid();
+        if (!is_constant && this.program.holds_constant_named(name)) {
+            const kind: TypeKind = arena.kind_of(value);
+            is_constant = if (kind == TypeKind::Object || kind == TypeKind::VirtualValue) {
+                this.program.trait_constant(this.ctx.defs.table_key(arena.lookup(value).as_object().trait_def), name)
+            } else {
+                this.calls_constant(&PathOwner::whole(value, this.method_owner(value)), name, DefId::invalid(), &[])
+            };
+        }
+        if (is_constant) { this.members().constant_of_value(name, value, is_called, span); }
+        return is_constant;
     }
 
     /// The registered type `value` has its methods from: itself, or the

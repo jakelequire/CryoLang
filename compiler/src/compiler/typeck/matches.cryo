@@ -10,7 +10,7 @@
 
 namespace compiler::typeck::matches;
 
-import compiler::ast::{ LiteralKind };
+import compiler::ast::{ LiteralKind, Pattern };
 import compiler::diag::{ ErrorCode, SourceSpan };
 import compiler::hir::{
     HirArm, HirExpressionId, HirExpressionKind, HirFieldPattern, HirLiteral, HirLocal, HirOrigin, HirPath, HirPattern, HirPatternId, HirPatternKind,
@@ -19,7 +19,7 @@ import compiler::lex::{ TokenType };
 import compiler::names::{ DefId, ResBase, SymbolStr };
 import compiler::types::{ EnumType, OverloadId, TupleType, TypeArena, TypeKind, TypeRef };
 import compiler::typeck::{
-    Alternative, BodyChecker, BodyRefusals, BoundName, ConvertedText, InstanceParts, MemberAnswer, OperatorTraitMap, PatternAnswer, PatternRefusals, PlaceAccess, RangeEnd, StructShape,
+    HeldAnswer, Alternative, BodyChecker, BodyRefusals, BoundName, ConvertedText, InstanceParts, MemberAnswer, OperatorTraitMap, PatternAnswer, PatternRefusals, PlaceAccess, RangeEnd, StructShape,
     TestedPattern, TraitAnswer, UncoveredMatch, WrittenConstant, WrittenValue,
 };
 import std::collections::str::{ Str };
@@ -50,7 +50,7 @@ implement struct BodyChecker {
     /// What waits in it waits as part of `at`.
     private pattern(mut &this, at: HirExpressionId, pattern: HirPatternId, value: TypeRef, writable: boolean) -> void {
         const written: &HirPattern = this.owner.pattern(pattern);
-        mut answer: PatternAnswer = PatternAnswer { value: value, named: Option::None, field: Option::None, text: Option::None };
+        mut answer: PatternAnswer = PatternAnswer { value: value, named: Option::None, held: Option::None, field: Option::None, text: Option::None };
         match (&written.kind) {
             HirPatternKind::Binding(local) => {
                 this.results.locals[local.index as i64] = value;
@@ -60,9 +60,10 @@ implement struct BodyChecker {
             }
             HirPatternKind::Constant(path)          => {
                 this.know_given(&path, path.name_span);
-                answer.named = this.constant_pattern(at, &path, written.span, value);
+                if (this.names_held_constant(&path)) { answer.held = this.held_pattern(at, &path, written.span, value); }
+                else { answer.named = this.constant_pattern(at, &path, written.span, value); }
                 // One that was refused tests no value.
-                if (answer.named.is_none()) { answer.value = TypeRef::invalid(); }
+                if (answer.named.is_none() && answer.held.is_none()) { answer.value = TypeRef::invalid(); }
             }
             HirPatternKind::Variant(path, elements) => {
                 this.know_given(&path, path.name_span);
@@ -125,7 +126,15 @@ implement struct BodyChecker {
             this.wait(at, "pattern");
             return Option::None;
         }
-        if (this.enum_named(path) != null) { return this.variant_pattern(at, path, path.name_span, &[], value, false); }
+        if (this.enum_named(path) != null) {
+            // `This` has those of the type it is written in.
+            if (!path.arguments.is_empty() && this.owner.type_at(path.arguments[0]).span.within(&span)) {
+                this.ctx.emit_diagnostic(Pattern::refused_arguments(this.owner.type_at(path.arguments[0]).span));
+                return Option::None;
+            }
+            return this.variant_pattern(at, path, path.name_span, &[], value, false);
+        }
+        if (this.refuse_constant_of_trait(path, span)) { return Option::None; }
         const written: string = this.path_text(path);
         if (this.ctx.decl_index.has_method_named(named, path.relative[0].name)) {
             this.patterns().not_a_constant(written, span);
@@ -133,6 +142,15 @@ implement struct BodyChecker {
             this.members().no_value(written, span);
         }
         return Option::None;
+    }
+
+    /// Check the pattern at `span` that compares a value of type `value` with
+    /// the constant of a trait or of a generic type `path` names.  None where
+    /// that is refused, or not known yet.
+    private held_pattern(mut &this, at: HirExpressionId, path: &HirPath, span: SourceSpan, value: TypeRef) -> Option<HeldAnswer> {
+        if (!value.is_valid()) { return Option::None; }
+        const read: HeldAnswer = this.constant_read(at, path, span, value)?;
+        return if (this.patterns().constant_fits(this.ctx.resolve_str(path.relative[0].name), read.held, value, span)) { Option::Some(read) } else { Option::None };
     }
 
     /// Refuse the pattern `path` where it names a member of a type parameter,
@@ -491,7 +509,7 @@ implement struct BodyChecker {
         match (this.equality_of(subject, tested)) {
             TraitAnswer::Method(method) => {
                 this.results.patterns.insert(pattern.index, PatternAnswer {
-                    value: tested, named: Option::None, field: Option::None, text: Option::Some(ConvertedText { converted_by: by, compared_by: method.called }),
+                    value: tested, named: Option::None, held: Option::None, field: Option::None, text: Option::Some(ConvertedText { converted_by: by, compared_by: method.called }),
                 });
             }
             TraitAnswer::None => {
@@ -521,7 +539,7 @@ implement struct BodyChecker {
 
     /// The type of the value `pattern` tests; invalid where it tests none.
     tested_by(&this, pattern: HirPatternId) -> TypeRef {
-        return match (this.results.patterns.get(&pattern.index)) {
+        return match (this.results.patterns.get_reference(&pattern.index)) {
             Option::Some(answer) => { answer.value }
             Option::None         => { TypeRef::invalid() }
         };
@@ -574,8 +592,8 @@ implement struct BodyChecker {
     }
 
     private is_refused(&this, pattern: HirPatternId) -> boolean {
-        const is_unanswered: boolean = match (this.results.patterns.get(&pattern.index)) {
-            Option::Some(answer) => { answer.named.is_none() }
+        const is_unanswered: boolean = match (this.results.patterns.get_reference(&pattern.index)) {
+            Option::Some(answer) => { answer.named.is_none() && answer.held.is_none() }
             Option::None         => { true }
         };
         match (&this.owner.pattern(pattern).kind) {
