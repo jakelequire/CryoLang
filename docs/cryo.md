@@ -688,7 +688,10 @@ function main() -> i32 {
 **Naming a function as a value.** A named function used without a call is a
 function value. When the name is overloaded ([section 4.6](#46-overloading)),
 the expected function type picks the overload; with no expected type the use is
-ambiguous (E0154), and the error's help shows the annotation that picks one:
+ambiguous (E0154), and the error's help shows the annotation that picks one.
+An argument for a type parameter that a bound says is called, as
+`f: F` is under `where F: (i32) -> i32`, is expected to be a function of that
+signature:
 
 ```cryo
 function twice(x: i32) -> i32 { return x * 2; }
