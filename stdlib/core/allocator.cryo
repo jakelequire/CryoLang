@@ -1,0 +1,130 @@
+///! Allocator: the trait every heap strategy implements, and its error.
+///!
+///! Core allocates nothing: a program brings its own heap by implementing
+///! `Allocator`, and a type that needs memory takes one as a type
+///! parameter. `std::alloc::allocator` has the process's own,
+///! `GlobalAllocator`.
+
+namespace std::core::allocator;
+
+import std::core::clone::{ Clone };
+import std::core::cmp::{ Eq };
+import std::core::error::{ Error };
+import std::core::fmt::display::{ Debug, Display, Formatter };
+import std::core::fmt::error::{ FormatError };
+import std::core::layout::{ Layout };
+import std::core::mem;
+import std::core::pointer::{ NonNull };
+import std::core::result::{ Result };
+import std::core::str::{ Str };
+
+/// Why an `Allocator` call failed: the `kind` field of an `AllocationError`.
+/// The stdlib's allocators report `OutOfMemory` and `ZeroSized`, and a
+/// `Pool` reports `InvalidLayout` for a layout its slot cannot hold; none
+/// of them reports `Exhausted`, which is there for an allocator written
+/// outside the stdlib.
+public type enum AllocationErrorKind with [Eq, Clone] {
+    /// The underlying allocator returned null; the system is out of
+    /// memory or hit an address-space limit.
+    OutOfMemory;
+    /// The allocator refuses zero-sized requests. A caller that keeps
+    /// values of a type of no bytes asks for none, as `Box` and `Array` do.
+    ZeroSized;
+    /// A bounded allocator has no room left for this request. No stdlib
+    /// allocator returns it (a full `Arena` or `Pool` reports
+    /// `OutOfMemory`); it is available to allocators written outside the
+    /// stdlib.
+    Exhausted;
+    /// The requested layout is incompatible with this allocator (e.g.,
+    /// the size or alignment doesn't match a Pool's fixed slot). The
+    /// caller passed the wrong allocator for the requested layout.
+    InvalidLayout;
+}
+
+/// The error an `Allocator` returns: what went wrong (`kind`) and the
+/// layout that was requested when it did (`layout`; for a `reallocate`,
+/// the new layout).
+public type struct AllocationError {
+    public kind: AllocationErrorKind;
+    public layout: Layout;
+
+    /// An error of `kind` for a request of `layout`.
+    public static new(kind: AllocationErrorKind, layout: Layout) -> AllocationError {
+        return AllocationError { kind: kind, layout: layout };
+    }
+
+    /// A short, stable description of what went wrong, as a borrowed `Str`.
+    /// The convergent accessor every stdlib error type exposes
+    /// (`describe(&this) -> Str`); `Display`/`Debug` for `AllocationError` delegate
+    /// to it. The requested `layout` remains available as a field. Borrows a
+    /// static string literal, so the view outlives any `AllocationError`.
+    public describe(&this) -> Str {
+        return match (this.kind) {
+            AllocationErrorKind::OutOfMemory   => { Str::new("out of memory") }
+            AllocationErrorKind::ZeroSized     => { Str::new("zero-sized allocation request") }
+            AllocationErrorKind::Exhausted     => { Str::new("allocator exhausted") }
+            AllocationErrorKind::InvalidLayout => { Str::new("layout incompatible with allocator") }
+        };
+    }
+}
+
+/// A source of heap memory: hands out blocks described by a `Layout` and
+/// takes them back. Collections, `Box` and `String` take an
+/// `A: Allocator` type parameter, so the storage strategy is the caller's
+/// choice; `GlobalAllocator` is the default.
+///
+/// ```cryo
+/// import std::alloc::allocator::{ Allocator, GlobalAllocator, AllocationError };
+/// import std::alloc::layout::{ Layout };
+/// import std::core::pointer::{ NonNull };
+/// import std::core::result::{ Result };
+///
+/// mut heap: GlobalAllocator = GlobalAllocator::new();
+/// const layout: Layout = Layout::array::<u64>(4);
+/// const r: Result<NonNull<u8>, AllocationError> = heap.allocate(layout);
+/// if (r.is_ok()) {
+///     heap.deallocate(r.unwrap(), layout);
+/// }
+/// ```
+public type trait Allocator {
+    /// Return a pointer to at least `layout.size` bytes aligned to
+    /// `layout.alignment`. The returned memory is uninitialized; the
+    /// caller writes to it before any read.
+    allocate(mut &this, layout: Layout) -> Result<NonNull<u8>, AllocationError>;
+
+    /// Return memory to the allocator. `ptr` must have come from a
+    /// previous `allocate` on **this** allocator with a matching
+    /// `layout`. Using the pointer after this call is undefined.
+    deallocate(mut &this, ptr: NonNull<u8>, layout: Layout) -> void;
+
+    /// Default implementation: allocate fresh memory, copy, free old.
+    /// Allocators that can grow a block in place (real `realloc`)
+    /// should override for the win.
+    reallocate(mut &this,
+               ptr: NonNull<u8>,
+               old_layout: Layout,
+               new_layout: Layout) -> Result<NonNull<u8>, AllocationError> {
+        const new_ptr: NonNull<u8> = this.allocate(new_layout)?;
+        mut copy_size: u64 = old_layout.size();
+        if (new_layout.size() < copy_size) {
+            copy_size = new_layout.size();
+        }
+        mem::copy(new_ptr.as_pointer(), ptr.as_pointer(), copy_size);
+        this.deallocate(ptr, old_layout);
+        return Result::Ok(new_ptr);
+    }
+}
+
+implement trait Display for struct AllocationError {
+    fmt(&this, f: mut &Formatter) -> Result<(), FormatError> {
+        return f.write_str(this.describe());
+    }
+}
+
+implement trait Debug for struct AllocationError {
+    fmt(&this, f: mut &Formatter) -> Result<(), FormatError> {
+        return f.write_str(this.describe());
+    }
+}
+
+implement trait Error for struct AllocationError { }

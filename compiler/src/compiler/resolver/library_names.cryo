@@ -64,6 +64,12 @@ type struct LibraryModule {
     exported: [LibraryExport];
 }
 
+/// Where a name of the library is declared: the module, and the name it has there.
+type struct LibraryHome with [Eq] {
+    module_: Str;
+    name:    Str;
+}
+
 /// A name found in the library: what it is, the module that declares it, and the
 /// one with the shortest path that offers it.
 type struct LibraryOffer {
@@ -271,24 +277,72 @@ type struct LibraryNames {
     /// The module with the shortest path that offers `name` of the module `owner`, by
     /// that name: `owner` or one that exports it.
     private shortest(&this, name: Str, owner: Str) -> string {
-        mut best: String = String::from_str(owner);
+        mut best: Str = owner;
         for (module_ in this.modules.iterate_references()) {
-            for (each in module_.exported.iterate_references()) {
-                if (each.offered.as_str() != name || each.name.as_str() != name || each.from.as_str() != owner) { continue; }
-                const path: Str = module_.path.as_str();
-                if (path.length() < best.length() || (path.length() == best.length() && path < best.as_str())) { best = String::from_str(path); }
+            const path: Str = module_.path.as_str();
+            if (!LibraryNames::is_before(path, best)) { continue; }
+            match (this.home(path, name)) {
+                Option::Some(home) if (home.module_ == owner && home.name == name) => { best = path; }
+                _                                                                 => { }
             }
         }
-        return best.into_raw();
+        return String::from_str(best).into_raw();
+    }
+
+    /// Whether a message names the module `path` sooner than `other`: the shorter one,
+    /// and of two as long the first by its letters.
+    private static is_before(path: Str, other: Str) -> boolean {
+        return path.length() < other.length() || (path.length() == other.length() && path < other);
+    }
+
+    /// The module that declares what the module `path` offers as `name`, and the name it
+    /// has there: `path` itself, or the end of the exports that give it on.
+    private home(&this, path: Str, name: Str) -> Option<LibraryHome> {
+        mut (at, called): (Str, Str) = (path, name);
+        // Each step is another export, so more of them than modules go in a circle.
+        for (mut steps: i64 = 0; steps <= this.modules.length(); steps++) {
+            const module_: &LibraryModule = match (this.modules.iterate_references().find((each: &&LibraryModule) -> boolean { return each.path.as_str() == at; })) {
+                Option::Some(found) => { found }
+                Option::None        => { return Option::None; }
+            };
+            if (module_.declared.iterate_references().any((each: &LibraryName) -> boolean { return each.name.as_str() == called; })) { return Option::Some(LibraryHome { module_: at, name: called }); }
+            match (module_.exported.iterate_references().find((each: &&LibraryExport) -> boolean { return each.offered.as_str() == called; })) {
+                Option::Some(given_on) => { at = given_on.from.as_str(); called = given_on.name.as_str(); }
+                Option::None           => { return Option::None; }
+            }
+        }
+        return Option::None;
+    }
+
+    /// Whether the module `wide` offers all that `narrow` does, each name as the same
+    /// declaration.
+    private offers_all_of(&this, wide: &LibraryModule, narrow: &LibraryModule) -> boolean {
+        const path: Str = wide.path.as_str();
+        return narrow.declared.iterate_references().all((each: &LibraryName) -> boolean {
+            return this.home(path, each.name.as_str()) == Option::Some(LibraryHome { module_: narrow.path.as_str(), name: each.name.as_str() });
+        }) && narrow.exported.iterate_references().all((each: &LibraryExport) -> boolean {
+            return this.home(path, each.offered.as_str()) == this.home(narrow.path.as_str(), each.offered.as_str());
+        });
     }
 
     /// The modules a path that begins with `written` may mean: `fmt` and `std::fmt`
-    /// are both `std::fmt`.
+    /// are both `std::fmt`.  One that offers all another does stands for both, so
+    /// `std::core::fmt` is not among them: what `fmt::` begins with it, it begins with
+    /// `std::fmt` too.
     modules_spelled(&this, written: Str) -> [string] {
-        mut found: [string] = [];
+        mut spelled: [&LibraryModule] = [];
         for (module_ in this.modules.iterate_references()) {
             const path: Str = module_.path.as_str();
-            if (path == written || path.ends_with(f"::{written}".as_str())) { found.push(module_.path.clone().into_raw()); }
+            if (path == written || path.ends_with(f"::{written}".as_str())) { spelled.push(module_); }
+        }
+        mut found: [string] = [];
+        for (mut i: i64 = 0; i < spelled.length(); i++) {
+            const each: &LibraryModule = spelled[i];
+            const is_stood_for: boolean = spelled.iterate_references().any((other: &&LibraryModule) -> boolean {
+                if (other.path == each.path || !this.offers_all_of(*other, each)) { return false; }
+                return !this.offers_all_of(each, *other) || LibraryNames::is_before(other.path.as_str(), each.path.as_str());
+            });
+            if (!is_stood_for) { found.push(each.path.clone().into_raw()); }
         }
         return found;
     }

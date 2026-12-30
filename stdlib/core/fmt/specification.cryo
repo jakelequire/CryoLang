@@ -1,0 +1,439 @@
+///! Format-spec parsing and rendering for f-string holes.
+///!
+///! An f-string hole may carry a spec after a colon: `f"{value:spec}"`.
+///! The grammar:
+///!
+///!   spec := [[fill]align][+][#][0][width][.precision][type]
+///!   align := '<' | '>' | '^'                (left, right, centre)
+///!   type  := 'x' | 'X' | 'o' | 'b' | 'e'    (lower/upper hex, octal,
+///!                                            binary, scientific)
+///!
+///! `+` writes a decimal number's sign when it is not negative too;
+///! `e` writes a number in scientific form, `.precision` digits after the
+///! mantissa's point (six without one).
+///! `#` prefixes a radix with `0x`/`0o`/`0b`; a leading `0` zero-pads
+///! (sign/prefix stay leftmost). `width` is a minimum field width in
+///! Unicode scalars; `.precision` truncates a Display value to that many
+///! scalars, or sets the fractional digits of a float.
+///!
+///! `FormatSpec::read` turns the spec string into a `FormatSpec`, and its
+///! `write_*` methods write a value by it. Nothing here allocates: a number is
+///! rendered on the stack, and a value whose length only its own `fmt` knows
+///! is written twice, the first time to a sink that counts.
+///! `fmt/arguments.cryo` owns the per-type dispatch (`static match (T)`) that
+///! picks the method - that is the only piece that must know `T`.
+
+namespace std::core::fmt::specification;
+
+import std::core::cmp;
+import std::core::iter::{ Iterator };
+import std::core::option::{ Option };
+import std::core::pair::{ Pair };
+import std::core::primitives;
+import std::core::result::{ Result };
+import std::core::slice::{ Slice };
+import std::core::str::{ Str };
+import std::core::fmt::display::{ Display, Formatter };
+import std::core::fmt::error::{ FormatError };
+import std::core::fmt::float::{ DEFAULT_DECIMALS, F64_MAX_DIGITS };
+import std::core::fmt::write::{ FormatWrite };
+
+/// No radix: format the value in its natural (decimal / Display) form.
+private const RADIX_NONE:      u8 = 0;
+private const RADIX_HEX_LOWER: u8 = 1;
+private const RADIX_HEX_UPPER: u8 = 2;
+private const RADIX_OCT:       u8 = 3;
+private const RADIX_BIN:       u8 = 4;
+
+/// Default alignment: left for text and numbers alike (a `0` flag or an
+/// explicit `>`/`^` overrides it), whatever the value's type, so the
+/// default never depends on what is formatted.
+private const ALIGN_DEFAULT: u8 = 0;
+private const ALIGN_LEFT:    u8 = 1;
+private const ALIGN_RIGHT:   u8 = 2;
+private const ALIGN_CENTER:  u8 = 3;
+
+/// Space scalar - the default fill.
+private const FILL_SPACE: u32 = 0x20;
+/// Zero scalar - the fill a `0` flag selects.
+private const FILL_ZERO:  u32 = 0x30;
+
+/// A parsed format spec. Field defaults describe an empty spec (plain
+/// Display, no padding).
+internal type struct FormatSpec {
+    private fill:          u32;      // scalar fill char
+    private align:         u8;       // ALIGN_*
+    private plus_sign:     boolean;  // '+' - sign a non-negative decimal
+    private alternate:     boolean;  // '#' - radix prefix
+    private zero_pad:      boolean;  // '0' - sign-aware zero fill
+    private width:         i64;      // minimum field width, in scalars
+    private has_precision: boolean;
+    private precision:     i64;
+    private radix:         u8;       // RADIX_*
+    private scientific:    boolean;  // 'e'
+
+    private static empty() -> FormatSpec {
+        return FormatSpec {
+            fill: FILL_SPACE, align: ALIGN_DEFAULT, plus_sign: false, alternate: false,
+            zero_pad: false, width: 0, has_precision: false, precision: 0,
+            radix: RADIX_NONE, scientific: false,
+        };
+    }
+
+    /// Parse a spec string (the text after the `:` in a hole) into a
+    /// `FormatSpec`. The compiler has already validated the grammar, so this
+    /// walks it without re-checking; an unexpected byte is simply ignored.
+    internal static read(spec: Str) -> FormatSpec {
+        mut s: FormatSpec = FormatSpec::empty();
+        const n: i64 = spec.length();
+        const bytes: u8* = spec.as_pointer();
+        mut i: i64 = 0;
+
+        // [fill]align  |  align
+        if (n >= 2 && is_align_byte(bytes[1])) {
+            s.fill = bytes[0] as u32;
+            s.align = align_of_byte(bytes[1]);
+            i = 2;
+        } else if (n >= 1 && is_align_byte(bytes[0])) {
+            s.align = align_of_byte(bytes[0]);
+            i = 1;
+        }
+
+        // '+'
+        if (i < n && bytes[i] == 0x2B) {
+            s.plus_sign = true;
+            i = i + 1;
+        }
+
+        // '#'
+        if (i < n && bytes[i] == 0x23) {
+            s.alternate = true;
+            i = i + 1;
+        }
+
+        // leading '0' flag
+        if (i < n && bytes[i] == 0x30) {
+            s.zero_pad = true;
+            i = i + 1;
+        }
+
+        // width digits
+        while (i < n && bytes[i].is_digit()) {
+            s.width = s.width * 10 + ((bytes[i] - 0x30) as i64);
+            i = i + 1;
+        }
+
+        // '.' precision
+        if (i < n && bytes[i] == 0x2E) {
+            i = i + 1;
+            s.has_precision = true;
+            s.precision = 0;
+            while (i < n && bytes[i].is_digit()) {
+                s.precision = s.precision * 10 + ((bytes[i] - 0x30) as i64);
+                i = i + 1;
+            }
+        }
+
+        // type
+        if (i < n) {
+            const t: u8 = bytes[i];
+            if (t == 0x78)      { s.radix = RADIX_HEX_LOWER; }   // 'x'
+            else if (t == 0x58) { s.radix = RADIX_HEX_UPPER; }   // 'X'
+            else if (t == 0x6F) { s.radix = RADIX_OCT; }         // 'o'
+            else if (t == 0x62) { s.radix = RADIX_BIN; }         // 'b'
+            else if (t == 0x65) { s.scientific = true; }         // 'e'
+        }
+
+        return s;
+    }
+
+    /// Write a whole number that is not negative.
+    internal write_unsigned(&this, f: mut &Formatter, value: u64) -> Result<(), FormatError> {
+        if (this.scientific) { return this.write_float(f, value as f64, false); }
+        mut bytes: [u8; NUMBER_BYTES] = [0; NUMBER_BYTES];
+        const out: mut u8* = &bytes[0];
+        const head: i64 = this.write_head(out, false);
+        return this.write_number(f, &NumberText::whole(out, head + this.write_digits(out + head, value), head));
+    }
+
+    /// Write a signed whole number, `bits` its two's-complement bits at its own
+    /// width: a radix writes those, without a sign, so `-1i8` in hex is `ff`.
+    internal write_signed(&this, f: mut &Formatter, value: i64, bits: u64) -> Result<(), FormatError> {
+        if (this.scientific) { return this.write_float(f, value as f64, false); }
+        if (value >= 0 || this.radix != RADIX_NONE) { return this.write_unsigned(f, bits); }
+        mut bytes: [u8; NUMBER_BYTES] = [0; NUMBER_BYTES];
+        const out: mut u8* = &bytes[0];
+        const head: i64 = this.write_head(out, true);
+        // Negated as bits: the magnitude of the smallest value is no `i64`.
+        return this.write_number(f, &NumberText::whole(out, head + this.write_digits(out + head, (value as u64).wrapping_negate()), head));
+    }
+
+    /// Write a 128-bit number of the bits `bits`, one below zero when
+    /// `is_negative`.
+    internal write_wide(&this, f: mut &Formatter, bits: u128, is_negative: boolean) -> Result<(), FormatError> {
+        const magnitude: u128 = if (is_negative) { bits.wrapping_negate() } else { bits };
+        if (this.scientific) {
+            const size: f64 = magnitude as f64;
+            return this.write_float(f, if (is_negative) { -size } else { size }, false);
+        }
+        mut bytes: [u8; NUMBER_BYTES] = [0; NUMBER_BYTES];
+        const out: mut u8* = &bytes[0];
+        const head: i64 = this.write_head(out, is_negative);
+        const digits: i64 = if (this.radix == RADIX_NONE) {
+            magnitude.to_decimal_buffer(out + head)
+        } else {
+            this.write_wide_digits(out + head, bits)
+        };
+        return this.write_number(f, &NumberText::whole(out, head + digits, head));
+    }
+
+    /// Write a float. With a precision, that many decimals; without, the form
+    /// `Display` writes, at `f32`'s width when `from_f32` says `value` was one
+    /// widened; `e` writes the scientific form, six digits after the mantissa's
+    /// point unless a precision says otherwise.
+    internal write_float(&this, f: mut &Formatter, value: f64, from_f32: boolean) -> Result<(), FormatError> {
+        const is_exact: boolean = this.has_precision && !this.scientific;
+        if (is_exact && 1 + value.fixed_bytes(this.precision) > NUMBER_BYTES) { return this.write_exact_float(f, value); }
+        mut bytes: [u8; NUMBER_BYTES] = [0; NUMBER_BYTES];
+        return this.write_number(f, &this.float_text(&bytes[0], NUMBER_BYTES, value, from_f32));
+    }
+
+    /// Write a float whose decimals need more than a small buffer. Apart, so
+    /// that only such a one takes the room for them on the stack.
+    ![noinline]
+    private write_exact_float(&this, f: mut &Formatter, value: f64) -> Result<(), FormatError> {
+        mut bytes: [u8; EXACT_FLOAT_BYTES] = [0; EXACT_FLOAT_BYTES];
+        return this.write_number(f, &this.float_text(&bytes[0], EXACT_FLOAT_BYTES, value, false));
+    }
+
+    /// The text of `value` in the `room` bytes at `out`. Its sign is its head:
+    /// a `+` before a value that is not negative under `+`, none before NaN.
+    private float_text(&this, out: mut u8*, room: i64, value: f64, from_f32: boolean) -> NumberText {
+        const is_signed: boolean = this.plus_sign && !value.is_nan() && !(value < 0.0 || value.is_negative_zero());
+        if (is_signed) { out[0] = 0x2B; }   // '+'
+        const sign: i64 = if (is_signed) { 1 } else { 0 };
+        const body: mut &Slice<u8> = Slice::from_raw_mutable(out + sign, room - sign);
+        const places: i64 = if (this.has_precision) { this.precision } else { DEFAULT_DECIMALS };
+        const written: i64 = cmp::min(places, if (this.scientific) { SCIENTIFIC_DECIMALS } else { EXACT_DECIMALS });
+        const formatted: Option<i64> = if (this.scientific) {
+            value.to_scientific_buffer(body, written)
+        } else {
+            if (this.has_precision) { value.to_fixed_buffer(body, written) }
+            else { if (from_f32) { (value as f32).to_display_buffer(body) } else { value.to_display_buffer(body) } }
+        };
+        mut text: NumberText = NumberText::whole(out, sign + formatted.unwrap(), 0);
+        if (out[0] == 0x2B || out[0] == 0x2D) { text.head = 1; }   // '+', '-'
+        if (this.has_precision && places > written && value.is_finite()) {
+            text.zeros = places - written;
+            // The scientific form's exponent comes after the zeros.
+            while (this.scientific && out[text.zeros_at] != 0x65) { text.zeros_at -= 1; }   // 'e'
+        }
+        return text;
+    }
+
+    /// Write `text`, cut to the precision, padded.
+    internal write_text(&this, f: mut &Formatter, text: Str) -> Result<(), FormatError> {
+        const kept: Str = if (this.has_precision) { truncate_scalars(text, this.precision) } else { text };
+        if (this.width == 0) { return f.write_str(kept); }
+        const padding: Padding = this.padding(kept.chars().count());
+        write_repeated(f, padding.fill, padding.before)?;
+        f.write_str(kept)?;
+        return write_repeated(f, padding.fill, padding.after);
+    }
+
+    /// Write what `value` displays as, cut to the precision, padded. With a
+    /// width its `fmt` is called twice: what goes before the text depends on
+    /// the length of all of it.
+    internal write_display<T>(&this, f: mut &Formatter, value: &T) -> Result<(), FormatError>
+    where T: Display {
+        if (this.width == 0) { return this.write_shown(f.get_writer(), value); }
+        mut counted: CountingSink = CountingSink { scalars: 0 };
+        this.write_shown(&counted, value)?;
+        const padding: Padding = this.padding(counted.scalars);
+        write_repeated(f, padding.fill, padding.before)?;
+        this.write_shown(f.get_writer(), value)?;
+        return write_repeated(f, padding.fill, padding.after);
+    }
+
+    /// Write what `value` displays as into `writer`, cut to the precision.
+    private write_shown<T>(&this, writer: virtual mut &FormatWrite, value: &T) -> Result<(), FormatError>
+    where T: Display {
+        if (!this.has_precision) {
+            mut whole: Formatter = Formatter::new(writer);
+            return value.fmt(&whole);
+        }
+        mut cut: TruncatingSink = TruncatingSink { writer: writer, left: this.precision };
+        mut shortened: Formatter = Formatter::new(&cut);
+        return value.fmt(&shortened);
+    }
+
+    /// Write `text` padded. A `0` fills between its sign or prefix and its
+    /// digits, which keeps those leftmost.
+    private write_number(&this, f: mut &Formatter, text: &NumberText) -> Result<(), FormatError> {
+        const padding: Padding = this.padding(text.length + text.zeros);
+        const head: i64 = if (this.zero_pad && padding.after == 0) { text.head } else { 0 };
+        f.write_str(Str::from_raw(text.bytes, head))?;
+        write_repeated(f, padding.fill, padding.before)?;
+        text.write_from(f, head)?;
+        return write_repeated(f, padding.fill, padding.after);
+    }
+
+    /// What pads a text of `scalars` scalars to the width.  Without an
+    /// alignment it stands at the left, and under `0` at the right, after zeros.
+    private padding(&this, scalars: i64) -> Padding {
+        const total: i64 = cmp::max(this.width - scalars, 0);
+        if (this.align == ALIGN_DEFAULT && this.zero_pad) { return Padding { fill: '0', before: total, after: 0 }; }
+        const before: i64 = if (this.align == ALIGN_RIGHT) { total } else { if (this.align == ALIGN_CENTER) { total / 2 } else { 0 } };
+        return Padding { fill: this.fill as char, before: before, after: total - before };
+    }
+
+    /// Write a number's sign, or its radix's prefix under `#`, to `out`; how
+    /// many bytes that is.
+    private write_head(&this, out: mut u8*, is_negative: boolean) -> i64 {
+        if (this.radix == RADIX_NONE) {
+            if (is_negative) { out[0] = 0x2D; return 1; }      // '-'
+            if (this.plus_sign) { out[0] = 0x2B; return 1; }   // '+'
+            return 0;
+        }
+        if (!this.alternate) { return 0; }
+        out[0] = 0x30;   // '0'
+        out[1] = if (this.radix == RADIX_OCT) { 0x6F } else { if (this.radix == RADIX_BIN) { 0x62 } else { 0x78 } };   // 'o', 'b', 'x'
+        return 2;
+    }
+
+    /// Write the digits of `value` in the radix to `out`; how many.
+    private write_digits(&this, out: mut u8*, value: u64) -> i64 {
+        if (this.radix == RADIX_HEX_LOWER) { return value.to_hex_buffer(out); }
+        if (this.radix == RADIX_HEX_UPPER) { return value.to_hex_upper_buffer(out); }
+        if (this.radix == RADIX_OCT)       { return value.to_octal_buffer(out); }
+        if (this.radix == RADIX_BIN)       { return value.to_binary_buffer(out); }
+        return value.to_decimal_buffer(out);
+    }
+
+    /// Write the digits of `value` in hexadecimal, octal or binary to `out`;
+    /// how many.
+    private write_wide_digits(&this, out: mut u8*, value: u128) -> i64 {
+        const bits: u32 = if (this.radix == RADIX_BIN) { 1 } else { if (this.radix == RADIX_OCT) { 3 } else { 4 } };
+        const letters: u8 = if (this.radix == RADIX_HEX_UPPER) { 0x37 } else { 0x57 };   // what makes 10 'A' or 'a'
+        mut count: i64 = 1;
+        while ((count as u32) * bits < 128 && (value >> ((count as u32) * bits)) != 0) { count += 1; }
+        mut rest: u128 = value;
+        for (mut at: i64 = count - 1; at >= 0; at--) {
+            const digit: u8 = (rest as u8) & ((1 << bits) - 1) as u8;
+            out[at] = if (digit < 10) { 0x30 + digit } else { letters + digit };
+            rest = rest >> bits;
+        }
+        return count;
+    }
+}
+
+/// True for the alignment sigils `<` `>` `^`.
+private function is_align_byte(b: u8) -> boolean {
+    return b == 0x3C || b == 0x3E || b == 0x5E;
+}
+
+/// Map an alignment sigil byte to its `ALIGN_*` code.
+private function align_of_byte(b: u8) -> u8 {
+    if (b == 0x3C) { return ALIGN_LEFT; }
+    if (b == 0x3E) { return ALIGN_RIGHT; }
+    return ALIGN_CENTER;   // '^'
+}
+
+// How a value is written by a spec: a number as `NumberText`, padded by its
+// known length; a text by its own; any other value by a first write that counts.
+
+/// The bytes a number needs at most, but for a float with many decimals: a
+/// sign or a two-byte radix prefix and 128 binary digits.
+private const NUMBER_BYTES: i64 = 136;
+
+/// The decimals after which every float has only zeros: the smallest `f64` is
+/// `2^-1074`.
+private const EXACT_DECIMALS: i64 = 1074;
+
+/// The bytes a float with that many decimals needs at most: two signs, 309
+/// digits before the point and one more where rounding carries, and the point.
+private const EXACT_FLOAT_BYTES: i64 = 1392;
+
+/// The decimals after which the scientific form has only zeros.
+private const SCIENTIFIC_DECIMALS: i64 = 17;
+
+/// A number's text: `length` bytes, the first `head` of them its sign or radix
+/// prefix, with `zeros` more zeros standing before the byte at `zeros_at`.
+private type struct NumberText {
+    private bytes:    u8*;
+    private length:   i64;
+    private head:     i64;
+    private zeros_at: i64;
+    private zeros:    i64;
+
+    private static whole(bytes: u8*, length: i64, head: i64) -> NumberText {
+        return NumberText { bytes: bytes, length: length, head: head, zeros_at: length, zeros: 0 };
+    }
+
+    /// Write the bytes from `from` to the end, and the zeros among them.
+    private write_from(&this, f: mut &Formatter, from: i64) -> Result<(), FormatError> {
+        f.write_str(Str::from_raw(this.bytes + from, this.zeros_at - from))?;
+        write_repeated(f, '0', this.zeros)?;
+        return f.write_str(Str::from_raw(this.bytes + this.zeros_at, this.length - this.zeros_at));
+    }
+}
+
+/// What fills a field around its text: `before` of `fill` ahead of it, and
+/// `after` behind it.
+private type struct Padding {
+    private fill:   char;
+    private before: i64;
+    private after:  i64;
+}
+
+/// A sink that keeps nothing and counts the scalars it is given.
+private type struct CountingSink {
+    private scalars: i64;
+}
+
+implement trait FormatWrite for struct CountingSink {
+    write_str(mut &this, source: Str) -> Result<(), FormatError> {
+        this.scalars += source.chars().count();
+        return Result::Ok(());
+    }
+}
+
+/// A sink that passes on the first `left` scalars it is given and takes the
+/// rest without a word.
+private type struct TruncatingSink {
+    private writer: virtual mut &FormatWrite;
+    private left:   i64;
+}
+
+implement trait FormatWrite for struct TruncatingSink {
+    write_str(mut &this, source: Str) -> Result<(), FormatError> {
+        if (this.left <= 0) { return Result::Ok(()); }
+        const kept: Str = truncate_scalars(source, this.left);
+        this.left -= kept.chars().count();
+        return this.writer.write_str(kept);
+    }
+}
+
+/// Write `scalar` `count` times.
+private function write_repeated(f: mut &Formatter, scalar: char, count: i64) -> Result<(), FormatError> {
+    for (mut i: i64 = 0; i < count; i++) { f.write_char(scalar)?; }
+    return Result::Ok(());
+}
+
+/// Truncate `s` to at most `n` Unicode scalars, returning a borrowed
+/// prefix.
+private function truncate_scalars(s: Str, n: i64) -> Str {
+    mut seen: i64 = 0;
+    mut ci: implement Iterator<Pair<i64, char>> = s.char_indices();
+    loop {
+        match (ci.next()) {
+            Option::Some(p) => {
+                if (seen == n) {
+                    return s.byte_substring(0, p.first);
+                }
+                seen = seen + 1;
+            }
+            Option::None => { return s; }
+        }
+    }
+}
