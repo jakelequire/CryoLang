@@ -70,6 +70,8 @@ type struct TypeArena {
     private open_instances: [TypeRef];
     // How many have put those parts aside and not returned them.
     private set_aside: i64;
+    // How many of the types are of a value behind a trait object.
+    private values_behind: i64;
     // -- Interned string table (borrowed from CompilationContext) --
     intern_table: mut InternTable*;
 
@@ -164,6 +166,7 @@ public:
             replaced: [],
             open_instances: [],
             set_aside: 0,
+            values_behind: 0,
             refs:    TypeRefs::new(),
             lowered: 0,
             intern_table: intern_table,
@@ -489,6 +492,7 @@ public:
     /// `const T*` from `T*`. The two are separate interned types (so the
     /// checker can forbid dropping const) but mangle and lower identically.
     get_pointer_to_q(mut &this, pointee: TypeRef, const_pointee: boolean) -> TypeRef {
+        if (this.kind_of(pointee) == TypeKind::VirtualValue) { return this.object_as(this.lookup(pointee).as_object(), ObjectForm::Raw); }
         mut ops: [TypeRef] = [pointee];
         mut aux: u64 = 0;
         if (const_pointee) { aux = 1; }
@@ -503,6 +507,9 @@ public:
 
     /// Get or create a reference type to the given referent.
     get_reference_to(mut &this, referent: TypeRef, mutability: RefMutability) -> TypeRef {
+        if (this.kind_of(referent) == TypeKind::VirtualValue) {
+            return this.object_as(this.lookup(referent).as_object(), if (mutability.is_mutable()) { ObjectForm::MutableBorrowed } else { ObjectForm::Borrowed });
+        }
         mut ops: [TypeRef] = [referent];
         mut aux: u64 = 0;
         if (mutability.is_mutable()) { aux = 1; }
@@ -565,9 +572,32 @@ public:
         const hit: TypeRef = this.intern_find(TypeKind::Object, aux, 0, &ops);
         if (hit.is_valid()) { return hit; }
 
-        const ref: TypeRef = this.alloc_type(TypeData::Object(ObjectType::new(trait_def, trait_type, args, form)));
+        const object: ObjectType* = ObjectType::new(trait_def, trait_type, args, form);
+        const ref: TypeRef = this.alloc_type(match (form) {
+            ObjectForm::Value => { TypeData::VirtualValue(object) }
+            _                 => { TypeData::Object(object) }
+        });
         this.intern_record(TypeKind::Object, aux, 0, &ops, ref);
+        if (this.kind_of(ref) == TypeKind::VirtualValue) { this.values_behind += 1; }
         return ref;
+    }
+
+    /// The type of `object`, a trait object or the value behind one, in `form`.
+    private object_as(mut &this, object: ObjectType*, form: ObjectForm) -> TypeRef {
+        mut args: [TypeRef] = [];
+        args.append(&object.args);
+        return this.get_object(object.trait_def, object.trait_type, args, form);
+    }
+
+    /// Whether the program names a value behind a trait object.
+    has_values_behind(&this) -> boolean { return this.values_behind > 0; }
+
+    /// The type of the value behind the trait object `object`; invalid where
+    /// the program names no such value.
+    value_behind(&this, object: ObjectType*) -> TypeRef {
+        mut ops: [TypeRef] = [object.trait_type];
+        ops.append(&object.args);
+        return this.intern_find(TypeKind::Object, ObjectForm::Value.index(), 0, &ops);
     }
 
     /// Get or create an array type with the given element type and size.
@@ -973,7 +1003,7 @@ public:
                 }
                 return false;
             }
-            TypeKind::Object => {
+            TypeKind::Object | TypeKind::VirtualValue => {
                 const obj: ObjectType* = t.as_object();
                 for (mut i: i64 = 0; i < obj.args.length(); i++) {
                     if (this.mentions_this_outside_projection(obj.args[i])) { return true; }
@@ -1016,14 +1046,15 @@ public:
         return pt.pointee;
     }
 
-    /// The type a pointer or a reference reaches, every alias and instance
-    /// followed; invalid for any other type.
+    /// The type a pointer, a reference or a trait object reaches, every alias
+    /// and instance followed; invalid for any other type.
     pointee_of(&this, address: TypeRef) -> TypeRef {
         const t: Type* = this.lookup(address);
         if (t == null) { return TypeRef::invalid(); }
         return match (t.kind) {
             TypeKind::Pointer   => { this.concrete(t.as_pointer().pointee) }
             TypeKind::Reference => { this.concrete(t.as_reference().referent) }
+            TypeKind::Object    => { this.value_behind(t.as_object()) }
             _                   => { TypeRef::invalid() }
         };
     }
@@ -1370,7 +1401,7 @@ public:
             TypeKind::Pointer | TypeKind::Reference | TypeKind::Volatile | TypeKind::Array | TypeKind::Optional => { 1 }
             TypeKind::Tuple    => { t.as_tuple().elements.length() }
             TypeKind::Function => { 1 + t.as_function().param_types.length() }
-            TypeKind::Object   => { t.as_object().args.length() }
+            TypeKind::Object | TypeKind::VirtualValue => { t.as_object().args.length() }
             _                  => { this.inst_type_arg_count(ty) }
         };
     }
@@ -1387,7 +1418,7 @@ public:
             TypeKind::Optional  => { t.as_optional().wrapped }
             TypeKind::Tuple     => { t.as_tuple().elements[part] }
             TypeKind::Function  => { t.as_function().param_types[part - 1] }
-            TypeKind::Object    => { t.as_object().args[part] }
+            TypeKind::Object | TypeKind::VirtualValue => { t.as_object().args[part] }
             _                   => { this.inst_type_arg_at(ty, part) }
         };
     }
@@ -1857,7 +1888,7 @@ public:
         }
 
         match (t.kind) {
-            TypeKind::Object => { return this.object_spelled(t.as_object()); }
+            TypeKind::Object | TypeKind::VirtualValue => { return this.object_spelled(t.as_object()); }
             TypeKind::InstantiatedType => {
                 const array_elem: TypeRef = this.default_array_element_of(t);
                 if (array_elem.is_valid()) { return "[" + this.resolve_display_name(array_elem) + "]"; }

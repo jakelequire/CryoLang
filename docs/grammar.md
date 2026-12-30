@@ -768,6 +768,8 @@ Type               ::= Type "*"                            (* pointer, read-only
                      | "virtual" BaseType "*"              (* trait object pointer; the `*`
                                                               belongs to the object, so
                                                               `virtual T**` points at one *)
+                     | "virtual" BaseType                  (* the value behind a trait object,
+                                                              the argument of a `Box` *)
                      | CodeKind | Insertion | Run          (* see Macros *)
                      | BaseType
 PointerMark        ::= "const"                             (* the pointee is only read, as

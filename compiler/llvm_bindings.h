@@ -771,6 +771,7 @@ LLVMMetadataRef LLVMDIBuilderCreateDebugLocation(LLVMContextRef Ctx,
     unsigned Line, unsigned Column, LLVMMetadataRef Scope,
     LLVMMetadataRef InlinedAt);
 
+LLVMMetadataRef LLVMGetCurrentDebugLocation2(LLVMBuilderRef Builder);
 void LLVMSetCurrentDebugLocation2(LLVMBuilderRef Builder, LLVMMetadataRef Loc);
 
 LLVMMetadataRef LLVMValueAsMetadata(LLVMValueRef Val);

@@ -1,0 +1,442 @@
+///! runtime/debug_info/dwarf: which function an address is in, and which line.
+///!
+///! The compiler describes the code of each module in a unit of the DWARF
+///! format, version 4: a tree of entries, the functions among them, with the
+///! code each covers, and a program that writes the table of lines.  Other
+///! units, of the C library's start-up code say, are passed over: only the
+///! functions of Cryo code are found.
+
+namespace CryoRt::DebugInfo::Dwarf;
+
+![config(not(no_runtime))]
+import CryoRt::DebugInfo::Reading::{ Bytes, Reader };
+![config(not(no_runtime))]
+import CryoRt::DebugInfo::OwnFile::{ Image };
+![config(not(no_runtime))]
+import CryoRt::DebugInfo::OwnFile;
+
+/// What a unit that the compiler wrote says it was made by (`setup_debug_info`).
+![config(not(no_runtime))]
+const PRODUCER: string = "Cryo compiler";
+![config(not(no_runtime))]
+const VERSION: u64 = 4;
+
+/// The most calls in line that are told apart at one address.
+![config(not(no_runtime))]
+const CALLS_IN_LINE: u64 = 32;
+
+![config(not(no_runtime))]
+const TAG_COMPILE_UNIT:       u64 = 0x11;
+![config(not(no_runtime))]
+const TAG_INLINED_SUBROUTINE: u64 = 0x1d;
+![config(not(no_runtime))]
+const TAG_SUBPROGRAM:         u64 = 0x2e;
+
+/// A place in the program's code: the function, and the file and the line in it.
+![config(not(no_runtime))]
+type struct CodePlace {
+    /// The function, with its path; empty where it is not known.
+    function_name: string;
+    /// Whether that is a macro, whose code stands in line.
+    is_macro:      boolean;
+    /// Whether the compiler made the function, and the program does not write it.
+    is_made:       boolean;
+    /// The directory of the file, empty for none, and its name there.
+    directory:     string;
+    file:          string;
+    line:          u64;
+}
+
+/// The places one address stands for: where it is, and for code that stands in
+/// line where each call of it is, the innermost first.
+![config(not(no_runtime))]
+type struct CodePlaces {
+    places: [CodePlace; 32];
+    count:  u64;
+
+    static none() -> CodePlaces {
+        const nowhere: CodePlace = CodePlace { function_name: "", is_macro: false, is_made: false, directory: "", file: "", line: 0 };
+        return CodePlaces { places: [nowhere; 32], count: 0 };
+    }
+}
+
+/// A unit: where it starts and ends among the functions, and what its entries
+/// are read with.
+![config(not(no_runtime))]
+type struct Unit {
+    start:         u64;
+    end:           u64;
+    /// Where its abbreviations are: what the entries of each kind hold.
+    abbreviations: u64;
+    /// Where the abbreviation of each small number is; 0 for one not seen yet.
+    known:         [u64; 128];
+    /// Where the program of its lines is.
+    lines:         u64;
+    /// What the ranges of its entries are counted from.
+    base:          u64;
+}
+
+/// An entry of a unit, as far as it matters here.
+![config(not(no_runtime))]
+type struct Entry {
+    /// Its kind; 0 for the end of a list of entries.
+    tag:          u64;
+    has_children: boolean;
+    low:          u64;
+    high:         u64;
+    /// Where its ranges are, where it has some.
+    has_ranges:   boolean;
+    ranges:       u64;
+    name:         string;
+    /// Whether it is linked by a name; a macro is not.
+    is_linked:    boolean;
+    /// Whether the compiler made it, and the program does not write it.
+    is_made:      boolean;
+    producer:     string;
+    /// Where the entry is that this one is code of.
+    origin:       u64;
+    call_file:    u64;
+    call_line:    u64;
+    lines:        u64;
+
+    static none() -> Entry {
+        return Entry {
+            tag: 0, has_children: false, low: 0, high: 0, has_ranges: false, ranges: 0, name: "", is_linked: false, is_made: false, producer: "",
+            origin: 0, call_file: 0, call_line: 0, lines: 0,
+        };
+    }
+}
+
+/// The places that `address`, one of the running program's, stands for; none
+/// for one that is in no code the compiler described.
+![config(not(no_runtime))]
+function places_of(image: &Image, address: u64, found: mut &CodePlaces) -> void {
+    found.count = 0;
+    const wanted: u64 = address - image.moved_by;
+    mut units: Reader = Reader::over(image.functions, 0);
+    while (!units.is_done()) {
+        const start: u64 = units.at;
+        const length: u64 = units.number(4);
+        const end: u64 = units.at + length;
+        const version: u64 = units.number(2);
+        const abbreviations: u64 = units.number(4);
+        const address_size: u64 = units.number(1);
+        if (units.failed || length > 0xFFFFFFF0) { return; }
+        if (version == VERSION && address_size == 8) {
+            mut unit: Unit = Unit { start: start, end: end, abbreviations: abbreviations, known: [0; 128], lines: 0, base: 0 };
+            const entry: Entry = next_entry(image, &unit, &units);
+            unit.lines = entry.lines;
+            unit.base = entry.low;
+            if (OwnFile::is_same(entry.producer, PRODUCER) && covers(image, &unit, &entry, wanted)) {
+                find_function(image, &unit, &units, wanted, found);
+                return;
+            }
+        }
+        units.at = end;
+    }
+}
+
+/// Fill `found` with the function of `unit` that `address` is in, whose entries
+/// `entries` stands at, and the code in line there.
+![config(not(no_runtime))]
+function find_function(image: &Image, unit: mut &Unit, entries: mut &Reader, address: u64, found: mut &CodePlaces) -> void {
+    // From the function inwards: the entry of each function, and where it is called.
+    mut functions: [u64; 32] = [0; 32];
+    mut called_file: [u64; 32] = [0; 32];
+    mut called_line: [u64; 32] = [0; 32];
+    mut count: u64 = 0;
+    // How deep the entry being read is, and the innermost that holds the address.
+    mut depth: u64 = 1;
+    mut inside: u64 = 0;
+    while (!entries.failed && entries.at < unit.end) {
+        const at: u64 = entries.at;
+        const entry: Entry = next_entry(image, unit, entries);
+        if (entry.tag == 0) {
+            depth = depth - 1;
+            if (depth <= inside) { break; }
+            continue;
+        }
+        if (depth == inside + 1 && covers(image, unit, &entry, address)) {
+            const is_function: boolean = entry.tag == TAG_SUBPROGRAM || entry.tag == TAG_INLINED_SUBROUTINE;
+            if (is_function && count < CALLS_IN_LINE) {
+                functions[count] = if (entry.origin == 0) { at } else { entry.origin };
+                called_file[count] = entry.call_file;
+                called_line[count] = entry.call_line;
+                count = count + 1;
+            }
+            inside = depth;
+            if (!entry.has_children) { break; }
+        }
+        if (entry.has_children) { depth = depth + 1; }
+    }
+    if (count == 0) { return; }
+
+    mut (file, line): (u64, u64) = line_of(image, unit, address);
+    mut i: u64 = count;
+    while (i > 0) {
+        i = i - 1;
+        mut named: Reader = Reader::over(image.functions, functions[i]);
+        const entry: Entry = next_entry(image, unit, &named);
+        mut place: CodePlace = CodePlace { function_name: entry.name, is_macro: !entry.is_linked, is_made: entry.is_made, directory: "", file: "", line: line };
+        name_file(image, unit, file, &place);
+        found.places[found.count] = place;
+        found.count = found.count + 1;
+        file = called_file[i];
+        line = called_line[i];
+    }
+}
+
+/// Whether the code of `entry` is at `address`.
+![config(not(no_runtime))]
+function covers(image: &Image, unit: &Unit, entry: &Entry, address: u64) -> boolean {
+    if (!entry.has_ranges) { return address >= entry.low && address < entry.high; }
+    mut ranges: Reader = Reader::over(image.ranges, entry.ranges);
+    mut base: u64 = unit.base;
+    while (!ranges.failed) {
+        const from: u64 = ranges.number(8);
+        const to: u64 = ranges.number(8);
+        if (from == 0 && to == 0) { return false; }
+        if (from == 0xFFFFFFFFFFFFFFFF) {
+            base = to;
+            continue;
+        }
+        if (address >= base + from && address < base + to) { return true; }
+    }
+    return false;
+}
+
+/// The entry of `unit` that `entries` stands at, which it then passes.
+![config(not(no_runtime))]
+function next_entry(image: &Image, unit: mut &Unit, entries: mut &Reader) -> Entry {
+    const AT_NAME:            u64 = 0x03;
+    const AT_LINES:           u64 = 0x10;
+    const AT_LOW:             u64 = 0x11;
+    const AT_HIGH:            u64 = 0x12;
+    const AT_PRODUCER:        u64 = 0x25;
+    const AT_ABSTRACT_ORIGIN: u64 = 0x31;
+    const AT_ARTIFICIAL:      u64 = 0x34;
+    const AT_RANGES:          u64 = 0x55;
+    const AT_CALL_FILE:       u64 = 0x58;
+    const AT_CALL_LINE:       u64 = 0x59;
+    const AT_LINKAGE_NAME:    u64 = 0x6e;
+    const FORM_ADDRESS:       u64 = 0x01;
+    mut entry: Entry = Entry::none();
+    const number: u64 = entries.unsigned();
+    if (number == 0) { return entry; }
+    mut held: Reader = Reader::over(image.abbreviations, abbreviation(image, unit, number));
+    entry.tag = held.unsigned();
+    entry.has_children = held.number(1) != 0;
+    while (!held.failed && !entries.failed) {
+        const attribute: u64 = held.unsigned();
+        const form: u64 = held.unsigned();
+        if (attribute == 0 && form == 0) { break; }
+        const value: Value = next_value(image, unit, entries, form);
+        if (attribute == AT_NAME)            { entry.name = value.text; }
+        if (attribute == AT_LINES)           { entry.lines = value.number; }
+        if (attribute == AT_LOW)             { entry.low = value.number; }
+        if (attribute == AT_HIGH)            { entry.high = if (form == FORM_ADDRESS) { value.number } else { entry.low + value.number }; }
+        if (attribute == AT_PRODUCER)        { entry.producer = value.text; }
+        if (attribute == AT_ABSTRACT_ORIGIN) { entry.origin = value.number; }
+        if (attribute == AT_CALL_FILE)       { entry.call_file = value.number; }
+        if (attribute == AT_CALL_LINE)       { entry.call_line = value.number; }
+        if (attribute == AT_LINKAGE_NAME)    { entry.is_linked = true; }
+        if (attribute == AT_ARTIFICIAL)      { entry.is_made = value.number != 0; }
+        if (attribute == AT_RANGES) {
+            entry.has_ranges = true;
+            entry.ranges = value.number;
+        }
+    }
+    if (held.failed) { entries.failed = true; }
+    return entry;
+}
+
+/// Where the abbreviation `number` of `unit` says what it holds.
+![config(not(no_runtime))]
+function abbreviation(image: &Image, unit: mut &Unit, number: u64) -> u64 {
+    if (number < 128 && unit.known[number] != 0) { return unit.known[number]; }
+    mut held: Reader = Reader::over(image.abbreviations, unit.abbreviations);
+    while (!held.failed) {
+        const other: u64 = held.unsigned();
+        // The list ends, and no abbreviation starts there.
+        if (other == 0) { break; }
+        const at: u64 = held.at;
+        if (other < 128) { unit.known[other] = at; }
+        if (other == number) { return at; }
+        held.unsigned();
+        held.skip(1);
+        while (!held.failed) {
+            const attribute: u64 = held.unsigned();
+            const form: u64 = held.unsigned();
+            if (attribute == 0 && form == 0) { break; }
+        }
+    }
+    return image.abbreviations.length + 1;
+}
+
+/// What an attribute holds: a number, a text, or neither.
+![config(not(no_runtime))]
+type struct Value {
+    number: u64;
+    text:   string;
+}
+
+/// The value that `entries` stands at, written as `form` says, which it then
+/// passes.  A place in the unit is given as one among all functions.
+![config(not(no_runtime))]
+function next_value(image: &Image, unit: &Unit, entries: mut &Reader, form: u64) -> Value {
+    mut value: Value = Value { number: 0, text: "" };
+    match (form) {
+        0x01 | 0x07        => { value.number = entries.number(8); }                                        // addr, data8
+        0x05               => { value.number = entries.number(2); }                                        // data2
+        0x06 | 0x17 | 0x10 => { value.number = entries.number(4); }                                        // data4, sec_offset, ref_addr
+        0x0b | 0x0c        => { value.number = entries.number(1); }                                        // data1, flag
+        0x0d               => { value.number = entries.signed() as u64; }                                  // sdata
+        0x0f               => { value.number = entries.unsigned(); }                                       // udata
+        0x19               => { value.number = 1; }                                                        // flag_present
+        0x08               => { value.text = entries.text(); }                                             // string
+        0x0e               => { value.text = OwnFile::text_at(image.texts, entries.number(4)); }             // strp
+        0x11               => { value.number = unit.start + entries.number(1); }                           // ref1
+        0x12               => { value.number = unit.start + entries.number(2); }                           // ref2
+        0x13               => { value.number = unit.start + entries.number(4); }                           // ref4
+        0x14               => { value.number = unit.start + entries.number(8); }                           // ref8
+        0x15               => { value.number = unit.start + entries.unsigned(); }                          // ref_udata
+        0x20               => { entries.skip(8); }                                                         // ref_sig8
+        0x0a               => { const length: u64 = entries.number(1); entries.skip(length); }             // block1
+        0x03               => { const length: u64 = entries.number(2); entries.skip(length); }             // block2
+        0x04               => { const length: u64 = entries.number(4); entries.skip(length); }             // block4
+        0x09 | 0x18        => { const length: u64 = entries.unsigned(); entries.skip(length); }            // block, exprloc
+        // How long any other is is not known, so nothing after it can be read.
+        _                  => { entries.failed = true; }
+    }
+    return value;
+}
+
+// --- Lines ------------------------------------------------------------------
+
+/// The parts of the program of lines of a unit.
+![config(not(no_runtime))]
+type struct LineProgram {
+    code:                Reader;
+    end:                 u64;
+    smallest_step:       u64;
+    lowest_line:         i64;
+    line_range:          u64;
+    first_special:       u64;
+    /// Where it says how many values follow each instruction it names.
+    instruction_lengths: u64;
+    directories:         u64;
+    files:               u64;
+}
+
+/// The program that writes the lines of `unit`.
+![config(not(no_runtime))]
+function line_program(image: &Image, unit: &Unit) -> LineProgram {
+    mut header: Reader = Reader::over(image.lines, unit.lines);
+    const length: u64 = header.number(4);
+    const end: u64 = header.at + length;
+    header.skip(2);
+    const header_length: u64 = header.number(4);
+    const start: u64 = header.at + header_length;
+    const smallest_step: u64 = header.number(1);
+    header.skip(2);
+    const lowest_line: u64 = header.number(1);
+    const line_range: u64 = header.number(1);
+    const first_special: u64 = header.number(1);
+    const lengths: u64 = header.at;
+    if (first_special > 0) { header.skip(first_special - 1); }
+    const directories: u64 = header.at;
+    while (!header.failed && header.text()[0] != 0) { }
+    mut code: Reader = Reader::over(image.lines, start);
+    if (header.failed || line_range == 0) { code.failed = true; }
+    return LineProgram {
+        code: code, end: end, smallest_step: smallest_step, lowest_line: if (lowest_line < 128) { lowest_line as i64 } else { lowest_line as i64 - 256 },
+        line_range: line_range, first_special: first_special, instruction_lengths: lengths, directories: directories, files: header.at,
+    };
+}
+
+/// The number of the file and the line that the code at `address` is of; 0 for
+/// each where that is not said.
+![config(not(no_runtime))]
+function line_of(image: &Image, unit: &Unit, address: u64) -> (u64, u64) {
+    mut program: LineProgram = line_program(image, unit);
+    const code: mut &Reader = &program.code;
+    // The row being written, and whether one before it is of the same code.
+    mut (at, file, line): (u64, u64, i64) = (0, 1, 1);
+    mut (last_at, last_file, last_line): (u64, u64, i64) = (0, 0, 0);
+    mut has_last: boolean = false;
+    while (!code.failed && code.at < program.end) {
+        const instruction: u64 = code.number(1);
+        mut writes: boolean = false;
+        mut ends: boolean = false;
+        if (instruction >= program.first_special) {
+            const step: u64 = instruction - program.first_special;
+            at = at + (step / program.line_range) * program.smallest_step;
+            line = line + program.lowest_line + (step % program.line_range) as i64;
+            writes = true;
+        } else {
+            match (instruction) {
+                // An instruction of any length: its length, its number, its values.
+                0 => {
+                    const length: u64 = code.unsigned();
+                    const next: u64 = code.at + length;
+                    const extended: u64 = code.number(1);
+                    if (extended == 1) { ends = true; writes = true; }
+                    if (extended == 2) { at = code.number(8); }
+                    if (!code.failed) { code.at = next; }
+                }
+                1 => { writes = true; }
+                2 => { at = at + code.unsigned() * program.smallest_step; }
+                3 => { line = line + code.signed(); }
+                4 => { file = code.unsigned(); }
+                8 => { at = at + ((255 - program.first_special) / program.line_range) * program.smallest_step; }
+                9 => { at = at + code.number(2); }
+                _ => {
+                    mut values: u64 = OwnFile::number_at(image.lines, program.instruction_lengths + instruction - 1, 1);
+                    while (values > 0) {
+                        code.unsigned();
+                        values = values - 1;
+                    }
+                }
+            }
+        }
+        if (!writes) { continue; }
+        if (has_last && address >= last_at && address < at) { return (last_file, last_line as u64); }
+        last_at = at;
+        last_file = file;
+        last_line = line;
+        has_last = !ends;
+        if (ends) {
+            at = 0;
+            file = 1;
+            line = 1;
+        }
+    }
+    return (0, 0);
+}
+
+/// Give `place` the name of the file `number` of `unit`.
+![config(not(no_runtime))]
+function name_file(image: &Image, unit: &Unit, number: u64, place: mut &CodePlace) -> void {
+    const program: LineProgram = line_program(image, unit);
+    mut files: Reader = Reader::over(image.lines, program.files);
+    mut i: u64 = 1;
+    while (!files.failed) {
+        const name: string = files.text();
+        if (name[0] == 0) { return; }
+        const directory: u64 = files.unsigned();
+        files.unsigned();
+        files.unsigned();
+        if (i == number) {
+            place.file = name;
+            mut directories: Reader = Reader::over(image.lines, program.directories);
+            mut d: u64 = 1;
+            // The directory 0 is the one the program was built in.
+            while (d <= directory) {
+                place.directory = directories.text();
+                d = d + 1;
+            }
+            return;
+        }
+        i = i + 1;
+    }
+}

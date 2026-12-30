@@ -1,0 +1,103 @@
+/// Where the value behind a trait object, `virtual Shape`, is used as one
+/// whose size is known (E0316).
+///
+/// Only a `Box` holds one, which frees what the value's table says its size
+/// is, and everything else reaches it by an address.  Inference can give the
+/// type to any parameter that a `Box<virtual Shape>` fits, and a `*` reads
+/// the value out of its box, so what a body makes of it is looked at once
+/// the body is checked.
+
+namespace compiler::typeck::unsized_uses;
+
+import compiler::diag::{ Diagnostic, ErrorCode, SourceSpan };
+import compiler::hir::{ HirExpressionId, HirExpressionKind, HirOwner };
+import compiler::names::{ DefId, LangItem };
+import compiler::typeck::{ CalledFunction, CompilationContext, TypeckResults };
+import compiler::types::{ FunctionType, TypeKind, TypeRef };
+
+type struct UnsizedUses {
+    ctx:     mut CompilationContext*;
+    owner:   &HirOwner;
+    results: &TypeckResults;
+
+    /// Refuse each such use in `results`, the check of `owner`.
+    static refuse_in(ctx: mut CompilationContext*, owner: &HirOwner, results: &TypeckResults) -> void {
+        if (!ctx.type_arena.has_values_behind()) { return; }
+        const uses: UnsizedUses = UnsizedUses { ctx: ctx, owner: owner, results: results };
+        mut borrowed: [HirExpressionId] = [];
+        for (mut i: i64 = 0; i < owner.expressions.length(); i++) {
+            match (&owner.expressions[i].kind) {
+                HirExpressionKind::Borrow(value) => { borrowed.push(value); }
+                _                                => { }
+            }
+        }
+        for (mut i: i64 = 0; i < owner.expressions.length(); i++) {
+            const id: HirExpressionId = HirExpressionId { index: i as u32 };
+            uses.refuse_use(id, borrowed.contains(&id));
+        }
+        for (arm in results.narrowed.iterate_references()) { UnsizedUses::refuse_in(ctx, owner, &arm.results); }
+    }
+
+    private refuse_use(&this, id: HirExpressionId, is_borrowed: boolean) -> void {
+        const span: SourceSpan = this.owner.expression(id).span;
+        const used: TypeRef = this.results.type_used(id);
+        if (this.is_unsized(used)) {
+            if (!is_borrowed) {
+                this.refuse(used, "is used here as a value, and can be of any size", span, "borrow it with `&`, or call a method on it");
+            }
+            return;
+        }
+        match (this.results.functions.get(&id.index)) {
+            Option::Some(called) => {
+                match (this.results.arguments.get_reference(&id.index)) {
+                    Option::Some(arguments) if (!this.is_of_box(called.definition(this.ctx))) => {
+                        if (this.refuse_among(arguments, span)) { return; }
+                    }
+                    _ => { }
+                }
+            }
+            Option::None => { }
+        }
+        match (this.results.owners.get(&id.index)) {
+            Option::Some(owner) => { if (this.refuse_in_type(owner, span)) { return; } }
+            Option::None        => { }
+        }
+        if (this.refuse_in_type(used, span)) { return; }
+        if (this.ctx.type_arena.kind_of(used) == TypeKind::Function) {
+            const taken: FunctionType* = this.ctx.type_arena.lookup(used).as_function();
+            if (!this.refuse_among(&taken.param_types, span)) { this.refuse_among(&[taken.return_type], span); }
+        }
+    }
+
+    private is_unsized(&this, ty: TypeRef) -> boolean { return this.ctx.type_arena.kind_of(ty) == TypeKind::VirtualValue; }
+
+    private box(&this) -> TypeRef { return this.ctx.decl_index.type_of_def(this.ctx.declared.wellknown(LangItem::Box)); }
+
+    /// Whether `definition` is declared beside the box, whose code frees and
+    /// borrows what it holds and needs no size of it.
+    private is_of_box(&this, definition: DefId) -> boolean {
+        return this.ctx.defs.module_of(definition) == this.ctx.defs.module_of(this.ctx.declared.wellknown(LangItem::Box));
+    }
+
+    /// Refuse `held` at `span` where it is a generic type other than the box
+    /// with one as its argument; whether it was.
+    private refuse_in_type(&this, held: TypeRef, span: SourceSpan) -> boolean {
+        return this.ctx.type_arena.inst_generic_base(held) != this.box() && this.refuse_among(&this.ctx.type_arena.inst_type_args(held), span);
+    }
+
+    /// Refuse the first of `types` that is one, at `span`; whether one was.
+    private refuse_among(&this, types: &[TypeRef], span: SourceSpan) -> boolean {
+        for (mut i: i64 = 0; i < types.length(); i++) {
+            if (!this.is_unsized(types[i])) { continue; }
+            this.refuse(types[i], "is given to code that needs to know the size of its values", span,
+                "only a `Box` can hold it; pass what borrows it, or the whole `Box` as one type");
+            return true;
+        }
+        return false;
+    }
+
+    private refuse(&this, unsized: TypeRef, reason: string, span: SourceSpan, help: string) -> void {
+        this.ctx.emit_diagnostic(Diagnostic::error(ErrorCode::E0316_VIRTUAL_MISUSE, f"`{this.ctx.type_resolver.message_display(unsized)}` {reason}".into_raw())
+            .at_with_label(span, "a value of no known size").help(help));
+    }
+}

@@ -78,6 +78,14 @@ INTEGER eightbytes, so on SysV it travels as a `DirectPair` in two GP
 registers, and on Win64 (above 8 bytes) indirectly, through a pointer to
 a caller-made copy.
 
+The value behind an object (`VirtualValue`, `virtual Shape` with no mark)
+has no layout and is never passed: it is only reached through its address.
+A pointer or a reference to it is the object, so the `T*` of a
+`Box<virtual Shape>` is the two words above.  Its size, its alignment and
+its release are read from the table: `size_of_value` and
+`alignment_of_value` load words 1 and 2, and a release calls word 0 where
+that is not null.
+
 A reference to the slice item (`&Slice<T>`, `mut &Slice<T>`) lowers to
 the slice itself, `{ ptr, i64 }`: the elements' address, then their count.
 It is classified as the slice's struct is - a 16-byte aggregate of two

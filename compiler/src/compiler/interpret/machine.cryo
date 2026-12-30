@@ -17,7 +17,7 @@ import compiler::ast::{ CodeQuestion };
 import compiler::hir::{ CodeTemplate };
 import compiler::typeck::{ CodeAnswer, CodeQuestions, CompilationContext, GivenText, TextPart };
 import compiler::thir::{ IntegerKind, IntegerOperation, ReleaseTrace, TrueValue };
-import compiler::interpret::{ AccessFault, Address, Allocation, AllocationKind, Awaited, FloatValue, Foreign, HostProcess, KeptTypes, Layout, Meaning, Memory, Scalar, ScalarForm, Signals, Stop, SystemObject, Threads };
+import compiler::interpret::{ AccessFault, Address, Allocation, AllocationKind, Awaited, FloatValue, Foreign, HostProcess, KeptTypes, Layout, Meaning, Memory, Scalar, ScalarForm, ShownCalls, Signals, Stop, SystemObject, Threads };
 import compiler::types::{ DeclarationIndex, FloatKind, GlobalEntry, OverloadId, StaticData, Type, TypeArena, TypeKind, TypeLayouts, TypeRef };
 import compiler::names::{ DefId, DefKey, IntrinsicKind, LangItem };
 import compiler::mir::{ MirInstance };
@@ -158,7 +158,7 @@ type struct Machine {
         mut made: Machine = Machine {
             ctx: ctx, layout: Layout::new(ctx.type_arena), memory: Memory::new(),
             trace: ReleaseTrace { ctx: ctx }, error_stream: Address::null(),
-            steps: 0, step_limit: step_limit, pause_at: 0, watcher: Option::None, receiver: Option::None, threads: Threads::new(), objects: [], storage_keys: 0, random_state: 0, fixed_random: false, arguments: [],
+            steps: 0, step_limit: step_limit, pause_at: 0, watcher: Option::None, receiver: Option::None, threads: Threads::new(ctx), objects: [], storage_keys: 0, random_state: 0, fixed_random: false, arguments: [],
             literals: HashMap::<u64, Address>::new(), kept_texts: HashMap::<i64, string>::new(), locations: HashMap::<LocationKey, Address>::new(), globals: HashMap::<DefKey, Address>::new(), unmade: [],
             functions: HashMap::<OverloadId, Address>::new(), lambdas: HashMap::<u64, Address>::new(), tables: HashMap::<u64, Address>::new(),
             lists: [], c: Foreign::none(), signals: Signals::new(), process: HostProcess::new(), is_shut_off: false,
@@ -685,6 +685,8 @@ type struct Machine {
             IntrinsicKind::PtrDiff     => {
                 this.integer_result(this.address_argument(values, 0, span)?.at.wrapping_subtract(this.address_argument(values, 1, span)?.at), result, span)
             }
+            IntrinsicKind::SizeOfValue      => { this.integer_result(this.layout.bytes(this.pointed_at(values, span)?) as u64, result, span) }
+            IntrinsicKind::AlignmentOfValue => { this.integer_result(this.layout.alignment(this.pointed_at(values, span)?) as u64, result, span) }
             IntrinsicKind::FpClass => {
                 const tested: u128 = this.integer_argument(values, 1, span)?;
                 Result::Ok(Option::Some(Scalar::Boolean((FloatValue::class_of(this.float_argument(values, 0, span)?) & tested) != 0)))
@@ -718,6 +720,23 @@ type struct Machine {
         const amount: u32 = (this.count_argument(values, 1, span)? as u32) % kind.width;
         const by: u32 = if (left) { amount } else { kind.width - amount };
         return this.integer_result(kind.rotated_left(value, by), result, span);
+    }
+
+    /// The type of the value the first of `values`, an address or a trait
+    /// object, points at.
+    private pointed_at(&this, values: &[MachineArgument], span: SourceSpan) -> Result<TypeRef, Stop> {
+        return match (values[0].value) {
+            Scalar::Object(_, table) => { this.behind(table, span) }
+            _                        => { Result::Ok(this.layout.pointee(values[0].argument_type)) }
+        };
+    }
+
+    /// The type of the value behind a trait object with the table `table`.
+    behind(&this, table: Address, span: SourceSpan) -> Result<TypeRef, Stop> {
+        return match (this.memory.meaning(table)) {
+            Meaning::Table(held) => { Result::Ok(held) }
+            _                    => { Result::Err(Machine::violation("the value behind a trait object with no table", span)) }
+        };
     }
 
     /// `wrapping_addN(a, b)`, `wrapping_subtractN` and `wrapping_multiplyN`:
@@ -890,7 +909,7 @@ type struct Machine {
             "__cryo_panic_write_report"  => {
                 const panic: &Stop = this.caught_panic(span)?;
                 const at: SourceSpan = panic.span.outermost();
-                const report: String = f"panicked at {at.file}:{at.start_line}:{at.start_col}: {panic.message}\n";
+                const report: String = f"panicked at {at.file}:{at.start_line}:{at.start_col}: {panic.message}\n{ShownCalls::of(this.ctx, panic)}";
                 fmt::eprint(report.as_str());
                 Result::Ok(Option::None)
             }

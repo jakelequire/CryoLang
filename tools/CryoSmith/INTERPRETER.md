@@ -494,6 +494,20 @@ and exits with its code:
 | 71 | `interpret: not covered: <construct> at <file>:<line>:<column>` | the program uses a construct the interpreter does not run yet |
 | 72 | `interpret: step limit reached` | the program ran more steps than `--step-limit`; without it there is no limit |
 
+The line of a panic is followed by one for each call that led to it, as in the
+report of a compiled program (docs/cryo.md section 26.3), in the same words and
+with the same names, macros included:
+
+    interpret: panic: called Option::unwrap() on a None value at main.cryo:4:12
+        called from Shapes::first at main.cryo:9
+        called from Shapes::main at main.cryo:14
+
+What the program itself reports of a panic it caught, such as one that ended a
+thread, has them too. A panic raised while another unwinds is reported after
+that one, as `interpret: panic while unwinding: ...`. The calls are known at
+every phase of the MIR and whatever the profile, so they are shown where a
+release build without debug information leaves them out.
+
 A violation is a finding about the program or the compiler, not a refusal: CryoSmith promises programs that never commit one.
 
 ## 8. Coverage

@@ -1,0 +1,95 @@
+///! runtime/debug_info/reading: bytes of a file, read one after another.
+
+namespace CryoRt::DebugInfo::Reading;
+
+/// Some bytes in memory; none where `length` is 0.
+![config(not(no_runtime))]
+type struct Bytes {
+    start:  u64;
+    length: u64;
+
+    static none() -> Bytes { return Bytes { start: 0, length: 0 }; }
+
+    is_none(&this) -> boolean { return this.length == 0; }
+
+    /// `length` of these bytes from `offset` on; none where these end before.
+    part(&this, offset: u64, length: u64) -> Bytes {
+        if (offset > this.length || length > this.length - offset) { return Bytes::none(); }
+        return Bytes { start: this.start + offset, length: length };
+    }
+
+    /// These bytes from `offset` on.
+    after(&this, offset: u64) -> Bytes {
+        return if (offset > this.length) { Bytes::none() } else { this.part(offset, this.length - offset) };
+    }
+}
+
+/// Where a reader stands in some bytes.  A file may hold anything, so no read
+/// goes past the last byte: one that would gives 0, and the reader has `failed`
+/// from then on.
+![config(not(no_runtime))]
+type struct Reader {
+    bytes:  Bytes;
+    at:     u64;
+    failed: boolean;
+
+    static over(bytes: Bytes, at: u64) -> Reader { return Reader { bytes: bytes, at: at, failed: at > bytes.length }; }
+
+    /// Whether there is nothing more to read.
+    is_done(&this) -> boolean { return this.failed || this.at >= this.bytes.length; }
+
+    /// Pass over `count` bytes.
+    skip(mut &this, count: u64) -> void {
+        if (this.failed || count > this.bytes.length - this.at) {
+            this.failed = true;
+            return;
+        }
+        this.at = this.at + count;
+    }
+
+    /// The next `size` bytes, at most 8, as a number, the lowest byte first.
+    number(mut &this, size: u64) -> u64 {
+        const from: u64 = this.at;
+        this.skip(size);
+        if (this.failed) { return 0; }
+        const bytes: u8* = (this.bytes.start + from) as u8*;
+        mut value: u64 = 0;
+        mut i: u64 = 0;
+        while (i < size) {
+            value = value | ((bytes[i] as u64) << (8 * i));
+            i = i + 1;
+        }
+        return value;
+    }
+
+    /// The next number written in groups of seven bits, the lowest first
+    /// (ULEB128).  What does not fit 64 bits is dropped.
+    unsigned(mut &this) -> u64 {
+        mut value: u64 = 0;
+        mut shift: u64 = 0;
+        while (!this.failed) {
+            const byte: u64 = this.number(1);
+            if (shift < 64) { value = value | ((byte & 0x7f) << shift); }
+            shift = shift + 7;
+            if ((byte & 0x80) == 0) { break; }
+        }
+        return value;
+    }
+
+    /// `unsigned`, of a number that may be negative (SLEB128).
+    signed(mut &this) -> i64 {
+        const from: u64 = this.at;
+        const value: u64 = this.unsigned();
+        if (this.failed) { return 0; }
+        const width: u64 = 7 * (this.at - from);
+        if (width >= 64 || ((value >> (width - 1)) & 1) == 0) { return value as i64; }
+        return (value | (0xFFFFFFFFFFFFFFFF << width)) as i64;
+    }
+
+    /// The next text, which a zero byte ends.
+    text(mut &this) -> string {
+        const from: u64 = this.at;
+        while (!this.failed && this.number(1) != 0) { }
+        return if (this.failed) { "" } else { (this.bytes.start + from) as string };
+    }
+}

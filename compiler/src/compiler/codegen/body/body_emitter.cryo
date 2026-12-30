@@ -359,7 +359,9 @@ type struct BodyEmitter {
             match (place.projections[i]) {
                 MirProjection::Dereference => {
                     // A slice is its reference: the two words are all of it.
-                    if (!owner.is_wide_reference()) { at = Held::At(this.loaded(at, held)); }
+                    // The value behind a trait object is likewise reached
+                    // through both of the object's words.
+                    if (!owner.is_wide_reference() && owner.kind != TypeKind::Object) { at = Held::At(this.loaded(at, held)); }
                 }
                 MirProjection::Downcast(chosen) => { variant = Option::Some(chosen); }
                 MirProjection::Field(field) => {
@@ -506,17 +508,20 @@ type struct BodyEmitter {
     /// What the places in the source scope `scope` name the function they are
     /// in.
     function_at(&this, scope: MirScopeId) -> string {
+        return match (this.put_around(scope)) {
+            Option::Some(put) => { this.body.source_scopes[put.index as i64].inside.unwrap().name }
+            Option::None      => { this.name }
+        };
+    }
+
+    /// The scope around `scope`, or itself, that is the body of a function put
+    /// in this one; none for the function's own code.
+    private put_around(&this, scope: MirScopeId) -> Option<MirScopeId> {
         mut at: MirScopeId = scope;
         loop {
             const written: &MirSourceScope = &this.body.source_scopes[at.index as i64];
-            match (written.inside) {
-                Option::Some(name) => { return name; }
-                Option::None       => { }
-            }
-            at = match (written.parent) {
-                Option::Some(parent) => { parent }
-                Option::None         => { return this.name; }
-            };
+            if (written.inside.is_some()) { return Option::Some(at); }
+            at = written.parent?;
         }
     }
 
@@ -588,9 +593,20 @@ type struct BodyEmitter {
     private place_of(mut &this, span: &SourceSpan, scope: MirScopeId, program: mut void*) -> mut void* {
         const from: PastedFrom* = span.placed_by();
         if (from != null && from.is_text) { return this.place_of(&from.call, scope, program); }
-        const called_at: mut void* = if (from == null) { null } else { this.place_of(&from.call, scope, program) };
+        const called_at: mut void* = if (from == null) { this.put_at(scope, program) } else { this.place_of(&from.call, scope, program) };
         return llvm::LLVMDIBuilderCreateDebugLocation(LContext::current().raw, span.start_line, span.start_col,
             this.scope_of(scope, from, program), called_at);
+    }
+
+    /// Where a debugger finds the call that the function around `scope` was put
+    /// in place of; null where that is the function `program` itself.
+    private put_at(mut &this, scope: MirScopeId, program: mut void*) -> mut void* {
+        const at: MirScopeId = match (this.put_around(scope)) {
+            Option::Some(put) => { put }
+            Option::None      => { return null; }
+        };
+        const written: &MirSourceScope = &this.body.source_scopes[at.index as i64];
+        return this.place_of(&written.inside.unwrap().called_at, written.parent.unwrap(), program);
     }
 
     /// What a debugger knows the source scope `scope` of the function
@@ -601,14 +617,19 @@ type struct BodyEmitter {
         const at: i64 = scope.index as i64;
         const written: &MirSourceScope = &this.body.source_scopes[at];
         const outer: MirScopeId = match (written.parent) {
-            Option::Some(parent) => { parent }
-            Option::None         => { return if (pasted == null) { program } else { this.cg.decl.debugged_macro(pasted) }; }
+            Option::Some(parent) if (written.inside.is_none()) => { parent }
+            _                                                  => {
+                if (pasted != null) { return this.cg.decl.debugged_macro(pasted); }
+                return match (&written.inside) {
+                    Option::Some(put) => { this.cg.decl.debugged_put(put.name, written.span) }
+                    Option::None      => { program }
+                };
+            }
         };
         if (written.span.placed_by() != pasted) { return this.scope_of(outer, pasted, program); }
         if (this.scopes[at] == null) {
-            const file: mut void* = if (pasted == null) { this.cg.debug_info.file } else { this.cg.decl.debugged_file(written.span.file) };
             this.scopes[at] = llvm::LLVMDIBuilderCreateLexicalBlock(this.cg.debug_info.builder, this.scope_of(outer, pasted, program),
-                file, written.span.start_line, written.span.start_col);
+                this.cg.decl.debugged_file(written.span.file), written.span.start_line, written.span.start_col);
         }
         return this.scopes[at];
     }

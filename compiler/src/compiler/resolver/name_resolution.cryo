@@ -26,7 +26,7 @@ import compiler::ast::{
     DoWhileStmt, EnumDecl, EnumPattern, EnumVariant, ExpressionNode, ExprKind, ExternBlock, FieldDecl, ForInStmt, FormatStringExpr, FormEntries, ForStmt,
     FunctionDecl, GenericAnnotation, GenericParamDecl, IdentifierExpr, IfExpr, IfStmt, ImplBlock, ImportDecl, ImportStyle, InsertionExpr, IntrinsicDecl, ItemInPass, ItemsOfCode,
     KindKeyword, LambdaExpr, Listed, LoopStmt, MacroDecl, MatchArmNode, MatchExpr, MatchStmt, MemberAccessExpr, MethodDecl, NamedAnnotation, NamedArgumentExpr,
-    NameInPass, NewExpr, Node, NodeId, NodeInPass, ObjectAnnotation, Pattern, PatternBinding, PatternTestExpr, PieceOfCode, PipeExpr, ProgramNode, ProjectionAnnotation,
+    NameInPass, NewExpr, Node, NodeId, NodeInPass, ObjectAnnotation, ObjectForm, Pattern, PatternBinding, PatternTestExpr, PieceOfCode, PipeExpr, ProgramNode, ProjectionAnnotation,
     RangeExpr, ReportedAs, ReturnStmt, RunExpr, ScopeResolutionExpr, SizeofExpr, StaticAssertItem, StaticMatchArmNode, StaticMatchExpr, StaticMatchStmt, Stmt,
     StmtKind, StructDecl, StructExpr, StructPattern, ThreeWayComparisonExpr, TraitBound, TraitDecl, TraitRef, TryExpr, TuplePattern, TypeAliasDecl, TypeAnnotation, UnionDecl, VarDecl,
     Visibility, Walk, WhileStmt, WrittenName, WrittenPath,
@@ -2968,7 +2968,12 @@ type struct NameResolver {
     stamp_type_argument_list(mut &this, args: &[TypeAnnotation*]) -> void {
         for (mut i: i64 = 0; i < args.length(); i++) {
             if (TypeAnnotation::is_inferred(args[i])) { continue; }
-            this.stamp_annotation(args[i]);
+            match (*args[i]) {
+                // What it is an argument of says whether that is a box, once
+                // the body is checked.
+                TypeAnnotation::Object(o) => { this.stamp_object(o); }
+                _                         => { this.stamp_annotation(args[i]); }
+            }
         }
     }
 
@@ -3002,6 +3007,31 @@ type struct NameResolver {
     stamp_type_piece(mut &this, ann: TypeAnnotation*) -> void {
         this.stamp_annotation_tree(ann);
         this.refuse_trait_type(ann, SourceSpan::none(), "", "", "a trait used as a type");
+    }
+
+    private stamp_object(mut &this, o: ObjectAnnotation*) -> void {
+        this.stamp_annotation_tree(o.trait_annotation);
+        this.refuse_object_of_non_trait(o);
+    }
+
+    /// Whether `named` is the box item, whose first argument may be the value
+    /// behind a trait object.
+    private is_box(&this, named: ResSlot) -> boolean {
+        return match (named) {
+            ResSlot::Answered(Res::Def(definition)) => { definition == this.ctx.declared.wellknown(LangItem::Box) }
+            _                                       => { false }
+        };
+    }
+
+    /// Stamp the type arguments `args` of a type, which is the box where it
+    /// `owns` what its first one names.
+    private stamp_arguments_of(mut &this, args: &[TypeAnnotation*], owns: boolean) -> void {
+        for (mut i: i64 = 0; i < args.length(); i++) {
+            match (*args[i]) {
+                TypeAnnotation::Object(o) if (owns && i == 0) => { this.stamp_object(o); }
+                _                                             => { this.stamp_annotation(args[i]); }
+            }
+        }
     }
 
     /// Stamp every `Named` node in a type-annotation tree.
@@ -3039,8 +3069,8 @@ type struct NameResolver {
             // The trait under `virtual` is the one place a trait is written
             // as part of a value's type; anything else there is refused.
             TypeAnnotation::Object(o)      => {
-                this.stamp_annotation_tree(o.trait_annotation);
-                this.refuse_object_of_non_trait(o);
+                this.stamp_object(o);
+                this.refuse_value_unowned(o);
             }
             TypeAnnotation::Array(a)       => {
                 this.stamp_annotation(a.element);
@@ -3097,9 +3127,11 @@ type struct NameResolver {
                     TypeAnnotation::Named(n) if (n.inserted(this.pass) != null) => { this.ctx.resolutions.answer(this.pass.of(n.id), this.given_by_head(&n.path, 0).unwrap()); }
                     _                                                           => { this.stamp_annotation_tree(g.base); }
                 }
-                for (mut i: i64 = 0; i < g.args.length(); i++) {
-                    this.stamp_annotation(g.args[i]);
-                }
+                const owns: boolean = match (*g.base) {
+                    TypeAnnotation::Named(n) => { this.is_box(this.ctx.resolutions.name(this.pass.of(n.id))) }
+                    _                        => { false }
+                };
+                this.stamp_arguments_of(&g.args, owns);
                 this.refuse_type_argument_count(g);
             }
             TypeAnnotation::ImplTrait(imp) => {
@@ -3737,6 +3769,22 @@ type struct NameResolver {
             d = d.at_with_label(path.segments[i].span, "too many type arguments");
             this.ctx.diagnostics.emit(d);
         }
+    }
+
+    /// E0316 at the value behind a trait object, `virtual Shape`, written
+    /// anywhere but as what a box holds: no variable, field or argument can
+    /// be of a size nothing says.
+    private refuse_value_unowned(&this, o: ObjectAnnotation*) -> void {
+        match (o.form) {
+            ObjectForm::Value if (!this.ctx.resolutions.refused(this.pass.of(o.id))) => { }
+            _                                                                        => { return; }
+        }
+        this.ctx.resolutions.refuse(this.pass.of(o.id));
+        const named: string = TypeAnnotation::spell(o.trait_annotation, this.resolver.intern_table);
+        mut d: Diagnostic = Diagnostic::error(ErrorCode::E0316_VIRTUAL_MISUSE,
+            f"`{o.form.spell(named)}` can be a value of any size, so only a `Box` can hold it".into_raw());
+        d = d.at_with_label(o.span, "a value of no known size");
+        this.ctx.diagnostics.emit(d.help(f"write `Box<virtual {named}>` to own the value, or `virtual &{named}` to borrow it".into_raw()));
     }
 
     /// E0316 at an object type whose `virtual` is written on something that

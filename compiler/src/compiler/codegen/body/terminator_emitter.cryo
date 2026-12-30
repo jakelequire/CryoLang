@@ -5,7 +5,7 @@ namespace compiler::codegen::body::terminator_emitter;
 
 import compiler::codegen::{ LBasicBlock, LIntPredicate, llvm, LType, LTypeKind, LValue, SignaturePlan };
 import compiler::codegen::body::{ BodyEmitter, Held };
-import compiler::codegen::ops::{ ExprOps, OverflowOperation };
+import compiler::codegen::ops::{ DeclarationEmitter, ExprOps, OverflowOperation };
 import compiler::diag::{ SourceSpan };
 import compiler::thir::{ BinaryOperation };
 import compiler::mir::{
@@ -342,10 +342,33 @@ implement struct BodyEmitter {
     private release(mut &this, drop: &MirDrop) -> void {
         if (this.instance.needs_release(&drop.place)) {
             const held: TypeRef = this.type_of(&drop.place);
+            if (this.kind_of(held) == TypeKind::VirtualValue) {
+                this.release_behind(drop);
+                return;
+            }
             const given: [LValue] = [this.address_of(this.reach(&drop.place), held)];
             const function_: LValue = this.pending.release(held, this.cg.release_tracer.covering);
             this.invoke(LType { raw: llvm::LLVMGlobalGetValueType(function_.raw) }, function_, &given, drop.unwind);
         }
+        this.go_to(drop.target);
+    }
+
+    /// Release the value behind a trait object by the function its table
+    /// holds, where it owns something.
+    private release_behind(mut &this, drop: &MirDrop) -> void {
+        const object: LValue = this.loaded(this.reach(&drop.place), this.type_of(&drop.place.address()));
+        const word: LType = LType::pointer_to(LType::i8());
+        const function_: LValue = this.cg.decl.object_table_entry(object, DeclarationEmitter::OBJECT_TABLE_RELEASE);
+        const releases: LBasicBlock = LBasicBlock::append(this.function_, "releases");
+        const released: LBasicBlock = LBasicBlock::append(this.function_, "released");
+        const owns: LValue = this.cg.builder.build_icmp(LIntPredicate::NE, function_, LType::const_null(word), "owns");
+        this.cg.builder.build_cond_br(owns, releases, released);
+        this.cg.builder.position_at_end(releases);
+        const given: [LValue] = [this.cg.builder.build_extract_value(object, 0, "object.data")];
+        const taken: [LType] = [word];
+        this.invoke(LType::function_type(LType::void_type(), taken.as_pointer() as mut void*, 1, false), function_, &given, drop.unwind);
+        this.cg.builder.build_br(released);
+        this.cg.builder.position_at_end(released);
         this.go_to(drop.target);
     }
 

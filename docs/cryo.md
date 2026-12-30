@@ -2458,7 +2458,7 @@ function main() -> i32 {
 }
 ```
 
-`panic` takes the place as a `Location`, `panic(message, intrinsics::location())`, and a panic's report names all of it: `panicked at <file>:<line>:<column> in <function>: <message>`, here the file, line and column of `expect_positive(-1)` and the qualified name of `main`.  The checks the compiler inserts (division by zero, a `match` with no arm for its value, an out-of-range index) report their place the same way.  A place with no column leaves it out, and one with no function leaves out `in ...`. In code a macro pasted, the place is the call of the macro that the program writes, and `<function>` goes on to say which macro's code it is and the line there: ``main, from macro `check` at src/tools.cryo:4:9``; `location().function()` answers the same.  Code that is handed to a macro is the caller's: its place is its own line, wherever the macro puts it.
+`panic` takes the place as a `Location`, `panic(message, intrinsics::location())`, and a panic's report names all of it in its first line: `panicked at <file>:<line>:<column> in <function>: <message>`, here the file, line and column of `expect_positive(-1)` and the qualified name of `main`.  The checks the compiler inserts (division by zero, a `match` with no arm for its value, an out-of-range index) report their place the same way.  A place with no column leaves it out, and one with no function leaves out `in ...`. In code a macro pasted, the place is the call of the macro that the program writes, and `<function>` goes on to say which macro's code it is and the line there: ``main, from macro `check` at src/tools.cryo:4:9``; `location().function()` answers the same.  Code that is handed to a macro is the caller's: its place is its own line, wherever the macro puts it.
 
 ### 4.6 Overloading
 
@@ -5202,7 +5202,7 @@ const n: i32 = total([&sq, &r]);                 // 10
 - A value whose implementation is generic converts at the instantiation it has: `&b` with `b: Tank<i64>` and `implement<T> trait Sink for struct Tank<T>` becomes a `virtual mut &Sink` whose table holds `Tank<i64>`'s copies of the methods, and a `Tank<i32>` has a table of its own. So does an implementation written for one instantiation, `implement trait Meter for struct Gauge<i64>`, and the standard library's `String` as a `virtual mut &FormatWrite`.
 - In a generic body, a value whose type names a parameter converts where every copy of the body implements the trait for it: a type parameter whose own bound names the trait at the object's arguments (`s` with `s: &S` and `where S: Shape` becomes a `virtual &Shape`), `This` in a default of that trait itself (`&this` in a default of `Shape`), and the receiver of an implementation of the trait whose methods are checked over parameters - a generic implementation's, or one written for an instantiation. The body is checked once; each copy's object holds the table of the copy's own type. A parameter no bound says implements the trait, one bounded by another trait, and `This` in another trait's default do not convert (`E0315`: "`&T` cannot become `virtual &Shape`: `T` is a type parameter, and no bound in scope says it implements `Shape`", with a help naming the bound to add).
 
-**Supertraits.** The table holds the methods of every supertrait of the object's trait as well, so the value's type must implement each of them, directly or through another supertrait (`E0315`: "`Square` does not implement `Named`, which `Shape` requires, so `&Square` cannot become `virtual &Shape`"). A supertrait's arguments are the ones the subtrait writes on it, with the object's arguments put in for the subtrait's own: an object of `Sized<i64>`, with `type trait Sized<U> : Measure<U>`, needs the value's type to implement `Measure<i64>`. An associated type of a supertrait written without arguments, `type trait Twice : Pick`, is bound by no object of the subtrait, and the value's type may bind it to anything.
+**Supertraits.** The table holds the methods of every supertrait of the object's trait as well, so the value's type must implement each of them, directly or through another supertrait (`E0315`: "`Square` does not implement `Named`, which `Shape` requires, so `&Square` cannot become `virtual &Shape`"). A supertrait's arguments are the ones the subtrait writes on it, with the object's arguments put in for the subtrait's own: an object of `Sized<i64>`, with `type trait Sized<U> : Measure<U>`, needs the value's type to implement `Measure<i64>`. A supertrait that a type has by its parts, `Send` or `Copy`, is asked of the parts here too. An associated type of a supertrait written without arguments, `type trait Twice : Pick`, is bound by no object of the subtrait, and the value's type may bind it to anything.
 
 **Calls.** `s.area()` on an object calls the method its trait or one of its supertraits declares under that name, through the table: the function of the value's type's implementation of the declaring trait at the method's position, or that trait's default where the implementation writes none, with the value's address as its receiver.
 
@@ -9299,7 +9299,7 @@ is refused with `E0900`, which names `CRYO_RUNTIME`.
 A panic - `panic`, a failed `expect` or `unwrap` - ends in the runtime's
 panic funnel, which reports `panicked at <file>:<line>:<column> in <function>:
 <message>` on stderr (no column when it is unknown, no function when it has no
-name). What happens next is the build's panic strategy, `panic = "unwind"` or
+name), and below it the calls that led there ([section 26.3](#263-panics)). What happens next is the build's panic strategy, `panic = "unwind"` or
 `"abort"` in `[compiler]`, or `--panic=unwind|abort` on the command line, which
 takes precedence:
 
@@ -9317,7 +9317,7 @@ takes precedence:
   once. No destructor runs, and `catch_unwind` does not compile.
 - A freestanding build (`no_runtime = true`) always aborts.
 
-The report is one write of one line (cut short, before its newline, past 2047
+The report is one write (its first line cut short, before its newline, past 2047
 bytes), so reports from two threads do not interleave. The process ends once:
 the first panic to reach its exit ends it; a panic on another thread after
 that writes its report and waits for the process to end; a panic on the same
@@ -10012,10 +10012,12 @@ either.
 
 A panic - `panic`, a failed `unwrap`, `expect` or `assert`, `unreachable()`,
 `todo()`, or a failed check the compiler inserts (an index out of bounds, a
-division by zero, a `match` no arm takes) - writes one line to standard error:
+division by zero, a `match` no arm takes) - writes a report to standard error:
+a line that says where it was and why, then one for each call that led there.
 
 ```text
 panicked at <file>:<line>:<column> in <function>: <message>
+    called from <function> at <file>:<line>
 ```
 
 ```cryo
@@ -10041,10 +10043,54 @@ panics because of what its caller passed - `unwrap`, `expect`, `assert`,
 `unreachable`, `todo`, an index `xs[i]`, and every function that rejects an
 argument out of its range - names the line of the call, not a line of its own
 ([section 4.5](#45-intrinsic-functions)). The column is left out where it is not
-known, and `in <function>` where the place has no function. The line is written
+known, and `in <function>` where the place has no function. The report is written
 straight to the standard-error descriptor, not through a buffer, in one write, so
-two threads panicking at once do not interleave their reports; a report longer
+two threads panicking at once do not interleave their reports; a first line longer
 than 2047 bytes is cut short.
+
+The calls start with the one of the function that the first line names, and go out
+from there to `main`, or to where the thread was started:
+
+```cryo
+type struct Player {
+    level: i32;
+
+    load(&this, saved: Option<i32>) -> i32 { return this.level + saved.unwrap(); }   // panics
+}
+
+function open() -> i32 {
+    const player: Player = Player { level: 1 };
+    return player.load(Option::None);
+}
+
+function main() -> i32 {
+    return open();
+}
+```
+
+```text
+panicked at main.cryo:4:66 in main::Player::load: called Option::unwrap() on a None value
+    called from main::open at main.cryo:9
+    called from main::main at main.cryo:13
+```
+
+- A closure has the name of the function it is written in, and so has an `async`
+  function when it goes on after a wait: the one that awaits it comes next. The
+  code of a macro is a call of its own, `called from macro <name>`, where it calls
+  a function that panics.
+- The functions of the standard library in between are shown. Those that panic for
+  the program, such as `unwrap`, are not, and neither is what starts `main`.
+- Of more than 64 calls, those nearest the panic and those the thread started with
+  are shown, with `... 945 more calls ...` between them.
+- A panic that `catch_unwind` stops writes nothing, so no calls either.
+- The names come from the debug information in the program's own file, so a debug
+  build always shows them, and a release build only with `-g`. There the calls of
+  functions put in line are shown too, but the optimizer may leave a call out, or
+  join two so that the line of neither is known. A program without debug
+  information, or whose file is no longer where it was started from, writes the
+  first line alone.
+- A freestanding program writes the first line alone. `__cryo_backtrace()` gives
+  the addresses there ([section 26.7](#267-freestanding-programs)).
 
 A panic ends the process with **exit code 101**, on both systems, unless a catch
 stops it. What happens between the report and the exit is the build's panic

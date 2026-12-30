@@ -263,6 +263,7 @@ with `s` (`i16`). Additional rules:
 | Trait object `virtual &Tr<A>` | `N$L10VirtualRef$L` Tr `_` A ... `$G$G` | `virtual &Shape` -> `N$L10VirtualRef$LN$L5Shape$G$G$G` |
 | Trait object `virtual mut &Tr` | `N$L13VirtualMutRef$L` Tr ... `$G$G` | `virtual mut &Shape` -> `N$L13VirtualMutRef$LN$L5Shape$G$G$G` |
 | Trait object `virtual Tr*` | `N$L10VirtualPtr$L` Tr ... `$G$G`      | `virtual Shape*` -> `N$L10VirtualPtr$LN$L5Shape$G$G$G` |
+| Value behind a trait object `virtual Tr` | `N$L7Virtual$L` Tr ... `$G$G` | `virtual Shape` -> `N$L7Virtual$LN$L5Shape$G$G$G` |
 
 Notes:
 
