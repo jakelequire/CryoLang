@@ -27,6 +27,7 @@ namespace std::core::fmt::specification;
 
 import std::core::cmp;
 import std::core::iter::{ Iterator };
+import std::core::mem;
 import std::core::option::{ Option };
 import std::core::pair::{ Pair };
 import std::core::primitives;
@@ -35,7 +36,7 @@ import std::core::slice::{ Slice };
 import std::core::str::{ Str };
 import std::core::fmt::display::{ Display, Formatter };
 import std::core::fmt::error::{ FormatError };
-import std::core::fmt::float::{ DEFAULT_DECIMALS, F64_MAX_DIGITS };
+import std::core::fmt::float::{ DEFAULT_DECIMALS, round_up, write_exponent };
 import std::core::fmt::write::{ FormatWrite };
 
 /// No radix: format the value in its natural (decimal / Display) form.
@@ -149,42 +150,60 @@ internal type struct FormatSpec {
 
     /// Write a whole number that is not negative.
     internal write_unsigned(&this, f: mut &Formatter, value: u64) -> Result<(), FormatError> {
-        if (this.scientific) { return this.write_float(f, value as f64, false); }
         mut bytes: [u8; NUMBER_BYTES] = [0; NUMBER_BYTES];
         const out: mut u8* = &bytes[0];
         const head: i64 = this.write_head(out, false);
-        return this.write_number(f, &NumberText::whole(out, head + this.write_digits(out + head, value), head));
+        return this.write_number(f, &this.whole_text(out, this.write_digits(out + head, value), head));
     }
 
     /// Write a signed whole number, `bits` its two's-complement bits at its own
     /// width: a radix writes those, without a sign, so `-1i8` in hex is `ff`.
     internal write_signed(&this, f: mut &Formatter, value: i64, bits: u64) -> Result<(), FormatError> {
-        if (this.scientific) { return this.write_float(f, value as f64, false); }
         if (value >= 0 || this.radix != RADIX_NONE) { return this.write_unsigned(f, bits); }
         mut bytes: [u8; NUMBER_BYTES] = [0; NUMBER_BYTES];
         const out: mut u8* = &bytes[0];
         const head: i64 = this.write_head(out, true);
         // Negated as bits: the magnitude of the smallest value is no `i64`.
-        return this.write_number(f, &NumberText::whole(out, head + this.write_digits(out + head, (value as u64).wrapping_negate()), head));
+        return this.write_number(f, &this.whole_text(out, this.write_digits(out + head, (value as u64).wrapping_negate()), head));
     }
 
     /// Write a 128-bit number of the bits `bits`, one below zero when
     /// `is_negative`.
     internal write_wide(&this, f: mut &Formatter, bits: u128, is_negative: boolean) -> Result<(), FormatError> {
         const magnitude: u128 = if (is_negative) { bits.wrapping_negate() } else { bits };
-        if (this.scientific) {
-            const size: f64 = magnitude as f64;
-            return this.write_float(f, if (is_negative) { -size } else { size }, false);
-        }
         mut bytes: [u8; NUMBER_BYTES] = [0; NUMBER_BYTES];
         const out: mut u8* = &bytes[0];
         const head: i64 = this.write_head(out, is_negative);
         const digits: i64 = if (this.radix == RADIX_NONE) {
-            magnitude.to_decimal_buffer(out + head)
+            if (this.scientific) { write_nearest_wide(out + head, magnitude) } else { magnitude.to_decimal_buffer(out + head) }
         } else {
             this.write_wide_digits(out + head, bits)
         };
-        return this.write_number(f, &NumberText::whole(out, head + digits, head));
+        return this.write_number(f, &this.whole_text(out, digits, head));
+    }
+
+    /// The text of a whole number whose `count` digits stand after the `head`
+    /// bytes at `out`. The scientific form is made of those digits, never of
+    /// the number as a float, so a program that writes no float brings in no
+    /// code that computes with one, which a kernel built without the float
+    /// unit could not link.
+    private whole_text(&this, out: mut u8*, count: i64, head: i64) -> NumberText {
+        if (!this.scientific) { return NumberText::whole(out, head + count, head); }
+        const digits: mut u8* = out + head;
+        const places: i64 = if (this.has_precision) { this.precision } else { DEFAULT_DECIMALS };
+        const written: i64 = cmp::min(cmp::min(places, SCIENTIFIC_DECIMALS), count - 1);
+        mut power: i64 = count - 1;
+        // The first digit left out rounds, a half up; a carry out of the
+        // first digit leaves one more digit, all but the first of them zeros.
+        if (written < count - 1 && digits[written + 1] >= 0x35 && round_up(digits, written + 1) > written + 1) { power += 1; }   // '5'
+        mut cursor: i64 = head + 1;
+        if (places > 0) {
+            mem::copy_overlapping(digits + 2, digits + 1, written as u64);
+            digits[1] = 0x2E;   // '.'
+            cursor = head + 2 + written;
+        }
+        const length: i64 = cursor + write_exponent(out + cursor, power, 1);
+        return NumberText { bytes: out, length: length, head: head, zeros_at: cursor, zeros: places - written };
     }
 
     /// Write a float. With a precision, that many decimals; without, the form
@@ -307,6 +326,7 @@ internal type struct FormatSpec {
         if (this.radix == RADIX_HEX_UPPER) { return value.to_hex_upper_buffer(out); }
         if (this.radix == RADIX_OCT)       { return value.to_octal_buffer(out); }
         if (this.radix == RADIX_BIN)       { return value.to_binary_buffer(out); }
+        if (this.scientific)               { return write_nearest(out, value); }
         return value.to_decimal_buffer(out);
     }
 
@@ -325,6 +345,41 @@ internal type struct FormatSpec {
         }
         return count;
     }
+}
+
+/// `value` as the `f64` nearest it, a tie to the one with an even mantissa,
+/// computed on whole numbers. The greatest values are nearest `2^128`, which
+/// is given as 0.
+private function nearest_float(value: u128) -> u128 {
+    const bits: u32 = 128 - value.leading_zeros();
+    if (bits <= F64_MANTISSA_BITS) { return value; }
+    const unit: u128 = (1 as u128) << (bits - F64_MANTISSA_BITS);
+    const rest: u128 = value & (unit - 1);
+    const below: u128 = value - rest;
+    const half: u128 = unit >> 1;
+    if (rest < half || (rest == half && (below & unit) == 0)) { return below; }
+    return below.wrapping_add(unit);
+}
+
+/// Write the decimal digits of the `f64` nearest `value` to `out`; how many.
+/// Those of `2^64`, which no `u64` holds, are the greatest one's with the last
+/// one more. Apart from `write_nearest_wide`, since dividing a `u128` calls a
+/// function a program without the C library may lack.
+private function write_nearest(out: mut u8*, value: u64) -> i64 {
+    const nearest: u128 = nearest_float(value as u128);
+    if (nearest <= u64::MAX as u128) { return (nearest as u64).to_decimal_buffer(out); }
+    const count: i64 = u64::MAX.to_decimal_buffer(out);
+    out[count - 1] += 1;
+    return count;
+}
+
+/// `write_nearest` of a 128-bit number.
+private function write_nearest_wide(out: mut u8*, value: u128) -> i64 {
+    const nearest: u128 = nearest_float(value);
+    if (nearest != 0 || value == 0) { return nearest.to_decimal_buffer(out); }
+    const count: i64 = u128::MAX.to_decimal_buffer(out);
+    out[count - 1] += 1;
+    return count;
 }
 
 /// True for the alignment sigils `<` `>` `^`.
@@ -353,6 +408,9 @@ private const EXACT_DECIMALS: i64 = 1074;
 /// The bytes a float with that many decimals needs at most: two signs, 309
 /// digits before the point and one more where rounding carries, and the point.
 private const EXACT_FLOAT_BYTES: i64 = 1392;
+
+/// The bits an `f64` keeps of a whole number, its first one included.
+private const F64_MANTISSA_BITS: u32 = 53;
 
 /// The decimals after which the scientific form has only zeros.
 private const SCIENTIFIC_DECIMALS: i64 = 17;
