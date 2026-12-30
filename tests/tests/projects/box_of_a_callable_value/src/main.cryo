@@ -1,0 +1,141 @@
+// A `Box<virtual (i32) -> i32>` keeps any value called with an `i32` that gives
+// one: a closure with what it owns, a lambda that keeps nothing, or a named
+// function.  It goes in a field, a list, a map, a variant, a result, and is
+// called as a function is.
+namespace Main;
+
+import std::alloc::box::{ Box };
+import std::collections::hashmap::{ HashMap };
+import std::core::intrinsics;
+import std::core::marker::{ Send };
+import std::core::panic_unwind::{ catch_unwind };
+import std::fmt::{ println };
+
+type struct Loud { name: string; }
+implement trait Drop for struct Loud { drop(mut &this) -> void { println(f"released {this.name}"); } }
+
+type struct Button {
+    on_click: Box<virtual (i32) -> i32>;
+    press(&this, at: i32) -> i32 { return this.on_click(at); }
+}
+
+type enum Act { Do(Box<virtual () -> i64>); Nothing; }
+type struct Large { a: i64; b: i64; c: i64; d: i64; }
+type trait Shape { area(&this) -> i32; }
+type struct Square { side: i32; }
+implement trait Shape for struct Square { area(&this) -> i32 { return this.side * this.side; } }
+
+function twice(x: i32) -> i32 { return x * 2; }
+function large(x: i64) -> Large { return Large { a: x, b: x + 1, c: x + 2, d: x + 3 }; }
+function several(a: i32, b: Large, c: string, d: f64) -> Large {
+    println(f"several {a} {b.d} {c} {d}");
+    return Large { a: b.d, b: b.c, c: b.b, d: b.a };
+}
+
+function adder(by: i32) -> Box<virtual (i32) -> i32> { return Box::new(move (x: i32) -> i32 { return x + by; }); }
+function kept<F>(f: F) -> Box<virtual (i32) -> i32> where F: (i32) -> i32 { return Box::new(f); }
+function composed<A, B, C>(f: Box<virtual (A) -> B>, g: Box<virtual (B) -> C>) -> Box<virtual (A) -> C> {
+    return Box::new(move (x: A) -> C { return g(f(x)); });
+}
+function applied<F>(f: F, x: i32) -> i32 where F: (i32) -> i32 { return f(x); }
+function lent(f: virtual &(i32) -> i32, x: i32) -> i32 { return f(x); }
+function area(shape: virtual &Shape) -> i32 { return shape.area(); }
+function area_owned(shape: Box<virtual Shape>) -> i32 { return shape.area(); }
+
+function fields_and_lists() -> void {
+    const loud: Loud = Loud { name: "capture" };
+    const clicked: Box<virtual (i32) -> i32> = Box::new(move (x: i32) -> i32 { println(f"in {loud.name}"); return x + 1; });
+    println(f"called {clicked(3)} {(*clicked)(4)}");
+    const button: Button = Button { on_click: clicked };
+    println(f"field {button.on_click(10)} {button.press(20)}");
+
+    mut all: [Box<virtual (i32) -> i32>] = [Box::new(twice)];
+    all.push(Box::new((x: i32) -> i32 { return x - 1; }));
+    all.push(adder(100));
+    all.push(kept(twice));
+    all.push(kept((x: i32) -> i32 { return x * x; }));
+    for (f in all.iterate_references()) { println(f"list {f(7)}"); }
+    println(f"element {all[2](1)}");
+
+    mut by_name: HashMap<String, Box<virtual (i32) -> i32>> = HashMap::new();
+    const loud_too: Loud = Loud { name: "map capture" };
+    by_name.insert("own".to_string(), Box::new(move (x: i32) -> i32 { return x + loud_too.name.length() as i32; }));
+    by_name.insert("named".to_string(), Box::new(twice));
+    if (const Option::Some(f) = by_name.get_reference(&"own".to_string())) { println(f"map {f(1)}"); }
+    if (const Option::Some(f) = by_name.get_reference(&"named".to_string())) { println(f"map {f(1)}"); }
+
+    const acts: [Act] = [Act::Do(Box::new(() -> i64 { return 5; })), Act::Nothing];
+    for (act in acts.iterate_references()) {
+        match (act) {
+            Act::Do(f)   => { println(f"variant {f()}"); }
+            Act::Nothing => { println("variant nothing"); }
+        }
+    }
+    mut slot: Box<virtual (i32) -> i32> = Box::new(twice);
+    const replaced: Loud = Loud { name: "replaced" };
+    slot = Box::new(move (x: i32) -> i32 { return x + replaced.name.length() as i32; });
+    println(f"assigned {slot(1)}");
+    slot = Box::new((x: i32) -> i32 { return x + 5; });
+    println(f"assigned {slot(1)}");
+}
+
+function shapes_of_calls() -> void {
+    const by_result: Box<virtual (i64) -> Large> = Box::new(large);
+    const times: i64 = 5;
+    const by_closure: Box<virtual (i64) -> Large> = Box::new(move (x: i64) -> Large { return large(x * times); });
+    println(f"result {by_result(1).d} {by_closure(2).c}");
+    const mixed: Box<virtual (i32, Large, string, f64) -> Large> = Box::new(several);
+    const turned: Large = mixed(1, large(1), "text", 1.5);
+    println(f"mixed {turned.a} {turned.d}");
+    const taking: Box<virtual (Loud) -> void> = Box::new((given: Loud) -> void { println(f"given {given.name}"); });
+    taking(Loud { name: "argument" });
+    const curried: Box<virtual (i32) -> Box<virtual (i32) -> i32>> = Box::new((a: i32) -> Box<virtual (i32) -> i32> {
+        return Box::new(move (b: i32) -> i32 { return a - b; });
+    });
+    println(f"curried {curried(9)(4)}");
+    const worded: Box<virtual (i32) -> string> = composed::<i32, i32, string>(Box::new(twice), Box::new((x: i32) -> string {
+        return if (x > 10) { "big" } else { "small" };
+    }));
+    println(f"composed {worded(4)} {worded(6)}");
+    const pointer: Box<(i32) -> i32> = Box::new(twice);
+    println(f"pointer {pointer(21)}");
+}
+
+function lent_ones() -> void {
+    const loud: Loud = Loud { name: "borrowed" };
+    const uses = (x: i32) -> i32 { return x + loud.name.length() as i32; };
+    println(f"lent {lent(&uses, 1)} {lent(&twice, 1)}");
+    const owner: Box<virtual (i32) -> i32> = adder(3);
+    println(f"lent {lent(&*owner, 1)} {applied(&*owner, 2)} {applied((x: i32) -> i32 { return owner(x) * 2; }, 1)}");
+}
+
+function sent_ones() -> void {
+    const shape: Box<virtual Shape + Send> = Box::new(Square { side: 3 });
+    const same: Box<virtual Shape> = Box::new(Square { side: 4 });
+    println(f"sent {area(&*shape)} {shape.area()} {same.area()}");
+    println(f"sent {area_owned(shape)}");
+    const by: String = "four".to_string();
+    const called: Box<virtual (i32) -> i32 + Send> = Box::new(move (x: i32) -> i32 { return x * by.length() as i32; });
+    println(f"sent {called(2)} {lent(&*called, 3)}");
+    const unmarked: Box<virtual (i32) -> i32> = called;
+    println(f"sent {unmarked(4)}");
+}
+
+function fails() -> i32 {
+    const loud: Loud = Loud { name: "kept by a panic" };
+    const failing: Box<virtual (i32) -> i32> = Box::new(move (x: i32) -> i32 {
+        if (loud.name.length() > 0) { panic("failing", intrinsics::location()); }
+        return x;
+    });
+    return failing(1);
+}
+
+function main() -> i32 {
+    fields_and_lists();
+    shapes_of_calls();
+    lent_ones();
+    sent_ones();
+    const caught = catch_unwind(fails);
+    println(f"caught {caught.is_err()}");
+    return 0;
+}

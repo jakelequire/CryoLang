@@ -842,7 +842,8 @@ The refusal's help shows the callable-bounded form of the parameter. A slot of
 function type cannot hold a capturing closure either: a variable, field, array
 element or variant payload typed `(Args) -> Ret`, a place of that type assigned
 to, and a function returning one are each refused where the capturing closure
-meets them (**E0458**). A variable with no annotation takes the closure's own
+meets them (**E0458**). A `Box<virtual (Args) -> Ret>` holds one and owns what it
+captures ([section 10.7](#107-trait-objects)). A variable with no annotation takes the closure's own
 type and holds it, which the variable's fix applies:
 
 ```cryo
@@ -5223,9 +5224,58 @@ function main() -> i32 {
 - A `Box<virtual Shape>` does not become a `Box<Square>` again, nor a box of a supertrait (`E0200`).
 - The two sides of a conditional and the arms of a `match` have one type before it is converted, as for the borrowed forms: make each a `Box<virtual Shape>` by itself, in a function that returns one or in a variable.
 
+**A box that owns a callable.** A function type may be written in the trait's place. `Box<virtual (i32) -> i32>` owns any value that is called with an `i32` and gives one: a closure with what it captures, a lambda that captures nothing, or a named function. All of them have one type then, so a field, a list or a map can hold them, and a function can return one:
+
+```cryo
+import std::alloc::box::{ Box };
+
+type struct Button { on_click: Box<virtual (i32) -> i32>; }
+
+function twice(x: i32) -> i32 { return x * 2; }
+function adder(by: i32) -> Box<virtual (i32) -> i32> {
+    return Box::new(move (x: i32) -> i32 { return x + by; });
+}
+
+function main() -> i32 {
+    const button: Button = Button { on_click: adder(10) };
+    const all: [Box<virtual (i32) -> i32>] = [Box::new(twice), adder(1)];
+    mut sum: i32 = button.on_click(5);            // 15
+    for (f in all.iterate_references()) { sum += f(3); }
+    return sum;                                   // 15 + 6 + 4 = 25
+}
+```
+
+- It is called as a function is, `f(3)`, and in a field as a function-typed field is, `button.on_click(5)`. So is any other value whose `Deref` leads to something that is called, a `Box<(i32) -> i32>` for one. A value that is called itself is not read through `Deref`.
+- The value must be called exactly as the type says (`E0315`: "`(i64) -> i32` is not called as `(i32) -> i32`, so `Box<(i64) -> i32>` cannot become `Box<virtual (i32) -> i32>`"). In a generic function a callable bound says it, `where F: (i32) -> i32`.
+- What goes in must borrow nothing, as for a trait. A closure written without `move` borrows each captured value that is not `Copy`, so one that captures such a value is refused (`E0315`: "this closure borrows what it uses, so it cannot become `Box<virtual () -> i64>`"); write it with `move`. A call that does not keep the closure can take it lent, as a `virtual &(i32) -> i32`, which any closure can be, and which `&*f` makes of a box.
+- The pointer form puts the function type in parentheses, `virtual ((i32) -> i32)*`: without them the `*` belongs to the result.
+- An object of a function type satisfies a callable bound of the same signature, so `&*f` goes to a parameter of type `F` with `where F: (i32) -> i32`. It has no methods. It is not a function pointer and is not given where `(i32) -> i32` or a C callback is wanted.
+
+**A box that can go to another thread.** `Box<virtual Shape + Send>` and `Box<virtual (i32) -> i32 + Send>` own a value that is `Send` too, so the box is `Send` whatever its trait requires. That is what a closure needs to go with a task or a thread:
+
+```cryo
+import std::alloc::box::{ Box };
+import std::core::marker::{ Send };
+import std::future::{ JoinHandle, Task };
+
+type struct Job { run: Box<virtual (i32) -> i32 + Send>; }
+
+async function work(job: Job) -> i32 { return job.run(2); }
+
+async function main() -> i32 {
+    const by: i32 = 21;
+    const task: JoinHandle<i32> = Task::spawn(work(Job { run: Box::new(move (x: i32) -> i32 { return x * by; }) }));
+    return (await task).unwrap();                 // 42
+}
+```
+
+- What goes in must be `Send` (`E0315`: "this closure is not `Send`, so it cannot become `Box<virtual () -> i32 + Send>`"). A type parameter needs the bound, and a value made of parameters is asked in each copy.
+- `Send` is the only trait that may follow (`E0316`), and only where the value is owned: `virtual &Shape` is written without it. For two traits of your own, declare one that inherits from both.
+- A `Box<virtual Shape + Send>` becomes a `Box<virtual Shape>` where one is expected, and `&*shape` of it a `virtual &Shape`. A box that does not say `Send` never becomes one that does (`E0200`).
+
 **Type arguments.** The trait's arguments are written after its name, `virtual &Conv<i64>`: its type parameters first, then its associated types, each in the order the trait declares it, so `virtual mut &Iterator<i32>` binds `Iterator`'s `Item`. An object writes one argument for each of them, no more and no fewer (`E0317`, the wrong number of trait arguments, as for a bound that writes too many: "`Iterator` takes 1 type argument in an object type, and 0 are written"). A generic function's parameter is inferred through an object's arguments as through an instantiation's.
 
-**Conversion.** A value becomes an object wherever it is checked against a declared object type - an initializer, an assignment, a return, a struct-literal field, an array element, and an argument, whatever the call's callee is: a function, a method, a function value held in a local or computed by an expression, or an enum variant whose payload is the object: `&c` becomes a `virtual &Shape` or a `virtual mut &Shape`, as it becomes a `&Circle` or a `mut &Circle` parameter; a pointer `c_ptr: Circle*` becomes a `virtual Shape*`. The object holds the value's address and the table of its type's implementation of the trait. An object converts to no other object, a reference to no `virtual Shape*`, and a pointer to no borrowed object (`E0200`).
+**Conversion.** A value becomes an object wherever it is checked against a declared object type - an initializer, an assignment, a return, a struct-literal field, an array element, and an argument, whatever the call's callee is: a function, a method, a function value held in a local or computed by an expression, or an enum variant whose payload is the object: `&c` becomes a `virtual &Shape` or a `virtual mut &Shape`, as it becomes a `&Circle` or a `mut &Circle` parameter; a pointer `c_ptr: Circle*` becomes a `virtual Shape*`. The object holds the value's address and the table of its type's implementation of the trait. An object converts to no other object, but for one that requires `Send` to the same one that does not; a reference to no `virtual Shape*`, and a pointer to no borrowed object (`E0200`).
 
 - The value's type must implement the trait, at the object's arguments: its implementation's trait arguments and associated types must be the ones the object writes (`E0315`: "`Square` does not implement `Shape`, so `&Square` cannot become `virtual &Shape`"; "`Square` does not implement `Conv<i32>`, ..." for a `Square` implementing only `Conv<i64>`).
 - A value whose implementation is generic converts at the instantiation it has: `&b` with `b: Tank<i64>` and `implement<T> trait Sink for struct Tank<T>` becomes a `virtual mut &Sink` whose table holds `Tank<i64>`'s copies of the methods, and a `Tank<i32>` has a table of its own. So does an implementation written for one instantiation, `implement trait Meter for struct Gauge<i64>`, and the standard library's `String` as a `virtual mut &FormatWrite`.

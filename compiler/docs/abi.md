@@ -114,6 +114,16 @@ trait, which may be in another module, or that implementation's copy of
 the trait's default, and null for a method that cannot be called through
 an object.  A `null` `virtual T*` has both words null.
 
+The table behind an object of a function type, `virtual (i32) -> i32`, is
+`C$vf$<type>`, with the same first three words and then one more: a
+function that takes the value's address and then what the function type
+does.  For a closure it is the closure's own call, which takes the
+address of what the closure keeps.  For a function pointer it is a
+function internal to the table's module, `__cryo.table.` then the
+table's symbol, that calls the function at the address.  An object that
+requires `Send` as well has the same table and words as one that does
+not.
+
 For `type trait Named { name(&this) -> string; }` and
 `type trait Shape : Named { area(&this) -> i32; scale(mut &this, by: i32) -> void; }`,
 the table behind a `virtual &Shape` holding a `Circle` is:

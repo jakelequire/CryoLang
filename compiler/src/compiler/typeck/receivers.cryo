@@ -59,6 +59,9 @@ type enum DerefAnswer {
 implement struct BodyChecker {
     // ---- Through Deref ----
 
+    /// How many reads through `Deref` lead from a value to what is asked of it.
+    const MOST_READS: i64 = 6;
+
     /// The steps from a value of type `value` to its `Deref` target.
     read_by_deref(&this, value: TypeRef) -> DerefAnswer {
         return match (this.method_of_item(LangItem::DerefDeref, value, &[], &[], &[])) {
@@ -88,10 +91,44 @@ implement struct BodyChecker {
                 const position: i64 = shape.position(name);
                 if (position < 0) { return this.waits_for_field(&shape, name); }
                 const held: TypeRef = this.called_as(shape.field_type(this.ctx, position));
-                !is_called || this.is_unsettled(held) || this.signature_rules().function(held) != null
+                !is_called || this.is_unsettled(held) || this.signature_rules().function(held) != null || (match (this.called_through_deref(held)) {
+                    Option::Some(reached) => { !reached.steps.is_empty() }
+                    Option::None          => { true }
+                })
             }
             Option::None => { false }
         };
+    }
+
+    /// Read `reached` on through its `Deref`.  Whether it does; none where
+    /// that is not decided here.
+    private read_on(&this, reached: mut &ReachedValue) -> Option<boolean> {
+        if (!this.is_of_declared_kind(reached.value) || !this.dereferences(reached.value)) { return Option::Some(false); }
+        return match (this.read_by_deref(reached.value)) {
+            DerefAnswer::Reads(steps) => {
+                const target: TypeRef = steps[steps.length() - 1].gives;
+                reached.value = this.checker.behind_indirections(target);
+                reached.steps.append(&steps);
+                reached.steps.append(&this.steps_to(target, reached.value));
+                Option::Some(true)
+            }
+            DerefAnswer::Waits        => { Option::None }
+            DerefAnswer::None         => { Option::Some(false) }
+        };
+    }
+
+    /// The nearest that a value of type `value`, which is not called itself,
+    /// reads through `Deref` and is: a function, a closure, or an object of a
+    /// function type.  `value` itself, by no steps, where none is; none where
+    /// that is not decided here.
+    called_through_deref(&this, value: TypeRef) -> Option<ReachedValue> {
+        const held: TypeRef = this.checker.behind_indirections(value);
+        mut reached: ReachedValue = ReachedValue { value: held, steps: this.steps_to(value, held) };
+        for (mut i: i64 = 0; i < BodyChecker::MOST_READS; i++) {
+            if (!this.read_on(&reached)?) { break; }
+            if (this.signature_rules().function(this.called_as(reached.value)) != null) { return Option::Some(reached); }
+        }
+        return Option::Some(ReachedValue { value: value, steps: [] });
     }
 
     /// What has the member `name` of a value of type `value`, one that is
@@ -99,21 +136,10 @@ implement struct BodyChecker {
     /// through `Deref` that has it.  Itself where neither does; none where
     /// that is not decided here.
     having_member(&this, value: TypeRef, name: SymbolStr, is_called: boolean) -> Option<ReachedValue> {
-        const most_reads: i64 = 6;
         mut reached: ReachedValue = ReachedValue { value: value, steps: [] };
-        for (mut i: i64 = 0; i <= most_reads; i++) {
+        for (mut i: i64 = 0; i <= BodyChecker::MOST_READS; i++) {
             if (this.has_member(reached.value, name, is_called)) { return Option::Some(reached); }
-            if (!this.is_of_declared_kind(reached.value) || !this.dereferences(reached.value)) { break; }
-            match (this.read_by_deref(reached.value)) {
-                DerefAnswer::Reads(steps) => {
-                    const target: TypeRef = steps[steps.length() - 1].gives;
-                    reached.value = this.checker.behind_indirections(target);
-                    reached.steps.append(&steps);
-                    reached.steps.append(&this.steps_to(target, reached.value));
-                }
-                DerefAnswer::Waits => { return Option::None; }
-                DerefAnswer::None  => { break; }
-            }
+            if (!this.read_on(&reached)?) { break; }
         }
         return Option::Some(ReachedValue { value: value, steps: [] });
     }

@@ -7,8 +7,8 @@
 namespace compiler::typeck::objects;
 
 import compiler::diag::{ Applicability, Diagnostic, ErrorCode, SourceSpan };
-import compiler::typeck::{ BoundPlace, BoundRefusals, CompilationContext };
-import compiler::names::{ DefId };
+import compiler::typeck::{ BoundPlace, BoundRefusals, ClosureRefusals, CompilationContext };
+import compiler::names::{ DefId, LangItem };
 import compiler::types::{ ObjectType, OwnershipQuery, TypeRef };
 import std::collections::string::{ String };
 
@@ -27,11 +27,22 @@ type struct ObjectRefusals {
 
     private shown(&this, ty: TypeRef) -> string { return this.ctx.type_resolver.message_display(ty); }
 
-    /// The trait of `wanted`'s object, at the arguments the object names.
+    /// The trait of `wanted`'s object, at the arguments the object names, or
+    /// its function type.
     private trait_shown(&this, wanted: &ObjectWanted) -> string {
         const object: ObjectType* = wanted.object;
+        match (object.called_as()) {
+            Option::Some(signature) => { return this.shown(signature); }
+            Option::None            => { }
+        }
         if (this.ctx.type_arena.lookup(object.trait_type) == null) { return this.shown(wanted.to); }
         return this.ctx.type_resolver.trait_message_display(object.trait_type, &object.args);
+    }
+
+    /// What a value behind `wanted`'s object does: it implements the trait, or
+    /// is called as the function type.
+    private does(&this, wanted: &ObjectWanted) -> String {
+        return if (wanted.object.called_as().is_some()) { f"is called as `{this.trait_shown(wanted)}`" } else { f"implements `{this.trait_shown(wanted)}`" };
     }
 
     private refuse(&this, message: String, span: SourceSpan) -> void {
@@ -50,7 +61,7 @@ type struct ObjectRefusals {
     /// Refuse a value at `span` whose type names a type parameter, so that
     /// each copy of the body has an implementation for it or has none.
     not_known(&this, wanted: &ObjectWanted, span: SourceSpan) -> void {
-        this.refuse(f"`{this.shown(wanted.from)}` cannot become `{this.shown(wanted.to)}`: `{this.shown(wanted.value)}` names a type parameter, so whether it implements `{this.trait_shown(wanted)}` is not known here", span);
+        this.refuse(f"`{this.shown(wanted.from)}` cannot become `{this.shown(wanted.to)}`: `{this.shown(wanted.value)}` names a type parameter, so whether it {this.does(wanted)} is not known here", span);
     }
 
     /// Refuse a value at `span` whose type is a type parameter no bound
@@ -60,7 +71,7 @@ type struct ObjectRefusals {
         const value: string = this.shown(wanted.value);
         const required: string = this.trait_shown(wanted);
         mut refusal: Diagnostic = Diagnostic::error(ErrorCode::E0315_OBJECT_CONVERSION,
-            f"`{this.shown(wanted.from)}` cannot become `{this.shown(wanted.to)}`: `{value}` is a type parameter, and no bound in scope says it implements `{required}`").at(span);
+            f"`{this.shown(wanted.from)}` cannot become `{this.shown(wanted.to)}`: `{value}` is a type parameter, and no bound in scope says it {this.does(wanted)}").at(span);
         match (place) {
             Option::Some(written) => {
                 const bounds: BoundRefusals = BoundRefusals { ctx: this.ctx };
@@ -71,9 +82,11 @@ type struct ObjectRefusals {
         this.ctx.diagnostics.emit(refusal);
     }
 
-    /// Refuse a value at `span` whose type does not implement the trait.
+    /// Refuse a value at `span` whose type does not implement the trait, or is
+    /// not called as the function type.
     not_implemented(&this, wanted: &ObjectWanted, span: SourceSpan) -> void {
-        this.refuse_lack(wanted, f"`{this.shown(wanted.value)}` does not implement `{this.trait_shown(wanted)}`, so `{this.shown(wanted.from)}` cannot become `{this.shown(wanted.to)}`", span);
+        const lacks: string = if (wanted.object.called_as().is_some()) { "is not called as" } else { "does not implement" };
+        this.refuse_lack(wanted, f"`{this.shown(wanted.value)}` {lacks} `{this.trait_shown(wanted)}`, so `{this.shown(wanted.from)}` cannot become `{this.shown(wanted.to)}`", span);
     }
 
     /// Refuse a value at `span` that a box would own and that holds a
@@ -84,12 +97,52 @@ type struct ObjectRefusals {
             Option::Some(found) => { found }
             Option::None        => { return false; }
         };
+        if ((ClosureRefusals { ctx: this.ctx }).is_closure(wanted.value)) {
+            this.ctx.diagnostics.emit(Diagnostic::error(ErrorCode::E0315_OBJECT_CONVERSION,
+                f"this closure borrows what it uses, so it cannot become `{this.shown(wanted.to)}`: a box that hides what it owns takes no value that borrows").at(span)
+                .help(f"write the closure with `move`, so that it owns what it uses, or lend it as `virtual &{this.trait_shown(wanted)}`"));
+            return true;
+        }
         const value: string = this.shown(wanted.value);
         const reason: String = if (borrow == wanted.value) { f"`{value}` borrows" } else { f"`{value}` holds a `{this.shown(borrow)}`" };
         const refusal: Diagnostic = Diagnostic::error(ErrorCode::E0315_OBJECT_CONVERSION,
             f"`{this.shown(wanted.from)}` cannot become `{this.shown(wanted.to)}`: {reason}, and a box that hides what it owns takes no value that borrows").at(span);
         this.ctx.diagnostics.emit(refusal.help(f"let `{value}` own what it uses, or lend it as `virtual &{this.trait_shown(wanted)}`"));
         return true;
+    }
+
+    /// Refuse a value at `span` that is not `Send` where the object says its
+    /// value is.  Whether it was refused.
+    lacks_send(&this, wanted: &ObjectWanted, span: SourceSpan) -> boolean {
+        const send: DefId = this.ctx.declared.wellknown(LangItem::Send);
+        if (!wanted.object.is_sendable || this.ctx.traits().has_at(wanted.value, send, &[], &[])) { return false; }
+        this.not_sendable(wanted, &Option::None, span);
+        return true;
+    }
+
+    /// Refuse a value at `span` that is not `Send`, or a type parameter no
+    /// bound says is.  `place` is where that bound goes, where one can be
+    /// written.
+    not_sendable(&this, wanted: &ObjectWanted, place: &Option<BoundPlace>, span: SourceSpan) -> void {
+        const value: string = this.shown(wanted.value);
+        const is_closure: boolean = (ClosureRefusals { ctx: this.ctx }).is_closure(wanted.value);
+        const subject: String = if (is_closure) { String::from("this closure") } else { f"`{value}`" };
+        const refusal: Diagnostic = Diagnostic::error(ErrorCode::E0315_OBJECT_CONVERSION, match (place) {
+            Option::Some(_) => { f"`{this.shown(wanted.from)}` cannot become `{this.shown(wanted.to)}`: `{value}` is a type parameter, and no bound in scope says it is `Send`" }
+            Option::None    => { f"{subject} is not `Send`, so it cannot become `{this.shown(wanted.to)}`" }
+        }).at(span);
+        match (place) {
+            Option::Some(written) => {
+                this.ctx.diagnostics.emit((BoundRefusals { ctx: this.ctx }).with_fix(refusal, &written, value, "Send", Applicability::MachineApplicable));
+            }
+            Option::None          => {
+                this.ctx.diagnostics.emit(refusal.with_note(if (is_closure) {
+                    String::from("what a closure keeps goes with it, so it is `Send` where all of that is")
+                } else {
+                    f"a value of type `{value}` may not go to another thread"
+                }));
+            }
+        }
     }
 
     /// Refuse a value at `span` whose type implements the trait and not
