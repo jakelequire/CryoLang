@@ -144,6 +144,12 @@ type struct OwnershipAnswers {
     }
 }
 
+/// What a value may have in itself that says how the whole of it is used.
+private type enum HeldPart {
+    Volatile;
+    Atomic;
+}
+
 // OwnershipQuery: namespace struct holding the static predicates
 
 type struct OwnershipQuery {
@@ -199,6 +205,9 @@ type struct OwnershipQuery {
 
         if (!asked.insert(ty.table_key())) { return true; }
 
+        // A copy would be another cell, which nothing else changes.
+        if ((k == TypeKind::Struct || k == TypeKind::InstantiatedType) && OwnershipQuery::is_atomic(arena, registry, ty)) { return false; }
+
         // Compound: a fixed array, optional, tuple are Copy if their
         // components are Copy.
         if (k == TypeKind::Array) {
@@ -229,9 +238,10 @@ type struct OwnershipQuery {
             // its fields are never auto-dropped.  It is therefore Copy/POD
             // regardless of member types (unless it implements `Drop`,
             // handled above) -- do NOT recurse into the fields.  A volatile
-            // place in one is still read as no block copy reads it.
+            // place in one is still read as no block copy reads it, and an
+            // atomic in one is still changed where it lies.
             if (st.is_union) {
-                return !OwnershipQuery::holds_volatile(arena, registry, ty);
+                return !OwnershipQuery::holds_volatile(arena, registry, ty) && !OwnershipQuery::holds_atomic(arena, registry, ty);
             }
             return OwnershipQuery::all_fields_copy(arena, registry, intern,
                                                     st.fields, copy_params, asked);
@@ -851,37 +861,56 @@ type struct OwnershipQuery {
     /// then read and written whole by whatever instructions copy a block.
     static holds_volatile(arena: mut TypeArena*, registry: GenericRegistry*, ty: TypeRef) -> boolean {
         mut asked: AskedTypes = AskedTypes::new();
-        return OwnershipQuery::holds_volatile_among(arena, registry, ty, &asked);
+        return OwnershipQuery::holds_among(arena, registry, ty, HeldPart::Volatile, &asked);
     }
 
-    private static holds_volatile_among(arena: mut TypeArena*, registry: GenericRegistry*, ty: TypeRef, asked: mut &AskedTypes) -> boolean {
+    /// Whether an atomic is part of a value of type `ty`, which then changes
+    /// where a shared borrow of it is all there is: it lies where it may be
+    /// written, `const` or not, and each value of the type is one of its own.
+    /// What an address in it leads to is no part of it.
+    static holds_atomic(arena: mut TypeArena*, registry: GenericRegistry*, ty: TypeRef) -> boolean {
+        mut asked: AskedTypes = AskedTypes::new();
+        return OwnershipQuery::holds_among(arena, registry, ty, HeldPart::Atomic, &asked);
+    }
+
+    /// Whether `ty` is the language's atomic cell, of any type.
+    private static is_atomic(arena: TypeArena*, registry: GenericRegistry*, ty: TypeRef) -> boolean {
+        if (registry == null) { return false; }
+        const atomic: DefId = registry.declared.wellknown(LangItem::Atomic);
+        if (!atomic.is_valid()) { return false; }
+        const base: TypeRef = OwnershipQuery::inst_base_of(arena, ty);
+        return registry.decls.def_of(if (base.is_valid()) { base } else { ty }, arena) == atomic;
+    }
+
+    private static holds_among(arena: mut TypeArena*, registry: GenericRegistry*, ty: TypeRef, sought: HeldPart, asked: mut &AskedTypes) -> boolean {
         const t: Type* = arena.lookup(ty);
         if (t == null) { return false; }
-        if (t.kind == TypeKind::Volatile) { return true; }
+        if (t.kind == TypeKind::Volatile) { return sought == HeldPart::Volatile; }
         if (!asked.insert(ty.table_key())) { return false; }
+        if (sought == HeldPart::Atomic && OwnershipQuery::is_atomic(arena, registry, ty)) { return true; }
         return match (t.kind) {
-            TypeKind::Array     => { OwnershipQuery::holds_volatile_among(arena, registry, t.as_array().element, asked) }
-            TypeKind::Optional  => { OwnershipQuery::holds_volatile_among(arena, registry, t.as_optional().wrapped, asked) }
-            TypeKind::TypeAlias => { OwnershipQuery::holds_volatile_among(arena, registry, t.as_alias().target, asked) }
-            TypeKind::Tuple     => { OwnershipQuery::a_part_holds_volatile(arena, registry, &t.as_tuple().elements, asked) }
+            TypeKind::Array     => { OwnershipQuery::holds_among(arena, registry, t.as_array().element, sought, asked) }
+            TypeKind::Optional  => { OwnershipQuery::holds_among(arena, registry, t.as_optional().wrapped, sought, asked) }
+            TypeKind::TypeAlias => { OwnershipQuery::holds_among(arena, registry, t.as_alias().target, sought, asked) }
+            TypeKind::Tuple     => { OwnershipQuery::a_part_holds(arena, registry, &t.as_tuple().elements, sought, asked) }
             TypeKind::Struct    => {
                 for (field in t.as_struct().fields.iterate_references()) {
-                    if (OwnershipQuery::holds_volatile_among(arena, registry, field.field_type, asked)) { return true; }
+                    if (OwnershipQuery::holds_among(arena, registry, field.field_type, sought, asked)) { return true; }
                 }
                 false
             }
             TypeKind::Enum      => {
                 for (variant in t.as_enum().variants.iterate_references()) {
-                    if (OwnershipQuery::a_part_holds_volatile(arena, registry, &variant.payload_types, asked)) { return true; }
+                    if (OwnershipQuery::a_part_holds(arena, registry, &variant.payload_types, sought, asked)) { return true; }
                 }
                 false
             }
             TypeKind::InstantiatedType => {
                 const instance: InstantiatedType* = t.as_instantiated();
-                if (instance.has_resolved_type()) { return OwnershipQuery::holds_volatile_among(arena, registry, instance.resolved_type, asked); }
+                if (instance.has_resolved_type()) { return OwnershipQuery::holds_among(arena, registry, instance.resolved_type, sought, asked); }
                 match (asked.parts_of(arena, registry, ty)) {
                     Option::Some(components) => {
-                        const holds_one: boolean = OwnershipQuery::a_part_holds_volatile(arena, registry, &components, asked);
+                        const holds_one: boolean = OwnershipQuery::a_part_holds(arena, registry, &components, sought, asked);
                         asked.leave();
                         holds_one
                     }
@@ -892,8 +921,8 @@ type struct OwnershipQuery {
         };
     }
 
-    private static a_part_holds_volatile(arena: mut TypeArena*, registry: GenericRegistry*, parts: &[TypeRef], asked: mut &AskedTypes) -> boolean {
-        for (part in parts.iterate_references()) { if (OwnershipQuery::holds_volatile_among(arena, registry, *part, asked)) { return true; } }
+    private static a_part_holds(arena: mut TypeArena*, registry: GenericRegistry*, parts: &[TypeRef], sought: HeldPart, asked: mut &AskedTypes) -> boolean {
+        for (part in parts.iterate_references()) { if (OwnershipQuery::holds_among(arena, registry, *part, sought, asked)) { return true; } }
         return false;
     }
 
