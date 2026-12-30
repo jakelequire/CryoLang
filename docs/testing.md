@@ -656,6 +656,10 @@ kept apart, so `expect` can say which stream a line belongs on:
 - `output_in_order` - substrings of both streams together, each after the
   one before it: the order things are printed in, which a contains list
   cannot say;
+- `stdout_matches` - a committed file of the project that the whole of stdout
+  must equal, line by line, whichever way the lines end. The first line that is
+  not the same is reported. In a `run` project that is what the program writes
+  and nothing else: what the build prints goes to stderr;
 - `stdout_line_prefixes` / `stderr_line_prefixes` - every non-empty line of
   that stream must start with one of these, so a line nobody expected fails
   the project whatever it says;
@@ -668,12 +672,26 @@ kept apart, so `expect` can say which stream a line belongs on:
   file or line that is not the same. The written directory is removed as
   `file` is.
 
+A program whose output is more than a line or two is tested against a file:
+
+```json
+{ "outcome": "run", "expect": { "exit_code": 0, "stdout_matches": "expected.txt" } }
+```
+
+```
+test (project) report ... FAILED (stdout:2 is "total 41", expected "total 42" (expected.txt))
+```
+
+A `run` project gives its program arguments after `--`, as the command line
+does: `"arguments": ["--", "--verbose", "notes.txt"]`.
+
 The compiler's own forms of a program are tested this way: a project built
 with `--emit=hir`, `--emit=declarations`, `--emit=types`, `--emit=thir` or `--emit=mir` is compared with the text it must give.
 Such a project names a `--target`, so that its text is the same on every
 host, and `cryogate expected-files --cryo <compiler> [--only NAME]` writes
-its expected directory again from what the compiler gives now; read the
-difference before committing it.
+its expected directory again from what the compiler gives now, and the file
+`stdout_matches` names of a project that is run; read the difference before
+committing it.
 
 ```json
 {

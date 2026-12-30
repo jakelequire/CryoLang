@@ -9821,7 +9821,7 @@ Two programs sit side by side in an install's `bin/`. `cryo` is the one to run: 
 | Command                  | Purpose                                                                                                             |
 | ------------------------ | ------------------------------------------------------------------------------------------------------------------- |
 | `cryo build [file\|dir]` | Build a single `.cryo` file, or the project whose cryoconfig lives in `dir` (default `.`).                          |
-| `cryo run`               | Build the project and run the resulting executable.                                                                 |
+| `cryo run [dir] [-- args]` | Build the project and run the resulting executable. What follows `--` is the program's arguments, each given as it is written. What the build prints goes to the standard error, so the standard output is the program's alone. |
 | `cryo test [pattern...]` | Build and run the project's `![test]` functions, and its compile-fail files and test projects; each pattern selects what contains it. |
 | `cryo check <file>`      | Front-end + semantic analysis only; no codegen.                                                                     |
 | `cryo interpret [file\|dir] [-- args]` | Analyse the file, or the project of the directory (default `.`), as `check` does, then run its `main` step by step without generating code, `async` functions and threads included, checking memory and ownership as it goes. Threads run by turns, in the same order every time, on a clock that skips the time they all wait unless something of the system's may end it. What follows `--` is the program's arguments. What a build panics for, it panics for (exit 101); C functions are called, those of the project's `[link]` libraries included, and may call back; files, sockets and other processes are the system's; what it does not run, such as inline assembly, is reported as not covered (exit 71) (`tools/CryoSmith/INTERPRETER.md`). |
@@ -9837,7 +9837,7 @@ Two programs sit side by side in an install's `bin/`. `cryo` is the one to run: 
 | `cryo pkg <sub>`         | Ask about packages: `search <query>` \| `info <name>` \| `tree` \| `outdated`. `tree` reads only the lock and the cache. Publish one (23.8): `login [token]` \| `logout` \| `pack [dir]` \| `publish [dir]` \| `yank <name> <version>` \| `deprecate <name> <message>` \| `owner <name>`. |
 | `cryo vendor <sub>`      | Manage the per-machine registry of vendored C libraries: `<path>` \| `list` \| `remove <name>` \| `rebuild [name]`. |
 | `cryo upgrade`           | Replace the install `cryo` runs from with the newest release of Cryo; `--check` says whether a newer one is out and changes nothing. |
-| `cryo version`           | Print the version; `--verbose` adds the build details, of `cryo` and then of the compiler beside it, `--triple` prints only the default target triple. |
+| `cryo version`           | Print the version; `--verbose` adds the build details, of `cryo` and then of the compiler beside it, the SHA-256 of each one's file among them, `--triple` prints only the default target triple. |
 
 Running `cryo <file.cryo>` with no command compiles that file directly.
 

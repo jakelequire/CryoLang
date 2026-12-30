@@ -192,7 +192,7 @@ To learn the language, take the tour at [cryolang.org/learn](https://cryolang.or
 | `cryo build [file\|dir]` | Build a project (the `debug` profile) or a single file. |
 | `cryo build --release` | Build the optimised `release` profile. |
 | `cryo build --opt-level=N` | Build at optimisation level `0` to `3`. |
-| `cryo run` | Build the project and run it. |
+| `cryo run [-- arguments]` | Build the project and run it, giving the program the arguments. |
 | `cryo test [filter]` | Build and run the project's `![test]` functions. |
 | `cryo check <file>` | Report a file's errors and warnings without generating code. |
 | `cryo expand <file>` | Print a file with every macro call filled in. |

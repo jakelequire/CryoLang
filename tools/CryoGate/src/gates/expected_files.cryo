@@ -1,11 +1,14 @@
 ///! `cryogate expected-files --cryo <compiler> [--only NAME]...`: write again,
 ///! from what the compiler writes now, the expected directory of every
 ///! project under tests/tests/projects whose test.json compares one
-///! (`expect.directory` with `expect.directory_matches`).
+///! (`expect.directory` with `expect.directory_matches`), and the expected
+///! output of every one that is run and compares that
+///! (`expect.stdout_matches`).
 ///!
-///! Each project is built as its suite builds it, with its own `arguments`;
-///! one whose build fails, or that writes no such directory, is left as it
-///! is and reported.  What changed is the person's to read before it is
+///! Each project is built or run as its suite does it, with its own
+///! `arguments`; one whose build fails, that ends with another exit code than
+///! its test.json expects, or that writes no such directory, is left as it is
+///! and reported.  What changed is the person's to read before it is
 ///! committed: the suite holds the compiler to whatever is written here.
 
 namespace cryogate::gates::expected_files;
@@ -28,11 +31,20 @@ import cryogate::core::log::{ RunLogs };
 import cryogate::core::options::{ Options, Parsed };
 import cryogate::core::tree::{ Tree };
 
+/// What a project compares.
+type enum Compared {
+    /// The directory its build writes.
+    Directory(PathBuf);
+    /// The standard output of `cryo` with this verb, which ends with this
+    /// exit code.
+    Output(String, i32);
+}
+
 /// One project's comparison, as its test.json gives it.
 type struct ExpectedFiles {
     project:   PathBuf;
     arguments: Array<String>;
-    written:   PathBuf;
+    compared:  Compared;
     expected:  PathBuf;
 
     /// Run `cryogate expected-files` with `arguments` from index `first`.
@@ -75,13 +87,25 @@ type struct ExpectedFiles {
     }
 
     /// The comparison the project at `project` makes; none when its
-    /// test.json compares no directory.
+    /// test.json compares neither a directory nor the output of a run.
     private static of(project: PathBuf) -> Option<ExpectedFiles> {
         const text: String = File::read_text(project.join(Str::new("test.json")).as_path()).ok()?;
         const specification: Value = json::Json::parse(text.as_str()).ok()?;
         const expect: &Value = specification.get(Str::new("expect"))?;
-        const written: Str = expect.get(Str::new("directory"))?.as::<Str>()?;
-        const expected: Str = expect.get(Str::new("directory_matches"))?.as::<Str>()?;
+        mut expected: Str = "";
+        const compared: Compared = match (expect.get(Str::new("stdout_matches"))) {
+            Option::Some(file) => {
+                const outcome: Str = specification.get(Str::new("outcome"))?.as::<Str>()?;
+                if (outcome != "run" && outcome != "interpret") { return Option::None; }
+                expected = file.as::<Str>()?;
+                const code: i64 = match (expect.get(Str::new("exit_code"))) { Option::Some(code) => { code.as::<i64>()? } Option::None => { 0 } };
+                Compared::Output(String::from_str(outcome), code as i32)
+            }
+            Option::None       => {
+                expected = expect.get(Str::new("directory_matches"))?.as::<Str>()?;
+                Compared::Directory(project.join(expect.get(Str::new("directory"))?.as::<Str>()?))
+            }
+        };
         mut arguments: Array<String> = Array::<String>::new();
         match (specification.get(Str::new("arguments"))) {
             Option::Some(list) => {
@@ -90,26 +114,49 @@ type struct ExpectedFiles {
             Option::None => { }
         }
         return Option::Some(ExpectedFiles {
-            written: project.join(written), expected: project.join(expected), arguments: arguments, project: project,
+            compared: compared, expected: project.join(expected), arguments: arguments, project: project,
         });
     }
 
-    /// Build the project and put what it wrote in place of what is
+    /// Build or run the project and put what it wrote in place of what is
     /// expected; how many files that is.
     private write(&this, repository: Path, compiler: Str, log: Str) -> Result<i64, String> {
-        ExpectedFiles::cleared(this.written.as_path())?;
+        return match (&this.compared) {
+            Compared::Directory(written)  => { this.write_directory(written.as_path(), repository, compiler, log) }
+            Compared::Output(verb, code) => {
+                const done: Completion = this.job(verb.as_str(), repository, compiler, log).run();
+                if (done.outcome.exit_code().unwrap_or(-1) != code) {
+                    return Result::Err(f"it was to end with exit code {code}, and {done.outcome.describe()}; see {log}");
+                }
+                match (File::write_text(this.expected.as_path(), done.output().replace("\r\n", "\n").as_str())) {
+                    Result::Ok(_)      => { Result::Ok(1) }
+                    Result::Err(error) => { Result::Err(f"cannot write {this.expected}: {error}") }
+                }
+            }
+        };
+    }
+
+    /// `cryo` with `verb` on the project, its output in `log` and what it
+    /// says on its error stream beside that.
+    private job(&this, verb: Str, repository: Path, compiler: Str, log: Str) -> Job {
         mut job: Job = Job::new(compiler);
-        job.argument(Str::new("build"));
+        job.argument(verb);
         job.argument(f"--stdlib={repository.join(Str::new("stdlib"))}".as_str());
         for (argument in this.arguments.iterate_references()) { job.argument(argument.as_str()); }
         job.directory(this.project.as_path().as_str());
         job.default_c_compiler();
         job.log_to(log);
-        const done: Completion = job.run();
-        if (!done.outcome.succeeded()) { return Result::Err(f"its build failed; see {log}"); }
-        const files: Array<String> = Tree::files(this.written.as_path(), &Array::<String>::new())?;
+        job.errors_to(f"{log}.err".as_str());
+        return job;
+    }
+
+    private write_directory(&this, written: Path, repository: Path, compiler: Str, log: Str) -> Result<i64, String> {
+        ExpectedFiles::cleared(written)?;
+        const done: Completion = this.job("build", repository, compiler, log).run();
+        if (!done.outcome.succeeded()) { return Result::Err(f"its build failed; see {log}.err"); }
+        const files: Array<String> = Tree::files(written, &Array::<String>::new())?;
         ExpectedFiles::cleared(this.expected.as_path())?;
-        Tree::copy(this.written.as_path(), this.expected.as_path(), &Array::<String>::new())?;
+        Tree::copy(written, this.expected.as_path(), &Array::<String>::new())?;
         return Result::Ok(files.length());
     }
 

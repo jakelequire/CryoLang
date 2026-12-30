@@ -71,6 +71,25 @@ const VENDOR_BOX_WIDTH:   i64 = 76;   // '+' to '+' inclusive
 const VENDOR_LABEL_WIDTH: i64 = 12;
 const VENDOR_VALUE_WIDTH: i64 = 58;   // BOX_WIDTH - 2 bars - 4 padding - LABEL
 
+/// The standard output, set aside while a build runs: what is printed until it
+/// is given back goes to the standard error.
+type struct StandardOutputKept {
+    descriptor: i32;
+
+    static begin() -> StandardOutputKept {
+        libc::fflush(null);
+        const kept: StandardOutputKept = StandardOutputKept { descriptor: libc::dup(1) };
+        libc::dup2(2, 1);
+        return kept;
+    }
+
+    give_back(&this) -> void {
+        libc::fflush(null);
+        libc::dup2(this.descriptor, 1);
+        libc::close(this.descriptor);
+    }
+}
+
 /// Tally returned by the compile-fail and project suites so `cmd_test`'s
 /// unified OVERALL footer can quote it alongside the unit-suite outcome.
 type struct NegSuiteResult {
@@ -230,6 +249,10 @@ type struct ProjSpec with [Clone] {
     /// text.  Both empty = no directory is checked.
     directory: String;
     directory_matches: String;
+    /// The project's own file that holds what the command must write to its
+    /// standard output, all of it (test.json `expect.stdout_matches`).
+    /// Empty = the whole output is not checked.
+    stdout_matches: String;
     /// test.json `applied`: the project's machine-applicable fixes are
     /// proven too.  A copy of the project is run with `cryo run
     /// --apply-fixes`, which must make at least one fix, build the fixed
@@ -269,7 +292,7 @@ type struct ProjSpec with [Clone] {
             environment: [], arguments: [], command: [], steps: [], fixtures: [], stderr_contains: [], stderr_excludes: [],
             stdout_line_prefixes: [], stderr_line_prefixes: [],
             file: String::new(), file_contains: [], file_excludes: [],
-            directory: String::new(), directory_matches: String::new(),
+            directory: String::new(), directory_matches: String::new(), stdout_matches: String::new(),
             applied: false, applied_exit_code: 0, expanded: false,
             rebuild: false, rebuild_files: [], rebuild_sources: [], rebuild_arguments: [],
             rebuild_sets_arguments: false, time_limit: ProgramRun::TIME_LIMIT_SECONDS, memory_limit: ProgramRun::MEMORY_LIMIT_MIB
@@ -939,9 +962,11 @@ type struct Executor {
     }
 
     /// `cryo run`: build the project in CWD, then execute the produced
-    /// binary.  Returns the binary's exit code.  Library / stdlib targets
-    /// have no entry point and produce no executable, so `run` rejects
-    /// them with a clear error rather than silently doing nothing.
+    /// binary with what follows `--`.  Returns the binary's exit code.  Library
+    /// / stdlib targets have no entry point and produce no executable, so
+    /// `run` rejects them with a clear error rather than silently doing
+    /// nothing.  The standard output is the program's alone: what the build
+    /// prints goes to the standard error.
     static cmd_run(args: ParsedArgs) -> int {
         Log::debug(LogArea::Driver, "building the project to run it");
 
@@ -954,7 +979,7 @@ type struct Executor {
         const config_path: string = project_config::ProjectConfig::find_cryoconfig(dir);
         if (config_path == "") {
             fmt::eprintf("Error: No cryoconfig found in '%s' or parent directories.\n", dir);
-            fmt::eprintf("Usage: cryo run [flags]   (run from a directory containing a cryoconfig)\n");
+            fmt::eprintf("Usage: %s   (run from a directory containing a cryoconfig)\n", CommandKind::Run.usage());
             return 1;
         }
 
@@ -976,8 +1001,10 @@ type struct Executor {
         }
         if (!config.read_options(&args)) { return 1; }
 
+        const kept: StandardOutputKept = StandardOutputKept::begin();
         mut compiler: instance::CompilerInstance = instance::CompilerInstance::new(config);
         const result: instance::CompilationResult = compiler.compile_project(config_path);
+        kept.give_back();
 
         if (!result.success) {
             fmt::eprintf("Project compilation failed (%u errors, %u warnings)\n",
@@ -994,17 +1021,14 @@ type struct Executor {
         }
 
         Log::debug(LogArea::Driver, f"running {result.output_path.as_str()}");
-        // Flush so the build's own output appears before the child binary's;
-        // otherwise the libc buffer can interleave them.
-        libc::fflush(null);
-        // Run the produced binary through the platform shell, inheriting
-        // stdio so its output reaches the terminal.  `exec_path`
-        // host-normalizes the leading path for the `cmd /c` route on Windows.
-        // The binary's exit status is surfaced so the caller's `$?` matches
-        // it: a crash's status on Windows, 128 plus the signal for a process
-        // a signal ended on POSIX, as a shell reports it.
-        mut shell: Command = Command::shell_command(exec_path(result.output_path.as_str()).as_str());
-        return match (shell.status()) {
+        // Run the produced binary itself, through no shell, which would read
+        // the arguments its own way.  It inherits stdio, so its output reaches
+        // the terminal.  The binary's exit status is surfaced so the caller's
+        // `$?` matches it: a crash's status on Windows, 128 plus the signal for
+        // a process a signal ended on POSIX, as a shell reports it.
+        mut program: Command = Command::new(exec_path(result.output_path.as_str()).as_str());
+        for (argument in args.program_arguments()) { program.argument(argument); }
+        return match (program.status()) {
             Result::Ok(status) => { status.shell_status() as int }
             Result::Err(_) => {
                 fmt::eprintln(f"Error: failed to spawn '{result.output_path.as_str()}'");
@@ -1158,12 +1182,17 @@ type struct Executor {
         // The unit suite's patterns matched no test's name: the same patterns
         // may still select a compile-fail file or a project.
         mut unit_matched_nothing: boolean = false;
+        mut unit_counts: String = String::new();
         if (runs_unit) {
             Log::debug(LogArea::Driver, f"running {cmd.as_str()}");
             // Flush parent stdio before spawning so the build's own output lands
             // before the child's.  Same precaution as `cmd_run`.
             libc::fflush(null);
+            // The runner writes there how many tests passed and failed.
+            const counts_file: String = f"{test_binary.as_str()}.counts";
+            Executor::remove_capture(path::Path::from(counts_file.as_str()));
             mut shell: Command = Command::shell_command(cmd.as_str());
+            shell.env("CRYO_TEST_COUNTS", counts_file.as_str());
             const status: i32 = match (shell.status()) {
                 Result::Ok(ended) => { ended.shell_status() }
                 Result::Err(_) => {
@@ -1171,6 +1200,8 @@ type struct Executor {
                     return 1;
                 }
             };
+            unit_counts = Executor::read_file_or_empty(path::Path::from(counts_file.as_str()));
+            Executor::remove_capture(path::Path::from(counts_file.as_str()));
             unit_matched_nothing = status == NO_TEST_MATCHES_EXIT_CODE;
             exit_code = if (unit_matched_nothing) { 0 } else { status as int };
             unit_ok = exit_code == 0;
@@ -1278,8 +1309,9 @@ type struct Executor {
         }
         mut quoted: String = String::new();
         if (runs_unit) {
-            const unit_label: string = if (unit_matched_nothing) { "none matched" } else { if (unit_ok) { "ok" } else { "failed" } };
-            quoted.append(fmt::format("; unit: %s", unit_label).as_str());
+            // A runner that ended before its summary counted nothing.
+            const ended: Str = if (unit_matched_nothing) { "none matched" } else if (unit_ok) { "ok" } else { "failed" };
+            quoted.append(f"; unit: {if (unit_matched_nothing || unit_counts.is_empty()) { ended } else { unit_counts.as_str() }}");
         }
         if (neg_ran > 0 || suite == "compile-fail") {
             quoted.append(fmt::format("; compile-fail: %d passed", neg_ran - neg_failures).as_str());
@@ -2211,7 +2243,7 @@ type struct Executor {
         match (root.get(str::Str::new("expect"))) {
             Option::Some(ep) => {
                 if (!ep.is_object()) { problems.push(String::from_string("\"expect\" holds the assertions by name, as in \"expect\": { \"exit_code\": 0, \"output_contains\": [\"text\"] }")); }
-                Executor::check_keys(ep, "\"expect\"", "exit_code fails diagnostic stdout_contains output_contains output_excludes output_in_order stderr_contains stderr_excludes stdout_line_prefixes stderr_line_prefixes file file_contains file_excludes directory directory_matches", &problems);
+                Executor::check_keys(ep, "\"expect\"", "exit_code fails diagnostic stdout_contains output_contains output_excludes output_in_order stderr_contains stderr_excludes stdout_line_prefixes stderr_line_prefixes file file_contains file_excludes directory directory_matches stdout_matches", &problems);
                 match (ep.get(str::Str::new("exit_code"))) {
                     Option::Some(xp) => {
                         match (xp.as::<i64>()) {
@@ -2266,6 +2298,7 @@ type struct Executor {
                 Executor::read_path(ep, "file", "build/src/a.cryo", &spec.file, &problems);
                 Executor::read_path(ep, "directory", "build/ir", &spec.directory, &problems);
                 Executor::read_path(ep, "directory_matches", "expected", &spec.directory_matches, &problems);
+                Executor::read_path(ep, "stdout_matches", "expected.txt", &spec.stdout_matches, &problems);
                 if (spec.directory.is_empty() != spec.directory_matches.is_empty()) {
                     problems.push(String::from_string("\"directory\" and \"directory_matches\" go together, as in \"directory\": \"build/ir\", \"directory_matches\": \"expected\""));
                 }
@@ -3255,6 +3288,17 @@ type struct Executor {
                 detail = f"stderr must not contain \"{spec.stderr_excludes[i]}\"";
             }
         }
+        if (passed && spec.stdout_matches.length() > 0) {
+            match (File::read_text(proj_dir.join(spec.stdout_matches.as_str()).as_path())) {
+                Result::Ok(expected) => {
+                    match (TextTree::text_difference(standard_output.as_str(), expected.as_str())) {
+                        Option::Some(difference) => { passed = false; detail = f"stdout{difference} ({spec.stdout_matches})"; }
+                        Option::None             => { }
+                    }
+                }
+                Result::Err(error)   => { passed = false; detail = f"cannot read {spec.stdout_matches}: {error}"; }
+            }
+        }
         if (passed && spec.stdout_line_prefixes.length() > 0) {
             const line: str::Str = Executor::first_unexpected_line(standard_output.as_str(), &spec.stdout_line_prefixes);
             if (line.length() > 0) {
@@ -3398,8 +3442,7 @@ type struct Executor {
         config.no_runtime = args.has_flag("no-runtime");
         // The text is all that goes to the standard output: code that runs
         // while compiling may print, and what it prints is no part of it.
-        const output: i32 = libc::dup(1);
-        libc::dup2(2, 1);
+        const kept: StandardOutputKept = StandardOutputKept::begin();
         mut compiler: instance::CompilerInstance = instance::CompilerInstance::new(config);
         const build: instance::ProjectBuild = compiler.compile_for_expand(file);
         if (!build.result.success || build.ctx == null) { return 1; }
@@ -3414,8 +3457,7 @@ type struct Executor {
             Result::Ok(laid_out)  => {
                 const named: string = build.ctx.module_graph.modules[position].file_path;
                 const read: RereadText = compiler.read_again(file, named, laid_out.into_raw());
-                libc::fflush(null);
-                libc::dup2(output, 1);
+                kept.give_back();
                 fmt::print(f"{read.text}");
                 Executor::note_refusals(&read.refusals);
             }
