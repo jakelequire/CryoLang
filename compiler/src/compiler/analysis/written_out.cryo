@@ -1,0 +1,70 @@
+///! The sources of a directory with every declaration in them: a file in which forms, calls
+///! of macros or attributes declare something is read as `cryo expand` prints it.  What a tool
+///! that lists declarations walks, since what a `#for` declares is not in the file as it is
+///! written.
+
+namespace compiler::analysis::written_out;
+
+import compiler::analysis::{ ExpandedSource };
+import compiler::ast::{ CompileTimeForm, DeclarationNode, DirectiveNode, Node, ProgramNode };
+import compiler::driver::{ CompilerConfig, CompilerInstance, ProjectBuild };
+import compiler::format::{ SourceFormatter };
+import compiler::host_llvm::{ HostLlvm };
+import compiler::modules::{ SourceContext };
+import compiler::options::{ BuildOptions, CompileMode };
+import compiler::parser::{ SourceInstead, SourceTree };
+import std::collections::str::{ Str };
+import std::collections::string::{ String };
+import std::core::result::{ Result };
+import std::fmt;
+import std::fs::{ Path };
+
+type struct WrittenOut {
+    /// Every `.cryo` file under `root`, parsed, those that need it written out first.  An
+    /// error names the file that could not be read, does not parse or is refused.
+    static tree(root: Str, context: mut SourceContext*) -> Result<SourceTree, String> {
+        mut looked_at: SourceContext = SourceContext::new(BuildOptions::defaults(CompileMode::SingleFile, HostLlvm::default_triple()), "<sources>");
+        const written: SourceTree = SourceTree::parse(Path::from(root), &looked_at)?;
+        mut files: [String] = [];
+        for (mut i: i64 = 0; i < written.length(); i++) {
+            if (WrittenOut::declares_by_code(written.programs[i])) { files.push(written.paths[i].clone()); }
+        }
+        return SourceTree::parse_with(Path::from(root), context, WrittenOut::texts(root, &files)?);
+    }
+
+    /// Whether code of `program` may declare something for the file, or in an item of it.
+    private static declares_by_code(program: ProgramNode*) -> boolean {
+        return program.statements.iterate_references().any((statement: &Node) -> boolean {
+            const declared: DeclarationNode* = statement.as_decl();
+            return CompileTimeForm::in_place_of(*statement) != null || (declared != null && (DirectiveNode::any_used(&declared.attached_directives) || !DeclarationNode::member_forms(declared).is_empty()));
+        });
+    }
+
+    /// The text of each of `files`, which lie below `root`, with what its code declares.
+    private static texts(root: Str, files: &[String]) -> Result<[SourceInstead], String> {
+        mut texts: [SourceInstead] = [];
+        mut config: CompilerConfig = CompilerConfig::default();
+        config.stdlib_path_override = String::from_str(root).into_raw();
+        const compiler: CompilerInstance = CompilerInstance::new(config);
+        mut build: ProjectBuild = ProjectBuild::refused();
+        for (file in files.iterate_references()) {
+            const path: string = f"{root}/{file}".into_raw();
+            // One program has most of them.
+            if (WrittenOut::position_in(&build, path) < 0) { build = compiler.compile_for_expand(path); }
+            if (!build.result.success) { return Result::Err(f"{path}: what its code declares is not known, since the program is refused"); }
+            const position: i64 = WrittenOut::position_in(&build, path);
+            if (position < 0) { return Result::Err(f"{path}: what its code declares is not known, since no file of its project imports it"); }
+            const text: String = ExpandedSource::text_of(build.ctx, build.ctx.module_graph.get_module_ast(position as u32), path);
+            match (SourceFormatter::format(text.as_str())) {
+                Result::Ok(laid_out) => { texts.push(SourceInstead { path: file.clone(), text: laid_out }); }
+                Result::Err(refusal) => { return Result::Err(f"{path}: its text with what its code declares could not be laid out: {refusal.reason}"); }
+            }
+        }
+        return Result::Ok(texts);
+    }
+
+    /// Where the file at `path` is in the program of `build`; negative where it is not.
+    private static position_in(build: &ProjectBuild, path: string) -> i64 {
+        return if (build.ctx == null) { -1 } else { build.ctx.module_graph.find_module_by_path(Str::new(path)) };
+    }
+}
