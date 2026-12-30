@@ -9,7 +9,7 @@
 namespace compiler::typeck::calls;
 
 import compiler::ast::{ LiteralKind, Visibility };
-import compiler::diag::{ DiagnosticSnapshot, ErrorCode, SourceSpan };
+import compiler::diag::{ Diagnostic, DiagnosticSnapshot, ErrorCode, SourceSpan };
 import compiler::hir::{
     HirExpression, HirExpressionId, HirExpressionKind, HirItemKind, HirOrigin, HirOwner, HirPath, HirPatternKind, HirSignature, HirStatementKind,
 };
@@ -283,6 +283,7 @@ implement struct BodyChecker {
                     for (mut i: i64 = 0; i < arguments.length(); i++) { this.expression(arguments[i], TypeRef::invalid()); }
                     return TypeRef::invalid();
                 }
+                if (this.refuse_text_without_string(id, arguments)) { return TypeRef::invalid(); }
                 const meant: Option<NamedFunction> = if (this.pieces.contains(&id)) { this.pieces_builder(&path) } else { this.named_function(&path) };
                 match (meant) {
                     Option::Some(named) => {
@@ -611,6 +612,31 @@ implement struct BodyChecker {
         return wanted;
     }
 
+    /// Refuse the f-string `id`, a call on `arguments`, where it is to be a
+    /// `String` and nothing in this build makes one: its builders are then those
+    /// that record its pieces, which only an `Arguments` is made of.
+    private refuse_text_without_string(mut &this, id: HirExpressionId, arguments: &[HirExpressionId]) -> boolean {
+        if (this.owner.expression(id).origin != HirOrigin::FormattedString || this.pieces.contains(&id)
+            || this.ctx.declared.wellknown(LangItem::FormatNew).is_valid()) { return false; }
+        const refusal: Diagnostic = Diagnostic::error(ErrorCode::E0202_UNDEFINED_FUNCTION, "an f-string makes a `String` here, and nothing in this build declares it")
+            .at_with_label(this.owner.expression(id).span, "this f-string")
+            .help("write it to a sink, which takes its pieces and makes no `String`: `sink.write(f\"...\")`");
+        this.ctx.diagnostics.emit(match (this.ctx.options.library.absence()) {
+            Option::Some(reason) => { refusal.with_note(reason) }
+            Option::None         => { refusal }
+        });
+        // The values in it are checked, and its other builders are not refused again.
+        mut held: &[HirExpressionId] = arguments;
+        while (!held.is_empty()) {
+            for (mut i: i64 = 1; i < held.length(); i++) { this.expression(held[i], TypeRef::invalid()); }
+            held = match (&this.owner.expression(held[0]).kind) {
+                HirExpressionKind::Call(_, earlier) => { &earlier }
+                _                                   => { break; }
+            };
+        }
+        return true;
+    }
+
     /// The function that records the piece the f-string builder `path` names
     /// appends to the text.
     private pieces_builder(&this, path: &HirPath) -> Option<NamedFunction> {
@@ -621,7 +647,8 @@ implement struct BodyChecker {
         const items: [LangItem] = LangItem::all();
         for (mut i: i64 = 0; i < items.length(); i++) {
             match (items[i].pieces_builder()) {
-                Option::Some(recording) if (this.ctx.declared.wellknown(items[i]) == builder) => {
+                // It is named itself where nothing makes a `String`.
+                Option::Some(recording) if (this.ctx.declared.wellknown(items[i]) == builder || this.ctx.declared.wellknown(recording) == builder) => {
                     return this.named_function(&HirPath::unwritten(ResBase::Def(this.ctx.declared.wellknown(recording)), [], [], path.name_span));
                 }
                 _ => { }

@@ -18,7 +18,7 @@ import compiler::declarations::{ FoundFuture, InstanceTypes, SoughtFuture };
 import compiler::diag::{ Diagnostic, DiagnosticSnapshot, SourceSpan };
 import compiler::typeck::{ CompilationContext, INSTANTIATION_DEPTH_LIMIT };
 import compiler::options::{ EmittedForm };
-import compiler::hir::{ HirModule };
+import compiler::hir::{ HirModule, HirOwner };
 import compiler::names::{ DefId };
 import compiler::types::{ AsyncFuture, AsyncFutures, OverloadId, ProgramNames, TypeArena, TypeRef, TypeSubstitution };
 import compiler::thir::{ BodyOwner, ThirBody, ThirFunctionUse, ThirProgram };
@@ -98,6 +98,17 @@ type struct BodyTypes {
 /// The stack of a thread that builds bodies: an expression is built by one
 /// call for each it is written inside.
 const BUILDING_STACK: u64 = 64 * 1024 * 1024;
+
+/// A global of a library that the program generates what it uses of.  Its value
+/// uses nothing until something reads the global.
+type struct LibraryValue {
+    definition: DefId;
+    /// The positions in the program of the global and of its module.
+    item:       i64;
+    module:     i64;
+}
+
+implement trait Copy for struct LibraryValue { }
 
 type struct MirBuilding {
     ctx:       mut CompilationContext*;
@@ -217,12 +228,18 @@ type struct MirBuilding {
             }
         }
         mut next: i64 = 0;
+        mut values: [LibraryValue] = [];
         for (mut i: i64 = 0; i < modules.length(); i++) {
             building.texts.push(String::new());
             building.instanced.push(String::new());
             building.position = i;
             while (next < count && program.thir.item(next).module_index == modules[i].index) {
-                if (!ctx.is_archived_function(ctx.program.owner(program.thir.item(next).owner))) { building.body(next, jobs[next].uses.take()); }
+                const owner: &HirOwner = ctx.program.owner(program.thir.item(next).owner);
+                if (ctx.is_left_global(owner)) {
+                    values.push(LibraryValue { definition: owner.item.definition, item: next, module: i });
+                } else if (!ctx.is_left_function(owner)) {
+                    building.body(next, jobs[next].uses.take());
+                }
                 next++;
             }
             ctx.options.yield_between_modules();
@@ -239,6 +256,7 @@ type struct MirBuilding {
             match (building.instances.next()) {
                 Option::Some(instance)                                                                    => { building.instance(instance, modules); made++; }
                 Option::None if (!has_every_caller && building.instances.ask_for_whole_instances(&written)) => { }
+                Option::None if (building.values_met(&values, &jobs))                                      => { }
                 Option::None                                                                              => { break; }
             }
         }
@@ -253,6 +271,24 @@ type struct MirBuilding {
             }
         }
         cryo_alloc_arena_set_active(true);
+    }
+
+    /// Take in the bodies of those of `values` that something met so far reads
+    /// and that were not taken in before, and with them what they use: whether
+    /// there was one.
+    private values_met(mut &this, values: &mut [LibraryValue], jobs: &mut [ItemJob]) -> boolean {
+        mut waiting: [LibraryValue] = [];
+        mut met: boolean = false;
+        for (mut i: i64 = 0; i < values.length(); i++) {
+            const value: LibraryValue = values[i];
+            if (!this.instances.is_global_met(value.definition)) { waiting.push(value); continue; }
+            this.position = value.module;
+            this.instances.depth = 0;
+            this.body(value.item, jobs[value.item].uses.take());
+            met = true;
+        }
+        *values = waiting;
+        return met;
     }
 
     /// Build the body of every `async` function of the program, and with it
@@ -392,7 +428,7 @@ type struct MirBuilding {
         mut jobs: [ItemJob] = [];
         for (mut i: i64 = 0; i < this.thir.count(); i++) {
             const source: ThirBody* = &this.thir.item(i).body;
-            const is_left: boolean = this.written.is_built(source) || this.ctx.is_archived_function(this.ctx.program.owner(this.thir.item(i).owner));
+            const is_left: boolean = this.written.is_built(source) || this.ctx.is_left_function(this.ctx.program.owner(this.thir.item(i).owner));
             if (!is_left) { this.lay_out(&source.every_body()); }
             jobs.push(ItemJob { source: source, is_left: is_left, is_run_as_written: this.is_run_as_written(source), built: Option::None, uses: Option::None });
         }

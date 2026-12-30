@@ -19,6 +19,14 @@
 ///!   runtime symbol, or one of the compiler's own, possibly by prefix);
 ///! - a `__cryo_...(` call in stdlib/ that is not a hosted runtime symbol.
 ///!
+///! It holds `std::core` to what a program without an operating system has: a
+///! library of core's files and no others is built, every body in it checked,
+///! into `runtime/.bin/<triple>/abi-check/core/`, and refused where it does
+///! not build, which an import of anything outside core makes of it, or
+///! where it leaves to other objects a symbol that the freestanding runtime
+///! does not define.  With an llvm-nm this is done for Windows and for Linux,
+///! with another nm for the compiler's own target alone.
+///!
 ///! Every OS's objects are read by one tool when it is there: llvm-nm reads
 ///! ELF and COFF alike, a binutils nm only its own host's format.  `--nm`
 ///! names the tool; otherwise the first of `llvm-nm`, `llvm-nm-20` and `nm`
@@ -33,6 +41,7 @@ import std::collections::string::{ String };
 import std::core::option::{ Option };
 import std::core::result::{ Result };
 import std::fmt;
+import std::fs::directory::{ Directory };
 import std::fs::file::{ File };
 import std::fs::path::{ Path, PathBuf };
 
@@ -42,6 +51,7 @@ import cryogate::core::child::{ Completion, Job };
 import cryogate::core::log::{ RunLogs };
 import cryogate::core::options::{ Options, Parsed };
 import cryogate::core::text::{ Text };
+import cryogate::core::tree::{ Tree };
 
 /// The ABI gate.
 public type struct AbiGate {
@@ -95,23 +105,16 @@ public type struct AbiGate {
         for (configuration in configurations.iterate_references()) {
             const name: Str = *configuration;
             const kind: Str = if (name == "freestanding") { Str::new("freestanding") } else { Str::new("hosted") };
-            const archive: PathBuf = match (AbiGate::build(repository, compiler, triple.as_str(), name, logs)) {
+            const archive: PathBuf = match (AbiGate::build(repository, compiler, triple.as_str(), name, name, logs)) {
                 Result::Ok(archive) => { archive }
                 Result::Err(reason) => { AbiGate::problem(&problems, f"{triple.as_str()} {name}: {reason.as_str()}"); continue; }
             };
             sets++;
-            mut listing: Job = Job::new(nm.as_str());
-            listing.argument(Str::new("-g"));
-            listing.argument(Str::new("--defined-only"));
-            listing.argument(archive.as_path().as_str());
-            listing.log_to(logs.file(f"abi-nm-{name}".as_str()).as_str());
-            listing.errors_to(logs.file(f"abi-nm-{name}-errors".as_str()).as_str());
-            const listed: Completion = listing.run();
-            if (!listed.outcome.succeeded()) {
-                AbiGate::problem(&problems, f"{triple.as_str()} {name}: {nm.as_str()} cannot list {archive.as_path().as_str()} ({listed.outcome.describe().as_str()})");
-                continue;
-            }
-            const defining: Array<String> = ArchiveSymbols::defining(listed.output().as_str());
+            const listed: String = match (AbiGate::list(nm.as_str(), Str::new("--defined-only"), archive.as_path(), name, logs)) {
+                Result::Ok(listed)  => { listed }
+                Result::Err(reason) => { AbiGate::problem(&problems, f"{triple.as_str()} {name}: {reason.as_str()}"); continue; }
+            };
+            const defining: Array<String> = ArchiveSymbols::defining(listed.as_str());
             const defined: Array<String> = Text::sorted_distinct(defining.clone());
             const twice: Array<String> = ArchiveSymbols::duplicated(&defining);
             for (symbol in twice.iterate_references()) {
@@ -134,6 +137,20 @@ public type struct AbiGate {
             }
         }
 
+        mut targets: Array<Str> = Array::<Str>::new();
+        targets.push(triple.as_str());
+        if (nm.as_str().contains("llvm-nm")) { targets.push(if (os == "windows") { Str::new("x86_64-unknown-linux-gnu") } else { Str::new("x86_64-pc-windows-gnu") }); }
+        for (target in targets.iterate_references()) {
+            match (AbiGate::core_alone(repository, compiler, *target, nm.as_str(), logs)) {
+                Result::Ok(outside) => {
+                    for (symbol in outside.iterate_references()) {
+                        AbiGate::problem(&problems, f"{*target}: std::core uses {symbol.as_str()}, which neither it nor the freestanding runtime defines");
+                    }
+                }
+                Result::Err(reason) => { AbiGate::problem(&problems, f"{*target}: {reason.as_str()}"); }
+            }
+        }
+
         const compiler_names: Array<String> = match (SourceNames::quoted(repository.join(Str::new("compiler/src")).as_path())) {
             Result::Ok(names)   => { names }
             Result::Err(reason) => { return AbiGate::refused(reason); }
@@ -151,7 +168,7 @@ public type struct AbiGate {
             AbiGate::problem(&problems, f"stdlib/ calls {name.as_str()}, which is not a hosted runtime symbol in the registry");
         }
 
-        const summary: String = f"{sets} configuration(s) on {triple.as_str()}, {symbols} registered definition(s), {compiler_names.length()} compiler name(s), {stdlib_calls.length()} stdlib call(s), {nm.as_str()}";
+        const summary: String = f"{sets} configuration(s) on {triple.as_str()}, {symbols} registered definition(s), core alone on {targets.length()} target(s), {compiler_names.length()} compiler name(s), {stdlib_calls.length()} stdlib call(s), {nm.as_str()}";
         if (!problems.is_empty()) {
             fmt::println(f"runtime-abi-check: FAIL ({problems.length()} problem(s); {summary.as_str()})");
             return 1;
@@ -160,9 +177,75 @@ public type struct AbiGate {
         return 0;
     }
 
-    /// Build the runtime in `configuration` with `compiler` into its own
-    /// directory, and return its archive; why not, when it cannot.
-    private static build(repository: Path, compiler: Str, triple: Str, configuration: Str, logs: &RunLogs) -> Result<PathBuf, String> {
+    /// Build `std::core` and nothing else of the standard library for `triple`:
+    /// the symbols it uses that neither it nor the freestanding runtime defines;
+    /// why not, where it cannot be built.
+    private static core_alone(repository: Path, compiler: Str, triple: Str, nm: Str, logs: &RunLogs) -> Result<Array<String>, String> {
+        const directory: PathBuf = repository.join(f"runtime/.bin/{triple}/abi-check/core".as_str());
+        const source: PathBuf = directory.as_path().join(Str::new("source"));
+        // A file that core no longer has is not to be found there.
+        if (source.as_path().exists() && Directory::remove_all(source.as_path()).is_err()) { return Result::Err(f"cannot delete {source.as_path().as_str()}"); }
+        match (Directory::create_all(source.as_path())) {
+            Result::Ok(_)      => { }
+            Result::Err(error) => { return Result::Err(f"cannot create {source.as_path().as_str()}: {error.describe()}"); }
+        }
+        Tree::copy(repository.join(Str::new("stdlib/core")).as_path(), source.as_path().join(Str::new("core")).as_path(), &Array::<String>::new())?;
+        const files: Array<(Str, Str)> = [
+            (Str::new("lib.cryo"), Str::new("namespace std;\nmodule core;\n")),
+            (Str::new("cryoconfig"), Str::new("[project]\nproject_name = \"core\"\ntarget_type = \"stdlib\"\nsource_dir = \".\"\n[compiler]\nno_core = true\nno_runtime = true\n[profile]\ndefault = \"release\"\n"))
+        ];
+        for ((name, text) in files.iter()) {
+            const path: PathBuf = source.as_path().join(name);
+            match (File::write_text(path.as_path(), text)) {
+                Result::Ok(_)      => { }
+                Result::Err(error) => { return Result::Err(f"cannot write {path.as_path().as_str()}: {error.describe()}"); }
+            }
+        }
+        const built: PathBuf = directory.as_path().join(Str::new("built"));
+        mut job: Job = Job::new(compiler);
+        job.argument(Str::new("build"));
+        job.argument(source.as_path().as_str());
+        job.argument(f"--build-dir={built.as_path().as_str()}".as_str());
+        job.argument(f"--target={triple}".as_str());
+        job.argument(Str::new("--no-incremental"));
+        job.default_c_compiler();
+        job.log_to(logs.file(f"abi-build-core-{triple}".as_str()).as_str());
+        const done: Completion = job.run();
+        if (!done.outcome.succeeded()) {
+            return Result::Err(f"std::core does not build without the rest of the library ({done.outcome.describe().as_str()}; see {done.log.as_str()})");
+        }
+        const archive: PathBuf = built.as_path().join(Str::new("libcryo.a"));
+        if (!archive.as_path().is_file()) { return Result::Err(f"the build of std::core wrote no {archive.as_path().as_str()}"); }
+        const runtime: PathBuf = AbiGate::build(repository, compiler, triple, Str::new("freestanding"), f"core-runtime-{triple}".as_str(), logs)?;
+        const own: String = AbiGate::list(nm, Str::new("--defined-only"), archive.as_path(), f"core-{triple}".as_str(), logs)?;
+        const given: String = AbiGate::list(nm, Str::new("--defined-only"), runtime.as_path(), f"core-runtime-{triple}".as_str(), logs)?;
+        const used: String = AbiGate::list(nm, Str::new("--undefined-only"), archive.as_path(), f"core-uses-{triple}".as_str(), logs)?;
+        const defined: Array<String> = ArchiveSymbols::defining(own.as_str());
+        if (defined.is_empty()) { return Result::Err(f"{nm} lists nothing that {archive.as_path().as_str()} defines"); }
+        const provided: Array<String> = ArchiveSymbols::defining(given.as_str());
+        mut outside: Array<String> = ArchiveSymbols::undefined(used.as_str());
+        outside.retain((symbol: &String) -> boolean { return !defined.contains(symbol) && !provided.contains(symbol); });
+        return Result::Ok(outside);
+    }
+
+    /// The listing `nm` gives of the external symbols of `archive` that `which`
+    /// asks for, logged under `name`; why not, where it gives none.
+    private static list(nm: Str, which: Str, archive: Path, name: Str, logs: &RunLogs) -> Result<String, String> {
+        mut listing: Job = Job::new(nm);
+        listing.argument(Str::new("-g"));
+        listing.argument(which);
+        listing.argument(archive.as_str());
+        listing.log_to(logs.file(f"abi-nm-{name}".as_str()).as_str());
+        listing.errors_to(logs.file(f"abi-nm-{name}-errors".as_str()).as_str());
+        const listed: Completion = listing.run();
+        if (!listed.outcome.succeeded()) { return Result::Err(f"{nm} cannot list {archive.as_str()} ({listed.outcome.describe().as_str()})"); }
+        return Result::Ok(listed.output());
+    }
+
+    /// Build the runtime in `configuration` for `triple` with `compiler` into
+    /// its own directory, logged under `name`, and return its archive; why not,
+    /// when it cannot.
+    private static build(repository: Path, compiler: Str, triple: Str, configuration: Str, name: Str, logs: &RunLogs) -> Result<PathBuf, String> {
         const option: Str = if (configuration == "freestanding") { Str::new("--no-runtime") }
                             else { if (configuration == "hosted-abort") { Str::new("--panic=abort") } else { Str::new("--panic=unwind") } };
         const directory: PathBuf = repository.join(f"runtime/.bin/{triple}/abi-check/{configuration}".as_str());
@@ -170,10 +253,11 @@ public type struct AbiGate {
         job.argument(Str::new("build"));
         job.argument(repository.join(Str::new("runtime")).as_path().as_str());
         job.argument(f"--build-dir={directory.as_path().as_str()}".as_str());
+        job.argument(f"--target={triple}".as_str());
         job.argument(Str::new("--no-incremental"));
         job.argument(option);
         job.default_c_compiler();
-        job.log_to(logs.file(f"abi-build-{configuration}".as_str()).as_str());
+        job.log_to(logs.file(f"abi-build-{name}".as_str()).as_str());
         const done: Completion = job.run();
         if (!done.outcome.succeeded()) {
             return Result::Err(f"the runtime does not build ({done.outcome.describe().as_str()}; see {done.log.as_str()})");

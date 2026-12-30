@@ -6399,7 +6399,7 @@ What a type is called and what a function, a macro, a constant or a variable is 
 
 Nothing outside the tiers is reachable. A name declared exactly once in the whole program still does not resolve where nothing brings it into scope, and a path whose first segment no tier binds is not found, however fully it is spelled: `std::math::power(2.0, 3.0)` in a file that imports no `std::math` is E0203.
 
-When a name is found nowhere in the program, and nothing there is spelled nearly like it, the error says where the standard library offers it. If one public declaration is meant, the error names its module and offers the `import` as an edit: `println("hi")` without an import of `std::fmt` offers `import std::fmt::{ println };`, and `fmt::println("hi")` offers `import std::fmt;`. If several modules declare the name, the error lists them and chooses none. A function called with `!`, or a macro called without it, is said to be one. What the library keeps to itself is never named, and a program built with `no_std` is offered nothing from it.
+When a name is found nowhere in the program, and nothing there is spelled nearly like it, the error says where the standard library offers it. If one public declaration is meant, the error names its module and offers the `import` as an edit: `println("hi")` without an import of `std::fmt` offers `import std::fmt::{ println };`, and `fmt::println("hi")` offers `import std::fmt;`. If several modules declare the name, the error lists them and chooses none. A function called with `!`, or a macro called without it, is said to be one. What the library keeps to itself is never named, a program built with `no_std` is offered only what `std::core` declares, and one built with `no_core` nothing.
 
 A path resolves one segment at a time. Its first segment is a bare name, looked up as above in the type namespace, since it names what owns the rest of the path - a type or a module, never a function or a variable; each later segment is looked up in what the segment before it named. A first segment spelled like a primitive type (`u16`, `boolean`, `string`) names that type before any tier is asked, as it does in a type annotation, so a function named `u16` neither hides `u16::MAX` nor is reached by it, and a plain call `u16()` still names the function:
 
@@ -9192,7 +9192,8 @@ Code-generation knobs.
 debug      = false                  # compiler logging, as --log=debug
 optimize   = "O2"                   # O0 | O1 | O2 | O3 (default: the profile's)
 emit_llvm  = false                  # also write LLVM IR (.ll) beside the object
-no_std     = false                  # build without linking the standard library
+no_std     = false                  # of the standard library, std::core alone: no operating system needed
+no_core    = false                  # nothing of the standard library, std::core included
 no_runtime = false                  # freestanding: no crt0 / libc; the runtime's own entry
 panic      = "unwind"               # unwind | abort (see Panic strategies below)
 compile_time_memory = 1024          # megabytes each piece of code run while compiling may take
@@ -9216,26 +9217,44 @@ never says two things about it, and an option about a single run
 `--mir-phase=` replace what `args` says; `-Werror=` and `--skip-mir-pass=` add
 to it. Only the project being built is asked: a dependency's `args` are not read.
 
-**`no_std` vs `no_runtime`.** These are orthogonal knobs, each also settable
-per-build with `--no-std` / `--no-runtime` (the flag can force the option *on*,
-never off):
+**`no_std`, `no_core` and `no_runtime`.** The first two say how much of the
+standard library the program has, the last what it is linked with. Each can also
+be set for one build with `--no-std`, `--no-core` and `--no-runtime` (a flag can
+turn the option *on*, never off):
 
-| `no_std` | `no_runtime` | Result                                                                                                                                                                                              |
-| -------- | ------------ | --------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
-| `false`  | `false`      | Default hosted build: prelude + stdlib linked, crt0 + libc, the `@panic` runtime.                                                                                                                   |
-| `true`   | `false`      | No prelude/stdlib, but still hosted: crt0, libc, and the `@panic` runtime remain.                                                                                                                   |
-| `false`  | `true`       | Freestanding link (no crt0/libc/`libcryo.a`) but the stdlib source is still in scope — rarely useful.                                                                                               |
-| `true`   | `true`       | Fully freestanding: no stdlib, no crt0/libc, `main` is not widened, and a failed check calls the runtime's check handler, which reports it and exits 101. This is how the freestanding runtime is built. |
+| Option       | What the program has                                                                                                    |
+| ------------ | ----------------------------------------------------------------------------------------------------------------------- |
+| none         | The whole library and its prelude ([section 19.1](#191-the-prelude)), the C library, and the hosted runtime.             |
+| `no_std`     | `std::core`, which needs no operating system, no allocator and no C library, and the prelude of `std::core`.             |
+| `no_core`    | Nothing of the library: no `Option`, no `for` over a range, no `?`, unless the program declares them itself. It wins over `no_std`. The runtime and `std::core` are built this way. |
+| `no_runtime` | The freestanding runtime in place of the hosted one, and no C library ([section 26.7](#267-freestanding-programs)).       |
 
-`no_runtime = true` normally implies `no_std = true`: a freestanding link drops
-`libcryo.a`, so any stdlib symbol the program references would fail to resolve.
+`no_std` alone leaves a hosted program: it still links the C library and the
+hosted runtime. A kernel or a boot loader sets `no_std` and `no_runtime`.
+`no_runtime` without `no_std` leaves the whole library in reach of a program that
+has no C library to link it with, so what it uses of it fails to link.
+
+The prelude of `std::core` is the library's own prelude without what allocates:
+`Option`, `Result`, `Str`, `Slice`, the ranges and `Iterator`, the operator
+traits, `Eq`, `Ord` and `Clone`, `Drop` and the marker traits, `Error`, `panic`
+and `assert`. A name the program declares itself goes before it, as it goes before
+any prelude name. The rest of `std::core` is imported: `std::core::fmt`,
+`std::core::atomic`, `std::core::mem`, `std::core::intrinsics` and the others. An
+import of a module that `std::core` does not hold is refused (`E0500`), and so are
+an f-string that would make a `String` (`E0202`) and an `async function` (`E0233`),
+whose types the library declares outside it. A program without the whole library
+is built with those functions and globals of `std::core` it reaches, and no others.
+A module of core that it uses nothing of writes no object and no IR file, and
+`artifacts` in `build-manifest.json` lists the IR files that were written, for a
+program that links by hand.
+
 The runtime's freestanding entry (`_start`) is the program's entry point; it
 captures the arguments, runs `main` and exits with its result.  The optimizer never
 turns a freestanding program's code into a call to a C library function it
 did not write (a byte loop into `memset`), since nothing would answer it.
 
 `new` and `delete` allocate through the functions claiming the `alloc` and
-`dealloc` language items, which the standard library declares (a type with
+`dealloc` language items, which the standard library declares outside `std::core` (a type with
 its own `Allocate` uses that instead).  A `no_std` build has no such
 declaration, and allocates through the runtime's `__cryo_alloc` and
 `__cryo_dealloc`, which every runtime configuration defines: from libc's
@@ -9736,7 +9755,8 @@ Accepted by `build` / `run` / `test` / `check` as noted; run `cryo help flags` o
 | `--build-dir=PATH`    | Override `[project] output_dir`.                                                                                                        |
 | `--stdlib=PATH`       | Standard-library root for this run (highest priority; see section 24.3).                                                                |
 | `--panic=STRATEGY`    | `unwind` (the default for a hosted build) or `abort`; overrides `[compiler] panic` (see Panic strategies in section 23.2).              |
-| `--no-std`            | Build without the prelude and the standard library, as `[compiler] no_std = true`.                                                      |
+| `--no-std`            | Build with `std::core` alone of the standard library, as `[compiler] no_std = true`.                                                    |
+| `--no-core`           | Build without any of the standard library, as `[compiler] no_core = true`.                                                              |
 | `--no-runtime`        | Freestanding build, as `[compiler] no_runtime = true`: no crt0 or libc, and the runtime's freestanding configuration is linked.         |
 | `--target=TRIPLE`     | Cross-compile for an LLVM target triple. `x86_64-pc-windows-gnu` links to a `.exe` via mingw-w64; other x86-64 triples emit object files only; another architecture is `E0647`. |
 | `--opt-level=N`       | Optimization level `0`..`3`; overrides the profile and `[compiler] optimize`.                                                           |
@@ -10226,24 +10246,47 @@ no_runtime = true
 ```
 
 ```cryo
-type struct Point { x: i64; y: i64; }
+import std::core::fmt::error::{ FormatError };
+import std::core::fmt::write::{ FormatWrite };
+
+/// Where the program's text goes. A kernel writes to its screen or serial port.
+type struct Screen {
+    bytes: [u8; 64];
+    length: i64;
+}
+
+implement trait FormatWrite for struct Screen {
+    write_str(mut &this, source: Str) -> Result<(), FormatError> {
+        for (byte in source.as_bytes()) {
+            if (this.length == 64) { return Result::Err(FormatError::Sink); }
+            this.bytes[this.length] = byte;
+            this.length++;
+        }
+        return Result::Ok(());
+    }
+}
+
+function report(screen: mut &Screen, frames: &[u64; 3]) -> Result<(), FormatError> {
+    mut total: u64 = 0;
+    for (frame in *frames) { total += frame; }
+    screen.write(f"{total:>5} pages, first at {frames[0]:#x}")?;
+    return Result::Ok(());
+}
 
 function main() -> i32 {
-    const point: Point* = new Point { x: 3, y: 4 };
-    mut squares: [i64; 4] = [0; 4];
-    mut index: i64 = 0;
-    while (index < 4) {
-        squares[index] = index * index;
-        index = index + 1;
-    }
-    const total: i64 = point.x + point.y + squares[3];
-    delete point;
-    return if (total == 16) { 0 } else { 1 };
+    mut screen: Screen = Screen { bytes: [0; 64], length: 0 };
+    report(&screen, &[16, 32, 64]).expect("the text fits the screen");
+    // "  112 pages, first at 0x10"
+    return if (screen.length == 26) { 0 } else { 1 };
 }
 ```
 
 A freestanding program gets:
 
+- `std::core` and its prelude ([section 23.2](#232-compiler)): loops, `?`, options
+  and results, closures and iterators, deriving, texts and their conversions to and
+  from numbers, formatting into a sink of the program's own, atomics and the
+  arithmetic of floats, none of which allocates;
 - the runtime's entry, `_start`, which captures the arguments, calls `main` and ends
   the process with its result through the system call itself;
 - the arguments through `__cryo_argc() -> i64` and `__cryo_argv() -> i8**`,
@@ -10290,17 +10333,18 @@ function __cryo_panic(message: string, location: Location*) -> never {
 function main() -> i32 { return 0; }
 ```
 
-It does not get the standard library (no `println`, `String`, collections or
+It does not get the rest of the standard library (no `println`, `String`, collections or
 threads), the C library, unwinding or `catch_unwind`, the crash handling of section
 26.4, or `std::env`. It writes output through the system itself: a `syscall` in
 inline assembly on Linux ([section 6.12](#612-inline-assembly)), or an `extern "C"`
 declaration of a `kernel32` function on Windows. A freestanding program runs no
 code before `main`, so nothing could compute a module-level value whose initializer
 is not a constant expression: such a global is refused (`E0648`). Initialize it with
-a constant and assign the computed value at the start of `main`.
+a constant and assign the computed value at the start of `main`. An `Atomic` that
+starts at zero is declared with no value: `mut ticks: Atomic<u64>;`.
 
 The runtime itself is built this way. It never imports the standard library, in
-any configuration (its cryoconfig sets `no_std`), so a hosted program's panic path
+any configuration (its cryoconfig sets `no_core`), so a hosted program's panic path
 cannot pull the standard library in, and a freestanding program links without it.
 
 ### 26.8 Platform Notes

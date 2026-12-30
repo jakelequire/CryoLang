@@ -13,7 +13,7 @@ import compiler::modules::{ ModuleGraph, ModuleInfo, ModuleOrigin, ModulePath, S
 import compiler::typeck::{ AskedProgram, BodyChecker, CodeValues, CompileTimeRunner, CheckedBodies, CheckedProgram, ClosureForms, FunctionVersions, HeldAttribute, SignatureRules, WrittenTexts };
 import compiler::options::{ BuildOptions };
 import compiler::diag::{ Diagnostic, DiagnosticSink, ErrorCode, ProgramFileNames, Severity, SourceSpan };
-import compiler::names::{ DefId, DefKind, DefTable, InternTable, LangItem, QualifiedName, SymbolID, SymbolStr };
+import compiler::names::{ DefId, DefKind, DefTable, InternTable, LangItem, LibraryPart, QualifiedName, SymbolID, SymbolStr };
 import compiler::types::{
     CompileTimeConstant, ConstantTable, DeclarationIndex, FamilyOwner, FieldInfo, GenericParamType, GenericRegistry, GlobalEntry, MangledName, ObjectType, OverloadId,
     OwnershipAnswers, OwnershipQuery, StaticData, TemplateEntry, TemplateKind, TraitChecker, Type, TypeArena, TypeKind, TypeRef, TypeResolver,
@@ -328,15 +328,41 @@ public:
             QualifiedName::from_symbol(owner)).as_string());
     }
 
-    /// Whether `owner` is a function whose code the library archive this
-    /// program links holds.  The archive's own build checked its body and
-    /// found nothing wrong, so this build needs the body only where the
-    /// program uses it: to make an instance of it, or to give a module a copy.
+    /// Whether the program has core alone, and generates the code of what it uses
+    /// of it, and of nothing else in it.
+    generates_library(&this) -> boolean { return this.options.library == LibraryPart::Core && this.options.mode.codegen_enabled(); }
+
+    /// Whether the functions of the library are built only where the program uses
+    /// them: it links the library's archive, or generates the library.
+    leaves_library(&this) -> boolean { return this.prebuilt_stdlib != null || this.generates_library(); }
+
+    /// Whether `file` is a file of the standard library.
+    is_library_file(&this, file: string) -> boolean {
+        const index: i64 = this.module_graph.find_module_index(this.module_graph.module_of_file(file));
+        return index >= 0 && this.module_graph.modules[index].origin == ModuleOrigin::Stdlib;
+    }
+
+    /// Whether `owner` is a function of the library that this build leaves until
+    /// something uses it.  The library's own build checked its body and found
+    /// nothing wrong, so this build needs the body only where the program does:
+    /// to generate its code, where no archive holds it, to make an instance of
+    /// it, or to give a module a copy.
     /// A build asked for the text of what it analyses writes every body, and
     /// leaves none.
-    is_archived_function(&this, owner: &HirOwner) -> boolean {
-        if (this.prebuilt_stdlib == null || !owner.has_body() || this.options.emitted_form.extension().is_some()) { return false; }
+    is_left_function(&this, owner: &HirOwner) -> boolean {
+        if (!this.leaves_library() || !owner.has_body() || this.options.emitted_form.extension().is_some()) { return false; }
         return this.module_graph.modules[owner.module_index as i64].origin == ModuleOrigin::Stdlib;
+    }
+
+    /// Whether `owner` is a global of a library that this program generates what
+    /// it uses of, so that it is generated only where something reads it.
+    is_left_global(&this, owner: &HirOwner) -> boolean {
+        return match (&owner.item.kind) {
+            HirItemKind::Global(_) => {
+                this.generates_library() && this.options.emitted_form.extension().is_none() && this.module_graph.modules[owner.module_index as i64].origin == ModuleOrigin::Stdlib
+            }
+            _                      => { false }
+        };
     }
 
     /// Whether the check of the body of `owner` is left until something needs
@@ -347,7 +373,7 @@ public:
     leaves_unchecked(&this, owner: &HirOwner) -> boolean {
         return match (&owner.item.kind) {
             HirItemKind::Function(signature) => {
-                !signature.is_async && owner.runs.is_empty() && this.is_archived_function(owner) && !OpaqueResult::is_decided_by_body(&this, owner, &signature)
+                !signature.is_async && owner.runs.is_empty() && this.is_left_function(owner) && !OpaqueResult::is_decided_by_body(&this, owner, &signature)
             }
             _                                => { false }
         };

@@ -24,7 +24,7 @@ import std::collections::string::{ String };
 import std::collections::str::{ Str };
 import std::core::option::{ Option };
 import std::ffi::libc;
-import compiler::names::{ InternTable, QualifiedName, SymbolStr };
+import compiler::names::{ InternTable, LibraryPart, QualifiedName, SymbolStr };
 import compiler::options::{ BuildOptions, SourceOverride };
 import std::collections::hashmap::{ HashMap };
 import std::core::pair::{ Pair };
@@ -113,7 +113,8 @@ type struct ModuleLoader {
     project_root: string;
     entry_dir:    string;
     stdlib_root:  string;
-    no_std:       boolean;
+    /// How much of the library is searched.
+    library:      LibraryPart;
 
     /// Extra source roots resolved relative to project_root.  Scanned
     /// alongside entry_dir so that imports targeting siblings of the
@@ -235,16 +236,16 @@ public:
     tests_root: PathBuf;
 
     static new(project_root: string, entry_point: string,
-               stdlib_root: string, no_std: boolean,
+               stdlib_root: string, library: LibraryPart,
                extra_roots: [string]) -> ModuleLoader {
         return ModuleLoader {
             project_root:  project_root,
             entry_dir:     String::from_str(Path::from(entry_point).parent().unwrap_or(Path::from(".")).as_str()).into_raw(),
             stdlib_root:   stdlib_root,
-            no_std:        no_std,
+            library:       library,
             extra_roots:   extra_roots,
             loading:       HashMap::<String, boolean, GlobalAllocator, FnvHasher>::new(),
-            sources:       SourceTexts::below(if (no_std) { "" } else { stdlib_root }),
+            sources:       SourceTexts::below(stdlib_root),
             scanned_ns:    HashMap::<String, string, GlobalAllocator, FnvHasher>::new(),
             ns_map:        HashMap::<String, string, GlobalAllocator, FnvHasher>::new(),
             vendor_modules: HashMap::<String, String, GlobalAllocator, FnvHasher>::new(),
@@ -263,8 +264,7 @@ public:
             vendor_pins:      [],
             vendor_build_root: PathBuf::new(),
             native_copies:    [],
-            package_roots: PackageRoots::with_stdlib(
-                if (no_std) { PathBuf::new() } else { PathBuf::from(Str::new(stdlib_root)) }),
+            package_roots: PackageRoots::with_stdlib(PathBuf::from(Str::new(stdlib_root))),
             namespace_owners: HashMap::<String, string, GlobalAllocator, FnvHasher>::new(),
             namespace_clashes: [],
             tests_root:    Path::from(project_root).join("tests"),
@@ -378,10 +378,11 @@ public:
         const scan_start: i64 = TimeTrace::now();
         this.scan_all_project_files(intern, this.entry_dir);
         TimeTrace::span("stage", Str::new("index namespaces"), Str::new(this.entry_dir), scan_start);
-        if (!this.no_std && this.stdlib_root.length() > 0) {
+        if (this.stdlib_root.length() > 0) {
             const stdlib_scan_start: i64 = TimeTrace::now();
-            this.scan_all_project_files(intern, this.stdlib_root);
-            TimeTrace::span("stage", Str::new("index namespaces"), Str::new(this.stdlib_root), stdlib_scan_start);
+            const part: string = this.library.root_below(this.stdlib_root);
+            this.scan_all_project_files(intern, part);
+            TimeTrace::span("stage", Str::new("index namespaces"), Str::new(part), stdlib_scan_start);
         }
         // include_paths from cryoconfig: each is resolved relative to
         // project_root.  HashMap.insert is last-wins, so re-scanning a
@@ -911,18 +912,18 @@ public:
             }
         }
 
-        // 2. Stdlib (unless no_std)
+        // 2. The part of the stdlib the program has
         // Strip "std/" prefix from fs_path since the stdlib_root already
         // points to the stdlib directory (e.g., "../stdlib").
         // Import "std::collections::hashmap" -> fs_path "std/collections/hashmap"
         // -> search for "collections/hashmap" under stdlib_root.
-        if (!this.no_std && this.stdlib_root.length() > 0) {
+        if (this.stdlib_root.length() > 0) {
             mut stdlib_fs_path: string = fs_path;
             if (fs_path.length() > 4 && fs_path[0] == 's' && fs_path[1] == 't' &&
                 fs_path[2] == 'd' && fs_path[3] == '/') {
                 stdlib_fs_path = fs_path + 4;  // skip "std/"
             }
-            mut from_stdlib: String = this.search_location(this.stdlib_root, stdlib_fs_path);
+            mut from_stdlib: String = if (this.library.holds(Str::new(stdlib_fs_path))) { this.search_location(this.stdlib_root, stdlib_fs_path) } else { String::new() };
             if (from_stdlib.length() > 0 && this.names_reachable_file(writer, from_stdlib.as_str(), line)) {
                 return from_stdlib.into_raw();
             }
@@ -1025,13 +1026,12 @@ public:
     /// E0500 for the import at `scan.import_spans[at]`, which names no
     /// module: `path` is the module it was read as.  The diagnostic is
     /// anchored at the path and notes the modules `suggest_module` finds.
-    module_not_found(&this, file_path: string, scan: &ModuleScanResult, at: i64, path: string) -> Diagnostic {
+    module_not_found(mut &this, file_path: string, scan: &ModuleScanResult, at: i64, path: string) -> Diagnostic {
         const span: SourceSpan = scan.import_spans[at];
         match (this.undeclared_dependency(file_path, path)) {
             Option::Some(target) => { return ModuleLoader::undeclared_dependency_diagnostic(&target, this.package_roots.package_of(Path::from(file_path)), path, span); }
             Option::None => { }
         }
-        const suggestions: [String] = this.suggest_module(file_path, path);
         mut diag: Diagnostic = Diagnostic::error(
             ErrorCode::E0500_MODULE_NOT_FOUND,
             fmt::format("cannot find module `%s`", path));
@@ -1039,6 +1039,11 @@ public:
             diag = diag.at_with_label(span,
                 fmt::format("no module named `%s` is in scope", path));
         }
+        match (this.library_absence(Str::new(path))) {
+            Option::Some(why) => { return diag.help(why); }
+            Option::None      => { }
+        }
+        const suggestions: [String] = this.suggest_module(file_path, path);
         if (suggestions.length() == 1) {
             diag = diag.with_note(f"did you mean `{suggestions[0]}`?");
         } else if (suggestions.length() > 1) {
@@ -1073,6 +1078,19 @@ public:
         }
         return diag.help(
             "imports resolve against the files below the entry point's directory, the cryoconfig's `source_paths`, the dependencies and the standard library; module paths are case-sensitive");
+    }
+
+    /// Why the program has no module `path` where the standard library has one,
+    /// in a part of it that the program is built without; `None` otherwise.
+    /// A program built without all of it is not asked where the library lies, so
+    /// there the namespace alone is answered for.
+    private library_absence(mut &this, path: Str) -> Option<string> {
+        if (!path.starts_with("std::")) { return Option::None; }
+        if (this.library == LibraryPart::Nothing) { return Option::Some("`std` is the namespace of the standard library, and this program is built without the library (`no_core`)"); }
+        if (this.stdlib_root.length() == 0) { return Option::None; }
+        const below: String = path.byte_substring(5, path.length()).replace("::", "/");
+        if (this.library.holds(below.as_str()) || this.search_location(this.stdlib_root, below.clone().into_raw()).is_empty()) { return Option::None; }
+        return this.library.absence();
     }
 
     /// The dependency holding the module `path` when that is why the file

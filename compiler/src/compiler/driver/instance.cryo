@@ -34,7 +34,7 @@ import compiler::declarations::{
     LayoutDeclarations, LinkNames, RecordedHead, SignatureDeclarations, TemplateDeclarations, TraitDeclarations, TypeDeclarations,
 };
 import compiler::lints::{ UncalledFunctions };
-import compiler::names::{ InternTable, LangModule };
+import compiler::names::{ InternTable, LibraryPart };
 import compiler::thir::{ ThirBuilding, ThirProgram };
 import compiler::utils::{ Keyword, Log, LogArea, LogLevel, TimeTrace };
 import std::fmt;
@@ -140,12 +140,12 @@ type struct CompilerConfig {
     /// `cryo build --no-link`: compile every module to its object and stop
     /// before the link.  A library's archive is still bundled.
     no_link:             boolean;
-    /// `--no-std`: build without the standard library (no prelude, no
-    /// stdlib module discovery, no libcryo.a at link time).  For project
-    /// builds this is OR'd with the cryoconfig `no_std` key (the flag can
-    /// force a freestanding build on, never off); for single-file builds
-    /// it is the only way to opt out of the auto-imported stdlib.
+    /// `--no-std`: build with `std::core` alone; `--no-core`: build without
+    /// any of the standard library.  For project builds each is OR'd with the
+    /// cryoconfig's key (the flag can force it on, never off); for single-file
+    /// builds they are the only way to say so.
     no_std:              boolean;
+    no_core:             boolean;
     /// `--no-runtime`: freestanding build - suppress the implicit `main`
     /// widening / prologue and the `@panic` runtime, route check failures to
     /// `llvm.trap`, and link with `-nostartfiles -nostdlib -static`.  OR'd
@@ -211,6 +211,7 @@ type struct CompilerConfig {
             trace_releases:      false,
             no_link:             false,
             no_std:              false,
+            no_core:             false,
             no_runtime:          false,
             panic:               PanicStrategy::Unspecified,
             locked:              false,
@@ -724,6 +725,7 @@ type struct CompilerInstance {
         config.entry_point  = String::from_str(source_path.file_name().unwrap_or(Str::new(""))).into_raw();
         config.project_name = String::from_str(source_path.stem().unwrap_or(Str::new(""))).into_raw();
         config.no_std       = this.config.no_std;
+        config.no_core      = this.config.no_core;
         config.no_runtime   = this.config.no_runtime;
         config.panic        = this.config.panic;
         if (this.config.target_triple_override.length() > 0) {
@@ -811,6 +813,7 @@ type struct CompilerInstance {
         if (config_path_text.length() == 0) { return this.single_file_config(focus_path); }
         mut config: ProjectConfig = ProjectConfig::parse(config_path_text);
         config.no_std = config.no_std || this.config.no_std;
+        config.no_core = config.no_core || this.config.no_core;
         config.no_runtime = config.no_runtime || this.config.no_runtime;
         if (this.config.output_dir_override != ""
                 && this.config.output_dir_override.length() > 0) {
@@ -888,13 +891,11 @@ type struct CompilerInstance {
                 && this.config.target_triple_override.length() > 0) {
             config.target_triple = this.config.target_triple_override;
         }
-        // CLI `--no-std` forces a freestanding build on top of whatever
-        // the cryoconfig says.  One-directional: the flag can only turn
-        // no_std ON (there is no `--std` to override a project that
-        // declared itself freestanding).
-        if (this.config.no_std) {
-            config.no_std = true;
-        }
+        // CLI `--no-std` and `--no-core` leave the library out on top of what
+        // the cryoconfig says.  One-directional: no flag gives a project more
+        // of it than the project declared.
+        config.no_std = config.no_std || this.config.no_std;
+        config.no_core = config.no_core || this.config.no_core;
         // Same one-directional force for `--no-runtime`.
         if (this.config.no_runtime) {
             config.no_runtime = true;
@@ -1021,7 +1022,7 @@ type struct CompilerInstance {
     build_project(&this, config: ProjectConfig, apply_fixes: boolean) -> CompilationResult {
         const root_path: string = config.discovery_root_path();
 
-        Log::debug(LogArea::Driver, f"project {config.project_name} (target {config.target_type.label()}, root {root_path}, no_std {config.no_std}, no_runtime {config.no_runtime})");
+        Log::debug(LogArea::Driver, f"project {config.project_name} (target {config.target_type.label()}, root {root_path}, no_std {config.no_std}, no_core {config.no_core}, no_runtime {config.no_runtime})");
 
         if (!Path::from(root_path).exists()) {
             // Route to stderr: stdout in LSP mode owns the JSON-RPC stream;
@@ -1103,16 +1104,18 @@ type struct CompilerInstance {
         }
 
         mut stdlib_root: string = "";
-        if (!config.no_std) {
+        const library: LibraryPart = LibraryPart::left_by(config.no_std, config.no_core);
+        if (library != LibraryPart::Whole && mode.skip_user_main()) {
+            fmt::eprintf("error: `cryo test` needs the standard library, and this build has none\n");
+            fmt::eprintf("  a test build's `main` is the test runner in `std::test`\n");
+            fmt::eprintf("  test without `--no-std` and `--no-core`, and without `no_std`, `no_core` or `no_runtime` in the cryoconfig\n");
+            return ProjectBuild::refused();
+        }
+        if (library != LibraryPart::Nothing) {
             stdlib_root = this.locate_stdlib(&config);
             if (stdlib_root.length() == 0) {
                 return ProjectBuild::refused();
             }
-        } else if (mode.skip_user_main()) {
-            fmt::eprintf("error: `cryo test` needs the standard library, and this build has none\n");
-            fmt::eprintf("  a test build's `main` is the test runner in `std::test`\n");
-            fmt::eprintf("  test without `--no-std`, and without `no_std` or `no_runtime` in the cryoconfig\n");
-            return ProjectBuild::refused();
         }
 
         mut options: BuildOptions = BuildOptions::defaults(mode, HostLlvm::effective_triple(config.target_triple));
@@ -1143,7 +1146,7 @@ type struct CompilerInstance {
         } else {
             config.overflow_checks_for(config.profile)
         };
-        options.no_std = config.no_std;
+        options.library = library;
         options.runtime = if (config.no_runtime) { Runtime::Freestanding } else { Runtime::Hosted };
         options.panic = if (config.resolve_panic_unwind()) { PanicMode::Unwind } else { PanicMode::Abort };
         options.heap = if (config.native_alloc) { HeapBackend::Native } else { HeapBackend::Libc };
@@ -1274,7 +1277,7 @@ type struct CompilerInstance {
         }
 
         mut loader: ModuleLoader = ModuleLoader::new(
-            config.project_root, root_path, stdlib_root, config.no_std,
+            config.project_root, root_path, stdlib_root, ctx.options.library,
             effective_roots);
         // Vendored bindings are the loader's copies in `<profile_dir>/vendor/
         // <Name>/<Name>.cryo` in a build that generates code, else the
@@ -1286,7 +1289,7 @@ type struct CompilerInstance {
         mut roots: PackageRoots = PackageRoots {
             vendor_root: if (ctx.project_config != null) { ctx.project_config.vendor_dir() } else { PathBuf::new() },
             vendor_cache_root: VendorRegistry::vendor_root(),
-            stdlib_root: if (config.no_std) { PathBuf::new() } else { PathBuf::from(Str::new(stdlib_root)) },
+            stdlib_root: PathBuf::from(Str::new(stdlib_root)),
             dep_roots:   [],
             dep_names:   [],
             dep_identities: [],
@@ -1423,7 +1426,6 @@ type struct CompilerInstance {
         }
         ctx.modules_discovered = true;
 
-        const gives_library: boolean = !config.no_std && stdlib_root.length() > 0;
         // Vendor reproducibility lock: record (or, under `--locked`, verify) the
         // content hash of every vendored binding this build resolved against, in
         // the `cryoconfig.lock` vendor section.  A normal build pins/updates it;
@@ -1433,7 +1435,7 @@ type struct CompilerInstance {
         // only reads: it verifies under `--locked` and writes nothing.
         const keeps_vendor_lock: boolean = ctx.options.mode.codegen_enabled() || (this.config.locked && !is_within_build);
         mut modules: ProgramModules = ProgramModules {
-            ctx: ctx, loader: loader, has_library: gives_library && ctx.options.mode.auto_imports_enabled(),
+            ctx: ctx, loader: loader, library: if (ctx.options.mode.auto_imports_enabled()) { ctx.options.library } else { LibraryPart::Nothing },
             vendor_lock: if (keeps_vendor_lock) { Option::Some(lock_path) } else { Option::None }, is_locked: this.config.locked,
         };
 
@@ -1457,7 +1459,7 @@ type struct CompilerInstance {
         // auto-imports are enabled.  Module discovery runs before AutoImport
         // injects the synthetic `import std::prelude`, so prelude submodules
         // wouldn't otherwise be discovered.
-        if (modules.has_library) { modules.find_library_module(LangModule::Prelude); }
+        modules.find_library_module(modules.library.prelude());
 
         // `cryo test`: discover every `.cryo` file under `<project_root>/tests/`
         // as a top-level module.  Test files are leaves in the import graph
@@ -1479,7 +1481,7 @@ type struct CompilerInstance {
             } else {
                 Log::debug(LogArea::Loader, f"no tests directory at {tests_dir}; running with no tests");
             }
-            if (gives_library) {
+            if (ctx.options.library == LibraryPart::Whole) {
                 const env_path: string = Path::from(stdlib_root).join("env/_module.cryo").into_raw();
                 if (Path::from(env_path).exists()) {
                     modules.loader.discover_module(
@@ -1515,7 +1517,7 @@ type struct CompilerInstance {
             if (ctx.module_graph.builds_standard_library) {
                 config.project_root
             } else {
-                if (config.no_std) { "" } else { stdlib_root }
+                stdlib_root
             });
         const is_placed: boolean = modules.place();
         TimeTrace::span("stage", Str::new("module graph"), Str::new(config.project_name), stage_start);
@@ -1541,10 +1543,10 @@ type struct CompilerInstance {
         // with this compiler - before anything below reads its key.  The
         // archive serves a hosted program on the libc heap that links an
         // executable (and the library a bin derives from its own objects,
-        // which holds what they hold); a build of another shape compiles the
-        // stdlib modules it reaches itself.
+        // which holds what they hold); a build of another shape, and a program
+        // that has core alone, generates the code of what it reaches itself.
         const links_prebuilt_stdlib: boolean = ctx.options.mode.codegen_enabled()
-            && !config.no_std && stdlib_root.length() > 0
+            && ctx.options.library == LibraryPart::Whole && stdlib_root.length() > 0
             && config.requires_entry_point() && Linker::links(ctx)
             && !ctx.options.freestanding() && !ctx.options.native_heap();
         stage_start = TimeTrace::now();
@@ -2056,7 +2058,10 @@ type struct CompilerInstance {
             // The next build has not found the modules that code brought in when it
             // asks whether anything changed: their files are among what was read,
             // and what was written of them is looked for in the same way.
-            const brought_in: [PathBuf] = CompilerInstance::text_paths(ctx, &CompilerInstance::module_entries(ctx, found_modules));
+            // So is the code of the library's modules, of which this build found
+            // which ones the program uses.
+            mut brought_in: [PathBuf] = CompilerInstance::text_paths(ctx, &CompilerInstance::module_entries(ctx, found_modules));
+            for (path in CompilerInstance::library_code_paths(ctx)) { brought_in.push(path); }
             for (path in brought_in) {
                 inputs.push(BuildInput::now(InputKind::Presence, path.as_str()));
                 manifest_artifacts.push(path);
@@ -2439,8 +2444,26 @@ type struct CompilerInstance {
         return entries;
     }
 
+    /// Where the code of each module of the library was written that this build
+    /// generated some of: one that the program uses nothing of has none.
+    private static library_code_paths(ctx: CompilationContext*) -> [PathBuf] {
+        mut paths: [PathBuf] = [];
+        if (!ctx.options.emit_llvm || !ctx.generates_library()) { return paths; }
+        for (entry in CompilerInstance::module_entries(ctx, 0)) {
+            if (!CompilerInstance::is_of_library(&entry)) { continue; }
+            const path: PathBuf = ctx.module_text_path(entry.origin_subdir.as_str(), entry.namespace_name, "ll");
+            if (path.exists()) { paths.push(path); }
+        }
+        return paths;
+    }
+
+    private static is_of_library(entry: &build_manifest::ModuleEntry) -> boolean {
+        return entry.origin_subdir == ModuleInfo::origin_subdir(ModuleOrigin::Stdlib, "");
+    }
+
     /// Where the text of each of `modules` is written, in each form that the build
-    /// was asked for: each is an output of it.
+    /// was asked for: each is an output of it.  The code of a library built for
+    /// this program is left to `library_code_paths`.
     private static text_paths(ctx: CompilationContext*, modules: &[build_manifest::ModuleEntry]) -> [PathBuf] {
         mut forms: [string] = [];
         if (ctx.options.emit_llvm) { forms.push("ll"); }
@@ -2450,7 +2473,11 @@ type struct CompilerInstance {
         }
         mut paths: [PathBuf] = [];
         for (entry in modules.iterate_references()) {
-            for (form in forms.iter()) { paths.push(ctx.module_text_path(entry.origin_subdir.as_str(), entry.namespace_name, form)); }
+            const leaves_code: boolean = ctx.generates_library() && CompilerInstance::is_of_library(entry);
+            for (form in forms.iter()) {
+                if (leaves_code && Str::new(form) == "ll") { continue; }
+                paths.push(ctx.module_text_path(entry.origin_subdir.as_str(), entry.namespace_name, form));
+            }
         }
         return paths;
     }
@@ -2482,8 +2509,8 @@ type struct CompilerInstance {
     /// binary, the cryoconfig's `stdlib_root`.  When none holds a
     /// `lib.cryo` it prints every candidate tried and the ways to name one,
     /// and returns "": a project that cannot see `Result` or `String` is
-    /// refused rather than compiled.  `--no-std` (or `no_std = true` in the
-    /// cryoconfig) is how a freestanding build says it needs none.
+    /// refused rather than compiled.  `--no-core` (or `no_core = true` in the
+    /// cryoconfig) is how a build says it needs none.
     locate_stdlib(&this, config: &ProjectConfig) -> string {
         mut tried: [String] = [];
         const root: string = CompilerInstance::resolve_stdlib_root(
@@ -2505,7 +2532,7 @@ type struct CompilerInstance {
         fmt::eprintf("    export CRYO_STDLIB=/path/to/stdlib       (explicit env)\n");
         fmt::eprintf("    export CRYO_HOME=/path/to/install        (install root; stdlib at $CRYO_HOME/stdlib)\n");
         fmt::eprintf("    [project] stdlib_root = \"...\"            (in cryoconfig; relative to project_root)\n");
-        fmt::eprintf("    --no-std                                 (build without the standard library)\n");
+        fmt::eprintf("    --no-core                                (build without any of the standard library)\n");
         return "";
     }
 
