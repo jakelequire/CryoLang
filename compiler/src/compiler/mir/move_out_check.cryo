@@ -1,6 +1,7 @@
 /// What may not be moved out of where it is: a value whose storage something
-/// else still releases.  The answer follows from how the place is written
-/// and not from the way control came, so it is asked of the typed tree.
+/// else still releases, and one with a volatile place in it, which is not
+/// written over whole either.  The answer follows from how the place is
+/// written and not from the way control came, so it is asked of the typed tree.
 
 namespace compiler::mir::move_out_check;
 
@@ -12,7 +13,7 @@ import compiler::thir::{
     ThirPattern, ThirPatternKind, ThirStatementKind,
 };
 import compiler::names::{ DefId, LangItem };
-import compiler::types::{ Type, TypeKind, TypeRef };
+import compiler::types::{ OwnershipQuery, Type, TypeKind, TypeRef };
 import std::collections::string::{ String };
 import std::fmt;
 
@@ -149,6 +150,11 @@ type struct MoveOutCheck {
             ThirExpressionKind::Move(place) => {
                 this.walk(place, region);
                 this.moved(place, region, false);
+            }
+            ThirExpressionKind::Assign(place, value) => {
+                this.walk(place, region);
+                this.walk(value, region);
+                this.refuses_whole(place, "written over");
             }
             ThirExpressionKind::If(choice) => {
                 this.walk(choice.condition, region);
@@ -359,6 +365,7 @@ type struct MoveOutCheck {
     /// only parts of it.
     private moved(mut &this, place: ExpressionId, region: i64, matched: boolean) -> void {
         if (this.ctx.is_copy_given(&this.body.copied, this.type_of(place))) { return; }
+        if (!matched && this.refuses_whole(place, "read")) { return; }
         match (&this.source.expression(place).kind) {
             ThirExpressionKind::Local(local)                 => { if (!matched) { this.local(place, local, region); } }
             ThirExpressionKind::Field(owner, field)          => { this.field(place, owner, field, region, matched); }
@@ -369,6 +376,40 @@ type struct MoveOutCheck {
             }
             _ => { }
         }
+    }
+
+    /// E0254: the value at `place` has a volatile place in it and lies where
+    /// something besides this code may read or write it, so it is not `done`
+    /// whole.  Says whether that was refused.
+    private refuses_whole(mut &this, place: ExpressionId, done: string) -> boolean {
+        const held: TypeRef = this.type_of(place);
+        if (this.ctx.type_arena.kind_of(held) == TypeKind::Volatile || !this.is_shared(place)
+            || !OwnershipQuery::holds_volatile(this.ctx.type_arena, this.ctx.generic_registry, held)) { return false; }
+        this.refuse(Diagnostic::error(ErrorCode::E0254_VOLATILE_MISUSE,
+                f"a `{this.ctx.type_resolver.message_display(held)}` has `volatile` places in it, so it is not {done} whole where it lies")
+            .at_with_label(this.span_of(place), "a copy of the whole says neither how often nor how wide each of them is accessed")
+            .help("name each field or element that is meant, in the order the accesses are to be made"), place);
+        return true;
+    }
+
+    /// Whether `place` lies in a global or behind an address, and not in a
+    /// local of this code.
+    private is_shared(&this, place: ExpressionId) -> boolean {
+        return match (&this.source.expression(place).kind) {
+            ThirExpressionKind::Dereference(_, _) | ThirExpressionKind::Global(_)         => { true }
+            ThirExpressionKind::Field(whole, _) | ThirExpressionKind::Index(whole, _)     => { this.is_shared(whole) }
+            ThirExpressionKind::Local(local)                                              => {
+                match (this.aliased[local.index as i64]) {
+                    Option::Some(named) => { return this.is_shared(named); }
+                    Option::None        => { }
+                }
+                match (this.parts[local.index as i64]) {
+                    Option::Some(part) => { part.lent || this.is_shared(part.subject) }
+                    Option::None       => { false }
+                }
+            }
+            _                                                                             => { false }
+        };
     }
 
     /// E0453: the value at `place`, the global `definition` or a part of it,

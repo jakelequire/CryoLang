@@ -743,6 +743,13 @@ Type               ::= Type "*"                            (* pointer, read-only
                                                               the outer reference, one after
                                                               it the inner *)
                      | "const" "&" Type                    (* `&T`, written with `const` *)
+                     | "volatile" ( BaseType | "(" Type ")" )
+                                                           (* volatile place: `*` binds after
+                                                              it, so `volatile T*` points at
+                                                              one and `volatile (T*)` is one;
+                                                              a mark of a pointer stands
+                                                              before it, `mut volatile T*`
+                                                              (cryo.md section 14.5) *)
                      | "[" Type "]"                        (* dynamic array *)
                      | "[" Type ";" Expr "]"               (* fixed array; the length is a
                                                               compile-time integer *)
@@ -842,5 +849,6 @@ Ident              ::= /* [a-zA-Z_][a-zA-Z0-9_]*                */
 (*  sizeof     static     string     struct    this      This      *)
 (*  trait      true       tuple      type      typeof    u8        *)
 (*  u16        u32        u64        u128      uint      union     *)
-(*  unsafe     unsigned   virtual    void      where     while     *)
+(*  unsafe     unsigned   virtual    void      volatile  where     *)
+(*  while                                                           *)
 (*  with       yield                                               *)

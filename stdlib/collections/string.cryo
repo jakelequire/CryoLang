@@ -34,10 +34,11 @@ import std::core::constant::{ Constant };
 import std::core::clone::{ Clone };
 import std::core::default::{ Default };
 import std::core::iter::{ FromIterator, Iterator };
-import std::alloc::layout::{ Layout };
-import std::fmt::display::{ Display, format_to_string };
-import std::fmt::write::{ FormatWrite };
-import std::fmt::error::{ FormatError };
+import std::core::layout::{ Layout };
+import std::core::fmt::display::{ Debug, Display, Formatter };
+import std::fmt::to_string::{ format_to_string };
+import std::core::fmt::write::{ FormatWrite };
+import std::core::fmt::error::{ FormatError };
 import std::ffi::libc;
 
 private const INITIAL_CAPACITY: i64 = 8;
@@ -515,9 +516,9 @@ private:
     static allocation_error(error: FormatError) -> AllocationError {
         match (error) {
             FormatError::Allocation(ae) => { return ae; }
-            FormatError::Io(_) => {
-                // Unreachable for an in-memory String sink (no fd), but
-                // the match must be total; surface it as OOM.
+            FormatError::Sink => {
+                // A `String` refuses no text; a `Display` that says one did
+                // left the text unwritten all the same.
                 return AllocationError::new(AllocationErrorKind::OutOfMemory, Layout::new(1, 1));
             }
         }
@@ -683,5 +684,64 @@ implement trait FromIterator<char> for struct String<GlobalAllocator> {
             out.push(c);
         }
         return out;
+    }
+}
+
+implement<A> trait Display for struct String<A>
+where A: Allocator {
+    fmt(&this, f: mut &Formatter) -> Result<(), FormatError> {
+        return f.write_str(this.as_str());
+    }
+}
+
+implement trait Debug for struct String<GlobalAllocator> {
+    fmt(&this, f: mut &Formatter) -> Result<(), FormatError> {
+        const view: Str = this.as_str();
+        return (Debug for Str)::fmt(&view, f);
+    }
+}
+
+/// `String` as a format target, whatever allocator it grows through. Errors
+/// bubble up as `FormatError::Allocation`: a `String` refuses no text.
+implement<A> trait FormatWrite for struct String<A>
+where A: Allocator {
+    write_str(mut &this, source: Str) -> Result<(), FormatError> {
+        match (this.try_append(source)) {
+            Result::Ok(_) => { return Result::Ok(()); }
+            Result::Err(err) => { return Result::Err(FormatError::Allocation(err)); }
+        }
+    }
+}
+
+// The text a primitive makes on the heap as a NUL-terminated `string`, which
+// the caller owns.
+
+implement string {
+    /// Concatenate `other` onto a copy of `this`, returning the new string,
+    /// which the caller owns. A `+` whose left operand is a `string` calls it.
+    ![language("string_append")]
+    internal append(&this, other: string) -> string {
+        const len1: u64 = libc::strlen(this);
+        const len2: u64 = libc::strlen(other);
+        const total: u64 = len1 + len2 + 1;
+        const buf: mut u8* = allocator::allocate(total, 1) as mut u8*;
+        libc::memcpy(buf, this as void*, len1);
+        libc::memcpy(buf + len1, other as void*, len2);
+        buf[len1 + len2] = 0;
+        return buf as string;
+    }
+}
+
+implement u64 {
+    /// Zero-padded fixed-width lowercase hex on a fresh heap buffer (caller
+    /// owns): exactly `width` characters plus a NUL.  `width = 16` renders a
+    /// full u64 (the pointer/hash-dump convention); a `width` of zero or
+    /// less renders the empty string.
+    public to_hex_padded_string(&this, width: i64) -> string {
+        const size: i64 = if (width > 0) { width } else { 0 };
+        const buf: mut u8* = allocator::allocate((size + 1) as u64, 1) as mut u8*;
+        const n: i64 = this.to_hex_padded_buffer(buf, size);
+        buf[n] = 0;
+        return buf as string;
     }
 }

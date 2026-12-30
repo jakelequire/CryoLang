@@ -1,0 +1,229 @@
+///! An f-string as its pieces: what `f"..."` is where it is written straight
+///! into a sink.
+///!
+///! `sink.write(f"x = {x}, y = {y:?}")` becomes
+///!
+///!   sink.write(fmt_arguments_new(&
+///!       fmt_pieces_debug(
+///!           fmt_pieces_literal(
+///!               fmt_pieces_display(
+///!                   fmt_pieces_literal(fmt_pieces_new(), "x = "),
+///!                   &x),
+///!               ", y = "),
+///!           &y)))
+///!
+///! Each builder keeps the pieces before it and borrows its hole's value, so
+///! nothing is formatted, copied or allocated until the sink is written to.
+
+namespace std::core::fmt::arguments;
+
+import std::core::option::{ Option };
+import std::core::result::{ Result };
+import std::core::str::{ Str };
+import std::core::fmt::display::{ Debug, Display, Formatter };
+import std::core::fmt::error::{ FormatError };
+import std::core::fmt::specification::{ FormatSpec };
+
+/// Text formatted where it is written.  An f-string written directly as an
+/// argument whose parameter has this type is not built into a `String`:
+/// it becomes the f-string's pieces - its literal text, and a borrow of each
+/// hole's value - and the callee writes them through a `Formatter`
+/// (`FormatWrite.write`), each hole formatted straight into the sink.  An
+/// f-string anywhere else is a `String`.
+///
+/// The holes are borrowed for the call the arguments are passed to, the
+/// way a reference argument is borrowed, and are read when the arguments
+/// are written; an `Arguments` kept past that call names values that may
+/// be gone.
+///
+/// Plain text is an `Arguments` too: a literal or a `Str` written where an
+/// `Arguments` is declared is converted (`fmt::println("done")`,
+/// `fmt::println(name.as_str())`), and writes as itself.
+![language("format_arguments")]
+public type struct Arguments {
+private:
+    /// The f-string's pieces; `None` for plain text.
+    pieces: Option<virtual &FormatPieces>;
+    /// The plain text, written when there are no pieces.
+    text: Str;
+
+public:
+    /// Plain text as the arguments that write it.  `![implicit]`, so a
+    /// literal is converted where an `Arguments` is declared.
+    ![implicit]
+    static from_text(text: string) -> Arguments {
+        return Arguments { pieces: Option::None, text: Str::new(text) };
+    }
+
+    /// A view as the arguments that write it.  `![implicit]`, so a `Str` is
+    /// converted where an `Arguments` is declared.
+    ![implicit]
+    static from_view(text: Str) -> Arguments {
+        return Arguments { pieces: Option::None, text: text };
+    }
+
+internal:
+    /// The plain text these arguments are, or `None` for an f-string's
+    /// pieces, which only a `Formatter` writes.
+    as_text(&this) -> Option<Str> {
+        return match (this.pieces) {
+            Option::Some(_) => { Option::None }
+            Option::None => { Option::Some(this.text) }
+        };
+    }
+
+    /// Write the pieces through `f`, in the order the f-string has them,
+    /// stopping at the first that fails, or the plain text.
+    /// `FormatWrite.write` and `Formatter.write` are how a program writes
+    /// them.
+    write_to(&this, f: mut &Formatter) -> Result<(), FormatError> {
+        return match (this.pieces) {
+            Option::Some(pieces) => { pieces.write_pieces(f) }
+            Option::None => { f.write_str(this.text) }
+        };
+    }
+}
+
+/// The pieces of an f-string an `Arguments` writes: each piece writes the
+/// pieces before it, then itself.
+internal type trait FormatPieces {
+    write_pieces(&this, f: mut &Formatter) -> Result<(), FormatError>;
+}
+
+/// The `Arguments` of the pieces `pieces`.  Where an f-string is an
+/// `Arguments` argument, the compiler passes it this, borrowing the chain
+/// the pieces builders made.
+![language("format_arguments_new")]
+internal function fmt_arguments_new(pieces: virtual &FormatPieces) -> Arguments {
+    return Arguments { pieces: Option::Some(pieces), text: Str::new("") };
+}
+
+/// No pieces: what the first piece of an f-string follows.
+internal type struct NoPieces { }
+
+implement trait FormatPieces for struct NoPieces {
+    write_pieces(&this, f: mut &Formatter) -> Result<(), FormatError> {
+        return Result::Ok(());
+    }
+}
+
+/// The literal text `text`, after the pieces `previous`.
+internal type struct LiteralPiece<P> {
+    private previous: P;
+    private text:     string;
+}
+
+implement<P> trait FormatPieces for struct LiteralPiece<P> where P: FormatPieces {
+    write_pieces(&this, f: mut &Formatter) -> Result<(), FormatError> {
+        this.previous.write_pieces(f)?;
+        return f.write_str(Str::new(this.text));
+    }
+}
+
+/// A `{value}` hole, written by `Display`, after the pieces `previous`.
+internal type struct DisplayPiece<P, T> {
+    private previous: P;
+    private value:    &T;
+}
+
+implement<P, T> trait FormatPieces for struct DisplayPiece<P, T> where P: FormatPieces, T: Display {
+    write_pieces(&this, f: mut &Formatter) -> Result<(), FormatError> {
+        this.previous.write_pieces(f)?;
+        return this.value.fmt(f);
+    }
+}
+
+/// A `{value:?}` hole, written by `Debug`, after the pieces `previous`;
+/// `{value:#?}` when `pretty`, written by a pretty formatter over the same
+/// writer.
+internal type struct DebugPiece<P, T> {
+    private previous: P;
+    private value:    &T;
+    private pretty:   boolean;
+}
+
+implement<P, T> trait FormatPieces for struct DebugPiece<P, T> where P: FormatPieces, T: Debug {
+    write_pieces(&this, f: mut &Formatter) -> Result<(), FormatError> {
+        this.previous.write_pieces(f)?;
+        if (!this.pretty) { return this.value.fmt(f); }
+        mut pretty: Formatter = Formatter::pretty(f.get_writer());
+        return this.value.fmt(&pretty);
+    }
+}
+
+/// A `{value:spec}` hole after the pieces `previous`, `spec` the raw spec
+/// text.  `static match (T)` selects the writer: a number's, which renders it
+/// on the stack at its own width, so a radix of a negative or narrow value
+/// shows its own two's-complement digits; a text's; or that of any other
+/// value.
+internal type struct SpecPiece<P, T> {
+    private previous: P;
+    private value:    &T;
+    private spec:     string;
+}
+
+implement<P, T> trait FormatPieces for struct SpecPiece<P, T> where P: FormatPieces, T: Display {
+    write_pieces(&this, f: mut &Formatter) -> Result<(), FormatError> {
+        this.previous.write_pieces(f)?;
+        const value: &T = this.value;
+        const spec: FormatSpec = FormatSpec::read(Str::new(this.spec));
+        return static match (T) {
+            u8     => { spec.write_unsigned(f, *value as u64) }
+            u16    => { spec.write_unsigned(f, *value as u64) }
+            u32    => { spec.write_unsigned(f, *value as u64) }
+            u64    => { spec.write_unsigned(f, *value) }
+            usize  => { spec.write_unsigned(f, *value as u64) }
+            u128   => { spec.write_wide(f, *value, false) }
+            i8     => { spec.write_signed(f, *value as i64, (*value as u8) as u64) }
+            i16    => { spec.write_signed(f, *value as i64, (*value as u16) as u64) }
+            i32    => { spec.write_signed(f, *value as i64, (*value as u32) as u64) }
+            i64    => { spec.write_signed(f, *value, *value as u64) }
+            isize  => { spec.write_signed(f, *value as i64, *value as u64) }
+            i128   => { spec.write_wide(f, *value as u128, *value < 0) }
+            f32    => { spec.write_float(f, *value as f64, true) }
+            f64    => { spec.write_float(f, *value, false) }
+            Str    => { spec.write_text(f, *value) }
+            string => { spec.write_text(f, Str::new(*value)) }
+            _      => { spec.write_display::<T>(f, value) }
+        };
+    }
+}
+
+/// The pieces builders: an f-string lowers to these, in place of the
+/// `String` builders above, where it is an `Arguments` argument.  Each
+/// takes the pieces before it by value and returns them with its own
+/// piece after.
+![language("format_pieces_new")]
+internal function fmt_pieces_new() -> NoPieces {
+    return NoPieces { };
+}
+
+![language("format_pieces_literal")]
+internal function fmt_pieces_literal<P>(previous: P, text: string) -> LiteralPiece<P>
+where P: FormatPieces {
+    return LiteralPiece::<P> { previous: previous, text: text };
+}
+
+![language("format_pieces_display")]
+internal function fmt_pieces_display<P, T>(previous: P, value: &T) -> DisplayPiece<P, T>
+where P: FormatPieces, T: Display {
+    return DisplayPiece::<P, T> { previous: previous, value: value };
+}
+
+![language("format_pieces_debug")]
+internal function fmt_pieces_debug<P, T>(previous: P, value: &T) -> DebugPiece<P, T>
+where P: FormatPieces, T: Debug {
+    return DebugPiece::<P, T> { previous: previous, value: value, pretty: false };
+}
+
+![language("format_pieces_debug_pretty")]
+internal function fmt_pieces_debug_pretty<P, T>(previous: P, value: &T) -> DebugPiece<P, T>
+where P: FormatPieces, T: Debug {
+    return DebugPiece::<P, T> { previous: previous, value: value, pretty: true };
+}
+
+![language("format_pieces_spec")]
+internal function fmt_pieces_spec<P, T>(previous: P, value: &T, spec: string) -> SpecPiece<P, T>
+where P: FormatPieces, T: Display {
+    return SpecPiece::<P, T> { previous: previous, value: value, spec: spec };
+}

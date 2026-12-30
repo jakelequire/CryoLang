@@ -18,7 +18,8 @@ import compiler::ast::{
     PatternBinding, PatternElement, PatternField, PatternKind, PatternLiteralFloat, PatternLiteralInt, PatternSub, PatternTestExpr, PatternWildcard, PointerAnnotation,
     PointerMark,
     PrimitiveAnnotation, ProjectionAnnotation, RangePattern, ReferenceAnnotation, ScopeResolutionExpr, StaticMatchArmNode, StaticMatchExpr, Stmt, StmtKind,
-    StructExpr, StructPattern, ThisTypeAnnotation, TupleAnnotation, TupleExpr, TuplePattern, TypeAnnotation, TypeofAnnotation, UnaryExpr, VarDecl, WrittenName, WrittenPath,
+    StructExpr, StructPattern, ThisTypeAnnotation, TupleAnnotation, TupleExpr, TuplePattern, TypeAnnotation, TypeofAnnotation, UnaryExpr, VarDecl, VolatileAnnotation,
+    WrittenName, WrittenPath,
 };
 import compiler::parser::{ BlockUse, ConditionUse, Parser, ReadName };
 import compiler::utils::{ Keyword, Log, LogArea, LogLevel };
@@ -3210,6 +3211,15 @@ implement struct Parser {
             return this.parse_object_type();
         }
 
+        // `volatile T`: what a pointer written after it leads to, so the
+        // suffixes apply to the whole of it.
+        if (this.check(TokenType::KwVolatile)) {
+            const start: Token = this.current();
+            const place: TypeAnnotation* = this.parse_volatile_type();
+            if (place == null) { return null; }
+            return this.parse_type_suffixes(place, start);
+        }
+
         // `const &T` is `&T`, a read-only borrow written with the keyword
         // that marks a read-only pointer.
         if (this.check(TokenType::KwConst) && this.peek_at(1).kind == TokenType::Amp) {
@@ -3229,10 +3239,10 @@ implement struct Parser {
             if (this.check(TokenType::LParen) && this.insertion_length(0) == 0) {
                 return this.parse_marked_pointer_to_group(mark, mark_tok);
             }
-            const marked_base: TypeAnnotation* = if (this.check(TokenType::LSquare)) {
-                this.parse_bracket_array_type()
+            const marked_base: TypeAnnotation* = if (this.check(TokenType::KwVolatile)) {
+                this.parse_volatile_type()
             } else {
-                this.parse_base_type()
+                this.parse_type_of_no_suffix()
             };
             if (marked_base == null) { return null; }
             return this.parse_type_suffixes_q(marked_base, mark, mark_tok);
@@ -3313,6 +3323,36 @@ implement struct Parser {
             this.report_error(ErrorCode::E0100_EXPECTED_TOKEN,
                 "expected `*` after a type written with `mut`: `mut` marks what a pointer points at, so a pointer must follow");
         }
+    }
+
+    /// Parse `volatile T`, at its keyword: `T` a type written without a
+    /// suffix, or one in parentheses, so `volatile u32*` points at a
+    /// `volatile u32` and `volatile (u8*)` is a pointer kept in a volatile
+    /// place.  A keyword or a `&` that goes before it is refused here, and
+    /// what follows is read as the type.
+    parse_volatile_type(mut &this) -> TypeAnnotation* {
+        const start: Token = this.advance();
+        const next: TokenType = this.current().kind;
+        if (next == TokenType::KwMut || next == TokenType::KwConst || next == TokenType::Amp || next == TokenType::AmpAmp) {
+            const word: string = this.current().lexeme;
+            const written: string = if (next == TokenType::KwMut || next == TokenType::KwConst) { "volatile T*" } else { "volatile T" };
+            const space: string = if (next == TokenType::KwMut || next == TokenType::KwConst) { " " } else { "" };
+            this.report_error(ErrorCode::E0101_UNEXPECTED_TOKEN,
+                f"`{word}` goes before `volatile`: write `{word}{space}{written}`, which leads to a volatile place, or put the whole type after `volatile` in parentheses");
+            return this.parse_type_annotation();
+        }
+        const inner: TypeAnnotation* = if (next == TokenType::LParen && this.insertion_length(0) == 0) {
+            this.parse_paren_type()
+        } else {
+            this.parse_type_of_no_suffix()
+        };
+        if (inner == null) { return null; }
+        return new TypeAnnotation::Volatile(new VolatileAnnotation { inner: inner, span: this.span_from(start) });
+    }
+
+    /// Parse an array type or a base type, a suffix after it left alone.
+    parse_type_of_no_suffix(mut &this) -> TypeAnnotation* {
+        return if (this.check(TokenType::LSquare)) { this.parse_bracket_array_type() } else { this.parse_base_type() };
     }
 
     /// Parse a trait object type after its `virtual`: `&Trait`, `mut

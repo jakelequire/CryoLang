@@ -192,6 +192,10 @@ type struct OwnershipQuery {
             return true;
         }
 
+        // Copying what holds a volatile place reads the place with whatever
+        // instructions copy a block.
+        if (k == TypeKind::Volatile) { return false; }
+
         if (!asked.insert(ty.table_key())) { return true; }
 
         // Compound: a fixed array, optional, tuple are Copy if their
@@ -223,9 +227,10 @@ type struct OwnershipQuery {
             // A union is an untagged overlay: the active member is unknown, so
             // its fields are never auto-dropped.  It is therefore Copy/POD
             // regardless of member types (unless it implements `Drop`,
-            // handled above) -- do NOT recurse into the fields.
+            // handled above) -- do NOT recurse into the fields.  A volatile
+            // place in one is still read as no block copy reads it.
             if (st.is_union) {
-                return true;
+                return !OwnershipQuery::holds_volatile(arena, registry, ty);
             }
             return OwnershipQuery::all_fields_copy(arena, registry, intern,
                                                     st.fields, copy_params, asked);
@@ -389,6 +394,10 @@ type struct OwnershipQuery {
         if (k == TypeKind::Reference) {
             return OwnershipQuery::is_thread_safe_among(arena, registry, intern,
                                                             t.as_reference().referent, asked);
+        }
+
+        if (k == TypeKind::Volatile) {
+            return OwnershipQuery::is_thread_safe_among(arena, registry, intern, t.as_volatile().held, asked);
         }
 
         if (!asked.insert(ty.table_key())) { return true; }
@@ -663,6 +672,9 @@ type struct OwnershipQuery {
         }
         if (k == TypeKind::String) { return but_text; }
         if (!asked.insert(ty.table_key())) { return true; }
+        if (k == TypeKind::Volatile) {
+            return OwnershipQuery::cannot_hold_address_among(arena, registry, t.as_volatile().held, but_text, asked);
+        }
         if (k == TypeKind::Array) {
             return OwnershipQuery::cannot_hold_address_among(arena, registry, t.as_array().element, but_text, asked);
         }
@@ -738,6 +750,7 @@ type struct OwnershipQuery {
             TypeKind::Int       => { t.int_kind().bit_width() != 8 }
             TypeKind::Pointer   => { OwnershipQuery::has_no_text(arena, registry, t.as_pointer().pointee, asked) }
             TypeKind::Reference => { OwnershipQuery::has_no_text(arena, registry, t.as_reference().referent, asked) }
+            TypeKind::Volatile  => { OwnershipQuery::has_no_text(arena, registry, t.as_volatile().held, asked) }
             TypeKind::Array     => { OwnershipQuery::has_no_text(arena, registry, t.as_array().element, asked) }
             TypeKind::Optional  => { OwnershipQuery::has_no_text(arena, registry, t.as_optional().wrapped, asked) }
             TypeKind::Tuple     => { OwnershipQuery::no_part_has_text(arena, registry, &t.as_tuple().elements, asked) }
@@ -769,6 +782,56 @@ type struct OwnershipQuery {
         };
     }
 
+    /// Whether a volatile place is part of a value of type `ty`, which is
+    /// then read and written whole by whatever instructions copy a block.
+    static holds_volatile(arena: mut TypeArena*, registry: GenericRegistry*, ty: TypeRef) -> boolean {
+        mut asked: AskedTypes = AskedTypes::new();
+        return OwnershipQuery::holds_volatile_among(arena, registry, ty, &asked);
+    }
+
+    private static holds_volatile_among(arena: mut TypeArena*, registry: GenericRegistry*, ty: TypeRef, asked: mut &AskedTypes) -> boolean {
+        const t: Type* = arena.lookup(ty);
+        if (t == null) { return false; }
+        if (t.kind == TypeKind::Volatile) { return true; }
+        if (!asked.insert(ty.table_key())) { return false; }
+        return match (t.kind) {
+            TypeKind::Array     => { OwnershipQuery::holds_volatile_among(arena, registry, t.as_array().element, asked) }
+            TypeKind::Optional  => { OwnershipQuery::holds_volatile_among(arena, registry, t.as_optional().wrapped, asked) }
+            TypeKind::TypeAlias => { OwnershipQuery::holds_volatile_among(arena, registry, t.as_alias().target, asked) }
+            TypeKind::Tuple     => { OwnershipQuery::a_part_holds_volatile(arena, registry, &t.as_tuple().elements, asked) }
+            TypeKind::Struct    => {
+                for (field in t.as_struct().fields.iterate_references()) {
+                    if (OwnershipQuery::holds_volatile_among(arena, registry, field.field_type, asked)) { return true; }
+                }
+                false
+            }
+            TypeKind::Enum      => {
+                for (variant in t.as_enum().variants.iterate_references()) {
+                    if (OwnershipQuery::a_part_holds_volatile(arena, registry, &variant.payload_types, asked)) { return true; }
+                }
+                false
+            }
+            TypeKind::InstantiatedType => {
+                const instance: InstantiatedType* = t.as_instantiated();
+                if (instance.has_resolved_type()) { return OwnershipQuery::holds_volatile_among(arena, registry, instance.resolved_type, asked); }
+                match (asked.parts_of(arena, registry, ty)) {
+                    Option::Some(components) => {
+                        const holds_one: boolean = OwnershipQuery::a_part_holds_volatile(arena, registry, &components, asked);
+                        asked.leave();
+                        holds_one
+                    }
+                    Option::None => { false }
+                }
+            }
+            _                   => { false }
+        };
+    }
+
+    private static a_part_holds_volatile(arena: mut TypeArena*, registry: GenericRegistry*, parts: &[TypeRef], asked: mut &AskedTypes) -> boolean {
+        for (part in parts.iterate_references()) { if (OwnershipQuery::holds_volatile_among(arena, registry, *part, asked)) { return true; } }
+        return false;
+    }
+
     private static no_part_has_text(arena: mut TypeArena*, registry: GenericRegistry*, parts: &[TypeRef], asked: mut &AskedTypes) -> boolean {
         for (part in parts.iterate_references()) { if (!OwnershipQuery::has_no_text(arena, registry, *part, asked)) { return false; } }
         return true;
@@ -788,7 +851,7 @@ type struct OwnershipQuery {
             k == TypeKind::Float   || k == TypeKind::Char  ||
             k == TypeKind::String  || k == TypeKind::Never ||
             k == TypeKind::Pointer || k == TypeKind::Reference ||
-            k == TypeKind::Function) {
+            k == TypeKind::Function || k == TypeKind::Volatile) {
             return Option::None;
         }
 

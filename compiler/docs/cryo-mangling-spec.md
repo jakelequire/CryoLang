@@ -258,6 +258,7 @@ with `s` (`i16`). Additional rules:
 | Generic instance     | `N$L` Path `$L` args `$G$G`             | `Pair<int>` -> `N$L4Pair$Li$G$G`  |
 | Optional `T?`        | `N$L8Optional$L` T `$G$G`               | `int?` -> `N$L8Optional$Li$G$G`   |
 | Tuple `(T0, T1, ...)`  | `N$L5Tuple$L` T0 `_` T1 ... `$G$G`        | `(i32, i32)` -> `N$L5Tuple$Li_i$G$G` |
+| Volatile place `volatile T` | `N$L8Volatile$L` T `$G$G`        | `volatile u32*` -> `PN$L8Volatile$Lj$G$G` |
 | Function `fn(...)->R`  | `F$L` params `$G` R                     | `fn(int,int)->int` -> `F$Li_i$Gi` |
 | Trait object `virtual &Tr<A>` | `N$L10VirtualRef$L` Tr `_` A ... `$G$G` | `virtual &Shape` -> `N$L10VirtualRef$LN$L5Shape$G$G$G` |
 | Trait object `virtual mut &Tr` | `N$L13VirtualMutRef$L` Tr ... `$G$G` | `virtual mut &Shape` -> `N$L13VirtualMutRef$LN$L5Shape$G$G$G` |
@@ -272,8 +273,8 @@ Notes:
   is part of the mangling, so `[int; 4]` and `[int; 8]` are distinct symbols.
   The length is written before the element, so a nested fixed array writes its
   outer length first: `[[u64; 2]; 3]` -> `A$L3$GA$L2$Gm`.
-- `Optional` and tuples are encoded as named generics over the reserved names
-  `Optional` and `Tuple`, so distinct element shapes never share a symbol.
+- `Optional`, tuples and volatile places are encoded as named generics over the
+  reserved names `Optional`, `Tuple` and `Volatile`, so distinct element shapes never share a symbol.
   A trait object is encoded the same way, over one reserved name per form,
   whose first argument is the trait and the rest the trait's arguments in
   the order the object writes them.

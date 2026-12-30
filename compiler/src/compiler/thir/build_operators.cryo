@@ -194,7 +194,7 @@ implement struct ThirBuilder {
     assignment(mut &this, id: HirExpressionId, place: HirExpressionId, value: HirExpressionId, wanted: boolean) -> Result<ExpressionId, LoweringFailure> {
         const span: SourceSpan = this.span_of(id);
         if (!wanted) {
-            const stored: ExpressionId = this.adjusted(place)?;
+            const stored: ExpressionId = this.place_named(place)?;
             const given: ExpressionId = this.value(value)?;
             this.renewed.push(stored);
             return Result::Ok(this.add(ThirExpressionKind::Assign(stored, given), this.arena.get_void(), span));
@@ -203,8 +203,8 @@ implement struct ThirBuilder {
         const outer: ScopeId = this.begin_block(span);
         const target: LocalId = this.alias(place, &statements)?;
         const given: ExpressionId = this.value(value)?;
-        this.store(target, given, span, &statements);
-        return Result::Ok(this.written(outer, statements, target, wanted, span));
+        const result: LocalId = this.store(target, given, wanted, span, &statements);
+        return Result::Ok(this.written(outer, statements, result, wanted, span));
     }
 
     /// `place operator= value`: the place once, the new value computed from
@@ -216,7 +216,7 @@ implement struct ThirBuilder {
         const outer: ScopeId = this.begin_block(span);
         if (this.results.functions.contains_key(&id.index)) {
             // The steps recorded for the place make it the method's receiver.
-            const named: ExpressionId = this.expression(place)?;
+            const named: ExpressionId = this.unread(place)?;
             const stored: LocalId = this.alias_of(named, this.span_of(place), &statements);
             mut receiver: ExpressionId = this.local_place(stored, this.span_of(place));
             match (this.results.adjustments.get_reference(&place.index)) {
@@ -224,19 +224,19 @@ implement struct ThirBuilder {
                 Option::None        => { }
             }
             const other: ExpressionId = this.value(value)?;
-            const held: TypeRef = this.body.local(stored).local_type;
+            const held: TypeRef = this.arena.value_held(this.body.local(stored).local_type);
             const lent: ExpressionId = this.read(receiver, this.span_of(place));
             const called: ExpressionId = this.call_method(id, lent, [other], held, span)?;
             const made: ExpressionId = this.of_parameter(operator, held, lent, other, called, held, span);
-            this.store(stored, made, span, &statements);
-            return Result::Ok(this.written(outer, statements, stored, wanted, span));
+            const result: LocalId = this.store(stored, made, wanted, span, &statements);
+            return Result::Ok(this.written(outer, statements, result, wanted, span));
         }
         const target: LocalId = this.alias(place, &statements)?;
         const held: ExpressionId = this.local_place(target, this.span_of(place));
         const operation: BinaryOperation = BinaryOperation::written_by(operator.token()).unwrap();
-        const updated: ExpressionId = this.arithmetic(operation, held, place, value, this.type_of(held), span)?;
-        this.store(target, updated, span, &statements);
-        return Result::Ok(this.written(outer, statements, target, wanted, span));
+        const updated: ExpressionId = this.arithmetic(operation, this.read_volatile(held, span), place, value, this.arena.value_held(this.type_of(held)), span)?;
+        const result: LocalId = this.store(target, updated, wanted, span, &statements);
+        return Result::Ok(this.written(outer, statements, result, wanted, span));
     }
 
     /// `++` or `--`: the operand's new value, or what it held before when
@@ -248,14 +248,17 @@ implement struct ThirBuilder {
         mut statements: [ThirStatement] = [];
         const outer: ScopeId = this.begin_block(span);
         const target: LocalId = this.alias(operand, &statements)?;
-        const held: TypeRef = this.body.local(target).local_type;
+        const held: TypeRef = this.arena.value_held(this.body.local(target).local_type);
+        const is_volatile: boolean = held != this.body.local(target).local_type;
+        const gives_old: boolean = wanted && operator.is_postfix();
         mut read_back: LocalId = target;
-        if (wanted && operator.is_postfix()) {
+        if (gives_old) {
             read_back = this.declare_synthetic(LocalKind::Synthetic, held, span);
             const before: ExpressionId = this.read(this.local_place(target, operand_span), operand_span);
             statements.push(ThirStatement { kind: ThirStatementKind::Let(this.binding(read_back, BindingMode::Value, span), Option::Some(before)), scope: this.temporaries, span: span });
         }
-        const before: ExpressionId = this.read(this.local_place(target, operand_span), operand_span);
+        // A volatile place is read once, into what the operator gives.
+        const before: ExpressionId = this.read(this.local_place(if (is_volatile) { read_back } else { target }, operand_span), operand_span);
         const is_address: boolean = Conversion::is_address(this.arena.kind_of(held));
         mut operation: BinaryOperation = match (operator) {
             UnaryOperator::PreIncrement | UnaryOperator::PostIncrement => { BinaryOperation::Add }
@@ -265,8 +268,8 @@ implement struct ThirBuilder {
         const one: ThirLiteral = if (this.arena.kind_of(held) == TypeKind::Float) { ThirLiteral::Float(1.0) } else { ThirLiteral::Integer(1, false) };
         const amount: ExpressionId = this.add(ThirExpressionKind::Literal(one), if (is_address) { this.arena.get_i64() } else { held }, span);
         const updated: ExpressionId = this.add(ThirExpressionKind::Binary(operation, before, amount), held, span);
-        this.store(target, updated, span, &statements);
-        return Result::Ok(this.written(outer, statements, read_back, wanted, span));
+        const stored: LocalId = this.store(target, updated, wanted && !gives_old, span, &statements);
+        return Result::Ok(this.written(outer, statements, if (gives_old) { read_back } else { stored }, wanted, span));
     }
 
     /// End the block `statements` of an operator that wrote its operand: its
@@ -280,7 +283,7 @@ implement struct ThirBuilder {
 
     /// A new local that is another name for the place `id` names.
     private alias(mut &this, id: HirExpressionId, statements: mut &[ThirStatement]) -> Result<LocalId, LoweringFailure> {
-        const place: ExpressionId = this.adjusted(id)?;
+        const place: ExpressionId = this.place_named(id)?;
         return Result::Ok(this.alias_of(place, this.span_of(id), statements));
     }
 
@@ -292,11 +295,22 @@ implement struct ThirBuilder {
         return local;
     }
 
-    /// Store `value` in the place the local `target` names.
-    private store(mut &this, target: LocalId, value: ExpressionId, span: SourceSpan, statements: mut &[ThirStatement]) -> void {
+    /// Store `value` in the place the local `target` names; the local that
+    /// then has the value, where it is `wanted`: the place's, or one of its
+    /// own where the place is volatile, which is not read back.
+    private store(mut &this, target: LocalId, value: ExpressionId, wanted: boolean, span: SourceSpan, statements: mut &[ThirStatement]) -> LocalId {
+        const held: TypeRef = this.body.local(target).local_type;
+        mut kept: LocalId = target;
+        mut given: ExpressionId = value;
+        if (wanted && this.arena.kind_of(held) == TypeKind::Volatile) {
+            kept = this.declare_synthetic(LocalKind::Synthetic, this.arena.value_held(held), span);
+            statements.push(ThirStatement { kind: ThirStatementKind::Let(this.binding(kept, BindingMode::Value, span), Option::Some(value)), scope: this.temporaries, span: span });
+            given = this.read(this.local_place(kept, span), span);
+        }
         const place: ExpressionId = this.local_place(target, span);
-        const stored: ExpressionId = this.add(ThirExpressionKind::Assign(place, value), this.arena.get_void(), span);
+        const stored: ExpressionId = this.add(ThirExpressionKind::Assign(place, given), this.arena.get_void(), span);
         statements.push(ThirStatement { kind: ThirStatementKind::Expression(stored), scope: this.temporaries, span: span });
+        return kept;
     }
 
     /// Start a block the source writes as an expression.  Its temporaries

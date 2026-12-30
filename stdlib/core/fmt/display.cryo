@@ -1,0 +1,886 @@
+///! Display / Debug / Formatter.
+///!
+///! Every type that wants to be printable implements `Display` (for
+///! user output) or `Debug` (for inspection). Both write through a
+///! `Formatter` that holds any `FormatWrite` sink as a trait object, so
+///! formatting a value to `Stdout`, to a `String`, or to a file all
+///! share one compiled `fmt`.
+///!
+///! A type's own text is written beside the type; those of the primitive
+///! types and of core's are here.
+///!
+///! Ownership: `Formatter` borrows the writer; the caller owns the
+///! underlying sink and is responsible for dropping it, so a `String`
+///! formatted into is the caller's own once the formatter is gone.
+
+namespace std::core::fmt::display;
+
+import std::core::intrinsics;
+import std::core::option::{ Option };
+import std::core::result::{ Result };
+import std::core::slice::{ Slice };
+import std::core::str::{ Str, Utf8Error };
+import std::core::pair::{ Pair };
+import std::core::ops::{ Range, RangeFrom, RangeFull, RangeInclusive, RangeTo };
+import std::core::primitives;
+import std::core::convert::{ ConversionError };
+import std::core::error::{ Error };
+import std::core::fmt::float;
+import std::core::fmt::error::{ FormatError };
+import std::core::fmt::write::{ FormatWrite };
+import std::core::fmt::arguments::{ Arguments };
+
+
+// Formatter
+
+/// Where a `Display` or `Debug` implementation writes its text: a sink
+/// (standard output, a `String`, a file) with the format's options.
+/// `write_str` writes text; `debug_struct` and `debug_tuple` lay out a
+/// value's members.
+![language("formatter")]
+public type struct Formatter {
+    private writer: virtual mut &FormatWrite;
+    /// `debug_struct` and `debug_tuple` write one member per line.
+    private pretty: boolean;
+    /// How many `debug_struct` / `debug_tuple` builders are open, which is
+    /// how far a pretty member line is indented.
+    private depth: i64;
+
+    /// Construct over any `FormatWrite` sink, which the formatter borrows
+    /// as a trait object: every `fmt` is compiled once and writes to
+    /// whatever sink it is given through the sink's table.
+    public static new(writer: virtual mut &FormatWrite) -> Formatter {
+        return Formatter { writer: writer, pretty: false, depth: 0 };
+    }
+
+    /// A formatter whose `debug_struct` and `debug_tuple` write one member
+    /// per line, indented four spaces a level:
+    ///
+    ///     Point {
+    ///         x: 1,
+    ///         y: 2,
+    ///     }
+    public static pretty(writer: virtual mut &FormatWrite) -> Formatter {
+        return Formatter { writer: writer, pretty: true, depth: 0 };
+    }
+
+    /// Whether this formatter writes `Debug` output one member per line.
+    public is_pretty(&this) -> boolean { return this.pretty; }
+
+    /// Begin the `Debug` text of a value with named fields:
+    /// `f.debug_struct("Point").field("x", &this.x).field("y", &this.y).finish()`
+    /// writes `Point { x: 1, y: 2 }`, and a value with no fields its name alone.
+    public debug_struct(mut &this, name: string) -> DebugStruct {
+        mut result: Result<(), FormatError> = this.write_str(Str::new(name));
+        this.depth += 1;
+        return DebugStruct { formatter: &this, result: result, has_fields: false };
+    }
+
+    /// Begin the `Debug` text of a value with unnamed members - a tuple
+    /// struct or an enum variant's payload:
+    /// `f.debug_tuple("Some").field(&value).finish()` writes `Some(1)`, and a
+    /// value with no members its name alone.
+    public debug_tuple(mut &this, name: string) -> DebugTuple {
+        mut result: Result<(), FormatError> = this.write_str(Str::new(name));
+        this.depth += 1;
+        return DebugTuple { formatter: &this, result: result, has_fields: false };
+    }
+
+    /// The four-space indent of a pretty member line at the current depth.
+    private write_indent(mut &this) -> Result<(), FormatError> {
+        for (mut level: i64 = 0; level < this.depth; level++) {
+            this.write_str(Str::new("    "))?;
+        }
+        return Result::Ok(());
+    }
+
+    /// Write a `Str`. The usual path for fixed text and for
+    /// pre-rendered ASCII (integer digits, escapes) wrapped as a `Str`.
+    public write_str(mut &this, source: Str) -> Result<(), FormatError> {
+        return this.writer.write_str(source);
+    }
+
+    /// Write a single Unicode scalar, UTF-8-encoded.
+    public write_char(mut &this, c: char) -> Result<(), FormatError> {
+        return this.writer.write_char(c);
+    }
+
+    /// Write an f-string, `f.write(f"{a}..{b}")`, each hole formatted
+    /// straight into the sink, as `FormatWrite.write` does.
+    public write(mut &this, arguments: Arguments) -> Result<(), FormatError> {
+        return arguments.write_to(this);
+    }
+
+    /// Surface the underlying writer. For advanced composition where
+    /// the caller wants to dispatch a second formatter against the
+    /// same sink, or to flush mid-stream.
+    public get_writer(&this) -> virtual mut &FormatWrite {
+        return this.writer;
+    }
+}
+
+/// The builder `Formatter::debug_struct` begins.  Each `field` writes one
+/// named member; `finish` closes the braces and gives the first error any
+/// step met, after which the later steps write nothing.
+public type struct DebugStruct {
+    private formatter: mut &Formatter;
+    private result: Result<(), FormatError>;
+    private has_fields: boolean;
+
+    /// Write the field `name` with `value`'s `Debug` text.
+    public field<T>(mut this, name: string, value: &T) -> DebugStruct
+    where T: Debug {
+        if (this.result.is_ok()) {
+            this.result = this.write_field(name, value);
+        }
+        this.has_fields = true;
+        return this;
+    }
+
+    /// Close the value: ` }`, or on a pretty formatter `}` on a line of its
+    /// own.  A value with no fields was written as its name alone.
+    public finish(mut this) -> Result<(), FormatError> {
+        this.formatter.depth -= 1;
+        if (this.result.is_ok() && this.has_fields) { this.result = this.write_close(); }
+        return this.result;
+    }
+
+    private write_close(mut &this) -> Result<(), FormatError> {
+        if (this.formatter.pretty) {
+            this.formatter.write_indent()?;
+            return this.formatter.write_str(Str::new("}"));
+        }
+        return this.formatter.write_str(Str::new(" }"));
+    }
+
+    private write_field<T>(mut &this, name: string, value: &T) -> Result<(), FormatError>
+    where T: Debug {
+        if (this.formatter.pretty) {
+            if (!this.has_fields) { this.formatter.write_str(Str::new(" {\n"))?; }
+            this.formatter.write_indent()?;
+        } else {
+            const separator: string = if (this.has_fields) { ", " } else { " { " };
+            this.formatter.write_str(Str::new(separator))?;
+        }
+        this.formatter.write_str(Str::new(name))?;
+        this.formatter.write_str(Str::new(": "))?;
+        value.fmt(this.formatter)?;
+        if (this.formatter.pretty) { return this.formatter.write_str(Str::new(",\n")); }
+        return Result::Ok(());
+    }
+}
+
+/// The builder `Formatter::debug_tuple` begins.  Each `field` writes one
+/// unnamed member; `finish` closes the parentheses and gives the first
+/// error any step met, after which the later steps write nothing.
+public type struct DebugTuple {
+    private formatter: mut &Formatter;
+    private result: Result<(), FormatError>;
+    private has_fields: boolean;
+
+    /// Write the next member, `value`'s `Debug` text.
+    public field<T>(mut this, value: &T) -> DebugTuple
+    where T: Debug {
+        if (this.result.is_ok()) {
+            this.result = this.write_field(value);
+        }
+        this.has_fields = true;
+        return this;
+    }
+
+    /// Close the value: `)`, on a line of its own on a pretty formatter.
+    /// A value with no members was written as its name alone.
+    public finish(mut this) -> Result<(), FormatError> {
+        this.formatter.depth -= 1;
+        if (this.result.is_ok() && this.has_fields) { this.result = this.write_close(); }
+        return this.result;
+    }
+
+    private write_close(mut &this) -> Result<(), FormatError> {
+        if (this.formatter.pretty) { this.formatter.write_indent()?; }
+        return this.formatter.write_str(Str::new(")"));
+    }
+
+    private write_field<T>(mut &this, value: &T) -> Result<(), FormatError>
+    where T: Debug {
+        if (this.formatter.pretty) {
+            if (!this.has_fields) { this.formatter.write_str(Str::new("(\n"))?; }
+            this.formatter.write_indent()?;
+        } else {
+            const separator: string = if (this.has_fields) { ", " } else { "(" };
+            this.formatter.write_str(Str::new(separator))?;
+        }
+        value.fmt(this.formatter)?;
+        if (this.formatter.pretty) { return this.formatter.write_str(Str::new(",\n")); }
+        return Result::Ok(());
+    }
+}
+
+/// How a value reads to a person: what `{x}` in an f-string and `println`
+/// write. Implement it for a type a user sees.
+///
+/// ```cryo
+/// import std::core::fmt::display::{ Display, Formatter };
+/// import std::core::fmt::error::{ FormatError };
+///
+/// type struct Point { public x: i64; public y: i64; }
+///
+/// implement trait Display for struct Point {
+///     fmt(&this, f: mut &Formatter) -> Result<(), FormatError> {
+///         return f.write_str(f"({this.x}, {this.y})".as_str());
+///     }
+/// }
+/// ```
+public type trait Display {
+    /// Write this value's text to `f`, passing on the first error the
+    /// sink reports.
+    fmt(&this, f: mut &Formatter) -> Result<(), FormatError>;
+}
+
+/// How a value reads to a programmer: what `{x:?}` writes, and `{x:#?}`
+/// over several lines. `with [Debug]` on a declaration writes it field by
+/// field.
+![language("debug")]
+public type trait Debug {
+    /// Write this value's debugging text to `f`, passing on the first
+    /// error the sink reports.
+    fmt(&this, f: mut &Formatter) -> Result<(), FormatError>;
+}
+
+
+private function write_u64(f: mut &Formatter,value: u64) -> Result<(), FormatError> {
+    mut buffer: [u8; 20] = [0; 20];
+    const digits: i64 =value.to_decimal_buffer(&buffer[0]);
+    return f.write_str(Str::from_raw(&buffer[0], digits));
+}
+
+private function write_i64(f: mut &Formatter,value: i64) -> Result<(), FormatError> {
+    mut buffer: [u8; 21] = [0; 21];
+    const digits: i64 =value.to_decimal_buffer(&buffer[0]);
+    return f.write_str(Str::from_raw(&buffer[0], digits));
+}
+
+private function write_u128(f: mut &Formatter,value: u128) -> Result<(), FormatError> {
+    mut buffer: [u8; 39] = [0; 39];
+    const digits: i64 =value.to_decimal_buffer(&buffer[0]);
+    return f.write_str(Str::from_raw(&buffer[0], digits));
+}
+
+private function write_i128(f: mut &Formatter,value: i128) -> Result<(), FormatError> {
+    mut buffer: [u8; 40] = [0; 40];
+    const digits: i64 =value.to_decimal_buffer(&buffer[0]);
+    return f.write_str(Str::from_raw(&buffer[0], digits));
+}
+
+
+/// An f64 as its shortest round-trip text (`f64.to_display_buffer`).
+private function write_float64(f: mut &Formatter, value: f64) -> Result<(), FormatError> {
+    mut buffer: [u8; 32] = [0; 32];
+    const written: i64 = value.to_display_buffer(&buffer).unwrap();
+    return f.write_str(Str::from_raw(&buffer[0], written));
+}
+
+/// An f32 as its shortest round-trip text at its own width
+/// (`f32.to_display_buffer`), not the longer one of its value widened.
+private function write_float32(f: mut &Formatter, value: f32) -> Result<(), FormatError> {
+    mut buffer: [u8; 32] = [0; 32];
+    const written: i64 = value.to_display_buffer(&buffer).unwrap();
+    return f.write_str(Str::from_raw(&buffer[0], written));
+}
+
+// Primitive Display impls
+
+implement trait Display for u8 {
+    fmt(&this, f: mut &Formatter) -> Result<(), FormatError> {
+        return write_u64(f, this as u64);
+    }
+}
+implement trait Display for u16 {
+    fmt(&this, f: mut &Formatter) -> Result<(), FormatError> {
+        return write_u64(f, this as u64);
+    }
+}
+implement trait Display for u32 {
+    fmt(&this, f: mut &Formatter) -> Result<(), FormatError> {
+        return write_u64(f, this as u64);
+    }
+}
+implement trait Display for u64 {
+    fmt(&this, f: mut &Formatter) -> Result<(), FormatError> {
+        return write_u64(f, this);
+    }
+}
+implement trait Display for u128 {
+    fmt(&this, f: mut &Formatter) -> Result<(), FormatError> {
+        return write_u128(f, this);
+    }
+}
+
+implement trait Display for i8 {
+    fmt(&this, f: mut &Formatter) -> Result<(), FormatError> {
+        return write_i64(f, this as i64);
+    }
+}
+implement trait Display for i16 {
+    fmt(&this, f: mut &Formatter) -> Result<(), FormatError> {
+        return write_i64(f, this as i64);
+    }
+}
+implement trait Display for i32 {
+    fmt(&this, f: mut &Formatter) -> Result<(), FormatError> {
+        return write_i64(f, this as i64);
+    }
+}
+implement trait Display for i64 {
+    fmt(&this, f: mut &Formatter) -> Result<(), FormatError> {
+        return write_i64(f, this);
+    }
+}
+implement trait Display for i128 {
+    fmt(&this, f: mut &Formatter) -> Result<(), FormatError> {
+        return write_i128(f, this);
+    }
+}
+implement trait Display for usize {
+    fmt(&this, f: mut &Formatter) -> Result<(), FormatError> {
+        return write_u64(f, this as u64);
+    }
+}
+implement trait Display for isize {
+    fmt(&this, f: mut &Formatter) -> Result<(), FormatError> {
+        return write_i64(f, this as i64);
+    }
+}
+
+implement trait Display for f32 {
+    fmt(&this, f: mut &Formatter) -> Result<(), FormatError> {
+        return write_float32(f, this);
+    }
+}
+
+implement trait Display for f64 {
+    fmt(&this, f: mut &Formatter) -> Result<(), FormatError> {
+        return write_float64(f, this);
+    }
+}
+
+implement trait Display for boolean {
+    fmt(&this, f: mut &Formatter) -> Result<(), FormatError> {
+        if (this) {
+            return f.write_str(Str::new("true"));
+        }
+        return f.write_str(Str::new("false"));
+    }
+}
+
+implement trait Display for string {
+    fmt(&this, f: mut &Formatter) -> Result<(), FormatError> {
+        const view: Str = Str::new(this);
+        return f.write_str(view);
+    }
+}
+
+
+/// `char` is a 4-byte Unicode scalar, written UTF-8-encoded by the sink's
+/// `write_char`; a value in the surrogate range (0xD800..=0xDFFF) is not a
+/// scalar and is written as the replacement character U+FFFD.
+implement trait Display for char {
+    fmt(&this, f: mut &Formatter) -> Result<(), FormatError> {
+        return f.write_char(this);
+    }
+}
+
+implement trait Display for struct Str {
+    fmt(&this, f: mut &Formatter) -> Result<(), FormatError> {
+        return f.write_str(this);
+    }
+}
+
+/// A reference prints as the value it refers to.
+implement<T> trait Display for &T
+where T: Display {
+    fmt(&this, f: mut &Formatter) -> Result<(), FormatError> {
+        return (*this).fmt(f);
+    }
+}
+
+/// A reference debugs as the value it refers to.
+implement<T> trait Debug for &T
+where T: Debug {
+    fmt(&this, f: mut &Formatter) -> Result<(), FormatError> {
+        return (*this).fmt(f);
+    }
+}
+
+
+// Primitive Debug impls: default to Display for numeric types
+
+implement trait Debug for u8 {
+    fmt(&this, f: mut &Formatter) -> Result<(), FormatError> {
+        return write_u64(f, this as u64);
+    }
+}
+implement trait Debug for u16 {
+    fmt(&this, f: mut &Formatter) -> Result<(), FormatError> {
+        return write_u64(f, this as u64);
+    }
+}
+implement trait Debug for u32 {
+    fmt(&this, f: mut &Formatter) -> Result<(), FormatError> {
+        return write_u64(f, this as u64);
+    }
+}
+implement trait Debug for u64 {
+    fmt(&this, f: mut &Formatter) -> Result<(), FormatError> {
+        return write_u64(f, this);
+    }
+}
+implement trait Debug for u128 {
+    fmt(&this, f: mut &Formatter) -> Result<(), FormatError> {
+        return write_u128(f, this);
+    }
+}
+implement trait Debug for i8 {
+    fmt(&this, f: mut &Formatter) -> Result<(), FormatError> {
+        return write_i64(f, this as i64);
+    }
+}
+implement trait Debug for i16 {
+    fmt(&this, f: mut &Formatter) -> Result<(), FormatError> {
+        return write_i64(f, this as i64);
+    }
+}
+implement trait Debug for i32 {
+    fmt(&this, f: mut &Formatter) -> Result<(), FormatError> {
+        return write_i64(f, this as i64);
+    }
+}
+implement trait Debug for i64 {
+    fmt(&this, f: mut &Formatter) -> Result<(), FormatError> {
+        return write_i64(f, this);
+    }
+}
+implement trait Debug for i128 {
+    fmt(&this, f: mut &Formatter) -> Result<(), FormatError> {
+        return write_i128(f, this);
+    }
+}
+implement trait Debug for usize {
+    fmt(&this, f: mut &Formatter) -> Result<(), FormatError> {
+        return write_u64(f, this as u64);
+    }
+}
+implement trait Debug for isize {
+    fmt(&this, f: mut &Formatter) -> Result<(), FormatError> {
+        return write_i64(f, this as i64);
+    }
+}
+implement trait Debug for f32 {
+    fmt(&this, f: mut &Formatter) -> Result<(), FormatError> {
+        return write_float32(f, this);
+    }
+}
+implement trait Debug for f64 {
+    fmt(&this, f: mut &Formatter) -> Result<(), FormatError> {
+        return write_float64(f, this);
+    }
+}
+implement trait Debug for boolean {
+    fmt(&this, f: mut &Formatter) -> Result<(), FormatError> {
+        if (this) {
+            return f.write_str(Str::new("true"));
+        }
+        return f.write_str(Str::new("false"));
+    }
+}
+
+/// `Debug` for `char` wraps the character in single quotes and
+/// escapes the same set `Debug<Str>` does, so `print('\n' as debug)`
+/// is unambiguous.
+implement trait Debug for char {
+    fmt(&this, f: mut &Formatter) -> Result<(), FormatError> {
+        f.write_char(0x27 as char)?; // '\''
+        write_debug_scalar(f, this as u32, 0x27)?;
+        return f.write_char(0x27 as char);
+    }
+}
+
+/// `Debug for Str` wraps the content in double quotes and escapes
+/// `"`, `\`, control bytes, and non-ASCII low codepoints so the
+/// printed form is unambiguous and valid UTF-8 regardless of the
+/// source. Round-trippable by a parser that understands `\n`,
+/// `\r`, `\t`, `\\`, `\"`, `\xNN`.
+implement trait Debug for struct Str {
+    fmt(&this, f: mut &Formatter) -> Result<(), FormatError> {
+        f.write_char(0x22 as char)?; // '"'
+        const bytes: &Slice<u8> = this.as_bytes();
+        const base: u8* = bytes.as_pointer();
+        const len: i64 = bytes.length();
+        // Emit maximal runs of non-escaped bytes as one `Str` each: a run
+        // is a substring of the (valid-UTF-8) source, so it satisfies
+        // `write_str`'s UTF-8 contract even where it spans multi-byte
+        // scalars.  Only bytes that need escaping are handled one at a time.
+        mut run_start: i64 = 0;
+        mut i: i64 = 0;
+        while (i < len) {
+            match (bytes.get(i)) {
+                Option::Some(byte) => {
+                    // Escaped if `write_debug_byte` would not pass it
+                    // through: backslash, the `"` delimiter, any control
+                    // byte (< 0x20, covering \n \r \t \0), or DEL (0x7F).
+                    if (byte == 0x5C || byte == 0x22 || byte < 0x20 || byte == 0x7F) {
+                        if (i > run_start) {
+                            f.write_str(Str::from_raw(base + run_start, i - run_start))?;
+                        }
+                        write_debug_byte(f, byte, 0x22)?;
+                        run_start = i + 1;
+                    }
+                }
+                Option::None => { break; }
+            }
+            i++;
+        }
+        if (len > run_start) {
+            f.write_str(Str::from_raw(base + run_start, len - run_start))?;
+        }
+        return f.write_char(0x22 as char);
+    }
+}
+
+/// Quoted and escaped, as `Str` is.
+implement trait Debug for string {
+    fmt(&this, f: mut &Formatter) -> Result<(), FormatError> {
+        const view: Str = Str::new(this);
+        return (Debug for Str)::fmt(&view, f);
+    }
+}
+
+/// Escape a single byte for Debug output. `quote` is the surrounding
+/// delimiter: a quote matching the delimiter is escaped, a quote
+/// of the other flavor is passed through.
+private function write_debug_byte(f: mut &Formatter,byte: u8, quote: u8) -> Result<(), FormatError> {
+    if (byte == 0x5C) {
+        return f.write_str(Str::new("\\\\"));
+    }
+    if (byte == quote) {
+        if (quote == 0x22) {
+            return f.write_str(Str::new("\\\""));
+        }
+        return f.write_str(Str::new("\\'"));
+    }
+    if (byte == 0x0A) {
+        return f.write_str(Str::new("\\n"));
+    }
+    if (byte == 0x0D) {
+        return f.write_str(Str::new("\\r"));
+    }
+    if (byte == 0x09) {
+        return f.write_str(Str::new("\\t"));
+    }
+    if (byte == 0x00) {
+        return f.write_str(Str::new("\\0"));
+    }
+    if (byte < 0x20 || byte == 0x7F) {
+        // Other control byte: emit as \xNN so the dump is safe to
+        // paste into a terminal without triggering escape sequences.
+        mut escape: [u8; 4] = [0; 4];
+        escape[0] = 0x5C; // '\\'
+        escape[1] = 0x78; // 'x'
+        const byte_val: u64 = byte as u64;
+        byte_val.to_hex_padded_buffer(&escape[2], 2);
+        return f.write_str(Str::from_raw(&escape[0], 4));
+    }
+    // Printable ASCII passes through verbatim.  `byte` is always < 0x80
+    // here: `write_debug_scalar` only calls this for ASCII scalars, and
+    // `Debug<Str>` batches its own non-escaped byte runs (which may be
+    // multi-byte UTF-8) into `write_str`, never routing a high byte here.
+    return f.write_char(byte as char);
+}
+
+/// Escape one Unicode scalar for Debug<char> output. Non-ASCII
+/// scalars are emitted as `\u{XXXX}` to keep terminal output safe.
+private function write_debug_scalar(f: mut &Formatter,scalar: u32, quote: u8) -> Result<(), FormatError> {
+    if (scalar < 0x80) {
+        return write_debug_byte(f, scalar as u8, quote);
+    }
+    f.write_str(Str::new("\\u{"))?;
+    mut buffer: [u8; 8] = [0; 8];
+    const scalar_val: u64 = scalar as u64;
+    const digits: i64 =scalar_val.to_hex_buffer(&buffer[0]);
+    f.write_str(Str::from_raw(&buffer[0], digits))?;
+    return f.write_char(0x7D as char); // '}'
+}
+
+// Composite Display / Debug impls: Option, Result
+//
+// These recurse into the wrapped value's own `fmt`.  The recursion is
+// trait-correct: inside `Display::fmt` a nested `.fmt()` dispatches to the
+// element's `Display`; inside `Debug::fmt` it dispatches to `Debug` (the
+// compiler's bound-directed dispatch threads the enclosing trait).  Each
+// write short-circuits on error via the `?` operator.
+
+implement<T> trait Display for enum Option<T>
+where T: Display {
+    fmt(&this, f: mut &Formatter) -> Result<(), FormatError> {
+        match (&this) {
+            Option::Some(value) => {
+                f.write_str(Str::new("Some("))?;
+                value.fmt(f)?;
+                return f.write_str(Str::new(")"));
+            }
+            Option::None => {
+                return f.write_str(Str::new("None"));
+            }
+        }
+    }
+}
+
+/// Construct a `Result<(), FormatError>` error.  Defined OUTSIDE the
+/// `implement ... for Result` blocks below because inside them the bare
+/// `Result::Err` constructor binds to the Self enum (`Result<T, E>`)
+/// rather than `Result<(), FormatError>`, producing a type mismatch.  As a
+/// free function the name resolves unambiguously.
+private function fmt_err(e: FormatError) -> Result<(), FormatError> {
+    return Result::Err(e);
+}
+
+implement<T, E> trait Display for enum Result<T, E>
+where T: Display, E: Display {
+    fmt(&this, f: mut &Formatter) -> Result<(), FormatError> {
+        match (&this) {
+            Result::Ok(value) => {
+                match (f.write_str(Str::new("Ok("))) {
+                    Result::Ok(_) => { }
+                    Result::Err(e) => { return fmt_err(e); }
+                }
+                match (value.fmt(f)) {
+                    Result::Ok(_) => { }
+                    Result::Err(e) => { return fmt_err(e); }
+                }
+                return f.write_str(Str::new(")"));
+            }
+            Result::Err(err) => {
+                match (f.write_str(Str::new("Err("))) {
+                    Result::Ok(_) => { }
+                    Result::Err(e) => { return fmt_err(e); }
+                }
+                match (err.fmt(f)) {
+                    Result::Ok(_) => { }
+                    Result::Err(e) => { return fmt_err(e); }
+                }
+                return f.write_str(Str::new(")"));
+            }
+        }
+    }
+}
+
+// Pair renders as `(first, second)`. Members are borrowed in place so this
+// works for owning member types.
+
+// The members are formatted through pointers (`&this.first`) rather than the
+// bare value `this.first.fmt(f)`: dispatching `.fmt` on a generic *value* field
+// is ambiguous between `Display` and `Debug` (E0154) even under the impl's
+// `A: Display` bound, whereas the pointer form auto-derefs and resolves cleanly.
+implement<A, B> trait Display for struct Pair<A, B>
+where A: Display, B: Display {
+    fmt(&this, f: mut &Formatter) -> Result<(), FormatError> {
+        f.write_str(Str::new("("))?;
+        const fst: const A* = &this.first;
+        fst.fmt(f)?;
+        f.write_str(Str::new(", "))?;
+        const snd: const B* = &this.second;
+        snd.fmt(f)?;
+        return f.write_str(Str::new(")"));
+    }
+}
+
+implement<A, B> trait Debug for struct Pair<A, B>
+where A: Debug, B: Debug {
+    fmt(&this, f: mut &Formatter) -> Result<(), FormatError> {
+        f.write_str(Str::new("("))?;
+        const fst: const A* = &this.first;
+        fst.fmt(f)?;
+        f.write_str(Str::new(", "))?;
+        const snd: const B* = &this.second;
+        snd.fmt(f)?;
+        return f.write_str(Str::new(")"));
+    }
+}
+
+// Slice renders as `[a, b, c]`. Elements are borrowed in place, so this works
+// for owning element types.
+
+implement<T> trait Display for struct Slice<T>
+where T: Display {
+    fmt(&this, f: mut &Formatter) -> Result<(), FormatError> {
+        f.write_str(Str::new("["))?;
+        for (mut i: i64 = 0; i < this.length(); i++) {
+            if (i > 0) { f.write_str(Str::new(", "))?; }
+            match (this.get_reference(i)) {
+                Option::Some(element) => { element.fmt(f)?; }
+                Option::None => { }
+            }
+        }
+        return f.write_str(Str::new("]"));
+    }
+}
+
+implement<T> trait Debug for struct Slice<T>
+where T: Debug {
+    fmt(&this, f: mut &Formatter) -> Result<(), FormatError> {
+        f.write_str(Str::new("["))?;
+        for (mut i: i64 = 0; i < this.length(); i++) {
+            if (i > 0) { f.write_str(Str::new(", "))?; }
+            match (this.get_reference(i)) {
+                Option::Some(element) => { element.fmt(f)?; }
+                Option::None => { }
+            }
+        }
+        return f.write_str(Str::new("]"));
+    }
+}
+
+// The ranges render as they are written: `1..5`, `1..=5`, `1..`, `..5`, `..`.
+// The bounds are formatted through pointers: a generic value field's `.fmt`
+// is ambiguous between `Display` and `Debug`, a pointer's is not.
+
+implement<T> trait Display for struct Range<T>
+where T: Display {
+    fmt(&this, f: mut &Formatter) -> Result<(), FormatError> {
+        const start: const T* = &this.start;
+        start.fmt(f)?;
+        f.write_str(Str::new(".."))?;
+        const end: const T* = &this.end;
+        return end.fmt(f);
+    }
+}
+
+implement<T> trait Debug for struct Range<T>
+where T: Debug {
+    fmt(&this, f: mut &Formatter) -> Result<(), FormatError> {
+        const start: const T* = &this.start;
+        start.fmt(f)?;
+        f.write_str(Str::new(".."))?;
+        const end: const T* = &this.end;
+        return end.fmt(f);
+    }
+}
+
+implement<T> trait Display for struct RangeInclusive<T>
+where T: Display {
+    fmt(&this, f: mut &Formatter) -> Result<(), FormatError> {
+        const start: const T* = &this.start;
+        start.fmt(f)?;
+        f.write_str(Str::new("..="))?;
+        const end: const T* = &this.end;
+        return end.fmt(f);
+    }
+}
+
+implement<T> trait Debug for struct RangeInclusive<T>
+where T: Debug {
+    fmt(&this, f: mut &Formatter) -> Result<(), FormatError> {
+        const start: const T* = &this.start;
+        start.fmt(f)?;
+        f.write_str(Str::new("..="))?;
+        const end: const T* = &this.end;
+        return end.fmt(f);
+    }
+}
+
+implement<T> trait Display for struct RangeFrom<T>
+where T: Display {
+    fmt(&this, f: mut &Formatter) -> Result<(), FormatError> {
+        const start: const T* = &this.start;
+        start.fmt(f)?;
+        return f.write_str(Str::new(".."));
+    }
+}
+
+implement<T> trait Debug for struct RangeFrom<T>
+where T: Debug {
+    fmt(&this, f: mut &Formatter) -> Result<(), FormatError> {
+        const start: const T* = &this.start;
+        start.fmt(f)?;
+        return f.write_str(Str::new(".."));
+    }
+}
+
+implement<T> trait Display for struct RangeTo<T>
+where T: Display {
+    fmt(&this, f: mut &Formatter) -> Result<(), FormatError> {
+        f.write_str(Str::new(".."))?;
+        const end: const T* = &this.end;
+        return end.fmt(f);
+    }
+}
+
+implement<T> trait Debug for struct RangeTo<T>
+where T: Debug {
+    fmt(&this, f: mut &Formatter) -> Result<(), FormatError> {
+        f.write_str(Str::new(".."))?;
+        const end: const T* = &this.end;
+        return end.fmt(f);
+    }
+}
+
+implement trait Display for struct RangeFull {
+    fmt(&this, f: mut &Formatter) -> Result<(), FormatError> {
+        return f.write_str(Str::new(".."));
+    }
+}
+
+implement trait Debug for struct RangeFull {
+    fmt(&this, f: mut &Formatter) -> Result<(), FormatError> {
+        return f.write_str(Str::new(".."));
+    }
+}
+
+
+// Error-type Display / Debug impls
+//
+// Every stdlib error type exposes the accessor `describe(&this) -> Str`, and
+// both `Display` and `Debug` delegate to it, so `println(f"{e}")` and
+// `f"{e:?}"` stay consistent with it.
+
+/// `invalid UTF-8 at byte 12`.
+implement trait Display for struct Utf8Error {
+    fmt(&this, f: mut &Formatter) -> Result<(), FormatError> {
+        f.write_str(this.describe())?;
+        f.write_str(Str::new(" at byte "))?;
+        return write_i64(f, this.valid_up_to);
+    }
+}
+implement trait Debug for struct Utf8Error {
+    fmt(&this, f: mut &Formatter) -> Result<(), FormatError> {
+        f.write_str(this.describe())?;
+        f.write_str(Str::new(" at byte "))?;
+        return write_i64(f, this.valid_up_to);
+    }
+}
+
+implement trait Display for struct ConversionError {
+    fmt(&this, f: mut &Formatter) -> Result<(), FormatError> {
+        return f.write_str(this.describe());
+    }
+}
+implement trait Debug for struct ConversionError {
+    fmt(&this, f: mut &Formatter) -> Result<(), FormatError> {
+        return f.write_str(this.describe());
+    }
+}
+
+implement trait Display for enum FormatError {
+    fmt(&this, f: mut &Formatter) -> Result<(), FormatError> {
+        return f.write_str(this.describe());
+    }
+}
+implement trait Debug for enum FormatError {
+    fmt(&this, f: mut &Formatter) -> Result<(), FormatError> {
+        return f.write_str(this.describe());
+    }
+}
+
+implement trait Error for struct Utf8Error { }
+implement trait Error for struct ConversionError { }
+implement trait Error for enum FormatError { }

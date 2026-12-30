@@ -95,6 +95,7 @@ LLVMValueRef   LLVMGetNextInstruction(LLVMValueRef Inst);
 LLVMBasicBlockRef LLVMGetInstructionParent(LLVMValueRef Inst);
 LLVMModuleRef  LLVMGetGlobalParent(LLVMValueRef Global);
 LLVMBool       LLVMGetVolatile(LLVMValueRef MemoryAccessInst);
+void           LLVMSetVolatile(LLVMValueRef MemoryAccessInst, LLVMBool IsVolatile);
 LLVMValueRef   LLVMGetAggregateElement(LLVMValueRef C, unsigned Idx);
 void           LLVMInstructionEraseFromParent(LLVMValueRef Inst);
 void           LLVMReplaceAllUsesWith(LLVMValueRef OldVal, LLVMValueRef NewVal);

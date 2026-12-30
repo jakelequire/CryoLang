@@ -198,7 +198,7 @@ type struct TypeChecker {
             // (stronger than the `ImplicitConvert` the widening branch below
             // returns for that same pair).  See the `&T` -> `T*` branch, which
             // recurses for exactly this reason.
-            if (from_arr.element == to_arr.element) {
+            if (from_arr.element == this.reached_as(from_arr.element, to_arr.element)) {
                 if (from_arr.size == to_arr.size) {
                     return TypeCompatibility::Compatible;
                 }
@@ -263,17 +263,18 @@ type struct TypeChecker {
             // void*/identity rules so `const T*` -> `T*` cannot slip through the
             // same-pointee fast path below.
             const drops_const: boolean = from_ptr.const_pointee && !to_ptr.const_pointee;
-            if (from_ptr.pointee == to_ptr.pointee) {
+            const to_pointee: TypeRef = this.reached_as(from_ptr.pointee, to_ptr.pointee);
+            if (from_ptr.pointee == to_pointee) {
                 if (drops_const) { return TypeCompatibility::ExplicitCast; }
                 return TypeCompatibility::Identical;
             }
             // A read-only level is added at the outermost pointer only: a
             // `u8**` seen as a `const u8**` would let a `const u8*` be stored
             // where a `u8*` is read back, and written through.
-            if (this.inner_const_differs(from_ptr.pointee, to_ptr.pointee)) {
+            if (this.inner_const_differs(from_ptr.pointee, to_pointee)) {
                 return TypeCompatibility::ExplicitCast;
             }
-            if (this.pointee_converts(from_ptr.pointee, to_ptr.pointee) && !drops_const) {
+            if (this.pointee_converts(from_ptr.pointee, to_pointee) && !drops_const) {
                 return TypeCompatibility::ImplicitConvert;
             }
             return TypeCompatibility::ExplicitCast;
@@ -363,9 +364,11 @@ type struct TypeChecker {
             if (!from_ref.is_mutable() && !to_ptr.const_pointee) {
                 return TypeCompatibility::ExplicitCast;
             }
-            if (from_ref.referent == to_ptr.pointee) {
+            const to_pointee: TypeRef = this.reached_as(from_ref.referent, to_ptr.pointee);
+            if (from_ref.referent == to_pointee) {
                 return TypeCompatibility::ImplicitConvert;
             }
+            if (this.drops_volatile(from_ref.referent, to_pointee)) { return TypeCompatibility::ExplicitCast; }
             // Referent and pointee are not required to be the SAME type, only a
             // compatible one: recursing here is what admits enum equivalence.
             // This is a compatibility rule, not a duplicate-id
@@ -373,7 +376,7 @@ type struct TypeChecker {
             // comparing `kind`, deliberately, so unrelated structs that merely
             // share a TypeKind do not match.
             const pointee_compat: TypeCompatibility = this.check_compatibility(
-                from_ref.referent, to_ptr.pointee);
+                from_ref.referent, to_pointee);
             if (pointee_compat == TypeCompatibility::Identical
                 || pointee_compat == TypeCompatibility::Compatible) {
                 return TypeCompatibility::ImplicitConvert;
@@ -464,10 +467,24 @@ type struct TypeChecker {
     /// `i64*` reads past the value.
     pointee_converts(&this, from: TypeRef, to: TypeRef) -> boolean {
         if (this.is_same_type(from, to)) { return true; }
+        if (this.drops_volatile(from, to)) { return false; }
         const from_inner: Type* = this.arena.lookup(from);
         const to_inner: Type* = this.arena.lookup(to);
         if (from_inner == null || to_inner == null) { return false; }
         return from_inner.kind == TypeKind::Void || to_inner.kind == TypeKind::Void;
+    }
+
+    /// The type to compare with `from`, which an address leads to, where an
+    /// address of a `to` is wanted: a place reached as a volatile one is
+    /// accessed no less exactly than it was, so `volatile` may be added.
+    reached_as(&this, from: TypeRef, to: TypeRef) -> TypeRef {
+        return if (this.arena.kind_of(from) == TypeKind::Volatile) { to } else { this.arena.value_held(to) };
+    }
+
+    /// Whether an address of a `from` used as that of a `to` would lose that
+    /// the place is volatile, `void` among them: only `as` does.
+    drops_volatile(&this, from: TypeRef, to: TypeRef) -> boolean {
+        return this.arena.kind_of(from) == TypeKind::Volatile && this.arena.kind_of(to) != TypeKind::Volatile;
     }
 
     /// Whether from can be assigned to to (Identical, Compatible, or ImplicitConvert).
@@ -707,12 +724,15 @@ type struct TypeChecker {
     /// Whether an argument of pointer type `from` reaches the pointer
     /// parameter `to`, as `compatibility` says they relate, only through a
     /// cast: a pointer to a different pointee that neither `void*`, an upcast
-    /// nor an assignable pointee relates.  No call binds such an argument:
+    /// nor an assignable pointee relates, or one to a volatile place where the
+    /// parameter's is not.  No call binds such an argument:
     /// the callee would read the pointee as a type it is not.  A `const`
     /// dropped from the pointee is not this question, and keeps its own
     /// diagnosis.
     pointer_needs_cast(&this, from: TypeRef, to: TypeRef, compatibility: TypeCompatibility) -> boolean {
         if (compatibility != TypeCompatibility::ExplicitCast) { return false; }
+        const reached: TypeRef = this.peel_indirection(to);
+        if (reached.is_valid() && this.drops_volatile(this.peel_indirection(from), reached)) { return true; }
         if (this.arena.kind_of(from) != TypeKind::Pointer || this.arena.kind_of(to) != TypeKind::Pointer) { return false; }
         return !this.is_const_drop(from, to) && !this.changes_inner_const(from, to);
     }
@@ -763,12 +783,12 @@ type struct TypeChecker {
         // the value is passed as `*reference` or `*pointer`.
         if (a_peeled.is_valid() && !p_peeled.is_valid()) { return false; }
         const param_t: Type* = this.arena.lookup(param_ty);
-        if (param_t != null && param_t.kind == TypeKind::Reference && this.is_same_type(arg_ty, p_peeled)) {
+        if (param_t != null && param_t.kind == TypeKind::Reference && this.is_same_type(arg_ty, this.reached_as(arg_ty, p_peeled))) {
             return true;
         }
         const a_in: TypeRef = if (a_peeled.is_valid()) { a_peeled } else { arg_ty };
         const p_in: TypeRef = if (p_peeled.is_valid()) { p_peeled } else { param_ty };
-        return this.is_same_type(a_in, p_in);
+        return this.is_same_type(a_in, this.reached_as(a_in, p_in));
     }
 
     /// True when two types differ only in how the SAME indirection is spelled -
@@ -789,7 +809,7 @@ type struct TypeChecker {
         const f_peeled: TypeRef = this.peel_indirection(from_ty);
         const t_peeled: TypeRef = this.peel_indirection(to_ty);
         if (!f_peeled.is_valid() || !t_peeled.is_valid()) { return false; }
-        return this.is_same_type(f_peeled, t_peeled);
+        return this.is_same_type(f_peeled, this.reached_as(f_peeled, t_peeled));
     }
 
     /// Whether one side is a slice reference and the other a pointer: a
@@ -845,6 +865,9 @@ type struct TypeChecker {
         }
         if (ty.kind == TypeKind::Reference) {
             return this.arg_type_part_is_concrete(ty.as_reference().referent);
+        }
+        if (ty.kind == TypeKind::Volatile) {
+            return this.arg_type_part_is_concrete(ty.as_volatile().held);
         }
         if (ty.kind == TypeKind::Array) {
             return this.arg_type_part_is_concrete(ty.as_array().element);

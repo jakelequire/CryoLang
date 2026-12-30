@@ -326,14 +326,34 @@ type struct MirVerifier {
         return Option::None;
     }
 
+    /// The type of `place`, read as any other: a volatile place is not.
+    private value_read(mut &this, place: &MirPlace) -> Option<TypeRef> {
+        const held: TypeRef = this.place(place)?;
+        if (this.arena.kind_of(held) == TypeKind::Volatile) { this.refuse(f"a place of type `{this.spelled(held)}` is read by no volatile read"); }
+        return Option::Some(held);
+    }
+
+    /// The type of the volatile place that `address` leads to.
+    private volatile_at(mut &this, address: &MirOperand) -> TypeRef {
+        match (this.operand(address)) {
+            Option::Some(held) => {
+                const reached: TypeRef = this.arena.pointee_of(held);
+                if (this.arena.kind_of(reached) == TypeKind::Volatile) { return this.arena.value_held(reached); }
+                this.refuse(f"a volatile access is made through a `{this.spelled(held)}`");
+            }
+            Option::None => { }
+        }
+        return TypeRef::invalid();
+    }
+
     private operand(mut &this, operand: &MirOperand) -> Option<TypeRef> {
         match (operand) {
             MirOperand::Copy(place) => {
-                const held: TypeRef = this.place(&place)?;
+                const held: TypeRef = this.value_read(&place)?;
                 if (!this.ctx.is_copy_given(&this.body.copied, held)) { this.refuse(f"a value of type `{this.spelled(held)}`, which is not `Copy`, is copied"); }
                 return Option::Some(held);
             }
-            MirOperand::Move(place) | MirOperand::Take(place) => { return this.place(&place); }
+            MirOperand::Move(place) | MirOperand::Take(place) => { return this.value_read(&place); }
             MirOperand::Constant(constant) => {
                 this.constant(constant);
                 return Option::Some(constant.constant_type);
@@ -388,7 +408,16 @@ type struct MirVerifier {
             MirRvalue::Use(operand)     => { this.expect(this.operand(&operand), held, "the value assigned"); }
             MirRvalue::AddressOf(place) => {
                 if (!this.arena.pointee_of(held).is_valid()) { this.refuse(f"an address is put in a `{this.spelled(held)}`"); }
-                this.expect(this.place(&place), this.arena.pointee_of(held), "the place borrowed");
+                // A place may be lent as a volatile one, and not the reverse.
+                const reached: TypeRef = this.arena.pointee_of(held);
+                match (this.place(&place)) {
+                    Option::Some(found) => { this.expect(Option::Some(found), if (this.arena.kind_of(found) == TypeKind::Volatile) { reached } else { this.arena.value_held(reached) }, "the place borrowed"); }
+                    Option::None        => { }
+                }
+            }
+            MirRvalue::VolatileRead(address) => {
+                const reached: TypeRef = this.volatile_at(&address);
+                if (reached.is_valid()) { this.expect(Option::Some(reached), held, "the value read"); }
             }
             MirRvalue::Unary(operation, operand) => {
                 this.expect(this.operand(&operand), held, "the operand");
@@ -438,7 +467,7 @@ type struct MirVerifier {
                     this.refuse(f"a repeated value is put in a `{this.spelled(held)}`");
                     return;
                 }
-                this.expect(this.operand(&operand), this.arena.lookup(held).as_array().element, "the repeated value");
+                this.expect(this.operand(&operand), this.arena.value_held(this.arena.lookup(held).as_array().element), "the repeated value");
             }
             MirRvalue::TypeCode(_) => { this.expect(Option::Some(held), this.arena.get_code(CodeKind::Type, false), "a type as a piece of the program"); }
             MirRvalue::SizeOf(_) | MirRvalue::AlignOf(_) | MirRvalue::StorageSizeOf(_) => {
@@ -519,7 +548,7 @@ type struct MirVerifier {
             this.refuse(f"a `{this.spelled(held)}` of {parts.length()} parts is made of {operands.length()}");
             return;
         }
-        for (mut i: i64 = 0; i < operands.length(); i++) { this.expect(this.operand(&operands[i]), parts[i], "a part of an aggregate"); }
+        for (mut i: i64 = 0; i < operands.length(); i++) { this.expect(this.operand(&operands[i]), this.arena.value_held(parts[i]), "a part of an aggregate"); }
     }
 
     // ---- Instructions ----
@@ -528,9 +557,16 @@ type struct MirVerifier {
         match (statement) {
             MirStatementKind::Assign(place, value) => {
                 match (this.place(&place)) {
-                    Option::Some(held) => { this.rvalue(&value, held); }
+                    // A volatile part of a value being made is given its own
+                    // as every other part is.
+                    Option::Some(held) => { this.rvalue(&value, this.arena.value_held(held)); }
                     Option::None       => { }
                 }
+            }
+            MirStatementKind::VolatileWrite(address, value) => {
+                const reached: TypeRef = this.volatile_at(&address);
+                const given: Option<TypeRef> = this.operand(&value);
+                if (reached.is_valid()) { this.expect(given, reached, "the value written"); }
             }
             MirStatementKind::Displace(local, place) => {
                 this.used(local);

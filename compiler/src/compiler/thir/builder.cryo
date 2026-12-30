@@ -229,6 +229,13 @@ type struct ThirBuilder {
     /// The type the check gave `id`.
     checked_type(&this, id: HirExpressionId) -> TypeRef { return this.decided_type(this.results.type_of(id)); }
 
+    /// The type of the place `id` names: of the value it holds, and volatile
+    /// where the check found it so.
+    place_type(&this, id: HirExpressionId) -> TypeRef {
+        const held: TypeRef = this.checked_type(id);
+        return if (this.results.volatile_places.contains(&id.index)) { this.arena.get_volatile_of(held) } else { held };
+    }
+
     /// `construct`, at `span`, is one the builder does not build.
     unbuilt<T>(&this, construct: string, span: SourceSpan) -> Result<T, LoweringFailure> {
         return Result::Err(LoweringFailure::of(construct, span));
@@ -285,13 +292,28 @@ type struct ThirBuilder {
     }
 
     /// `id` with each step the check recorded for it: a place where the last
-    /// of them leads to one.
+    /// of them leads to one, and what it holds where that place is volatile.
     adjusted(mut &this, id: HirExpressionId) -> Result<ExpressionId, LoweringFailure> {
-        const natural: ExpressionId = this.expression(id)?;
+        const held: ExpressionId = this.place_named(id)?;
+        return Result::Ok(this.read_volatile(held, this.span_of(id)));
+    }
+
+    /// As `adjusted`, a volatile place being left unread: it is to be
+    /// written, or its address taken.
+    place_named(mut &this, id: HirExpressionId) -> Result<ExpressionId, LoweringFailure> {
+        const natural: ExpressionId = this.unread(id)?;
         return match (this.results.adjustments.get_reference(&id.index)) {
             Option::Some(steps) => { this.stepped(natural, steps, this.span_of(id)) }
             Option::None        => { Result::Ok(natural) }
         };
+    }
+
+    /// The value of the volatile place `held`, read here and once; `held`
+    /// itself for anything else.
+    read_volatile(mut &this, held: ExpressionId, span: SourceSpan) -> ExpressionId {
+        const given: TypeRef = this.type_of(held);
+        if (this.arena.kind_of(given) != TypeKind::Volatile) { return held; }
+        return this.add(ThirExpressionKind::VolatileRead(held), this.arena.value_held(given), span);
     }
 
     /// `natural` with each of `steps`.
@@ -299,6 +321,11 @@ type struct ThirBuilder {
         mut held: ExpressionId = natural;
         for (mut i: i64 = 0; i < steps.length(); i++) {
             const gives: TypeRef = this.decided_type(steps[i].gives);
+            const lends_place: boolean = match (&steps[i].step) {
+                AdjustmentStep::Borrow(_) => { this.arena.kind_of(this.arena.pointee_of(gives)) == TypeKind::Volatile }
+                _                         => { false }
+            };
+            if (!lends_place) { held = this.read_volatile(held, span); }
             held = match (&steps[i].step) {
                 AdjustmentStep::Dereference         => { this.followed(held, DereferenceOrigin::Implied, span)? }
                 AdjustmentStep::Borrow(origin)      => { this.add(ThirExpressionKind::Borrow(held, origin), gives, span) }
@@ -378,6 +405,7 @@ type struct ThirBuilder {
     read(mut &this, held: ExpressionId, span: SourceSpan) -> ExpressionId {
         if (!this.body.expression(held).kind.is_place()) { return held; }
         const value_type: TypeRef = this.type_of(held);
+        if (this.arena.kind_of(value_type) == TypeKind::Volatile) { return this.read_volatile(held, span); }
         if (this.is_copied(value_type)) { return this.add(ThirExpressionKind::Copy(held), value_type, span); }
         this.gives_away(held);
         return this.add(ThirExpressionKind::Move(held), value_type, span);
