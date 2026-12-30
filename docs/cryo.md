@@ -5188,11 +5188,18 @@ const r: Rect = Rect { w: 2, h: 3 };
 const n: i32 = total([&sq, &r]);                 // 10
 ```
 
-**Spelling.** The three forms borrow the value, borrow it mutably, or point at it. A trait object is a type of its own, not a reference or a pointer: it is two words, the value's address and its table's, 16 bytes at 8-byte alignment in every form, and it is copied as a reference is, owning nothing. The suffixes after an object apply to it: `virtual Shape*?` is an optional object pointer, `[virtual &Shape]` an array of objects, and `virtual Shape**` a pointer to an object pointer.
+**Spelling.** These three forms borrow the value, borrow it mutably, or point at it. A trait object is a type of its own, not a reference or a pointer: it is two words, the value's address and its table's, 16 bytes at 8-byte alignment in every form, and it is copied as a reference is, owning nothing. The suffixes after an object apply to it: `virtual Shape*?` is an optional object pointer, `[virtual &Shape]` an array of objects, and `virtual Shape**` a pointer to an object pointer.
 
 - `virtual` written on anything but a trait - a struct, a primitive, a type parameter - is refused (`E0316`), and so is a trait object anywhere in an `extern` function's signature, whose C side has no table to call through (`E0316`).
 - A trait object has no fields: `s.width` is refused (`E0204`), whatever the value behind it holds.
-- `delete` of a trait object is refused (`E0200`): the size and destructor of the value behind it are not known where the object is used.
+- `delete` of a trait object is refused (`E0200`): the object borrows its value or points at it, and does not say which allocator gave the block. A `Box<virtual Shape>` owns both.
+
+**A box that owns the value.** `virtual Shape` with no `&` and no `*` is the value itself, of any type that implements `Shape`. Its size is not known where it is used, so the type is written in one place, as what a `Box` owns: `Box<virtual Shape>` keeps the value's address and its table's, releases the value as its own type is released, and gives its block back to the box's allocator.
+
+- `*shape` of such a box is a place: `&*shape` is a `virtual &Shape`, and `shape.area()` calls the method through the table. A box that may be written gives a `virtual mut &Shape` too.
+- Nothing takes the value itself: it is not copied, moved out, assigned to, compared or matched (`E0316`: "`virtual Shape` is used here as a value, and can be of any size").
+- A field, a local, a parameter, a result, an array element, an argument of any other generic type and `sizeof` all need the size, so `virtual Shape` is refused there (`E0316`: "`virtual Shape` can be a value of any size, so only a `Box` can hold it"). So is a function or a method that would be compiled for `virtual Shape` and needs its size, as `Box::new` and a function over `&Box<T>` do; a method of `Box` that only reads or gives its address, `get_reference` or `into_raw`, is not.
+- The box is `Send` where the trait requires `Send`, whatever the value in it is.
 
 **Type arguments.** The trait's arguments are written after its name, `virtual &Conv<i64>`: its type parameters first, then its associated types, each in the order the trait declares it, so `virtual mut &Iterator<i32>` binds `Iterator`'s `Item`. An object writes one argument for each of them, no more and no fewer (`E0317`, the wrong number of trait arguments, as for a bound that writes too many: "`Iterator` takes 1 type argument in an object type, and 0 are written"). A generic function's parameter is inferred through an object's arguments as through an instantiation's.
 

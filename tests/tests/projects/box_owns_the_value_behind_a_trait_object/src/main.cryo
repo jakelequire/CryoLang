@@ -1,0 +1,115 @@
+// A box of the value behind a trait object owns that value: it is released
+// once, by its own type, and its block goes back to the allocator it came
+// from with the size and the alignment it was asked for with.
+namespace Main;
+
+import std::alloc::allocator::{ AllocationError, Allocator, GlobalAllocator };
+import std::alloc::box::{ Box };
+import std::core::layout::{ Layout };
+import std::core::pointer::{ NonNull };
+import std::core::result::{ Result };
+import std::fmt::{ println };
+
+type trait Named { name(&this) -> string; }
+type trait Shape : Named {
+    area(&this) -> i32;
+    grow(mut &this, by: i32) -> void;
+}
+
+type struct Square { side: i32; label: String; }
+type struct Dot { }
+type struct Wide { a: u128; b: u128; }
+
+implement trait Named for struct Square { name(&this) -> string { return "square"; } }
+implement trait Named for struct Dot { name(&this) -> string { return "dot"; } }
+implement trait Named for struct Wide { name(&this) -> string { return "wide"; } }
+implement trait Shape for struct Square {
+    area(&this) -> i32 { return this.side * this.side; }
+    grow(mut &this, by: i32) -> void { this.side += by; }
+}
+implement trait Shape for struct Dot {
+    area(&this) -> i32 { return 0; }
+    grow(mut &this, by: i32) -> void { }
+}
+implement trait Shape for struct Wide {
+    area(&this) -> i32 { return (this.a + this.b) as i32; }
+    grow(mut &this, by: i32) -> void { this.a += by as u128; }
+}
+implement trait Drop for struct Square { drop(mut &this) -> void { println(f"released {this.label}"); } }
+
+/// What the counting allocator has given and taken back.
+mut given: u64 = 0;
+mut returned: u64 = 0;
+mut widest: u64 = 0;
+
+type struct Counting { inner: GlobalAllocator; }
+
+implement trait Allocator for struct Counting {
+    allocate(mut &this, block: Layout) -> Result<NonNull<u8>, AllocationError> {
+        given += block.size();
+        if (block.alignment() > widest) { widest = block.alignment(); }
+        return this.inner.allocate(block);
+    }
+    deallocate(mut &this, at: NonNull<u8>, block: Layout) -> void {
+        returned += block.size();
+        if (block.alignment() > widest) { widest = block.alignment(); }
+        this.inner.deallocate(at, block);
+    }
+}
+
+function boxed<S>(shape: S) -> Box<virtual Shape> where S: Shape {
+    const raw: virtual Shape* = Box::new(shape).into_raw();
+    return Box::from_raw(raw);
+}
+
+function counted<S>(shape: S) -> Box<virtual Shape, Counting> where S: Shape {
+    const raw: virtual Shape* = Box::new_in(shape, Counting { inner: GlobalAllocator::new() }).into_raw();
+    return Box::from_raw_in(raw, Counting { inner: GlobalAllocator::new() });
+}
+
+type struct Holder { first: Box<virtual Shape>; count: i32; }
+
+function describe(shape: virtual &Shape) -> void { println(f"{shape.name()} {shape.area()}"); }
+function spend(shape: Box<virtual Shape>) -> i32 { return shape.area(); }
+
+function in_a_list() -> void {
+    mut shapes: [Box<virtual Shape>] = [];
+    shapes.push(boxed(Square { side: 3, label: "listed".to_string() }));
+    shapes.push(boxed(Dot { }));
+    shapes.push(boxed(Wide { a: 4, b: 5 }));
+    shapes[0].grow(1);
+    shapes[2].grow(1);
+    for (shape in shapes.iterate_references()) { println(f"{shape.name()} {shape.area()}"); }
+    describe(&*shapes[0]);
+    describe(shapes[2].get_reference());
+}
+
+function in_a_field() -> void {
+    mut held: Holder = Holder { first: boxed(Square { side: 5, label: "replaced".to_string() }), count: 1 };
+    held.first.grow(1);
+    println(f"held {held.first.area()} {(*held.first).area()}");
+    held.first = boxed(Square { side: 1, label: "replacing".to_string() });
+    println(f"spent {spend(boxed(Square { side: 2, label: "given".to_string() }))}");
+    const maybe: Option<Box<virtual Shape>> = Option::Some(boxed(Square { side: 9, label: "wrapped".to_string() }));
+    match (maybe) {
+        Option::Some(shape) => { println(f"wrapped {shape.area()}"); }
+        Option::None        => { }
+    }
+}
+
+function through_an_allocator() -> void {
+    {
+        const wide: Box<virtual Shape, Counting> = counted(Wide { a: 1, b: 2 });
+        const dot: Box<virtual Shape, Counting> = counted(Dot { });
+        const square: Box<virtual Shape, Counting> = counted(Square { side: 2, label: "counted".to_string() });
+        println(f"allocator {wide.area()} {dot.area()} {square.area()}");
+    }
+    println(f"all back {given == returned && given == sizeof(Wide) + sizeof(Square)}, aligned {widest == alignof(Wide)}");
+}
+
+function main() -> i32 {
+    in_a_list();
+    in_a_field();
+    through_an_allocator();
+    return 0;
+}
