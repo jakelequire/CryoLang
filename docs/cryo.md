@@ -5199,6 +5199,7 @@ const n: i32 = total([&sq, &r]);                 // 10
 
 ```cryo
 import std::alloc::box::{ Box };
+import std::fmt::{ println };
 
 type trait Shape { area(&this) -> i32; }
 type struct Square { side: i32; }
@@ -5211,7 +5212,8 @@ function main() -> i32 {
     shapes.push(Box::new(Rect { w: 2, h: 3 }));
     mut sum: i32 = 0;
     for (shape in shapes.iterate_references()) { sum += shape.area(); }
-    return sum;                                   // 10
+    println(f"{sum}");                            // 10
+    return 0;
 }
 ```
 
@@ -5228,6 +5230,7 @@ function main() -> i32 {
 
 ```cryo
 import std::alloc::box::{ Box };
+import std::fmt::{ println };
 
 type struct Button { on_click: Box<virtual (i32) -> i32>; }
 
@@ -5241,7 +5244,8 @@ function main() -> i32 {
     const all: [Box<virtual (i32) -> i32>] = [Box::new(twice), adder(1)];
     mut sum: i32 = button.on_click(5);            // 15
     for (f in all.iterate_references()) { sum += f(3); }
-    return sum;                                   // 15 + 6 + 4 = 25
+    println(f"{sum}");                            // 15 + 6 + 4 = 25
+    return 0;
 }
 ```
 
@@ -5255,6 +5259,7 @@ function main() -> i32 {
 
 ```cryo
 import std::alloc::box::{ Box };
+import std::fmt::{ println };
 import std::core::marker::{ Send };
 import std::future::{ JoinHandle, Task };
 
@@ -5265,7 +5270,9 @@ async function work(job: Job) -> i32 { return job.run(2); }
 async function main() -> i32 {
     const by: i32 = 21;
     const task: JoinHandle<i32> = Task::spawn(work(Job { run: Box::new(move (x: i32) -> i32 { return x * by; }) }));
-    return (await task).unwrap();                 // 42
+    const product: i32 = (await task).unwrap();
+    println(f"{product}");                        // 42
+    return 0;
 }
 ```
 
