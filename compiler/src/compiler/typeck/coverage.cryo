@@ -1,16 +1,18 @@
 /// Which values the arms of a `match` leave to none of them.
 ///
-/// The answer decides two things: whether a `match` on an enum is refused,
-/// and whether control comes out of one past its arms.  It is asked of the
+/// The answer decides two things: whether a `match` is refused, and whether
+/// control comes out of one past its arms.  It is asked of the
 /// patterns as they are written and of what the check recorded of each, so
 /// it is asked once every arm's patterns are checked.
 
 namespace compiler::typeck::coverage;
 
-import compiler::ast::{ LiteralKind };
-import compiler::hir::{ HirArm, HirPatternId, HirPatternKind };
+import compiler::ast::{ LiteralKind, LiteralPattern };
+import compiler::hir::{ HirArm, HirLiteral, HirPatternId, HirPatternKind };
+import compiler::lex::{ Lexer };
+import compiler::names::{ DefId };
 import compiler::typeck::{ BodyChecker, MemberAnswer, PatternRefusals, StructShape };
-import compiler::types::{ EnumType };
+import compiler::types::{ EnumType, EnumVariantInfo, IntegerKind, TypeArena, TypeKind, TypeRef };
 import std::collections::str::{ Str };
 
 /// What one position of a pattern asks of the value there.
@@ -20,8 +22,129 @@ type enum CoverageCell {
     /// A value made by the constructor at this position of those its type
     /// has: a variant, the one shape of a tuple or a struct, `true` or `false`.
     Made(HirPatternId, i64);
-    /// Only some values of an open set, or none.
+    /// The numbers or characters of a range, or one alone.
+    Within(NumberType, NumberRange);
+    /// Values of a set nothing lists, such as texts, or none.
     Tested;
+}
+
+/// The values from `first` to `last`, both included, each by its position
+/// among those of its type.
+type struct NumberRange with [Clone] {
+    first: u128;
+    last:  u128;
+
+    holds(&this, other: &NumberRange) -> boolean { return this.first <= other.first && other.last <= this.last; }
+}
+
+/// The values of an integer type, or of `char`, in order.  A value's position
+/// is its distance from the least 128-bit value of the type's sign, so ranges
+/// of any integer type compare as what they hold does.
+type struct NumberType {
+    /// None for `char`.
+    kind: Option<IntegerKind>;
+
+    /// The type `ty` where its values are numbers or characters.
+    static of(arena: TypeArena*, ty: TypeRef) -> Option<NumberType> {
+        return match (arena.kind_of(ty)) {
+            TypeKind::Int  => { Option::Some(NumberType { kind: Option::Some(arena.lookup(ty).int_kind()) }) }
+            TypeKind::Char => { Option::Some(NumberType { kind: Option::None }) }
+            _              => { Option::None }
+        };
+    }
+
+    /// The position of the value whose bits are `bits`.
+    position(&this, bits: u128) -> u128 {
+        return match (this.kind) {
+            Option::Some(kind) if (kind.is_signed()) => { kind.carried(bits) ^ (1 as u128 << 127) }
+            Option::Some(kind)                       => { kind.carried(bits) }
+            Option::None                             => { bits }
+        };
+    }
+
+    /// Every value of the type.
+    whole(&this) -> NumberRange {
+        return match (this.kind) {
+            Option::Some(kind) if (kind.is_signed()) => {
+                const greatest: u128 = (1 as u128 << (kind.bit_width() - 1) as u128) - 1;
+                NumberRange { first: this.position(greatest + 1), last: this.position(greatest) }
+            }
+            Option::Some(_) => { NumberRange { first: 0, last: this.position(u128::MAX) } }
+            Option::None    => { NumberRange { first: 0, last: 0x10FFFF } }
+        };
+    }
+
+    /// The value at `position`, as a pattern writes it.
+    private written(&this, position: u128) -> string {
+        return match (this.kind) {
+            Option::Some(kind) if (kind.is_signed()) => { f"{(position ^ (1 as u128 << 127)) as i128}".into_raw() }
+            Option::Some(_)                          => { f"{position}".into_raw() }
+            Option::None                             => { f"{position as u32 as char:?}".into_raw() }
+        };
+    }
+
+    /// The pattern of `values`.
+    pattern(&this, values: &NumberRange) -> string {
+        if (values.first == values.last) { return this.written(values.first); }
+        return f"{this.written(values.first)}..={this.written(values.last)}".into_raw();
+    }
+
+    /// The pattern of all of `gaps`: their own where that is one range, and
+    /// `_` where it takes several.  The greatest value of a type as wide as a
+    /// pointer is not the same on every target, so nothing up to it is
+    /// written out.
+    pattern_of_gaps(&this, gaps: &[NumberRange]) -> string {
+        const is_open: boolean = match (this.kind) {
+            Option::Some(kind) => { kind.is_pointer_sized() }
+            Option::None       => { false }
+        };
+        return if (gaps.length() == 1 && !is_open) { this.pattern(&gaps[0]) } else { "_" };
+    }
+
+    /// The values that none of `ranges` holds, in order.
+    gaps(&this, ranges: &[NumberRange]) -> [NumberRange] {
+        mut sorted: [NumberRange] = ranges.clone();
+        // The halves of a UTF-16 pair are no characters.
+        if (this.kind.is_none()) { sorted.push(NumberRange { first: 0xD800, last: 0xDFFF }); }
+        sorted.sort_by((a: &NumberRange, b: &NumberRange) -> Ordering { return a.first.compare(&b.first); });
+        const whole: NumberRange = this.whole();
+        mut gaps: [NumberRange] = [];
+        mut next: u128 = whole.first;
+        for (range in sorted.iter()) {
+            if (range.first > next) { gaps.push(NumberRange { first: next, last: range.first - 1 }); }
+            if (range.last >= whole.last) { return gaps; }
+            if (range.last >= next) { next = range.last + 1; }
+        }
+        gaps.push(NumberRange { first: next, last: whole.last });
+        return gaps;
+    }
+
+    /// `ranges` cut where one of them starts or ends, so that each of them
+    /// holds the whole of a piece or nothing of it; in order.
+    pieces(&this, ranges: &[NumberRange]) -> [NumberRange] {
+        const whole: NumberRange = this.whole();
+        mut starts: [u128] = [];
+        for (range in ranges.iterate_references()) {
+            starts.push(range.first);
+            if (range.last < whole.last) { starts.push(range.last + 1); }
+        }
+        starts.sort();
+        starts.deduplicate();
+        mut pieces: [NumberRange] = [];
+        for (mut i: i64 = 0; i < starts.length(); i++) {
+            const piece: NumberRange = NumberRange { first: starts[i], last: if (i + 1 < starts.length()) { starts[i + 1] - 1 } else { whole.last } };
+            if (ranges.iterate_references().any((range: &NumberRange) -> boolean { return range.holds(&piece); })) { pieces.push(piece); }
+        }
+        return pieces;
+    }
+
+    /// A value of `gaps` to name in a message: the one nearest above zero, or
+    /// else the greatest below it.
+    example(&this, gaps: &[NumberRange]) -> string {
+        const zero: u128 = this.position(if (this.kind.is_some()) { 0 } else { 'a' as u128 });
+        for (gap in gaps.iterate_references()) { if (gap.last >= zero) { return this.written(if (gap.first > zero) { gap.first } else { zero }); } }
+        return this.written(gaps[gaps.length() - 1].last);
+    }
 }
 
 /// One of the ways a value is made.
@@ -45,6 +168,13 @@ type struct ValueConstructor {
         return f"{this.written}({parts.join(", ")})".into_raw();
     }
 
+    /// The pattern of it whatever its parts are.
+    whole(&this) -> string {
+        mut parts: [string] = [];
+        parts.resize(this.parts, "_");
+        return this.pattern(&parts);
+    }
+
     /// The struct pattern that takes each of `fields` by the one of `parts` at
     /// its position, and leaves out those that may be anything.
     private struct_pattern(&this, fields: &[string], parts: &[string]) -> string {
@@ -59,17 +189,57 @@ implement struct BodyChecker {
     /// The patterns that no arm of `arms` without a guard matches, each as
     /// an arm would write it, `_` standing for any value; none where the
     /// arms take every value, and `PatternRefusals::MISSING_LIMIT` or a few
-    /// more at most.
-    missing_patterns(&this, arms: &[HirArm]) -> [string] {
+    /// more at most.  The arms are of a `match` on a value of type `tested`.
+    missing_patterns(&this, arms: &[HirArm], tested: TypeRef) -> [string] {
         mut rows: [[CoverageCell]] = [];
         for (mut i: i64 = 0; i < arms.length(); i++) {
             if (arms[i].guard.is_some()) { continue; }
             for (mut k: i64 = 0; k < arms[i].patterns.length(); k++) { rows.push([this.cell(arms[i].patterns[k])]); }
         }
         const missing: [[string]] = this.uncovered(&rows, 1);
+        if (missing.length() == 1 && Str::new(missing[0][0]) == "_") { return this.every_pattern(tested); }
         mut patterns: [string] = [];
         for (mut i: i64 = 0; i < missing.length(); i++) { patterns.push(missing[i][0]); }
         return patterns;
+    }
+
+    /// The patterns that together take every value of type `tested`: one for
+    /// each variant or each `boolean`, and `_` for a type of another kind.
+    private every_pattern(&this, tested: TypeRef) -> [string] {
+        if (this.ctx.type_arena.kind_of(tested) == TypeKind::Bool) { return ["true", "false"]; }
+        const value: TypeRef = this.checker.behind_indirections(tested);
+        const matched: EnumType* = this.enum_matched(value);
+        if (matched == null || matched.variants.is_empty()) { return ["_"]; }
+        mut patterns: [string] = [];
+        for (made in this.variants_made(matched, this.enum_name(value)).iterate_references()) { patterns.push(made.whole()); }
+        patterns.truncate(PatternRefusals::MISSING_LIMIT);
+        return patterns;
+    }
+
+    /// The enum `value` as a pattern names it, which writes no type arguments.
+    private enum_name(&this, value: TypeRef) -> string {
+        const template: TypeRef = this.ctx.type_arena.inst_generic_base(value);
+        return this.ctx.type_resolver.message_display(if (template.is_valid()) { template } else { value });
+    }
+
+    /// Every way a value of the enum `matched`, which patterns write as `name`,
+    /// is made.
+    private variants_made(&this, matched: EnumType*, name: string) -> [ValueConstructor] {
+        mut made: [ValueConstructor] = [];
+        for (variant in matched.variants.iterate_references()) {
+            made.push(ValueConstructor {
+                written: f"{name}::{variant.display_name(this.ctx.intern_table)}".into_raw(), parts: variant.payload_types.length(), is_tuple: false, fields: Option::None,
+            });
+        }
+        return made;
+    }
+
+    /// Whether `pattern` is a range that ends before it starts.
+    ends_before_it_starts(&this, pattern: HirPatternId) -> boolean {
+        return match (this.cell(pattern)) {
+            CoverageCell::Within(_, range) => { range.last < range.first }
+            _                              => { false }
+        };
     }
 
     private cell(&this, pattern: HirPatternId) -> CoverageCell {
@@ -79,18 +249,78 @@ implement struct BodyChecker {
             HirPatternKind::Literal(literal) if (literal.kind == LiteralKind::Boolean) => {
                 CoverageCell::Made(pattern, if (literal.text == "true") { 0 } else { 1 })
             }
+            HirPatternKind::Literal(literal) => { this.numbers(pattern, BodyChecker::bits_of(&literal), BodyChecker::bits_of(&literal)) }
+            HirPatternKind::Range(low, high) => { this.numbers(pattern, BodyChecker::bits_of(&low), BodyChecker::bits_of(&high)) }
             _ => {
                 match (this.results.patterns.get(&pattern.index)) {
                     Option::Some(answer) => {
                         match (answer.named) {
-                            Option::Some(MemberAnswer::Variant(position)) => { CoverageCell::Made(pattern, position) }
-                            _                                             => { CoverageCell::Tested }
+                            Option::Some(MemberAnswer::Variant(position))    => { CoverageCell::Made(pattern, position) }
+                            Option::Some(MemberAnswer::Constant(definition)) => { this.constant_cell(pattern, definition) }
+                            _                                                => { CoverageCell::Tested }
                         }
                     }
                     Option::None => { CoverageCell::Tested }
                 }
             }
         };
+    }
+
+    /// The bits of the integer or the character `literal` is; none for one of
+    /// another kind.
+    private static bits_of(literal: &HirLiteral) -> Option<u128> {
+        return match (literal.kind) {
+            LiteralKind::Integer => { LiteralPattern::integer_bits(literal.text, literal.suffix) }
+            LiteralKind::Char    => { Option::Some(Lexer::char_literal_value(literal.text) as u128) }
+            _                    => { Option::None }
+        };
+    }
+
+    /// The cell of `pattern`, which takes the values from the one whose bits
+    /// are `low` to that of `high`.
+    private numbers(&this, pattern: HirPatternId, low: Option<u128>, high: Option<u128>) -> CoverageCell {
+        return match ((NumberType::of(this.ctx.type_arena, this.tested_by(pattern)), low, high)) {
+            (Option::Some(numbers), Option::Some(first), Option::Some(last)) => {
+                CoverageCell::Within(numbers, NumberRange { first: numbers.position(first), last: numbers.position(last) })
+            }
+            _ => { CoverageCell::Tested }
+        };
+    }
+
+    /// The cell of `pattern`, which takes the value of the constant
+    /// `definition`.
+    private constant_cell(&this, pattern: HirPatternId, definition: DefId) -> CoverageCell {
+        const matched: EnumType* = this.enum_matched(this.tested_by(pattern));
+        return match (this.constants().constant(definition)) {
+            Option::Some(constant) if (matched != null) => {
+                match (matched.variants.iterate_references().position((variant: &EnumVariantInfo) -> boolean { return variant.tag_value == constant.value.bits as u64; })) {
+                    Option::Some(position) => { CoverageCell::Made(pattern, position) }
+                    Option::None           => { CoverageCell::Tested }
+                }
+            }
+            Option::Some(constant) if (this.ctx.type_arena.kind_of(this.tested_by(pattern)) == TypeKind::Bool) => {
+                CoverageCell::Made(pattern, if (constant.value.bits != 0) { 0 } else { 1 })
+            }
+            Option::Some(constant) => { this.numbers(pattern, Option::Some(constant.value.bits), Option::Some(constant.value.bits)) }
+            Option::None           => { CoverageCell::Tested }
+        };
+    }
+
+    /// Of the numbers or characters of type `tested`, one that no arm of
+    /// `arms` is sure to take; none for a value of another type.
+    example_left(&this, arms: &[HirArm], tested: TypeRef) -> Option<string> {
+        const numbers: NumberType = NumberType::of(this.ctx.type_arena, tested)?;
+        mut ranges: [NumberRange] = [];
+        for (arm in arms.iterate_references()) {
+            if (arm.guard.is_some()) { continue; }
+            for (pattern in arm.patterns.iter()) {
+                match (this.cell(pattern)) {
+                    CoverageCell::Within(_, range) => { ranges.push(range); }
+                    _                              => { }
+                }
+            }
+        }
+        return Option::Some(numbers.example(&numbers.gaps(&ranges)));
     }
 
     /// What `pattern` asks of each of the `count` parts of what it takes
@@ -115,6 +345,11 @@ implement struct BodyChecker {
     /// Every way a value that `pattern` is one way of making is made.
     private constructors(&this, pattern: HirPatternId) -> [ValueConstructor] {
         mut made: [ValueConstructor] = [];
+        if (this.ctx.type_arena.kind_of(this.tested_by(pattern)) == TypeKind::Bool) {
+            made.push(ValueConstructor { written: "true", parts: 0, is_tuple: false, fields: Option::None });
+            made.push(ValueConstructor { written: "false", parts: 0, is_tuple: false, fields: Option::None });
+            return made;
+        }
         match (&this.owner.pattern(pattern).kind) {
             HirPatternKind::Tuple(elements) => { made.push(ValueConstructor { written: "", parts: elements.length(), is_tuple: true, fields: Option::None }); }
             HirPatternKind::Struct(path, _, _) => {
@@ -124,18 +359,15 @@ implement struct BodyChecker {
                 });
             }
             HirPatternKind::Variant(path, _) | HirPatternKind::Constant(path) => {
-                const matched: EnumType* = this.enum_matched(this.checker.behind_indirections(this.tested_by(pattern)));
-                for (mut i: i64 = 0; i < matched.variants.length(); i++) {
-                    made.push(ValueConstructor {
-                        written: f"{this.head_text(&path)}::{matched.variants[i].display_name(this.ctx.intern_table)}".into_raw(),
-                        parts: matched.variants[i].payload_types.length(), is_tuple: false, fields: Option::None,
-                    });
-                }
+                const value: TypeRef = this.checker.behind_indirections(this.tested_by(pattern));
+                const matched: EnumType* = this.enum_matched(value);
+                const is_variant: boolean = match (this.results.patterns.get_reference(&pattern.index).unwrap().named) {
+                    Option::Some(MemberAnswer::Variant(_)) => { true }
+                    _                                      => { false }
+                };
+                return this.variants_made(matched, if (is_variant) { this.head_text(&path) } else { this.enum_name(value) });
             }
-            _ => {
-                made.push(ValueConstructor { written: "true", parts: 0, is_tuple: false, fields: Option::None });
-                made.push(ValueConstructor { written: "false", parts: 0, is_tuple: false, fields: Option::None });
-            }
+            _ => { }
         }
         return made;
     }
@@ -148,8 +380,8 @@ implement struct BodyChecker {
     /// from the first cell that writes one: the rows of one constructor, with
     /// those that take any value, are asked again with its parts as columns
     /// of their own.  What no cell writes a constructor of is covered only by
-    /// the rows that take any value.  So the depth is that of the patterns,
-    /// whatever the types.
+    /// the rows that take any value.  A column of numbers is cut into ranges
+    /// instead.  So the depth is that of the patterns, whatever the types.
     private uncovered(&this, rows: &[[CoverageCell]], columns: i64) -> [[string]] {
         mut found: [[string]] = [];
         if (columns == 0) {
@@ -159,6 +391,8 @@ implement struct BodyChecker {
         mut accepting: [[CoverageCell]] = [];
         mut constructors: [ValueConstructor] = [];
         mut written: [i64] = [];
+        mut ranges: [NumberRange] = [];
+        mut numbers: Option<NumberType> = Option::None;
         for (mut i: i64 = 0; i < rows.length(); i++) {
             match (rows[i][0]) {
                 CoverageCell::Anything => { accepting.push(BodyChecker::taken_apart([], 0, &rows[i])); }
@@ -166,8 +400,16 @@ implement struct BodyChecker {
                     if (constructors.is_empty()) { constructors = this.constructors(head); }
                     if (!written.contains(&position)) { written.push(position); }
                 }
+                CoverageCell::Within(of, range) => {
+                    numbers = Option::Some(of);
+                    ranges.push(range);
+                }
                 CoverageCell::Tested => { }
             }
+        }
+        match (numbers) {
+            Option::Some(held) => { return this.uncovered_numbers(rows, columns, held, &ranges, &accepting); }
+            Option::None       => { }
         }
         // What the rows that take any value leave of the other columns.
         mut others: [[string]] = [];
@@ -179,9 +421,7 @@ implement struct BodyChecker {
         for (mut c: i64 = 0; c < constructors.length() && found.length() < PatternRefusals::MISSING_LIMIT; c++) {
             const made: &ValueConstructor = &constructors[c];
             if (!written.contains(&c)) {
-                mut parts: [string] = [];
-                for (mut k: i64 = 0; k < made.parts; k++) { parts.push("_"); }
-                for (mut i: i64 = 0; i < others.length(); i++) { found.push(BodyChecker::beside(made.pattern(&parts), &others[i], 0)); }
+                for (mut i: i64 = 0; i < others.length(); i++) { found.push(BodyChecker::beside(made.whole(), &others[i], 0)); }
                 continue;
             }
             mut taken: [[CoverageCell]] = [];
@@ -192,7 +432,7 @@ implement struct BodyChecker {
                         if (position != c) { continue; }
                         taken.push(BodyChecker::taken_apart(this.cells_of(pattern, made.parts), made.parts, &rows[i]));
                     }
-                    CoverageCell::Tested => { }
+                    _ => { }
                 }
             }
             const missing: [[string]] = this.uncovered(&taken, made.parts + columns - 1);
@@ -202,6 +442,36 @@ implement struct BodyChecker {
                 found.push(BodyChecker::beside(made.pattern(&parts), &missing[i], made.parts));
             }
         }
+        return found;
+    }
+
+    /// What `uncovered` gives for `rows` whose first column holds values of
+    /// `numbers`, of which their cells take `ranges`; `accepting` are the other
+    /// columns of the rows that take any of them.
+    private uncovered_numbers(&this, rows: &[[CoverageCell]], columns: i64, numbers: NumberType, ranges: &[NumberRange],
+                              accepting: &[[CoverageCell]]) -> [[string]] {
+        const gaps: [NumberRange] = numbers.gaps(ranges);
+        const others: [[string]] = if (gaps.is_empty()) { [] } else { this.uncovered(accepting, columns - 1) };
+        const between: string = numbers.pattern_of_gaps(&gaps);
+        mut found: [[string]] = [];
+        // What the rows of one range leave of the other columns, the rows that
+        // take any value leave too.
+        if (columns > 1 && (others.is_empty() || Str::new(between) != "_")) {
+            for (piece in numbers.pieces(ranges).iter()) {
+                if (found.length() >= PatternRefusals::MISSING_LIMIT) { break; }
+                mut taken: [[CoverageCell]] = [];
+                for (row in rows.iterate_references()) {
+                    const takes: boolean = match (row[0]) {
+                        CoverageCell::Anything         => { true }
+                        CoverageCell::Within(_, range) => { range.holds(&piece) }
+                        _                              => { false }
+                    };
+                    if (takes) { taken.push(BodyChecker::taken_apart([], 0, row)); }
+                }
+                for (rest in this.uncovered(&taken, columns - 1).iterate_references()) { found.push(BodyChecker::beside(numbers.pattern(&piece), rest, 0)); }
+            }
+        }
+        for (rest in others.iterate_references()) { found.push(BodyChecker::beside(between, rest, 0)); }
         return found;
     }
 

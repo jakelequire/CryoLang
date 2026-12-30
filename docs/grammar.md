@@ -571,11 +571,12 @@ MatchTupleElement  ::= "mut"? BindingName | "_" | Literal
 StructPattern      ::= (QualName | "This") "{" (FieldPattern ("," FieldPattern)*
                        ("," "..")? ","? | "..")? "}"
 FieldPattern       ::= "mut"? BindingName
-                     | Ident ":" (PatElem | RangeBound "..=" RangeBound)
+                     | Ident ":" PatElem
 (* A PatElem may itself be a (qualified) enum, tuple or struct pattern,
    giving nested destructuring: `Some(Some(n))`, `Branch(Leaf(x), r)`,
    `Some((k, v))`.                                                       *)
 PatElem            ::= "_" | "mut"? Ident | Literal
+                     | RangeBound "..=" RangeBound
                      | (QualName | "This" "::" Ident) ("(" PatElem ("," PatElem)* ")")?  (* nested *)
                      | Primitive "::" Ident
                      | MatchTuplePattern

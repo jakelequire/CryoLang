@@ -3505,7 +3505,7 @@ function main() -> i32 {
 
 An arm written after an unguarded arm that matches every value - `_` or a binding - can never be chosen, and is reported (`W0009`).
 
-A literal or range pattern is of its literal's kind, and that kind must be the subject's own type: an integer pattern matches an integer subject, a string pattern a `string`, a character pattern a `char`. A pattern of any other kind is refused at the pattern (`E0200`) rather than built as an arm that never matches - `"x"` against a struct subject is an error, not a dead arm.
+A literal or range pattern is of its literal's kind, and that kind must be the subject's own type: an integer pattern matches an integer subject, a float pattern a float, a string pattern a `string`, a character pattern a `char`. A pattern of any other kind is refused at the pattern (`E0200`) rather than built as an arm that never matches - `"x"` against a struct subject is an error, not a dead arm.
 
 A string pattern also matches a subject of another type that a string converts to where that type is declared (section 16.1.1): the subject's type declares the literal's type, as a typed binding does, so the literal is converted by the same converter, and the arm is taken when the subject `==` the converted literal - the `==` of two values of the type, answered by its `Eq`. A `Str` subject matches its text this way, by length and bytes, so a view into longer text matches a pattern of exactly its own text. The subject is evaluated once, and the patterns are tested in order as any others are. A subject's type with no converter from a string is refused as before (`E0200`); one with a converter and no `Eq` is refused at the pattern as the `==` would be (`E0229`). A reference is not looked through: `match (*s)` matches the text a `&Str` refers to.
 
@@ -3635,7 +3635,7 @@ function size(s: Shape) -> f64 {
 
 ### 7.3 Range Patterns
 
-A range pattern `a..=b` matches every value from `a` to `b`, both included. They are most useful for character classification. Bounds must be integer or char literals of the same kind.
+A range pattern `a..=b` matches every value from `a` to `b`, both included. They are most useful for character classification. Bounds must be integer or char literals of the same kind. A range stands wherever a literal does: as an arm's pattern, in a variant's payload (`Option::Some(1..=9)`), in a tuple and in a field.
 
 A pattern is never written `a..b`: the range *expression* `a..b` stops before `b`, so a pattern spelled that way would read as excluding a value it matches. It is refused (`E0113`), and the fix writes `a..=b`.
 
@@ -3678,7 +3678,19 @@ The parentheses around the condition are required. A guarded arm does **not** co
 
 ### 7.5 Exhaustiveness
 
-The compiler checks that a `match` on an enum covers every value the enum can hold, at every depth: an arm that takes a payload apart covers only the values its nested patterns match, in a generic enum (`Option`, `Result`, a program's own) as in any other. A value no unguarded arm matches is an error (`E0405`) that names each missing pattern, `_` standing for any value, and suggests an arm for each. The wildcard `_` is the explicit way to opt in to a default arm. Where a pattern of the `match` is itself refused, which values its arm takes is not known, and only the pattern is reported. A `match` on a value of another type - an integer, a string, a tuple - is not checked this way: when no arm matches, the program stops at run time.
+The compiler checks that the arms of a `match` cover every value of the type matched, whatever the type is, and at every depth: an arm that takes a value apart covers only the values its nested patterns match, in a generic enum (`Option`, `Result`, a program's own) as in any other. A value no unguarded arm matches is an error (`E0405`) that names what is missing, `_` standing for any value, and suggests an arm for it. The wildcard `_` is the explicit way to opt in to a default arm. Where a pattern of the `match` is itself refused, which values its arm takes is not known, and only the pattern is reported.
+
+What covers a type depends on its values:
+
+| Matched value                    | Covered by                                                                 |
+| -------------------------------- | -------------------------------------------------------------------------- |
+| An enum                          | An arm for each variant, each payload covered in turn.                      |
+| `boolean`                        | `true` and `false`.                                                        |
+| An integer or a `char`           | Literals, ranges and constants that leave no value out, such as `0..=127` and `128..=255` for a `u8`. |
+| A tuple or a struct              | Arms whose elements or fields together leave no combination out.            |
+| A `string`, `Str`, float and any other type | An arm for the rest: `_`, or a name.                            |
+
+`usize` and `isize` are as wide as a pointer of the target, so ranges cover them for one target only; end such a `match` with `_` to have it hold on every one.
 
 ```cryo
 type enum Problem {
@@ -3692,11 +3704,27 @@ function length_of(parsed: Result<i64, Problem>) -> i64 {
         Result::Err(Problem::Empty) => { 0 }
     };
 }
+
+function grade(points: u8) -> char {
+    return match (points) {
+        0..=49   => { 'C' }
+        50..=79  => { 'B' }
+        80..=255 => { 'A' }       // every `u8` is covered, so no `_` is needed
+    };
+}
+
+function days_in(month: i32) -> i32 {
+    return match (month) {        // error[E0405]: `0` and other values of `i32` are not covered
+        2                             => { 28 }
+        4 | 6 | 9 | 11                => { 30 }
+        1 | 3 | 5 | 7 | 8 | 10 | 12   => { 31 }
+    };
+}
 ```
 
 ### 7.6 Tuple Patterns
 
-The tuple patterns of [section 2.6](#26-tuple-types) are also a `match` arm's pattern and an element of a variant's payload pattern. Each element is a name, `mut` and a name, `_`, a literal or range, a constant or a variant, or a nested tuple pattern. A name is a constant pattern or a binding by the rule a payload's name follows ([section 7.1](#71-pattern-forms)): one that names a constant where the pattern is written compares the element against it, and any other name, a local spelled like a constant included, binds. A path names a type's constant (`u32::MAX`), a qualified constant or a variant, as it does at the top of an arm. A literal, range, constant or variant element tests its element as that pattern tests a whole subject of the element's type: a literal's kind and a constant's type must be the element's own type (`E0200`), a constant must be of a type a pattern compares by value (`E0113`), a string element compares by content, and a string literal is never converted to another element type as it is to a whole subject. An arm matches when every element it tests matches, testing them in order; one that misses goes on to the next arm with the subject whole. A tuple pattern whose elements test nothing matches every tuple of its arity, so an unguarded arm of one covers the subject, or its variant's payload, as `_` would, and an arm after it is unreachable (`W0009`); one that tests an element covers only what it tests, as a literal pattern does: a `match` on a tuple whose arms all test an element stops the program at run time when none matches, so the last arm is usually one that tests nothing, and in a payload of an enum the element left untested is refused ([section 7.5](#75-exhaustiveness)). The subject or payload must be a tuple (`E0361`) of the pattern's arity (`E0362`); a pattern with fewer elements is offered the `, _` it lacks.
+The tuple patterns of [section 2.6](#26-tuple-types) are also a `match` arm's pattern and an element of a variant's payload pattern. Each element is a name, `mut` and a name, `_`, a literal or range, a constant or a variant, or a nested tuple pattern. A name is a constant pattern or a binding by the rule a payload's name follows ([section 7.1](#71-pattern-forms)): one that names a constant where the pattern is written compares the element against it, and any other name, a local spelled like a constant included, binds. A path names a type's constant (`u32::MAX`), a qualified constant or a variant, as it does at the top of an arm. A literal, range, constant or variant element tests its element as that pattern tests a whole subject of the element's type: a literal's kind and a constant's type must be the element's own type (`E0200`), a constant must be of a type a pattern compares by value (`E0113`), a string element compares by content, and a string literal is never converted to another element type as it is to a whole subject. An arm matches when every element it tests matches, testing them in order; one that misses goes on to the next arm with the subject whole. A tuple pattern whose elements test nothing matches every tuple of its arity, so an unguarded arm of one covers the subject, or its variant's payload, as `_` would, and an arm after it is unreachable (`W0009`); one that tests an element covers only what it tests, as a literal pattern does. Arms that all test an element have to leave no combination out ([section 7.5](#75-exhaustiveness)), so the last arm is usually one that tests nothing. The subject or payload must be a tuple (`E0361`) of the pattern's arity (`E0362`); a pattern with fewer elements is offered the `, _` it lacks.
 
 ```cryo
 function percent(found: Option<(i32, i32)>) -> i32 {

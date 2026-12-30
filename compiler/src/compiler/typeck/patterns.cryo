@@ -9,6 +9,7 @@ import compiler::typeck::{ CompilationContext };
 import compiler::lex::{ Lexer };
 import compiler::names::{ SymbolID, SymbolStr };
 import compiler::types::{ EnumType, Type, TypeKind, TypeRef };
+import std::collections::str::{ Str };
 import std::fmt;
 
 /// A pattern that tests a value against what it writes: a literal, or the
@@ -48,6 +49,24 @@ type struct Alternative {
         }
         return Option::None;
     }
+}
+
+/// A `match` whose arms leave some values to none of them.
+type struct UncoveredMatch {
+    /// The patterns of those values.
+    missing:   [string];
+    /// The variants no arm names.
+    unnamed:   [SymbolStr];
+    /// One of those values, of a number or a character that is matched.
+    example:   Option<string>;
+    has_guard: boolean;
+    span:      SourceSpan;
+    /// The value matched, and its type.
+    subject:   SourceSpan;
+    matched:   TypeRef;
+    /// The last arm, after which the missing ones are suggested; no location
+    /// where there is none.
+    last:      SourceSpan;
 }
 
 type struct PatternRefusals {
@@ -417,13 +436,12 @@ type struct PatternRefusals {
     /// How many missing patterns are looked for.
     const MISSING_LIMIT: i64 = 16;
 
-    /// Refuse (E0405) the `match` at `span` on `subject`, of type `matched`,
-    /// whose arms leave the values of `missing` to none of them.  `last` is
-    /// its last arm, after which one for each is suggested; no location
-    /// where it has none.  No arm names the variants `unnamed`.
-    not_covered(&this, missing: &[string], unnamed: &[SymbolStr], span: SourceSpan, subject: SourceSpan, matched: TypeRef, last: SourceSpan) -> void {
+    /// Refuse (E0405) `found`, whose arms leave some values to none of them.
+    not_covered(&this, found: &UncoveredMatch) -> void {
+        const missing: &[string] = &found.missing;
         const count: i64 = missing.length();
         const shown: i64 = if (count < 4) { count } else { 4 };
+        const matched: string = this.ctx.type_resolver.message_display(found.matched);
         mut listed: string = fmt::format("`%s`", missing[0]).into_raw();
         for (mut i: i64 = 1; i < shown; i++) {
             listed = fmt::format(if (i == count - 1) { "%s and `%s`" } else { "%s, `%s`" }, listed, missing[i]).into_raw();
@@ -433,17 +451,29 @@ type struct PatternRefusals {
         } else if (count > shown) {
             listed = fmt::format("%s and %lld more", listed, count - shown).into_raw();
         }
+        mut is_one: boolean = count == 1;
+        // Of a type whose values nothing lists, `_` alone would say little.
+        const names_any: boolean = Str::new(missing[0]) == "_";
+        if (names_any) {
+            is_one = false;
+            listed = match (found.example) {
+                Option::Some(example) => { fmt::format("`%s` and other values of `%s`", example, matched) }
+                Option::None          => { fmt::format("some values of `%s`", matched) }
+            }.into_raw();
+        }
         mut diag: Diagnostic = Diagnostic::error(ErrorCode::E0405_NON_EXHAUSTIVE_MATCH,
-            fmt::format("non-exhaustive match: %s %s not covered", listed, if (count == 1) { "is" } else { "are" }));
-        diag = diag.at(span);
-        diag = diag.also_at(subject, fmt::format("no arm below matches every value of `%s`", this.ctx.type_resolver.message_display(matched)));
-        diag = this.ctx.with_added_members(&diag, unnamed, matched, "variant");
-        diag = diag.with_note("add an arm for each missing pattern, or `_ => { ... }` to catch the rest");
-        if (last.has_location()) {
+            fmt::format("non-exhaustive match: %s %s not covered", listed, if (is_one) { "is" } else { "are" }));
+        diag = diag.at(found.span);
+        diag = diag.also_at(found.subject, fmt::format("no arm below matches every value of `%s`", matched));
+        diag = this.ctx.with_added_members(&diag, &found.unnamed, found.matched, "variant");
+        diag = diag.with_note(if (names_any) { "add `_ => { ... }` to catch the rest" } else { "add an arm for each missing pattern, or `_ => { ... }` to catch the rest" });
+        if (found.has_guard) { diag = diag.with_note("an arm with an `if` covers no value by itself, since its condition may be false"); }
+        if (found.last.has_location()) {
             mut arms: string = "";
             for (mut i: i64 = 0; i < count; i++) { arms = fmt::format("%s\n%s => { }", arms, missing[i]).into_raw(); }
-            diag = diag.suggest(Suggestion::single(last.end_point(), arms,
-                if (count == 1) { "add an arm for the missing pattern" } else { "add arms for the missing patterns" }, Applicability::HasPlaceholders));
+            diag = diag.suggest(Suggestion::single(found.last.end_point(), arms,
+                if (names_any) { "add an arm for the rest" } else if (count == 1) { "add an arm for the missing pattern" } else { "add arms for the missing patterns" },
+                Applicability::HasPlaceholders));
         }
         this.ctx.emit_diagnostic(diag);
     }

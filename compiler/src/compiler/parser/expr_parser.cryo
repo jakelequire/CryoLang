@@ -15,7 +15,7 @@ import compiler::ast::{
     Expansion, ExpressionNode, ExprKind, FieldInit, FormatPiece, FunctionAnnotation, GenericAnnotation, IdentifierExpr, ImplTraitAnnotation,
     InferredAnnotation, InsertedPart, InsertionExpr, LambdaExpr, ListKind, LiteralKind, LiteralPattern, MatchArmNode, MatchExpr, MatchStmt, MemberAccessExpr,
     NamedAnnotation, NameInPass, NewExpr, Node, NodeId, NodeNumbering, ObjectAnnotation, ObjectForm, OptionalAnnotation, Parentheses, PathSegment, Pattern,
-    PatternBinding, PatternElement, PatternField, PatternKind, PatternLiteralFloat, PatternLiteralInt, PatternSub, PatternTestExpr, PatternWildcard, PointerAnnotation,
+    PatternBinding, PatternElement, PatternField, PatternKind, PatternSub, PatternTestExpr, PatternWildcard, PointerAnnotation,
     PointerMark,
     PrimitiveAnnotation, ProjectionAnnotation, RangePattern, ReferenceAnnotation, ScopeResolutionExpr, StaticMatchArmNode, StaticMatchExpr, Stmt, StmtKind,
     StructExpr, StructPattern, ThisTypeAnnotation, TupleAnnotation, TupleExpr, TuplePattern, TypeAnnotation, TypeofAnnotation, UnaryExpr, VarDecl, VolatileAnnotation,
@@ -2443,7 +2443,7 @@ implement struct Parser {
             // to "0", `true`/`false` to "true"/"false", so without this
             // it would mis-emit single-digit ints as chars and bools as 0.
             const lk: LiteralKind = match (lit_tok.kind) {
-                TokenType::NumericConstant => { LiteralKind::Integer }
+                TokenType::NumericConstant => { if (lit_tok.is_float) { LiteralKind::Float } else { LiteralKind::Integer } }
                 TokenType::StringLiteral   => { LiteralKind::String }
                 TokenType::CharConstant    => { LiteralKind::Char }
                 TokenType::KwTrue          => { LiteralKind::Boolean }
@@ -2618,62 +2618,13 @@ implement struct Parser {
         if (this.check(TokenType::LParen)) {
             this.advance();
             while (!this.check(TokenType::RParen) && !this.is_at_end()) {
-                const keyword: SourceSpan = this.binding_keyword();
-                if (this.current().lexeme == "_") {
-                    const ws: SourceSpan = this.current_span();
-                    this.advance();
-                    const wc: PatternWildcard* = new PatternWildcard { span: ws };
-                    pat.add_element(PatternElement::Wildcard(wc));
-                } else if (this.at_path_pattern()) {
-                    // Nested enum sub-pattern: `Some(Some(n))`,
-                    // `Branch(Leaf(x), r)`. A qualified `Ident::...` element is
-                    // itself a path pattern; recurse and store it as a Sub
-                    // element.
-                    const sub: mut Pattern* = this.parse_path_pattern();
-                    const ps: PatternSub* = new PatternSub {
-                        pattern: sub,
-                        span:    sub.span,
-                    };
-                    pat.add_element(PatternElement::Sub(ps));
-                } else if (if (this.insertion_length(0) > 0) { !keyword.has_location() } else { this.check(TokenType::LParen) }) {
-                    const sub: mut Pattern* = this.parse_pattern_internal();
-                    pat.add_element(PatternElement::Sub(new PatternSub { pattern: sub, span: sub.span }));
-                } else if (this.member_name_length(0) > 0) {
-                    this.refuse_value_name(this.current(), "a binding name");
-                    const binding: ReadName = this.take_name(InsertedPart::Value);
-                    const pb: mut PatternBinding* = new PatternBinding {
-                        id: NodeNumbering::take(),
-                        name: binding.name, span: binding.span,
-                        keyword: keyword,
-                        generated: false
-                    };
-                    pat.add_element(PatternElement::Binding(pb));
-                } else if (this.check(TokenType::NumericConstant)
-                        || (this.check(TokenType::Minus)
-                            && this.peek_at(1).kind == TokenType::NumericConstant)) {
-                    mut sign: i64 = 1;
-                    if (this.match_tok(TokenType::Minus)) { sign = -1; }
-                    const num_tok: Token = this.advance();
-                    const ns: SourceSpan = this.span_from_token(num_tok);
-                    if (num_tok.is_float) {
-                        const fv: f64 = Lexer::float_literal_value(num_tok.lexeme)
-                            .expect("a float literal token with no value; the lexer forms only lexemes it reads");
-                        const signed_fv: f64 = if (sign < 0) { 0.0 - fv } else { fv };
-                        const pf: PatternLiteralFloat* = new PatternLiteralFloat {
-                            value: signed_fv, span: ns,
-                        };
-                        pat.add_element(PatternElement::LiteralFloat(pf));
-                    } else {
-                        const iv: i64 = Parser::integer_token_value(num_tok);
-                        const pi: PatternLiteralInt* = new PatternLiteralInt {
-                            value: sign * iv, span: ns,
-                        };
-                        pat.add_element(PatternElement::LiteralInt(pi));
+                match (this.parse_pattern_element()) {
+                    Option::Some(element) => { pat.add_element(element); }
+                    Option::None          => {
+                        this.report_error(ErrorCode::E0113_INVALID_PATTERN,
+                            "expected binding, wildcard, or literal in enum pattern");
+                        break;
                     }
-                } else {
-                    this.report_error(ErrorCode::E0113_INVALID_PATTERN,
-                        "expected binding, wildcard, or literal in enum pattern");
-                    break;
                 }
 
                 if (!this.match_tok(TokenType::Comma)) {
@@ -2729,8 +2680,9 @@ implement struct Parser {
         return written;
     }
 
-    /// Parse what takes one element of a tuple or one field of a struct: a
-    /// name, `mut` and a name, `_`, or a pattern of its own.  None where what
+    /// Parse what takes one element of a tuple, one of a variant's payload or
+    /// one field of a struct: a name, `mut` and a name, `_`, or a pattern of
+    /// its own.  None where what
     /// is there begins none of them, which the caller refuses.
     private parse_pattern_element(mut &this) -> Option<PatternElement> {
         if (this.check(TokenType::LParen) || this.at_literal_pattern() || this.at_path_pattern() || this.insertion_length(0) > 0) {

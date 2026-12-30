@@ -103,10 +103,6 @@ A forced unwind will also release what the frame that catches it owns.
 
 ## Language
 
-- **Coverage for every `match`.** A `match` over an enum is checked for
-  missing variants; a `match` over a tuple, an integer or a string is not,
-  and a value no arm takes panics at run time. Such a `match` will be
-  refused without a catch-all arm.
 - Trait objects that own their value, and conversion of a trait object to
   one of its supertraits. Today a trait object is used through a reference.
 - Closures that capture variables, stored in a variable, field or array
@@ -160,10 +156,6 @@ A forced unwind will also release what the frame that catches it owns.
 - The compiler library in layers, so a tool that reads syntax does not link
   code generation or LLVM.
 - The compiler itself built with LLVM optimisation.
-- One literal form in a variant's payload: an integer or float written
-  directly as a payload element, `Some(-7)`, is tested apart from the literal
-  pattern a tuple element holds, `Some((-1, 'q'))`. Both will be the nested
-  literal pattern, so one test and one type check serve every literal.
 
 ## Tools
 
