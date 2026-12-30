@@ -9,6 +9,8 @@
 /// expected type itself, and the one the parameters' defaults complete.  A
 /// number made only of literals binds nothing by itself: an instance that
 /// only its default type would give is refused (E0307), but for a range's.
+/// A suffix in such a number may then be what says the instance, and is
+/// redundant only where the call means the same one without it.
 /// The method is then the instance's, as if the path had written its type
 /// arguments.  A trait implemented for some instances only gives the path its
 /// method as the trait declares it, until the instance is known.
@@ -27,15 +29,15 @@ namespace compiler::typeck::static_calls;
 
 import compiler::declarations::{ ItemScope };
 import compiler::diag::{ Diagnostic, DiagnosticSnapshot, ErrorCode, SourceSpan };
-import compiler::hir::{ HirExpressionId, HirItemKind, HirOwner, HirPath, HirSignature, HirTypeId, OwnerId };
+import compiler::hir::{ HirExpression, HirExpressionId, HirExpressionKind, HirItemKind, HirOwner, HirPath, HirSignature, HirTypeId, OwnerId };
 import compiler::types::{
     DeclarationIndex, FamilyOwner, HeadBound, HeadTerms, HeadUnifier, InferCtx, OverloadId, ResolutionContext, TemplateEntry, TemplateKind, TraitImplHead,
     TypeArena, TypeKind, TypeRef,
 };
 import compiler::names::{ DefId, DefKind, LangItem, ResBase, SymbolStr };
 import compiler::typeck::{
-    BodyChecker, CalledFunction, GenericFunction, InstanceParts, MethodCandidate, MethodHeads, MethodRules, MissingMethod, NamedMethods, OfferedMethod, OwnerUse, SignatureRules,
-    TraitMethod, TypeArguments, WrittenCall,
+    BodyChecker, CalledFunction, ConstantReading, GenericFunction, HeldSuffix, InstanceParts, MethodCandidate, MethodHeads, MethodRules, MissingMethod, NamedMethods, OfferedMethod, OwnerUse, SignatureRules,
+    TraitMethod, TypeArguments, WrittenCall, WrittenConstant,
 };
 import std::collections::string::{ String };
 import std::fmt;
@@ -124,6 +126,20 @@ type enum OwnerAnswer {
     Waits;
     /// Nothing gives it; the types are as of a guess.
     None([TypeRef]);
+}
+
+/// How the suffixes of the numbers given to a call are read.
+type enum SuffixReading {
+    AsWritten;
+    /// As if none was written.
+    LeftOut;
+}
+
+/// How many numbers and suffixes were held where a call began to be checked
+/// whose arguments may say its instance.
+type struct DecidingNumbers {
+    numbers:  i64;
+    suffixes: i64;
 }
 
 implement struct BodyChecker {
@@ -535,10 +551,21 @@ implement struct BodyChecker {
         const waiting: i64 = this.results.waiting.length();
         const before: DiagnosticSnapshot = this.ctx.diagnostics.snapshot();
         const wanted: [TypeRef] = this.expected_of_open(owner, method, written);
+        const numbers: DecidingNumbers = this.begin_deciding(call);
         given.append(&this.own_arguments(method, call.receiver, &call.arguments, &wanted));
+        const suffixes: [HeldSuffix] = this.end_deciding(&numbers);
         mut found: TypeRef = TypeRef::invalid();
-        match (this.instance_meant(owner, call, method, given)) {
-            OwnerAnswer::Found(meant)          => { found = meant; }
+        match (this.instance_meant(owner, call, method, given, SuffixReading::AsWritten)) {
+            OwnerAnswer::Found(meant)          => {
+                found = meant;
+                if (!suffixes.is_empty()) {
+                    match (this.instance_meant(owner, call, method, given, SuffixReading::LeftOut)) {
+                        OwnerAnswer::Found(without) if (without == meant)                              => { this.judge_suffixes(&suffixes); }
+                        OwnerAnswer::Guessed(without, _) if (without == meant && this.is_range(owner)) => { this.judge_suffixes(&suffixes); }
+                        _                                                                              => { }
+                    }
+                }
+            }
             OwnerAnswer::Guessed(meant, bound) => {
                 if (!this.is_range(owner)) { this.refuse_unsaid_owner(owner, call, &bound, true); }
                 found = meant;
@@ -553,6 +580,50 @@ implement struct BodyChecker {
             }
         }
         return Result::Ok(PathOwner { value: found, declared: owner.declared, template: null, written: [] });
+    }
+
+    /// Begin to check the arguments of `call`, which does not say the instance
+    /// of the generic type it is of: whether a suffix in a number of theirs is
+    /// redundant is not judged before `judge_suffixes`.
+    private begin_deciding(mut &this, call: &PathCall) -> DecidingNumbers {
+        const began: DecidingNumbers = DecidingNumbers { numbers: this.deciding_numbers.length(), suffixes: this.deciding_suffixes.length() };
+        for (mut i: i64 = 0; i < call.arguments.length(); i++) {
+            match (this.constant_of(call.arguments[i])) {
+                Option::Some(constant) if (constant.suffixed) => { this.deciding_numbers.push(call.arguments[i]); }
+                _                                             => { }
+            }
+        }
+        return began;
+    }
+
+    /// End what `began` began: the literals with a suffix in those numbers.
+    private end_deciding(mut &this, began: &DecidingNumbers) -> [HeldSuffix] {
+        mut held: [HeldSuffix] = [];
+        for (mut i: i64 = began.suffixes; i < this.deciding_suffixes.length(); i++) { held.push(this.deciding_suffixes[i]); }
+        this.deciding_suffixes.truncate(began.suffixes);
+        this.deciding_numbers.truncate(began.numbers);
+        return held;
+    }
+
+    /// Type `id`, the number `constant`, one of those that may say the
+    /// instance a call is of, and hold what suffixes it has.
+    deciding_number_as(mut &this, id: HirExpressionId, constant: &WrittenConstant, reading: &ConstantReading) -> TypeRef {
+        this.is_holding_suffixes = true;
+        const typed: TypeRef = this.constant_as(id, constant, reading);
+        this.is_holding_suffixes = false;
+        return typed;
+    }
+
+    /// Judge the suffixes `held`, none of which says the instance their call
+    /// is of.
+    private judge_suffixes(&this, held: &[HeldSuffix]) -> void {
+        for (suffix in held.iterate_references()) {
+            const written: &HirExpression = this.owner.expression(suffix.literal);
+            match (&written.kind) {
+                HirExpressionKind::Literal(literal) => { this.literals.judge_suffix(&literal, written.span, suffix.expected); }
+                _                                   => { }
+            }
+        }
     }
 
     /// The type each argument of a call of `method`, a method of `owner`
@@ -587,23 +658,21 @@ implement struct BodyChecker {
             methods.push(method);
         }
         const hints: [TypeRef] = this.signature_rules().agreed_parameters(&signatures, call.arguments.length());
-        const given: [TypeRef] = match (this.arguments_choosing(call, &hints, false)) {
+        const numbers: DecidingNumbers = this.begin_deciding(call);
+        const checked: Result<[TypeRef], TypeRef> = this.arguments_choosing(call, &hints, false);
+        const suffixes: [HeldSuffix] = this.end_deciding(&numbers);
+        const given: [TypeRef] = match (checked) {
             Result::Ok(types)   => { types }
             Result::Err(answer) => { return answer; }
         };
-        mut instances: [PathOwner] = [];
         mut is_guessed: boolean = false;
-        for (mut i: i64 = 0; i < offered.length(); i++) {
-            match (this.instance_meant(owner, call, &methods[i], &given)) {
-                OwnerAnswer::Found(meant) if (!instances.iterate_references().any((found: &PathOwner) -> boolean { return found.value == meant; })) => {
-                    const instance: PathOwner = PathOwner { value: meant, declared: owner.declared, template: null, written: [] };
-                    if (this.takes_on(&offered[i], &instance, call, &given)) { instances.push(instance); }
-                }
-                OwnerAnswer::Guessed(_, _) => { is_guessed = true; }
-                _                          => { }
-            }
-        }
+        const instances: [PathOwner] = this.instances_taking(owner, call, offered, &methods, &given, SuffixReading::AsWritten, &is_guessed);
         if (instances.length() == 1) {
+            if (!suffixes.is_empty()) {
+                mut _is_guessed: boolean = false;
+                const without: [PathOwner] = this.instances_taking(owner, call, offered, &methods, &given, SuffixReading::LeftOut, &_is_guessed);
+                if (without.length() == 1 && without[0].value == instances[0].value) { this.judge_suffixes(&suffixes); }
+            }
             const named: NamedMethods = this.methods_named(instances[0].value, owner.declared, call.name, call.required, &call.asked, true);
             return this.call_among(&instances[0], call, &named, Option::Some(given));
         }
@@ -611,6 +680,26 @@ implement struct BodyChecker {
         if (instances.is_empty() && !is_guessed && !given.is_empty()) { this.refuse_each(call, &NamedMethods::signatures(offered), &given); }
         else { this.refuse_unsaid_owner(owner, call, &owner.written, is_guessed); }
         return TypeRef::invalid();
+    }
+
+    /// The instances of `owner` that `call`, with arguments of the types
+    /// `given`, would be of by one of `offered`, each of which is one of
+    /// `methods`, and on which that one takes them.  `is_guessed` is set where
+    /// only the default type of a number would give one.
+    private instances_taking(&this, owner: &PathOwner, call: &PathCall, offered: &[MethodCandidate], methods: &[GenericFunction], given: &[TypeRef],
+                             suffixes: SuffixReading, is_guessed: mut &boolean) -> [PathOwner] {
+        mut instances: [PathOwner] = [];
+        for (mut i: i64 = 0; i < offered.length(); i++) {
+            match (this.instance_meant(owner, call, &methods[i], given, suffixes)) {
+                OwnerAnswer::Found(meant) if (!instances.iterate_references().any((found: &PathOwner) -> boolean { return found.value == meant; })) => {
+                    const instance: PathOwner = PathOwner { value: meant, declared: owner.declared, template: null, written: [] };
+                    if (this.takes_on(&offered[i], &instance, call, given)) { instances.push(instance); }
+                }
+                OwnerAnswer::Guessed(_, _) => { *is_guessed = true; }
+                _                          => { }
+            }
+        }
+        return instances;
     }
 
     /// Whether `candidate`, as the instance `owner` has it, takes the
@@ -739,10 +828,10 @@ implement struct BodyChecker {
     /// The instance of `owner` that `call` of `method`, with arguments of the
     /// types `given`, means.  A path that names its trait by a head is of the
     /// instance it writes, or the one expected: its arguments say nothing.
-    private instance_meant(&this, owner: &PathOwner, call: &PathCall, method: &GenericFunction, given: &[TypeRef]) -> OwnerAnswer {
+    private instance_meant(&this, owner: &PathOwner, call: &PathCall, method: &GenericFunction, given: &[TypeRef], suffixes: SuffixReading) -> OwnerAnswer {
         const named: TypeRef = owner.template.base_type;
         mut by_arguments: InferCtx = this.seeded(owner);
-        const is_judged: boolean = call.is_by_head() || this.bind_by_arguments(call, method, given, &by_arguments);
+        const is_judged: boolean = call.is_by_head() || this.bind_by_arguments(call, method, given, suffixes, &by_arguments);
         this.bind_callable_bounds(owner.template, &by_arguments);
         const given_there: TypeRef = this.bound_instance(named, &by_arguments.bindings);
         if (given_there.is_valid()) { return OwnerAnswer::Found(given_there); }
@@ -755,7 +844,7 @@ implement struct BodyChecker {
                 // the arguments' to say.
                 const is_converted: boolean = this.is_box_of_object(result.expected);
                 mut by_result: InferCtx = this.seeded(owner);
-                if (is_converted) { this.bind_by_arguments(call, method, given, &by_result); }
+                if (is_converted) { this.bind_by_arguments(call, method, given, suffixes, &by_result); }
                 if (this.bind_by_expected(&by_result, result.given, result.expected)) {
                     const of_result: TypeRef = this.bound_instance(named, &by_result.bindings);
                     if (of_result.is_valid()) { return OwnerAnswer::Found(of_result); }
@@ -777,7 +866,7 @@ implement struct BodyChecker {
             return OwnerAnswer::None(said);
         }
         mut partly: InferCtx = this.seeded(owner);
-        this.bind_by_arguments(call, method, given, &partly);
+        this.bind_by_arguments(call, method, given, suffixes, &partly);
         match (&used) {
             Option::Some(result) => { this.bind_by_expected(&partly, result.given, result.expected); }
             Option::None         => { }
@@ -787,7 +876,7 @@ implement struct BodyChecker {
         const defaulted: TypeRef = this.bound_instance(named, &by_default);
         if (defaulted.is_valid() && InferCtx::keeps_written(&by_default, &owner.written)) { return OwnerAnswer::Found(defaulted); }
         for (mut i: i64 = 0; i < given.length() && i < method.parameters.length(); i++) {
-            if (!this.is_plain_number(call.arguments[i])) { continue; }
+            if (!this.is_plain_number(call.arguments[i], suffixes)) { continue; }
             const slot: i64 = by_arguments.binding_index(method.parameters[i]);
             if (slot >= 0) { by_arguments.bind_slot(slot, given[i]); }
         }
@@ -884,12 +973,12 @@ implement struct BodyChecker {
 
     /// Bind in `bound` what each argument of `call`, of the types `given`,
     /// says by a type of its own; whether each was read.
-    private bind_by_arguments(&this, call: &PathCall, method: &GenericFunction, given: &[TypeRef], bound: mut &InferCtx) -> boolean {
+    private bind_by_arguments(&this, call: &PathCall, method: &GenericFunction, given: &[TypeRef], suffixes: SuffixReading, bound: mut &InferCtx) -> boolean {
         mut is_judged: boolean = true;
         for (mut i: i64 = 0; i < given.length() && i < method.parameters.length(); i++) {
             const argument: HirExpressionId = call.arguments[i];
             if (!given[i].is_valid()) { is_judged = false; continue; }
-            if (this.is_plain_number(argument) || this.owner.is_null(argument)) { continue; }
+            if (this.is_plain_number(argument, suffixes) || this.owner.is_null(argument)) { continue; }
             if (this.bind_by_variant(argument, method.parameters[i], bound)) { continue; }
             if (this.ctx.generic_registry.is_template(given[i]) || (!this.is_open && this.ctx.type_arena.contains_generic_param(given[i]))) {
                 is_judged = false;
@@ -901,8 +990,14 @@ implement struct BodyChecker {
     }
 
 
-    /// Whether `id` is a number made only of literals with no suffix.
-    private is_plain_number(&this, id: HirExpressionId) -> boolean { return this.is_unsuffixed_number(id) && !this.is_array_literal(id); }
+    /// Whether `id` is a number made only of literals, none of which has a
+    /// suffix as `suffixes` reads them.
+    private is_plain_number(&this, id: HirExpressionId, suffixes: SuffixReading) -> boolean {
+        return match (suffixes) {
+            SuffixReading::AsWritten => { this.is_unsuffixed_number(id) && !this.is_array_literal(id) }
+            SuffixReading::LeftOut   => { this.constant_of(id).is_some() }
+        };
+    }
 
     /// `bound` up to the first that is not, then the defaults of the
     /// parameters of `owner` after it; an invalid one where one has none.
