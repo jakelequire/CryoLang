@@ -32,12 +32,12 @@ import compiler::diag::{ Diagnostic, DiagnosticSnapshot, ErrorCode, SourceSpan }
 import compiler::hir::{ HirExpression, HirExpressionId, HirExpressionKind, HirItemKind, HirOwner, HirPath, HirSignature, HirTypeId, OwnerId };
 import compiler::types::{
     DeclarationIndex, FamilyOwner, HeadBound, HeadTerms, HeadUnifier, InferCtx, OverloadId, ResolutionContext, TemplateEntry, TemplateKind, TraitImplHead,
-    TypeArena, TypeKind, TypeRef,
+    TypeArena, TypeKind, TypeRef, WrittenArguments,
 };
 import compiler::names::{ DefId, DefKind, LangItem, ResBase, SymbolStr };
 import compiler::typeck::{
     BodyChecker, CalledFunction, ConstantReading, GenericFunction, HeldSuffix, InstanceParts, MethodCandidate, MethodHeads, MethodRules, MissingMethod, NamedMethods, OfferedMethod, OwnerUse, SignatureRules,
-    TraitMethod, TypeArguments, WrittenCall, WrittenConstant,
+    AliasUse, TraitMethod, TypeArguments, WrittenCall, WrittenConstant,
 };
 import std::collections::string::{ String };
 import std::fmt;
@@ -53,9 +53,15 @@ type struct PathOwner {
     /// The template of a generic type whose instance is still to be found;
     /// null for a type the path says.
     template: const TemplateEntry*;
-    /// The type arguments such a path writes, invalid at each `_`; none
-    /// where it writes none.
-    written:  [TypeRef];
+    /// What such a path says of its type arguments.
+    written:  WrittenArguments;
+    /// The generic alias such a path begins with; none for any other.
+    alias:    Option<AliasUse>;
+
+    /// The type `value` that a path says, whose methods `declared` has.
+    static whole(value: TypeRef, declared: TypeRef) -> PathOwner {
+        return PathOwner { value: value, declared: declared, template: null, written: WrittenArguments::none(), alias: Option::None };
+    }
 
     /// The type as a message names it.
     shown(&this) -> TypeRef { return if (this.template == null) { this.value } else { this.declared }; }
@@ -150,12 +156,25 @@ implement struct BodyChecker {
     /// type has, and where one of them is not known.
     path_owner(&this, path: &HirPath) -> Option<PathOwner> {
         const arena: mut TypeArena* = this.ctx.type_arena;
-        mut owner: PathOwner = PathOwner { value: TypeRef::invalid(), declared: TypeRef::invalid(), template: null, written: [] };
+        mut owner: PathOwner = PathOwner::whole(TypeRef::invalid(), TypeRef::invalid());
         const is_generic: boolean = this.generic_given(path).is_valid();
         const is_definition: boolean = match (path.base) { ResBase::Def(_) => { true } _ => { false } };
         match (path.base) {
             ResBase::PrimTy(_) => {
                 owner.value = this.ctx.type_resolver.resolve_written_base(this.program, this.owner, path, &this.scope);
+            }
+            _ if (this.generic_alias(path) != null) => {
+                const through: AliasUse = this.through_alias(path, &path.arguments)?;
+                owner.value = through.whole;
+                if (!through.whole.is_valid()) {
+                    // A tuple or an array has no template to find arguments of.
+                    const template: const TemplateEntry* = this.ctx.generic_registry.template_of_type(through.named);
+                    if (template == null) { return Option::None; }
+                    owner.value = arena.create_instantiation(template.base_type, &template.param_types);
+                    owner.template = template;
+                    owner.written = through.written.clone();
+                    owner.alias = Option::Some(through);
+                }
             }
             _ if (is_generic || is_definition) => {
                 const named: TypeRef = this.declared_by(path);
@@ -177,7 +196,7 @@ implement struct BodyChecker {
                     for (mut i: i64 = 0; i < path.arguments.length(); i++) {
                         const written: TypeRef = this.written_argument(path.arguments[i]);
                         if (!written.is_valid() && !this.is_inferred(path.arguments[i])) { return Option::None; }
-                        owner.written.push(written);
+                        owner.written.values.push(written);
                     }
                     owner.value = arena.create_instantiation(template.base_type, &template.param_types);
                     owner.template = template;
@@ -211,6 +230,8 @@ implement struct BodyChecker {
         const owner: PathOwner = match (this.path_owner(path)) {
             Option::Some(found) => { found }
             Option::None        => {
+                const meant: TypeRef = this.alias_expected(path, expected);
+                if (meant.is_valid()) { return this.call_by_path(&PathOwner::whole(meant, this.method_owner(meant)), &this.path_call(id, callee, path, arguments, expected)); }
                 if (this.is_of_nameless(path)) {
                     this.ctx.emit_diagnostic(this.method_refusals().missing_in_path(this.path_text(path), this.owner.expression(callee).span));
                 } else if (!this.refuse_owner_count(path, &path.arguments)) {
@@ -224,13 +245,17 @@ implement struct BodyChecker {
         return this.call_by_path(&owner, &this.path_call(id, callee, path, arguments, expected));
     }
 
-    /// Whether `path` begins with a type that declares nothing, a tuple or a pointer,
-    /// which only a type parameter or `$` puts there.
+    /// Whether `path` begins with a type that declares nothing: a pointer or a
+    /// function type, which a type parameter, `$` or an alias puts there.
     is_of_nameless(&this, path: &HirPath) -> boolean {
         return match (path.base) {
             ResBase::GenericParam(_) => {
                 const named: TypeRef = this.ctx.type_resolver.resolve_written_base(this.program, this.owner, path, &this.scope);
                 named.is_valid() && !this.is_bounded_subject(named) && !this.method_owner(named).is_valid()
+            }
+            ResBase::Def(_)          => {
+                const named: TypeRef = this.declared_by(path);
+                named.is_valid() && this.ctx.type_arena.kind_of(named) != TypeKind::Trait && !this.is_tuple(named) && !this.method_owner(named).is_valid()
             }
             _                        => { false }
         };
@@ -410,6 +435,7 @@ implement struct BodyChecker {
         const named: TypeRef = match (path.base) {
             ResBase::Def(definition) => {
                 if (this.refuse_path_of_value(path, definition)) { return true; }
+                if (this.generic_alias(path) != null) { return this.refuse_alias_arguments(path, written); }
                 this.declared_by(path)
             }
             _                        => { return false; }
@@ -582,7 +608,7 @@ implement struct BodyChecker {
                 return Result::Err(TypeRef::invalid());
             }
         }
-        return Result::Ok(PathOwner { value: found, declared: owner.declared, template: null, written: [] });
+        return Result::Ok(PathOwner::whole(found, owner.declared));
     }
 
     /// Begin to check the arguments of `call`, which does not say the instance
@@ -640,7 +666,7 @@ implement struct BodyChecker {
         method.variables = variables;
         mut known: [TypeRef] = [];
         for (mut i: i64 = 0; i < owner.template.param_count; i++) {
-            known.push(if (i < owner.written.length()) { owner.written[i] } else { TypeRef::invalid() });
+            known.push(if (i < owner.written.values.length()) { owner.written.values[i] } else { TypeRef::invalid() });
         }
         known.append(written);
         return this.expected_of(method, &known);
@@ -681,7 +707,7 @@ implement struct BodyChecker {
         }
         // No arguments fit every method, and say no instance.
         if (instances.is_empty() && !is_guessed && !given.is_empty()) { this.refuse_each(call, &NamedMethods::signatures(offered), &given); }
-        else { this.refuse_unsaid_owner(owner, call, &owner.written, is_guessed); }
+        else { this.refuse_unsaid_owner(owner, call, &owner.written.values, is_guessed); }
         return TypeRef::invalid();
     }
 
@@ -695,7 +721,7 @@ implement struct BodyChecker {
         for (mut i: i64 = 0; i < offered.length(); i++) {
             match (this.instance_meant(owner, call, &methods[i], given, suffixes)) {
                 OwnerAnswer::Found(meant) if (!instances.iterate_references().any((found: &PathOwner) -> boolean { return found.value == meant; })) => {
-                    const instance: PathOwner = PathOwner { value: meant, declared: owner.declared, template: null, written: [] };
+                    const instance: PathOwner = PathOwner::whole(meant, owner.declared);
                     if (this.takes_on(&offered[i], &instance, call, given)) { instances.push(instance); }
                 }
                 OwnerAnswer::Guessed(_, _) => { *is_guessed = true; }
@@ -865,7 +891,7 @@ implement struct BodyChecker {
         }
         mut said: [TypeRef] = [];
         if (call.is_by_head()) {
-            said.append(&owner.written);
+            said.append(&owner.written.values);
             return OwnerAnswer::None(said);
         }
         mut partly: InferCtx = this.seeded(owner);
@@ -874,18 +900,20 @@ implement struct BodyChecker {
             Option::Some(result) => { this.bind_by_expected(&partly, result.given, result.expected); }
             Option::None         => { }
         }
+        partly.take_defaults();
         said.append(&partly.bindings);
         const by_default: [TypeRef] = this.with_defaults(owner, &said);
         const defaulted: TypeRef = this.bound_instance(named, &by_default);
-        if (defaulted.is_valid() && InferCtx::keeps_written(&by_default, &owner.written)) { return OwnerAnswer::Found(defaulted); }
+        if (defaulted.is_valid() && owner.written.keeps(this.ctx.type_arena, &by_default)) { return OwnerAnswer::Found(defaulted); }
         for (mut i: i64 = 0; i < given.length() && i < method.parameters.length(); i++) {
             if (!this.is_plain_number(call.arguments[i], suffixes)) { continue; }
             const slot: i64 = by_arguments.binding_index(method.parameters[i]);
             if (slot >= 0) { by_arguments.bind_slot(slot, given[i]); }
         }
+        by_arguments.take_defaults();
         const by_numbers: [TypeRef] = this.with_defaults(owner, &by_arguments.bindings);
         const guessed: TypeRef = this.bound_instance(named, &by_numbers);
-        return if (guessed.is_valid() && InferCtx::keeps_written(&by_numbers, &owner.written)) { OwnerAnswer::Guessed(guessed, said) } else { OwnerAnswer::None(said) };
+        return if (guessed.is_valid() && owner.written.keeps(this.ctx.type_arena, &by_numbers)) { OwnerAnswer::Guessed(guessed, said) } else { OwnerAnswer::None(said) };
     }
 
     /// The instance of `owner` that has the trait a bound asks for, at the
@@ -970,7 +998,7 @@ implement struct BodyChecker {
         mut parameters: [TypeRef] = [];
         parameters.append(&owner.template.param_types);
         mut bound: InferCtx = InferCtx::for_template(this.ctx.type_arena, parameters);
-        for (mut i: i64 = 0; i < owner.written.length(); i++) { bound.bind_slot(i, owner.written[i]); }
+        bound.write(&owner.written);
         return bound;
     }
 
@@ -1030,6 +1058,20 @@ implement struct BodyChecker {
             name: call.owner, method: this.ctx.resolve_str(call.name), head: call.head, span: this.owner.expression(call.id).span, name_span: call.owner_span,
             open: [], required: [], left: [],
         };
+        match (&owner.alias) {
+            Option::Some(through) => {
+                const wanted: TypeRef = this.value_behind(call.expected);
+                if (this.ctx.type_arena.inst_generic_base(wanted) == through.named && !this.expected_instance(through.named, &owner.written, wanted).is_valid()) {
+                    this.refusals.mismatch(ErrorCode::E0200_TYPE_MISMATCH, use.span, wanted, this.ctx.type_resolver.message_display(wanted), through.target,
+                        f"`{call.owner}` is an alias of `{this.ctx.type_resolver.message_display(through.target)}`".into_raw(), SourceSpan::none(), &Option::None);
+                    return;
+                }
+                this.name_unsaid(&use, through, &call.owner_written, bound);
+                this.type_arguments().unsaid_owner(&use, is_guessed);
+                return;
+            }
+            Option::None          => { }
+        }
         for (mut i: i64 = 0; i < owner.template.param_count; i++) {
             const name: string = this.ctx.resolve_str(owner.template.param_names[i]);
             const has_default: boolean = owner.template.defaults[i].is_valid();

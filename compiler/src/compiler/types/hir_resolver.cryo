@@ -609,20 +609,57 @@ implement struct TypeResolver {
         }
     }
 
-    /// A bare name of a struct or enum template whose every parameter has
+    /// A bare name of a struct, enum or alias template whose every parameter has
     /// a default is its instance at the defaults (`String` is
     /// `String<GlobalAllocator>`), so the bare name and the written-out one
     /// are one type; any other type is itself.
     written_bare_template(&this, program: &HirProgram, declared: TypeRef) -> TypeRef {
         const t: Type* = this.arena.lookup(declared);
-        if (t == null || (t.kind != TypeKind::Struct && t.kind != TypeKind::Enum)) { return declared; }
+        if (t == null || (t.kind != TypeKind::Struct && t.kind != TypeKind::Enum && t.kind != TypeKind::TypeAlias)) { return declared; }
         const entry: const TemplateEntry* = this.generic_registry.template_of_type(declared);
         if (entry == null || entry.param_count == 0) { return declared; }
         mut ctx: ResolutionContext = ResolutionContext::new();
         const none: [TypeRef] = [];
         const filled: [TypeRef] = this.written_default_arguments(program, entry, none, &ctx);
         if (filled.length() != entry.param_count) { return declared; }
+        if (entry.kind == TemplateKind::TypeAlias) { return this.alias_target(program, entry, &filled, &ctx); }
         return this.arena.create_instantiation(declared, &filled);
+    }
+
+    /// What the generic alias `alias` stands for with its parameters bound to
+    /// `arguments`, which may be the parameters themselves.
+    alias_target(&this, program: &HirProgram, alias: const TemplateEntry*, arguments: &[TypeRef], ctx: ResolutionContext*) -> TypeRef {
+        const owner: &HirOwner = match (this.template_owner(program, alias)) {
+            Option::Some(found) => { found }
+            Option::None        => { return TypeRef::invalid(); }
+        };
+        return match (&owner.item.kind) {
+            HirItemKind::TypeAlias(declared) => {
+                mut scope: ResolutionContext = ctx.clone();
+                for (mut i: i64 = 0; i < alias.param_count; i++) { scope.add_binding(alias.param_syms[i], arguments[i]); }
+                this.resolve_written(program, owner, declared.target, &scope)
+            }
+            _                                => { TypeRef::invalid() }
+        };
+    }
+
+    /// The type each parameter of the generic alias `alias` defaults to,
+    /// written with those before it; invalid for one with no default.
+    alias_defaults(&this, program: &HirProgram, alias: const TemplateEntry*) -> [TypeRef] {
+        mut defaults: [TypeRef] = [];
+        const owner: &HirOwner = match (this.template_owner(program, alias)) {
+            Option::Some(found) => { found }
+            Option::None        => { return defaults; }
+        };
+        mut scope: ResolutionContext = ResolutionContext::new();
+        for (mut i: i64 = 0; i < alias.param_count; i++) { scope.add_binding(alias.param_syms[i], alias.param_types[i]); }
+        for (mut i: i64 = 0; i < alias.param_count; i++) {
+            defaults.push(match (owner.item.generics()[i].default_type) {
+                Option::Some(written) => { this.resolve_written(program, owner, written, &scope) }
+                Option::None          => { TypeRef::invalid() }
+            });
+        }
+        return defaults;
     }
 
     /// The definition `definition` with the type arguments `written`; an
@@ -641,23 +678,7 @@ implement struct TypeResolver {
         if (entry != null) {
             if (args.length() < entry.param_count) { args = this.written_default_arguments(program, entry, args, ctx); }
             if (args.length() != entry.param_count) { return TypeRef::invalid(); }
-            if (entry.kind == TemplateKind::TypeAlias) {
-                match (this.template_owner(program, entry)) {
-                    Option::Some(alias_owner) => {
-                        match (&alias_owner.item.kind) {
-                            compiler::hir::item::HirItemKind::TypeAlias(declared) => {
-                                mut alias_ctx: ResolutionContext = ctx.clone();
-                                for (mut i: i64 = 0; i < entry.param_count; i++) {
-                                    alias_ctx.add_binding(entry.param_syms[i], args[i]);
-                                }
-                                return this.resolve_written(program, alias_owner, declared.target, &alias_ctx);
-                            }
-                            _ => { }
-                        }
-                    }
-                    Option::None => { }
-                }
-            }
+            if (entry.kind == TemplateKind::TypeAlias) { return this.alias_target(program, entry, &args, ctx); }
         }
         return this.arena.create_instantiation(base, &args);
     }

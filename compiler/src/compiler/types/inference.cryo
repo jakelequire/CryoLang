@@ -12,14 +12,52 @@
 namespace compiler::types::inference;
 
 import compiler::ast::{ ObjectForm };
-import compiler::types::{ ArrayType, FunctionType, InstantiatedType, ObjectType, PointerType, ReferenceType, TupleType, Type, TypeArena, TypeKind, TypeRef };
+import compiler::types::{
+    ArrayType, FunctionType, InstantiatedType, ObjectType, PointerType, ReferenceType, TupleType, Type, TypeArena, TypeKind, TypeRef, TypeSubstitution,
+};
 
+/// The type arguments a path says for the generic type it begins with.
+type struct WrittenArguments with [Clone] {
+    /// One for each parameter written of, invalid at each left to be found;
+    /// none where the path says nothing.
+    values:   [TypeRef];
+    /// What is known of each left to be found, written with `unsaid`: the
+    /// `(K, i32)` of `Pairs::new()` with `type Pairs<K> = Stack<(K, i32)>;`.
+    /// Invalid where nothing is, and none where that is so of all.
+    forms:    [TypeRef];
+    /// The parameters of a type alias that the path leaves out.
+    unsaid:   [TypeRef];
+    /// What each of them defaults to, written with those before it; invalid
+    /// for one with no default.
+    defaults: [TypeRef];
+
+    static none() -> WrittenArguments { return WrittenArguments::of([]); }
+
+    /// `values` alone.
+    static of(values: [TypeRef]) -> WrittenArguments { return WrittenArguments { values: values, forms: [], unsaid: [], defaults: [] }; }
+
+    /// Whether `bindings` keep all that is said.
+    keeps(&this, arena: mut TypeArena*, bindings: &[TypeRef]) -> boolean {
+        mut open: [TypeRef] = [];
+        for (_ in this.values.iter()) { open.push(TypeRef::invalid()); }
+        mut bound: InferCtx = InferCtx::for_template(arena, open);
+        bound.take_forms(this);
+        for (mut i: i64 = 0; i < this.values.length(); i++) {
+            if (this.values[i].is_valid()) { bound.bindings[i] = this.values[i]; } else if (i < this.forms.length() && i < bindings.length()) { bound.bind_slot(i, bindings[i]); }
+        }
+        for (mut i: i64 = 0; i < this.values.length(); i++) {
+            const is_said: boolean = this.values[i].is_valid() || (i < this.forms.length() && this.forms[i].is_valid());
+            if (is_said && (i >= bindings.length() || bound.bindings[i] != bindings[i])) { return false; }
+        }
+        return true;
+    }
+}
 
 /// Structural inference context: `params` are the template's open generic
 /// params; `bindings[i]` is the concrete type bound to
 /// `params[i]` (invalid until solved).
 type struct InferCtx {
-    arena:     TypeArena*;
+    arena:     mut TypeArena*;
     params:    [TypeRef];
     bindings:  [TypeRef];
     // When `unify` rejects an open generic param because it was already
@@ -29,9 +67,16 @@ type struct InferCtx {
     // from a benign coercible mismatch (`i32` then `i64`). Both are Copy.
     conflict_from: TypeRef;
     conflict_to:   TypeRef;
+    /// What is known of each slot by a path that leaves out parameters of an
+    /// alias, those parameters, what each is bound to, and their defaults
+    /// (see `WrittenArguments`).
+    forms:    [TypeRef];
+    unsaid:   [TypeRef];
+    said:     [TypeRef];
+    defaults: [TypeRef];
 
     /// Empty context for a template: one unbound slot per open param.
-    static for_template(arena: TypeArena*, params: [TypeRef]) -> InferCtx {
+    static for_template(arena: mut TypeArena*, params: [TypeRef]) -> InferCtx {
         mut binds: [TypeRef] = [];
         for (mut i: i64 = 0; i < params.length(); i++) {
             binds.push(TypeRef::invalid());
@@ -39,7 +84,53 @@ type struct InferCtx {
         return InferCtx {
             arena: arena, params: params, bindings: binds,
             conflict_from: TypeRef::invalid(), conflict_to: TypeRef::invalid(),
+            forms: [], unsaid: [], said: [], defaults: [],
         };
+    }
+
+    /// Bind what `written` says of the first slots.
+    write(mut &this, written: &WrittenArguments) -> void {
+        this.take_forms(written);
+        for (mut i: i64 = 0; i < written.values.length(); i++) { this.bind_slot(i, written.values[i]); }
+    }
+
+    private take_forms(mut &this, written: &WrittenArguments) -> void {
+        this.forms.append(&written.forms);
+        this.unsaid.append(&written.unsaid);
+        this.defaults.append(&written.defaults);
+        for (_ in written.unsaid.iter()) { this.said.push(TypeRef::invalid()); }
+    }
+
+    /// Bind each parameter of an alias that nothing says to its default.
+    take_defaults(mut &this) -> void {
+        for (mut i: i64 = 0; i < this.unsaid.length(); i++) {
+            if (!this.said[i].is_valid() && this.defaults[i].is_valid()) { this.said[i] = this.substituted(this.defaults[i]); }
+        }
+        this.settle();
+    }
+
+    /// `form` with what the parameters of an alias are bound to; invalid where
+    /// it names one that is not.
+    private substituted(&this, form: TypeRef) -> TypeRef {
+        mut named: [TypeRef] = [];
+        this.arena.generic_params_in(form, &named);
+        for (mut i: i64 = 0; i < this.unsaid.length(); i++) {
+            if (!this.said[i].is_valid() && named.contains(&this.unsaid[i])) { return TypeRef::invalid(); }
+        }
+        return TypeSubstitution::from_params(&this.unsaid, &this.said).apply(form, this.arena);
+    }
+
+    /// Bind each slot whose form is known whole.
+    private settle(mut &this) -> void {
+        for (mut i: i64 = 0; i < this.forms.length(); i++) {
+            if (!this.bindings[i].is_valid() && this.forms[i].is_valid()) { this.bindings[i] = this.substituted(this.forms[i]); }
+        }
+    }
+
+    /// The form of the slot `at`, where that is not bound yet; invalid where
+    /// there is none.
+    private form_of(&this, at: i64) -> TypeRef {
+        return if (at < this.forms.length() && !this.bindings[at].is_valid()) { this.forms[at] } else { TypeRef::invalid() };
     }
 
     /// Index of `param` in the open-param list, or -1 if `param` is not a
@@ -51,17 +142,6 @@ type struct InferCtx {
         return -1;
     }
 
-
-    /// Whether `bindings` keep every type argument written: `written` holds
-    /// one per argument, invalid at each `_`, or is empty.
-    static keeps_written(bindings: &[TypeRef], written: &[TypeRef]) -> boolean {
-        for (mut i: i64 = 0; i < written.length(); i++) {
-            if (!written[i].is_valid()) { continue; }
-            if (i >= bindings.length() || bindings[i] != written[i]) { return false; }
-        }
-        return true;
-    }
-
     /// Bind an as-yet-unsolved slot to a concrete type discovered OUTSIDE the
     /// structural unifier - e.g. bound-directed associated-type projection,
     /// where a param appears only in a where-bound and is a functional
@@ -69,7 +149,10 @@ type struct InferCtx {
     bind_slot(mut &this, idx: i64, ty: TypeRef) -> void {
         if (idx < 0 || idx >= this.bindings.length()) { return; }
         if (this.bindings[idx].is_valid()) { return; }
-        this.bindings[idx] = ty;
+        if (this.form_of(idx).is_valid()) {
+            this.unify(this.form_of(idx), ty);
+            this.settle();
+        } else { this.bindings[idx] = ty; }
     }
 
     /// Recursive structural unifier. Walks `formal` and `actual` in lock-step.
@@ -97,7 +180,13 @@ type struct InferCtx {
         // params stands for itself alone.
         if (ft.kind == TypeKind::GenericParam) {
             const idx: i64 = this.binding_index(formal);
-            if (idx < 0) { return formal == actual; }
+            if (idx < 0) { return this.unify_unsaid(formal, actual); }
+            if (this.form_of(idx).is_valid()) {
+                // What does not match does not keep the rest from binding.
+                const is_matched: boolean = this.unify(this.form_of(idx), actual);
+                this.settle();
+                return is_matched;
+            }
             const existing: TypeRef = this.bindings[idx];
             if (existing.is_valid()) {
                 if (existing == actual) { return true; }
@@ -234,5 +323,16 @@ type struct InferCtx {
         // Identical typerefs (primitives, same arena slot) succeed trivially.
         if (formal == actual) { return true; }
         return false;
+    }
+
+    /// As `unify`, for a type parameter that is no slot: one an alias's path
+    /// leaves out is bound, and any other stands for itself alone.
+    private unify_unsaid(mut &this, parameter: TypeRef, actual: TypeRef) -> boolean {
+        for (mut i: i64 = 0; i < this.unsaid.length(); i++) {
+            if (this.unsaid[i] != parameter) { continue; }
+            if (!this.said[i].is_valid()) { this.said[i] = actual; }
+            return this.said[i] == actual;
+        }
+        return parameter == actual;
     }
 }

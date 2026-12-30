@@ -1,0 +1,145 @@
+/// What a path that begins with a type alias with parameters of its own
+/// says: `Pile::<i32>::new()` with `type Pile<T> = Stack<T>;`, a variant, a
+/// struct literal or a pattern written so.
+///
+/// The path is the one through the type the alias stands for.  An argument
+/// it leaves out, or writes as `_`, is found as one of that type is: what the
+/// alias says of the type's arguments (`type Pairs<K> = Stack<(K, i32)>;`)
+/// is known beside what is left (see `WrittenArguments`).
+
+namespace compiler::typeck::alias_paths;
+
+import compiler::diag::{ SourceSpan };
+import compiler::hir::{ HirPath, HirTypeId };
+import compiler::names::{ ResBase };
+import compiler::typeck::{ BodyChecker, OwnerUse };
+import compiler::types::{ InferCtx, TemplateEntry, TypeArena, TypeKind, TypeRef, TypeSubstitution, WrittenArguments };
+
+/// The type a path through a generic alias begins with.
+type struct AliasUse {
+    alias:   const TemplateEntry*;
+    /// The type itself, where the path says all of it; invalid otherwise.
+    whole:   TypeRef;
+    /// The type its members are declared on: of a generic one, its template.
+    named:   TypeRef;
+    /// What is said of the arguments of that, where `whole` is invalid.
+    written: WrittenArguments;
+    /// What the alias stands for, written with the parameters left out.
+    target:  TypeRef;
+}
+
+implement struct BodyChecker {
+    /// The generic alias `path` begins with; null for any other path.
+    generic_alias(&this, path: &HirPath) -> const TemplateEntry* {
+        match (path.base) {
+            ResBase::Def(definition) => {
+                const named: TypeRef = this.ctx.type_arena.follow_alias(this.ctx.decl_index.type_of_def(definition));
+                if (this.ctx.type_arena.kind_of(named) != TypeKind::TypeAlias) { return null; }
+                return this.ctx.generic_registry.template_of_type(named);
+            }
+            _                        => { return null; }
+        }
+    }
+
+    /// What `path` says of the type it begins with by the arguments `written`
+    /// for the alias; none where it begins with no generic alias, where they
+    /// are not as many as that has parameters, and where one is not known.
+    through_alias(&this, path: &HirPath, written: &[HirTypeId]) -> Option<AliasUse> {
+        const alias: const TemplateEntry* = this.generic_alias(path);
+        if (alias == null || written.length() > alias.param_count) { return Option::None; }
+        const arena: mut TypeArena* = this.ctx.type_arena;
+        const defaults: [TypeRef] = this.ctx.type_resolver.alias_defaults(this.program, alias);
+        mut given: [TypeRef] = [];
+        mut left_out: [TypeRef] = [];
+        for (mut i: i64 = 0; i < alias.param_count; i++) {
+            if (i >= written.length() && !written.is_empty() && !defaults[i].is_valid()) { return Option::None; }
+            const argument: TypeRef = if (i < written.length()) { this.written_argument(written[i]) } else { TypeRef::invalid() };
+            if (!argument.is_valid()) {
+                if (i < written.length() && !this.is_inferred(written[i])) { return Option::None; }
+                left_out.push(alias.param_types[i]);
+            }
+            given.push(if (argument.is_valid()) { argument } else { alias.param_types[i] });
+        }
+        const target: TypeRef = this.ctx.type_resolver.alias_target(this.program, alias, &given, &this.scope);
+        if (!target.is_valid()) { return Option::None; }
+        mut use: AliasUse = AliasUse { alias: alias, whole: TypeRef::invalid(), named: this.template_or_own(target), written: WrittenArguments::none(), target: target };
+        mut named: [TypeRef] = [];
+        arena.generic_params_in(target, &named);
+        const known: TypeSubstitution = TypeSubstitution::from_params(&alias.param_types, &given);
+        for (mut i: i64 = 0; i < alias.param_count; i++) {
+            if (!left_out.contains(&alias.param_types[i])) { continue; }
+            // One the type does not name is nothing to find.
+            if (!named.contains(&alias.param_types[i])) { continue; }
+            use.written.unsaid.push(alias.param_types[i]);
+            use.written.defaults.push(known.apply(defaults[i], arena));
+        }
+        if (use.written.unsaid.is_empty()) {
+            use.whole = target;
+            return Option::Some(use);
+        }
+        for (mut i: i64 = 0; i < arena.inst_type_arg_count(target); i++) {
+            const argument: TypeRef = arena.inst_type_arg_at(target, i);
+            mut open: [TypeRef] = [];
+            arena.generic_params_in(argument, &open);
+            const is_open: boolean = open.iter().any((parameter: TypeRef) -> boolean { return use.written.unsaid.contains(&parameter); });
+            use.written.values.push(if (is_open) { TypeRef::invalid() } else { argument });
+            use.written.forms.push(if (is_open) { argument } else { TypeRef::invalid() });
+        }
+        return Option::Some(use);
+    }
+
+    /// The type `path` begins with through an alias of a tuple, an array or
+    /// another type with no declaration, some of whose parameters it leaves
+    /// out, as the `expected` type says it; invalid for any other path, and
+    /// where that does not say it.
+    alias_expected(&this, path: &HirPath, expected: TypeRef) -> TypeRef {
+        const wanted: TypeRef = this.value_behind(expected);
+        const through: AliasUse = match (this.through_alias(path, &path.arguments)) {
+            Option::Some(use) if (wanted.is_valid()) => { use }
+            _                                        => { return TypeRef::invalid(); }
+        };
+        if (through.whole.is_valid() || (!this.is_open && this.ctx.type_arena.contains_generic_param(wanted))) { return TypeRef::invalid(); }
+        mut bound: InferCtx = InferCtx::for_template(this.ctx.type_arena, through.written.unsaid.clone());
+        return if (bound.unify(through.target, wanted)) { wanted } else { TypeRef::invalid() };
+    }
+
+    /// Refuse the arguments `written` that `path` gives the alias it begins
+    /// with, where they are not as many as that has parameters, and a path of
+    /// a member where nothing says what they are; whether it did.
+    refuse_alias_arguments(&this, path: &HirPath, written: &[HirTypeId]) -> boolean {
+        const alias: const TemplateEntry* = this.generic_alias(path);
+        const (least, most): (i64, i64) = this.ctx.type_resolver.arguments_taken(this.program, alias.base_type);
+        if (this.type_arguments().count(this.head_text(path), &this.type_spans(written), least, most, path.name_span)) { return true; }
+        const through: AliasUse = match (this.through_alias(path, written)) {
+            Option::Some(use) if (!use.whole.is_valid() && path.relative.length() == 1) => { use }
+            _                                                                          => { return false; }
+        };
+        mut use: OwnerUse = OwnerUse {
+            name: this.head_text(path), method: this.ctx.resolve_str(path.relative[0].name), head: "", span: path.span, name_span: path.name_span,
+            open: [], required: [], left: [],
+        };
+        this.name_unsaid(&use, &through, written, &[]);
+        this.type_arguments().unsaid_owner(&use, false);
+        return true;
+    }
+
+    /// Name in `use` the parameters of the alias of `through` that neither
+    /// the arguments `written` nor `bound`, those of the type it stands for,
+    /// say: invalid at each not known.
+    name_unsaid(&this, use: mut &OwnerUse, through: &AliasUse, written: &[HirTypeId], bound: &[TypeRef]) -> void {
+        const alias: const TemplateEntry* = through.alias;
+        mut said: InferCtx = InferCtx::for_template(this.ctx.type_arena, through.written.unsaid.clone());
+        for (mut i: i64 = 0; i < bound.length() && i < through.written.forms.length(); i++) {
+            if (bound[i].is_valid()) { said.unify(through.written.forms[i], bound[i]); }
+        }
+        for (mut i: i64 = 0; i < alias.param_count; i++) {
+            const name: string = this.ctx.resolve_str(alias.param_names[i]);
+            const at: i64 = said.binding_index(alias.param_types[i]);
+            const has_default: boolean = at >= 0 && through.written.defaults[at].is_valid();
+            if (!has_default) { use.required.push(name); }
+            if (at < 0 || has_default || said.bindings[at].is_valid()) { continue; }
+            use.open.push(name);
+            if (i < written.length()) { use.left.push(this.owner.type_at(written[i]).span); }
+        }
+    }
+}

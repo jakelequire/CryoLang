@@ -16,9 +16,9 @@ import compiler::hir::{
 };
 import compiler::modules::{ ModulePath };
 import compiler::names::{ DefId, DefKind, ResBase, SymbolStr };
-import compiler::typeck::{ AggregateRefusals, BodyChecker, DeclaredType, GivenTo, InstanceParts, MemberAnswer, NamedField, StructShape };
+import compiler::typeck::{ AggregateRefusals, AliasUse, BodyChecker, DeclaredType, GivenTo, InstanceParts, MemberAnswer, NamedField, StructShape };
 import compiler::types::{
-    EnumType, FieldInfo, HeadUnifier, InferCtx, OwnershipQuery, ResolutionContext, TemplateEntry, Type, TypeArena, TypeKind, TypeRef,
+    EnumType, FieldInfo, HeadUnifier, InferCtx, OwnershipQuery, ResolutionContext, TemplateEntry, Type, TypeArena, TypeKind, TypeRef, WrittenArguments,
 };
 
 /// The type the parts of an array literal have together.
@@ -238,14 +238,25 @@ implement struct BodyChecker {
     struct_literal(mut &this, id: HirExpressionId, path: &HirPath, values: &[HirFieldValue], expected: TypeRef) -> TypeRef {
         const span: SourceSpan = this.owner.expression(id).span;
         const generic: TypeRef = this.generic_given(path);
+        const through: Option<AliasUse> = this.through_alias(path, &path.arguments);
+        if (this.generic_alias(path) != null && through.is_none()) {
+            return if (this.refuse_alias_arguments(path, &path.arguments)) { TypeRef::invalid() } else { this.wait(id, "struct literal") };
+        }
         const named: TypeRef = match (path.base) {
+            _ if (through.is_some()) => { through.as_reference().unwrap().named }
             ResBase::Def(definition) => { this.ctx.type_arena.follow_alias(this.ctx.decl_index.type_of_def(definition)) }
             _ if (generic.is_valid()) => { generic }
             _                        => { this.ctx.type_resolver.resolve_written_base(this.program, this.owner, path, &this.scope) }
         };
-        mut written: [TypeRef] = [];
-        for (argument in path.arguments.iter()) { written.push(this.written_argument(argument)); }
-        const said: TypeRef = this.literal_instance(path, named, &written, expected);
+        mut written: WrittenArguments = WrittenArguments::none();
+        match (&through) {
+            Option::Some(alias) => { written = alias.written.clone(); }
+            Option::None        => { for (argument in path.arguments.iter()) { written.values.push(this.written_argument(argument)); } }
+        }
+        const said: TypeRef = match (&through) {
+            Option::Some(alias) if (alias.whole.is_valid()) => { alias.whole }
+            _                                               => { this.literal_instance(path, named, &written, expected) }
+        };
         const declared: StructShape = match (StructShape::of(this.ctx, if (said.is_valid()) { said } else { named })) {
             Option::Some(shape) => { shape }
             Option::None        => {
@@ -259,7 +270,7 @@ implement struct BodyChecker {
                 return TypeRef::invalid();
             }
         };
-        if (!generic.is_valid() && this.refuse_count_for(named, path, &path.arguments)) { return TypeRef::invalid(); }
+        if (!generic.is_valid() && through.is_none() && this.refuse_count_for(named, path, &path.arguments)) { return TypeRef::invalid(); }
         mut positions: [i64] = this.field_positions(path, values, &declared);
         const built: TypeRef = this.literal_type(id, path, named, said, &written, values, &positions, &declared);
         if (!built.is_valid()) { return built; }
@@ -364,8 +375,8 @@ implement struct BodyChecker {
     /// The type that a literal of `named`, written as `path` with the type
     /// arguments `written`, builds by what it writes or what is `expected` of it;
     /// invalid where neither says one, and its fields do.
-    private literal_instance(&this, path: &HirPath, named: TypeRef, written: &[TypeRef], expected: TypeRef) -> TypeRef {
-        if (this.writes_every(&path.arguments)) { return this.ctx.type_resolver.resolve_written_base(this.program, this.owner, path, &this.scope); }
+    private literal_instance(&this, path: &HirPath, named: TypeRef, written: &WrittenArguments, expected: TypeRef) -> TypeRef {
+        if (this.generic_alias(path) == null && this.writes_every(&path.arguments)) { return this.ctx.type_resolver.resolve_written_base(this.program, this.owner, path, &this.scope); }
         if (this.ctx.generic_registry.is_template(named)) { return this.expected_instance(named, written, expected); }
         return this.ctx.type_resolver.written_bare_template(this.program, named);
     }
@@ -374,10 +385,10 @@ implement struct BodyChecker {
     /// against it: `said`, or where that is invalid what its fields bind; the
     /// template itself where nothing says an instance, and invalid where the
     /// literal waits or a field it needs was refused.
-    private literal_type(mut &this, id: HirExpressionId, path: &HirPath, named: TypeRef, said: TypeRef, written: &[TypeRef], values: &[HirFieldValue],
+    private literal_type(mut &this, id: HirExpressionId, path: &HirPath, named: TypeRef, said: TypeRef, written: &WrittenArguments, values: &[HirFieldValue],
                          positions: mut &[i64], declared: &StructShape) -> TypeRef {
         if (!said.is_valid()) {
-            if (this.writes_every(&path.arguments)) { return this.wait(id, "struct literal"); }
+            if (this.generic_alias(path) == null && this.writes_every(&path.arguments)) { return this.wait(id, "struct literal"); }
             return this.inferred_literal(id, path, named, this.ctx.generic_registry.template_of_type(named), written, values, positions, declared);
         }
         this.field_values(values, positions, said);
@@ -395,14 +406,14 @@ implement struct BodyChecker {
 
     /// The instance of the template `named` that `expected` is or refers to,
     /// where it keeps the arguments `written`; invalid where it is none.
-    expected_instance(&this, named: TypeRef, written: &[TypeRef], expected: TypeRef) -> TypeRef {
-        const arena: TypeArena* = this.ctx.type_arena;
+    expected_instance(&this, named: TypeRef, written: &WrittenArguments, expected: TypeRef) -> TypeRef {
+        const arena: mut TypeArena* = this.ctx.type_arena;
         const wanted: TypeRef = this.value_behind(expected);
         if (!wanted.is_valid() || arena.inst_generic_base(wanted) != named) { return TypeRef::invalid(); }
         if (!this.is_open && arena.contains_generic_param(wanted)) { return TypeRef::invalid(); }
         mut arguments: [TypeRef] = [];
         for (mut i: i64 = 0; i < arena.inst_type_arg_count(wanted); i++) { arguments.push(arena.inst_type_arg_at(wanted, i)); }
-        return if (InferCtx::keeps_written(&arguments, written)) { wanted } else { TypeRef::invalid() };
+        return if (written.keeps(arena, &arguments)) { wanted } else { TypeRef::invalid() };
     }
 
     /// Check each of `values` as the field of `built` it sets.
@@ -458,7 +469,7 @@ implement struct BodyChecker {
     /// says only what it may be, so where the parameters have defaults it is
     /// checked as the field of the instance, as a `[]`, which says nothing,
     /// always is.
-    private inferred_literal(mut &this, id: HirExpressionId, path: &HirPath, named: TypeRef, template: const TemplateEntry*, written: &[TypeRef],
+    private inferred_literal(mut &this, id: HirExpressionId, path: &HirPath, named: TypeRef, template: const TemplateEntry*, written: &WrittenArguments,
                              values: &[HirFieldValue], positions: mut &[i64], declared: &StructShape) -> TypeRef {
         const arena: mut TypeArena* = this.ctx.type_arena;
         // Which fields there are may depend on the arguments: one that is not
@@ -469,7 +480,7 @@ implement struct BodyChecker {
         mut parameters: [TypeRef] = [];
         parameters.append(&template.param_types);
         mut bound: InferCtx = InferCtx::for_template(arena, parameters);
-        for (mut i: i64 = 0; i < written.length(); i++) { bound.bind_slot(i, written[i]); }
+        bound.write(written);
         const before: DiagnosticSnapshot = this.ctx.diagnostics.snapshot();
         mut given: [TypeRef] = [];
         mut later: [i64] = [];
@@ -493,11 +504,12 @@ implement struct BodyChecker {
             return if (this.ctx.diagnostics.errors_since(before) > 0) { TypeRef::invalid() } else { this.wait(id, "struct literal") };
         }
         this.bind_callable_bounds(template, &bound);
+        bound.take_defaults();
         if (has_defaults) {
             for (mut i: i64 = 0; i < bound.bindings.length(); i++) { bound.bind_slot(i, arena.inst_type_arg_at(by_default, i)); }
         }
         const inferred: TypeRef = this.bound_instance(named, &bound.bindings);
-        const built: TypeRef = if (inferred.is_valid()) { inferred } else { by_default };
+        const built: TypeRef = if (inferred.is_valid()) { inferred } else if (this.expected_instance(named, written, by_default).is_valid()) { by_default } else { named };
         match (StructShape::of(this.ctx, built)) {
             Option::Some(shape) => {
                 if (varies) { *positions = this.field_positions(path, values, &shape); }
@@ -640,7 +652,15 @@ implement struct BodyChecker {
         }
         match (&made.path) {
             Option::Some(path) => {
-                mut placed: TypeRef = this.ctx.type_resolver.resolve_written_base(this.program, this.owner, &path, &this.scope);
+                const through: Option<AliasUse> = this.through_alias(&path, &path.arguments);
+                mut written: WrittenArguments = WrittenArguments::none();
+                mut placed: TypeRef = match (through) {
+                    Option::Some(alias) => {
+                        written = alias.written.clone();
+                        if (alias.whole.is_valid()) { alias.whole } else { alias.named }
+                    }
+                    Option::None        => { this.ctx.type_resolver.resolve_written_base(this.program, this.owner, &path, &this.scope) }
+                };
                 if (!placed.is_valid()) { return this.wait(id, "new"); }
                 const span: SourceSpan = this.owner.expression(id).span;
                 const kind: TypeKind = this.ctx.type_arena.kind_of(this.template_or_own(placed));
@@ -659,7 +679,7 @@ implement struct BodyChecker {
                     }
                 }
                 if (this.ctx.generic_registry.is_template(placed)) {
-                    const instance: TypeRef = this.expected_instance(placed, &[], this.ctx.type_arena.pointer_pointee_of(expected));
+                    const instance: TypeRef = this.expected_instance(placed, &written, this.ctx.type_arena.pointer_pointee_of(expected));
                     if (instance.is_valid()) { placed = instance; }
                 }
                 if (names_variant && !this.is_variant(id, placed, path.relative[0].name)) { return TypeRef::invalid(); }

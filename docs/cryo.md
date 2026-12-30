@@ -1067,7 +1067,22 @@ type Callback        = (int) -> void;
 
 A function's parameter and return types written as aliases are the types they name, as everywhere else: a parameter `cb: Callback` is called as a function, and a call returning `Byte` takes the operators of `u8`. So two overloads whose parameters differ only by an alias and its target, `pick(x: u8)` and `pick(x: Byte)`, have one signature, and the second is a redefinition (`E0206`).
 
-A path through an alias names what the same path through its target names, type arguments included: with `type PI = Pl<i32>;`, `PI::plain(8)` is `Pl::<i32>::plain(8)`, and with `type Hue = Color;`, `Hue::Green` is `Color::Green`. An alias of an alias is followed. An alias with no parameters of its own fixes its target's arguments, so arguments written on it, `PI::<u8>::size()`, are too many and refused (`E0307`); a path with other arguments is written through the target, `Pl::<u8>::size()`. An alias of a type that is no named type (`Callback`) names no path. A path through an alias with parameters of its own, `StringResult::<i32>::Ok(1)` or `StringResult::Ok(1)`, is refused where it is written (`E0233`); the path is written through the type the alias names. So is a struct literal through one: with `type Keyed<T> = Pair<T, i64>;`, `Keyed::<boolean> { ... }` and `Keyed { ... }` are refused (`E0233`) and the literal is written `Pair::<boolean, i64> { ... }`, while a non-generic alias's literal, `Fixed { ... }` with `type Fixed = Pair<boolean, i64>;`, builds its target. Such an alias is a type like any other.
+A path through an alias names what the same path through its target names, type arguments included: with `type PI = Pl<i32>;`, `PI::plain(8)` is `Pl::<i32>::plain(8)`, and with `type Hue = Color;`, `Hue::Green` is `Color::Green`. An alias of an alias is followed. An alias with no parameters of its own fixes its target's arguments, so arguments written on it, `PI::<u8>::size()`, are too many and refused (`E0307`); a path with other arguments is written through the target, `Pl::<u8>::size()`. An alias of a type that has no members (`Callback`) names no path (`E0233`).
+
+**An alias with type parameters** is written in a path with its own arguments, and the path is the one through the type they make: with `type Pairs<K> = Stack<(K, i64)>;`, `Pairs::<string>::new()` is `Stack::<(string, i64)>::new()`. This holds for a method called or taken as a value, a variant, a struct literal and a pattern.
+
+```cryo
+type Keyed<T>  = Pair<T, i64>;
+type Pairs<K>  = Stack<(K, i64)>;
+type Maybe<T>  = Option<T>;
+
+mut pairs = Pairs::<string>::new();
+mut more: Pairs<string> = Pairs::new();          // by the type expected
+const flag = Keyed { first: true, second: 3 };   // by the fields: a `Pair<boolean, i64>`
+const some = Maybe::Some(4);                     // by what it holds
+```
+
+Its arguments may be left out, or one of them written `_`, where a path through the target could leave out its own ([section 4.2](#42-generic-functions)): they are found from the arguments, the fields or the type expected, beside what the alias itself says. So the numbers of `flag` above are an `i64`, and `const s: Stack<i32> = Pairs::new();` is a type mismatch (`E0200`). A parameter with a default that nothing else says is its default. What nothing says is refused with the alias's own parameters named (`E0307`), and so are too many or too few arguments.
 
 ### 2.9 Casting with `as`
 
@@ -3836,7 +3851,7 @@ function width(shape: &Shape) -> i32 {
 
 - Every field is named once, or the pattern ends with `..`. Leaving a field out without it is an error (`E0362`), so a field added to a struct shows each pattern that has to consider it. A field named twice is `E0356`, and one the struct does not have is `E0350`.
 - A field written alone always binds a new local, also where a constant has the same name. After `:`, a name that names a constant is that constant ([section 7.1](#71-pattern-forms)).
-- The struct is written without type arguments; they are those of the value. `This` names the struct inside its own `implement` block, and an alias of the struct may be written for it. A generic alias may not (`E0233`).
+- The struct is written without type arguments; they are those of the value. `This` names the struct inside its own `implement` block, and an alias of the struct may be written for it, one with type parameters too.
 - A private field is named only where it can be read (`E0353`). `..` covers the ones that cannot.
 - A value behind a reference or a pointer is taken apart in place, as an enum's is: a `mut` name changes the field it stands for, and a name that owns something cannot be given away (`E0453`). Neither can a field of a struct that implements `Drop`, whose `drop` runs over the whole value.
 - A union is not taken apart (`E0113`), since nothing in it says which field it holds.
