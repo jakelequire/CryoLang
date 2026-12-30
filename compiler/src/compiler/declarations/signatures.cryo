@@ -36,6 +36,7 @@ import compiler::types::{
     ResolutionContext, TemplateEntry, TraitChecker, TraitImplHead, Type, TypeKind, TypeRef, TypeSubstitution,
 };
 import compiler::names::{ DefId, IntrinsicKind, LangItem, SymbolStr };
+import std::core::mem;
 import std::fmt;
 
 /// A signature's types, resolved.
@@ -72,6 +73,21 @@ type struct MethodOwner {
     is_bounded:      boolean;
 }
 
+/// A method that a trait gives a body, which the implementation `implementation` does
+/// not take: a type it binds lacks a trait that the method asks of that.
+type struct LackedDefault {
+    implementation: OwnerId;
+    method:         OwnerId;
+}
+
+/// Those of what is declared so far.  An implementation declared later may give the type
+/// the trait, and the implementor the method with it.
+type struct LackedDefaults {
+    methods:  [LackedDefault] = [];
+    /// How many heads of implementations were there when they were last gone through.
+    of_heads: i64 = 0;
+}
+
 type struct SignatureDeclarations {
     /// Resolve the target of every alias of `items`; whether none was
     /// refused.  `waiting` counts those left for a later stage.
@@ -106,6 +122,7 @@ type struct SignatureDeclarations {
             SignatureDeclarations::functions(ctx, program, &items.groups[i], waiting);
             SignatureDeclarations::methods(ctx, program, &items.groups[i], waiting);
         }
+        SignatureDeclarations::take_lacked(ctx, program, waiting);
         return ctx.diagnostics.errors_since(snapshot) == 0;
     }
 
@@ -221,6 +238,30 @@ type struct SignatureDeclarations {
         }
         ctx.type_resolver.settle_alias_target(ctx.decl_index.type_of_def(owner.item.definition),
             target, name, owner.item.span);
+    }
+
+    /// Give each implementation declared before the methods of its trait that it lacked,
+    /// where the implementations declared since give a type it binds what they ask.
+    private static take_lacked(ctx: mut CompilationContext*, program: &HirProgram, waiting: mut i64*) -> void {
+        const is_unchanged: boolean = ctx.lacked_defaults.of_heads == ctx.heads.length();
+        ctx.lacked_defaults.of_heads = ctx.heads.length();
+        if (is_unchanged || ctx.lacked_defaults.methods.is_empty()) { return; }
+        mut lacked: [LackedDefault] = [];
+        mem::swap(&lacked, &ctx.lacked_defaults.methods);
+        for (each in lacked.iterate_references()) {
+            const owner: &HirOwner = program.owner(each.implementation);
+            match (&owner.item.kind) {
+                HirItemKind::Implementation(declared) => {
+                    const read: ImplementationHead = ImplementationHead::read(ctx, program, owner, &declared);
+                    mut taken: [OwnerId] = [];
+                    SignatureDeclarations::take_default(ctx, program, owner, &read, each.method, &taken);
+                    if (taken.is_empty()) { continue; }
+                    const methods: MethodOwner = SignatureDeclarations::implementation_owner(ctx, owner, &declared, &read);
+                    SignatureDeclarations::methods_of(ctx, program, &taken, &methods, waiting);
+                }
+                _                                     => { }
+            }
+        }
     }
 
     /// The functions of `group`, extern ones and intrinsics among them; two
@@ -463,7 +504,7 @@ type struct SignatureDeclarations {
             return;
         }
         mut defaults: [OwnerId] = [];
-        SignatureDeclarations::defaults_taken(ctx, program, declared, &read, &defaults);
+        SignatureDeclarations::defaults_taken(ctx, program, owner, declared, &read, &defaults);
         if (ctx.type_resolver.written_refused(program, owner, declared.target)) {
             defaults.append(&declared.methods);
             for (mut i: i64 = 0; i < defaults.length(); i++) {
@@ -528,45 +569,49 @@ type struct SignatureDeclarations {
         };
     }
 
-    /// The methods the implementation `declared`, whose head is `read`,
+    /// The methods the implementation `declared` of `owner`, whose head is `read`,
     /// takes from its trait, appended to `taken`: each the trait gives a
     /// body and the implementation does not write, but one bounded on an
     /// associated type (`where This::Item: Ord`) the implementation binds to
-    /// a type without the bound, which the type does not have.  One whose
-    /// signature a later stage answers is left out, and waits under its name
-    /// on the type; it is counted once, at the trait.
-    private static defaults_taken(ctx: mut CompilationContext*, program: &HirProgram, declared: &HirImplementation,
+    /// a type without the bound, which the type does not have, and which is
+    /// kept for when it is given that.
+    private static defaults_taken(ctx: mut CompilationContext*, program: &HirProgram, owner: &HirOwner, declared: &HirImplementation,
                                   read: &ImplementationHead, taken: mut &[OwnerId]) -> void {
-        mut offered: [OwnerId] = [];
-        SignatureDeclarations::defaults_offered(ctx, program, declared, read, &offered);
-        for (mut i: i64 = 0; i < offered.length(); i++) {
-            const owner: &HirOwner = program.owner(offered[i]);
-            match (&owner.item.kind) {
-                HirItemKind::Function(signature) => {
-                    if (SignatureDeclarations::waits(ctx, program, owner, &signature)) {
-                        ctx.decl_index.mark_method_signature_waiting(read.owner_type, owner.item.name);
-                    } else {
-                        taken.push(offered[i]);
-                    }
-                }
-                _ => { }
-            }
-        }
-    }
-
-    /// The same methods, those whose signature waits among them.
-    private static defaults_offered(ctx: mut CompilationContext*, program: &HirProgram, declared: &HirImplementation,
-                            read: &ImplementationHead, offered: mut &[OwnerId]) -> void {
         if (!read.implemented.is_valid()) { return; }
         match (program.owner_of(ctx.defs.table_key(read.implemented))) {
             Option::Some(id) => {
                 const members: &Slice<OwnerId> = program.owner(id).item.members();
                 for (mut i: i64 = 0; i < members.length(); i++) {
-                    if (SignatureDeclarations::takes_default(ctx, program, declared, read, members[i])) { offered.push(members[i]); }
+                    if (SignatureDeclarations::is_offered(ctx, program, declared, read, members[i])) { SignatureDeclarations::take_default(ctx, program, owner, read, members[i], taken); }
                 }
             }
             Option::None => { }
         }
+    }
+
+    /// Add `id`, a method that its trait offers the implementation `owner`, whose head is
+    /// `read`, to `taken` where the bounds of the method hold, else to those that
+    /// implementations lack.  One whose signature a later stage answers is left out, and
+    /// waits under its name on the type; it is counted once, at the trait.
+    private static take_default(ctx: mut CompilationContext*, program: &HirProgram, owner: &HirOwner, read: &ImplementationHead, id: OwnerId, taken: mut &[OwnerId]) -> void {
+        const method: &HirOwner = program.owner(id);
+        match (&method.item.kind) {
+            HirItemKind::Function(signature) => {
+                if (!SignatureDeclarations::member_bounds_hold(ctx, method, &signature, read)) {
+                    ctx.lacked_defaults.methods.push(LackedDefault { implementation: owner.id, method: id });
+                } else if (SignatureDeclarations::waits(ctx, program, method, &signature)) {
+                    ctx.decl_index.mark_method_signature_waiting(read.owner_type, method.item.name);
+                } else { taken.push(id); }
+            }
+            _                                => { }
+        }
+    }
+
+    /// Whether the trait of the implementation `declared`, whose head is `read`, gives the
+    /// method `id` a body that the implementation does not replace.
+    private static is_offered(ctx: mut CompilationContext*, program: &HirProgram, declared: &HirImplementation, read: &ImplementationHead, id: OwnerId) -> boolean {
+        const owner: &HirOwner = program.owner(id);
+        return read.owner_type.is_valid() && read.gives_every_parameter(ctx) && owner.has_body() && program.owner_named(&declared.methods, owner.item.name).is_none();
     }
 
     /// Whether the implementation `declared`, whose head is `read`, takes
@@ -574,9 +619,7 @@ type struct SignatureDeclarations {
     private static takes_default(ctx: mut CompilationContext*, program: &HirProgram, declared: &HirImplementation,
                                  read: &ImplementationHead, id: OwnerId) -> boolean {
         const owner: &HirOwner = program.owner(id);
-        if (!read.owner_type.is_valid() || !read.gives_every_parameter(ctx) || !owner.has_body()
-            || program.owner_named(&declared.methods, owner.item.name).is_some()) { return false; }
-        return match (&owner.item.kind) {
+        return SignatureDeclarations::is_offered(ctx, program, declared, read, id) && match (&owner.item.kind) {
             HirItemKind::Function(signature) => { SignatureDeclarations::member_bounds_hold(ctx, owner, &signature, read) }
             _                                => { false }
         };
