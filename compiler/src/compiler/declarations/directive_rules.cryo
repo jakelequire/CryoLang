@@ -42,8 +42,9 @@
 ///                                 platform gate, evaluated by ConfigGating;
 ///                                 <atom> is windows / linux / macos / unix or
 ///                                 `not(<atom>)`
-///   ![allow(name)] / ![warn(name)] / ![deny(name)] : lint level; each takes
-///                                 an optional `reason = "..."`
+///   ![allow(W0001)] / ![warn(W0001)] / ![deny(W0001)] : how the warnings
+///                                 named are reported of what it is on; each
+///                                 takes an optional `reason = "..."`
 ///   ![arch(name, dialect)] / ![clobber(...)] : `asm` block
 ///
 /// A directive of any other name warns (E0153) and has no effect.
@@ -51,11 +52,12 @@
 namespace compiler::declarations::directive_rules;
 
 import compiler::declarations::{ FunctionEffects, GlobalEffects, Inlining, LayoutEffects };
-import compiler::diag::{ Diagnostic, DiagnosticSnapshot, ErrorCode, find_best_candidate, SourceSpan, Suggestion };
+import compiler::diag::{ Diagnostic, DiagnosticSnapshot, ErrorCode, find_best_candidate, LintLevel, SourceSpan, Suggestion };
 import compiler::typeck::{ CompilationContext };
 import compiler::options::{ CompileMode };
 import compiler::ast::{ Directive, DirectiveArgument, DirectiveArgumentKind, DirectiveValue };
 import compiler::modules::{ ModulePath };
+import compiler::passes::{ LintScopes };
 import compiler::types::{ DeclarationIndex, OverloadId, Type, TypeKind, TypeRef };
 import compiler::names::{ DefId, LangItem };
 import std::collections::str::{ Str };
@@ -354,7 +356,7 @@ type struct DirectiveRules {
                 if (!this.takes_text(directive, "a string literal")) { return; }
                 this.placed(directive, target.is_function_or_method(), "function or method", target);
             }
-            "allow" | "warn" | "deny" => { this.lint_level(directive); }
+            "allow" | "warn" | "deny" => { LintScopes::check(directive, this.ctx.diagnostics); }
             "arch"                    => { this.architecture(directive); }
             "clobber" => {
                 if (directive.arguments.is_empty()) {
@@ -529,55 +531,6 @@ type struct DirectiveRules {
         };
     }
 
-    /// `![allow(lint, ..., reason = "...")]`: lint names, and at most one
-    /// reason.  A lint name is checked against no list, so one the compiler
-    /// does not know is accepted and does nothing.
-    private lint_level(&this, directive: &Directive) -> void {
-        const name: string = directive.name.as_string();
-        if (directive.arguments.is_empty()) {
-            this.takes(directive, 1);
-            return;
-        }
-        mut lints: i64 = 0;
-        mut reasons: i64 = 0;
-        for (mut i: i64 = 0; i < directive.arguments.length(); i++) {
-            const argument: &DirectiveArgument = &directive.arguments[i];
-            match (&argument.kind) {
-                DirectiveArgumentKind::Keyed(key, value) => {
-                    if (key != "reason") {
-                        this.bad_argument(argument.span, fmt::format(
-                            "directive `![%s]`: unknown key `%s` (the only key is `reason`)", name, key));
-                        continue;
-                    }
-                    reasons += 1;
-                    match (&value) {
-                        DirectiveValue::Text(reason) => {
-                            if (Str::new(reason).trim().is_empty()) {
-                                this.bad_argument(argument.span, fmt::format(
-                                    "directive `![%s]`: `reason` is empty; say why the lint does not apply here", name));
-                            }
-                        }
-                        _ => {
-                            this.bad_argument(argument.span, fmt::format(
-                                "directive `![%s]`: `reason` must be a string literal", name));
-                        }
-                    }
-                }
-                _ => {
-                    if (argument.identifier().is_some()) {
-                        lints += 1;
-                    } else {
-                        this.argument_must_be(directive, i, "a lint name or `reason = \"...\"`");
-                    }
-                }
-            }
-        }
-        if (lints == 0) { this.bad_argument(directive.span, fmt::format("directive `![%s]` names no lint", name)); }
-        if (reasons > 1) {
-            this.bad_argument(directive.span, fmt::format("directive `![%s]` carries %lld reasons; write one", name, reasons));
-        }
-    }
-
     /// The architecture's own name is the assembler's to refuse.
     private architecture(&this, directive: &Directive) -> void {
         if (!this.takes(directive, 2)) { return; }
@@ -708,11 +661,12 @@ type struct DirectiveRules {
 
     /// What `directive` asks of a trait's method, whose body `has_body` when
     /// the trait gives a default one.  The body takes `![caller_location]`,
-    /// which each implementation's copy of it carries; no other directive
-    /// but `![language]` has an effect there, so one is refused.
+    /// which each implementation's copy of it carries.  Of the others only
+    /// `![language]`, `![deprecated]` and the levels of warnings have an effect
+    /// there, so one is refused.
     private trait_method(&this, directive: &Directive, method: &DirectedFunction, has_body: boolean,
                          effects: mut &FunctionEffects) -> void {
-        if (directive.is("language")) {
+        if (directive.is("language") || directive.is("deprecated") || LintLevel::given_by(directive.name.as_string()).is_some()) {
             this.check(directive, DirectiveTarget::TraitMethod);
             return;
         }
@@ -733,13 +687,13 @@ type struct DirectiveRules {
             return;
         }
         this.misplaced(directive, fmt::format(
-            "directive `![%s]` does not apply to a trait method; a trait's methods take only `![language]`, and a default body `![caller_location]`",
+            "directive `![%s]` does not apply to a trait method; a trait's methods take only `![language]`, `![deprecated]`, `![allow]`, `![warn]` and `![deny]`, and a default body `![caller_location]`",
             name), f"remove the misplaced `![{name}]` directive");
     }
 
-    /// Refuse `directive` on an enum's variant unless it is `![language]`.
+    /// Refuse `directive` on an enum's variant unless it is `![language]` or `![deprecated]`.
     private variant(&this, directive: &Directive) -> void {
-        if (directive.is("language")) {
+        if (directive.is("language") || directive.is("deprecated")) {
             this.check(directive, DirectiveTarget::Variant);
             return;
         }
@@ -749,7 +703,7 @@ type struct DirectiveRules {
             return;
         }
         this.misplaced(directive,
-            fmt::format("directive `![%s]` does not apply to an enum variant; a variant takes only `![language]`", name),
+            fmt::format("directive `![%s]` does not apply to an enum variant; a variant takes only `![language]` and `![deprecated]`", name),
             f"remove the misplaced `![{name}]` directive");
     }
 

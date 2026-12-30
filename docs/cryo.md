@@ -7548,13 +7548,13 @@ type struct Gauge {
 | `![inline]`                                               | function, method                   | Every call is inlined, at every optimization level and across modules: a module calling the function compiles its own copy of the body, which is discarded once inlined, and the defining module keeps the one definition. A generic function's instances are inlined the same way.                                                                                                                                            |
 | `![noinline]`                                             | function, method                   | The function is never inlined.                                                                                                                                                                                                                                                                                                                                                                                                  |
 | `![caller_location]`                                      | function, method, trait method with a default body | `location()` in the body is the place of the call ([section 4.5](#45-intrinsic-functions)). The function cannot be taken as a value, and cannot be variadic or `async`. On a trait method it marks the default body, which every implementation taking the default takes with it.                                                                                                                                                                                                                                                                                 |
-| `![deprecated]` / `![deprecated("msg")]`                  | any decl                           | Marks a declaration as deprecated. *Parsed and validated; use-site warnings are not yet emitted.*                                                                                                                                                                                                                                                                                                                               |
+| `![deprecated]` / `![deprecated("msg")]`                  | any decl, field, enum variant, trait method | Whatever names it is warned of (`W0028`), with the message where there is one: `![deprecated("use `load`")]`. See [section 16.9](#169-warnings-and-their-levels). |
 | `![symbol("name")]`                                       | extern fn / method / fn definition | Override the linker symbol: Cryo callers use the declared name while the symbol emitted / resolved at link time is `name`. On an extern decl or body-less method it renames the *imported* symbol; on a function *definition* it renames the *emitted* symbol. Used by the C++ binding generator to pin a decl to its Itanium-mangled symbol.                                                                                   |
 | `![no_mangle]`                                            | function / method                  | Emit the definition under its bare declared identifier instead of the mangled `C$…` symbol, so it can be linked from C (or serve as a runtime lang-item) without a wrapper; Cryo code in any module calls it by that symbol. The preferred unmangling directive; `![symbol("name")]` is for the *rename* case.                                                                                                                                                                   |
 | `![weak]`                                                 | function / method                  | A definition of the same link name in another module replaces this one: its body is left out of the program, and every call runs the other. Alone, it is emitted with weak linkage (and an any-selection COMDAT), so on Linux a C object's definition overrides it too; on Windows the two collide at the link. For user-overridable runtime symbols (allocator, panic hook).                                                                                                                                                                                                                                               |
 | `![section("name")]`                                      | function / method                  | Place the emitted symbol in object-file section `name`.                                                                                                                                                                                                                                                                                                                                                                         |
 | `![naked]`                                                | function                           | Emit no prologue/epilogue (sets LLVM's `naked` attribute); the body must be a single `asm { … }` block that provides its own `ret`/`jmp`/exit. For a freestanding `_start` and other raw entry points. A non-`asm` body is an error (`E0151`).                                                                                                                                                                                  |
-| `![allow(name)]` / `![warn(name)]` / `![deny(name)]`      | any decl                           | Intended to adjust a named lint's level. *Parsed and validated; lint-level adjustment is not yet implemented.* Each takes at most one `reason = "..."`, a non-empty string; a lint name is not checked, so an unknown one is accepted.                                                                                                                                                                                       |
+| `![allow(W0001)]` / `![warn(W0001)]` / `![deny(W0001)]`   | any decl, file, block              | Say how the warnings named are reported of what is in it: not at all, as warnings, or as errors. Each takes at most one `reason = "..."`, a non-empty string. See [section 16.9](#169-warnings-and-their-levels). |
 | `![implicit]`                                             | function / method                  | Two roles. On a **generic** function or method it lets a call omit the generic type arguments: the compiler recovers them by unifying the declared return type against the call's *expected* type (the type of the `const x: T = ...` it initialises). Every type parameter must appear in the return type. A call with no expected type reports `E0307`; write the arguments explicitly (`f::<T>(...)`) there. Used by `VariadicArguments::next` so `const n: i64 = va.next()` reads cleanly. On a **non-generic** function or static method of one parameter it makes the function a *converter*: a value of the parameter's type is converted to the return type where that type is declared. See [section 16.1.1](#1611-implicit-converters). |
 | `![config(<atom>)]` / `![target(<atom>)]` / `![<atom>]`   | any decl, `static_assert`, block, asm block | Platform / build-flavor gate. `<atom>` is `windows`, `linux`, `macos`, `unix`, or `not(<atom>)`. The bare-atom form (`![windows]`) is sugar for `![config(windows)]`. The decl, `static_assert`, block or `asm` block is stripped from the AST when the gate doesn't match. A field or a variant takes none (`E0151`).                                                                                                                            |
 | `![repr(C)]` / `![repr(packed)]` / `![repr(transparent)]` | struct / union / enum              | Memory layout control. See [section 16.3](#163-memory-layout).                                                                                                                                                                                                                                                                                                                                                                  |
@@ -7565,7 +7565,7 @@ type struct Gauge {
 | `![must_use]`                                             | function / method / struct / union / enum | The value must be read. A statement that discards a value of the type, or the value the function or method returns, warns (`W0017`). A value bound to a name, assigned, returned, passed on, matched, or produced as the value of a `match` expression's arm is read. Where a `?` after the call would return its error from the function, the warning shows the call with one. To discard one on purpose, bind it to `_` with its type: `const _: Token = make_token();`. Takes no arguments. |
 | `![json(rename = "key", skip, default, skip_none)]`       | field                              | Adjusts the field's member in a derived `ToValue` / `FromValue`: its key, left out entirely, read as `default()` when absent, left out when it writes `null`. See [section 10.8](#108-derived-implementations-with-). An unknown option is `E0152`. |
 
-A method declared in a trait body takes `![language]` and no other directive (`E0151`), and a directive written above an associated type is refused (`E0151`). An enum variant takes `![language]` and no other directive (`E0151`).
+A method declared in a trait body takes `![language]`, `![deprecated]`, `![allow]`, `![warn]` and `![deny]`, and `![caller_location]` where it has a default body; any other directive is refused there (`E0151`), and so is each written above an associated type. An enum variant takes `![language]` and `![deprecated]` and no other directive (`E0151`).
 
 #### 16.1.1 Implicit Converters
 
@@ -8410,6 +8410,53 @@ function greet() -> i32 { return 1; }
 ```
 
 Leave the attribute off what is made from the list, or give it another one. Two pieces of code may each ask for one attribute and declare something with another; where each adds to what the other one asks for, no order gives both the whole list, and that is refused too.
+
+### 16.9 Warnings and Their Levels
+
+`![deprecated]` on a declaration, a field or an enum variant says that a program should not use it any more. Each place that names it is warned of (`W0028`), with what the attribute says and where it is written:
+
+```cryo
+![deprecated("use `load`")]
+function read_all(path: string) -> i32 { return load(path); }
+
+function load(path: string) -> i32 { return path.length() as i32; }
+
+function main() -> i32 {
+    return read_all("") - load("");     // warning[W0028]: function `read_all` is deprecated: use `load`
+}
+```
+
+Among several functions with one name, only a call of the one that has the attribute is warned of. An `import` is not, nor is a use inside something that is deprecated itself, such as a method of a deprecated type. Code of another package is warned of when that package is built.
+
+Every warning has a code, which its message starts with. Three attributes say how the warnings they name are reported in what they are written on:
+
+| Attribute         | What becomes of the warning                                                    |
+| ----------------- | ------------------------------------------------------------------------------ |
+| `![allow(W0028)]` | Nothing is said, and `-Werror` does not count it.                              |
+| `![warn(W0028)]`  | It is a warning, where an attribute around this one says otherwise.            |
+| `![deny(W0028)]`  | It is an error, and says which attribute makes it one.                         |
+
+They stand on a declaration, on a block, or on the `namespace` line for the whole file, and the innermost one that names the warning decides. Each names one code or several, and may say why:
+
+```cryo
+![deny(W0001, W0017)]
+namespace Parser;
+
+![allow(W0028, reason = "kept for programs of the first version")]
+function first_version() -> i32 { return old_total(); }
+
+![deprecated]
+function old_total() -> i32 { return 0; }
+
+function main() -> i32 {
+    ![allow(W0001)] {
+        const unused: i32 = 1;
+    }
+    return first_version();
+}
+```
+
+What a macro pastes is first held to what is written around the macro, and then to what is written around its call. `-Werror` and `-Werror=W0028` ([section 24](#24-command-line-interface)) make errors of the warnings that are left, those under `![warn]` too. A name that is not the code of a warning is refused (`E0152`), the code of an error too: no attribute changes an error.
 
 ---
 

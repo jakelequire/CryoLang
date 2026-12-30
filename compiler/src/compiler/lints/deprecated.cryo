@@ -1,0 +1,403 @@
+/// The uses of what is marked `![deprecated]` (W0028): each place where the
+/// package being built names it.
+///
+/// What is deprecated itself, and what belongs to it, may use what is.  An
+/// `import` is not a use, nor is code that the compiler makes where the program
+/// names nothing.
+
+namespace compiler::lints::deprecated;
+
+import compiler::ast::{ Directive };
+import compiler::diag::{ SourceSpan };
+import compiler::hir::{
+    HirAttribute, HirBound, HirExpressionId, HirExpressionKind, HirField, HirFieldValue, HirItemKind, HirOrigin, HirOwner, HirPath, HirPatternKind, HirProgram,
+    HirTraitReference, HirTypeKind, OwnerId,
+};
+import compiler::lints::{ LintWarnings };
+import compiler::modules::{ ModuleOrigin };
+import compiler::names::{ DefId, DefKey, DefKind, ResBase };
+import compiler::typeck::{ BodyChecker, CompilationContext, MemberAnswer, PatternAnswer, TypeckResults };
+import compiler::types::{ TypeKind, TypeRef };
+import std::alloc::allocator::{ GlobalAllocator };
+import std::collections::hashmap::{ HashMap };
+import std::core::hash::{ FnvHasher };
+
+/// Something that is deprecated.
+type struct Deprecated {
+    /// What it is, "function" say, and its name.
+    shown: String;
+    /// What its attribute says; empty where it says nothing.
+    said:  string;
+    /// The attribute.
+    given: SourceSpan;
+}
+
+/// The deprecated fields of a type, by their positions.
+type struct DeprecatedField {
+    position: i64;
+    of_field: Deprecated;
+}
+
+type struct DeprecatedUses {
+    ctx:      mut CompilationContext*;
+    program:  &HirProgram;
+    /// Every declaration that is, but for fields.
+    items:    HashMap<DefKey, Deprecated, GlobalAllocator, FnvHasher>;
+    /// Those of each struct and union that has any.
+    fields:   HashMap<DefKey, [DeprecatedField], GlobalAllocator, FnvHasher>;
+
+    /// Warn of the uses in the modules of the package, once every body is checked.
+    static run(ctx: mut CompilationContext*, program: &HirProgram) -> void {
+        mut lint: DeprecatedUses = DeprecatedUses {
+            ctx: ctx, program: program, items: HashMap::<DefKey, Deprecated, GlobalAllocator, FnvHasher>::new(),
+            fields: HashMap::<DefKey, [DeprecatedField], GlobalAllocator, FnvHasher>::new(),
+        };
+        for (module_ in program.modules().iterate_references()) {
+            for (id in module_.items.iterate_references()) { lint.collect(program.owner(*id)); }
+        }
+        if (lint.items.is_empty() && lint.fields.is_empty()) { return; }
+        for (used in ctx.names.aliases_named.iterate_references()) {
+            lint.use_of(used.alias, used.span);
+        }
+        for (module_ in program.modules().iterate_references()) {
+            if (!lint.is_local(module_.index as i64)) { continue; }
+            for (id in module_.items.iterate_references()) { lint.item(program.owner(*id)); }
+        }
+        for (id in program.written_owners().iterate_references()) {
+            const owner: &HirOwner = program.owner(*id);
+            if (owner.is_of_instance && lint.is_local(owner.module_index as i64)) { lint.owner(owner); }
+        }
+    }
+
+    private is_local(&this, module_: i64) -> boolean {
+        return this.ctx.module_graph.get_module(module_).origin == ModuleOrigin::Local;
+    }
+
+    // ---- What is deprecated ----
+
+    /// Note `owner`, and what it holds, where it is deprecated.
+    private collect(mut &this, owner: &HirOwner) -> void {
+        this.collect_item(owner);
+        const members: &Slice<OwnerId> = owner.item.members();
+        for (mut i: i64 = 0; i < members.length(); i++) { this.collect_item(this.program.owner(members[i])); }
+        match (&owner.item.kind) {
+            HirItemKind::Struct(declared) | HirItemKind::Union(declared) => { this.collect_fields(owner.item.definition, &declared.fields); }
+            HirItemKind::Enum(declared)                                  => {
+                for (variant in declared.variants.iterate_references()) {
+                    this.collect_definition(variant.definition, "variant", &variant.directives);
+                }
+            }
+            _ => { }
+        }
+    }
+
+    private collect_item(mut &this, owner: &HirOwner) -> void {
+        this.collect_definition(owner.item.definition, this.kind_of(owner), &owner.item.directives);
+    }
+
+    /// What `owner` declares, as a message names it.
+    private kind_of(&this, owner: &HirOwner) -> string {
+        return match (&owner.item.kind) {
+            HirItemKind::Function(signature) if (signature.is_constant)                      => { "constant" }
+            HirItemKind::Function(_) if (this.is_type(this.holder(owner.item.definition)))  => { "method" }
+            HirItemKind::Struct(_)     => { "struct" }
+            HirItemKind::Union(_)      => { "union" }
+            HirItemKind::Enum(_)       => { "enum" }
+            HirItemKind::Trait(_)      => { "trait" }
+            HirItemKind::TypeAlias(_)  => { "type" }
+            HirItemKind::Global(value) => { if (value.mutable) { "variable" } else { "constant" } }
+            HirItemKind::Macro(_)      => { "macro" }
+            _                          => { "function" }
+        };
+    }
+
+    /// What `definition` is declared in.
+    private holder(&this, definition: DefId) -> DefId { return this.ctx.defs.parent_of(definition); }
+
+    private is_type(&this, definition: DefId) -> boolean { return definition.is_valid() && this.ctx.defs.kind_of(definition) == DefKind::Type; }
+
+    private collect_definition(mut &this, definition: DefId, kind: string, directives: &[Directive]) -> void {
+        if (!definition.is_valid()) { return; }
+        match (DeprecatedUses::marked(directives)) {
+            Option::Some(directive) => {
+                this.items.insert(this.ctx.defs.table_key(definition), Deprecated { shown: f"{kind} `{this.named(definition)}`", said: directive.sole_text().unwrap_or(""), given: directive.span });
+            }
+            Option::None => { }
+        }
+    }
+
+    private collect_fields(mut &this, definition: DefId, fields: &[HirField]) -> void {
+        mut found: [DeprecatedField] = [];
+        for (mut i: i64 = 0; i < fields.length(); i++) {
+            match (DeprecatedUses::marked(&fields[i].directives)) {
+                Option::Some(directive) => {
+                    const shown: String = f"field `{this.named(definition)}.{this.ctx.resolve_str(fields[i].name)}`";
+                    found.push(DeprecatedField { position: i, of_field: Deprecated { shown: shown, said: directive.sole_text().unwrap_or(""), given: directive.span } });
+                }
+                Option::None => { }
+            }
+        }
+        if (!found.is_empty()) { this.fields.insert(this.ctx.defs.table_key(definition), found); }
+    }
+
+    private static marked(directives: &[Directive]) -> Option<&Directive> {
+        for (directive in directives.iterate_references()) { if (directive.is("deprecated")) { return Option::Some(directive); } }
+        return Option::None;
+    }
+
+    /// `definition` as a message names it: a member with the type it is of.
+    private named(&this, definition: DefId) -> String {
+        const name: string = this.ctx.intern_table.shown(this.ctx.defs.leaf_of(definition));
+        const holder: DefId = this.holder(definition);
+        return if (this.is_type(holder)) { f"{this.ctx.intern_table.shown(this.ctx.defs.leaf_of(holder))}::{name}" } else { String::from(name) };
+    }
+
+    private is_deprecated(&this, definition: DefId) -> boolean {
+        return definition.is_valid() && this.items.contains_key(&this.ctx.defs.table_key(definition));
+    }
+
+    // ---- Where it is used ----
+
+    /// Warn of the uses in `owner` and in its members.
+    private item(&this, owner: &HirOwner) -> void {
+        if (owner.item.is_former_type() || this.is_deprecated(owner.item.definition)) { return; }
+        match (&owner.item.kind) {
+            HirItemKind::Implementation(made) => { if (this.is_deprecated(owner.named_definition(made.target))) { return; } }
+            _                                 => { }
+        }
+        this.versions(owner);
+        const members: &Slice<OwnerId> = owner.item.members();
+        for (mut i: i64 = 0; i < members.length(); i++) {
+            const member: &HirOwner = this.program.owner(members[i]);
+            if (!this.is_deprecated(member.item.definition)) { this.versions(member); }
+        }
+    }
+
+    /// Warn of the uses in `owner`, and in what it is for each set of types it is
+    /// used at where that is not one and the same.
+    private versions(&this, owner: &HirOwner) -> void {
+        this.owner(owner);
+        if (!BodyChecker::has_versions(this.ctx, this.program, owner, Option::None)) { return; }
+        for (version in this.ctx.versions.versions_of(owner.id).iterate_references()) { this.owner(this.program.owner(*version)); }
+    }
+
+    private owner(&this, owner: &HirOwner) -> void {
+        if (owner.origin == HirOrigin::Generated) { return; }
+        this.declaration(owner);
+        for (mut i: i64 = 0; i < owner.types.length(); i++) {
+            match (&owner.types[i].kind) {
+                HirTypeKind::Path(path) => { this.base_of(&path); }
+                _                       => { }
+            }
+        }
+        match (this.ctx.checked_bodies.of(owner.id)) {
+            Option::Some(results) => { this.body(owner, results); }
+            Option::None          => { }
+        }
+    }
+
+    /// Warn of what the head of `owner` names beside types: traits and attributes.
+    private declaration(&this, owner: &HirOwner) -> void {
+        this.attributes(&owner.item.attributes);
+        match (&owner.item.kind) {
+            HirItemKind::Function(signature) => { this.bounds(&signature.bounds); }
+            HirItemKind::Struct(declared) | HirItemKind::Union(declared) => {
+                this.bounds(&declared.bounds);
+                for (field in declared.fields.iterate_references()) { this.attributes(&field.attributes); }
+            }
+            HirItemKind::Enum(declared) => {
+                this.bounds(&declared.bounds);
+                for (variant in declared.variants.iterate_references()) { this.attributes(&variant.attributes); }
+            }
+            HirItemKind::Trait(declared)      => { this.traits(&declared.bases); }
+            HirItemKind::Implementation(made) => {
+                this.bounds(&made.bounds);
+                match (&made.implemented) {
+                    Option::Some(implemented) => { this.use_of(implemented.definition, implemented.span); }
+                    Option::None              => { }
+                }
+            }
+            _ => { }
+        }
+    }
+
+    private attributes(&this, attributes: &[HirAttribute]) -> void {
+        for (written in attributes.iterate_references()) { this.use_of(written.attribute, written.span); }
+    }
+
+    private bounds(&this, bounds: &[HirBound]) -> void {
+        for (bound in bounds.iterate_references()) { this.traits(&bound.traits); }
+    }
+
+    private traits(&this, traits: &[HirTraitReference]) -> void {
+        for (named in traits.iterate_references()) { this.use_of(named.definition, named.span); }
+    }
+
+    /// Warn of what the body of `owner` names.
+    private body(&this, owner: &HirOwner, results: &TypeckResults) -> void {
+        for (mut i: i64 = 0; i < owner.expressions.length(); i++) {
+            const id: HirExpressionId = HirExpressionId { index: i as u32 };
+            const span: SourceSpan = owner.expressions[i].span;
+            match (&owner.expressions[i].kind) {
+                HirExpressionKind::Path(path) | HirExpressionKind::QualifiedPath(path, _) => { this.path(id, &path, results); }
+                HirExpressionKind::Struct(path, values) => {
+                    this.base_of(&path);
+                    this.values(owner, id, &values, results);
+                }
+                HirExpressionKind::Member(object, name) => { this.member(owner, id, object, name.span, results); }
+                HirExpressionKind::MethodCall(call)     => {
+                    if (owner.expressions[i].origin == HirOrigin::Written) { this.called(id, call.method.span, results); }
+                    this.member(owner, id, call.receiver, call.method.span, results);
+                }
+                HirExpressionKind::Site(site) => {
+                    match (results.pasted.get_reference(&id.index)) {
+                        Option::Some(pasted) => { this.use_of(site.macros[pasted.called].definition, site.callee); }
+                        Option::None         => { }
+                    }
+                }
+                HirExpressionKind::Unary(_, _) | HirExpressionKind::Binary(_, _, _) | HirExpressionKind::AssignWith(_, _, _) | HirExpressionKind::Index(_, _)
+                | HirExpressionKind::Dereference(_) => { this.called(id, span, results); }
+                _ => { }
+            }
+        }
+        for (mut i: i64 = 0; i < owner.patterns.length(); i++) { this.pattern(owner, i, results); }
+        for (arm in results.narrowed.iterate_references()) { this.body(owner, &arm.results); }
+    }
+
+    /// Warn of the type or the item that the first part of `path` names.
+    private base_of(&this, path: &HirPath) -> void {
+        match (path.base) {
+            ResBase::Def(definition) => { this.use_of(definition, path.name_span); }
+            _                        => { }
+        }
+    }
+
+    /// Warn of what `path`, the expression `id`, names.  Which of several functions
+    /// it is, the check says.
+    private path(&this, id: HirExpressionId, path: &HirPath, results: &TypeckResults) -> void {
+        const last: SourceSpan = if (path.relative.is_empty()) { path.name_span } else { path.relative[path.relative.length() - 1].span };
+        const is_function: boolean = results.functions.contains_key(&id.index);
+        if (!is_function || !path.relative.is_empty()) { this.base_of(path); }
+        this.called(id, last, results);
+        match (results.members.get(&id.index)) {
+            Option::Some(MemberAnswer::Constant(definition)) => { this.use_of(definition, last); }
+            Option::Some(MemberAnswer::Variant(position))    => {
+                match (path.base) {
+                    ResBase::Def(definition) => { this.variant(definition, position, last); }
+                    _                        => { }
+                }
+            }
+            _ => { }
+        }
+    }
+
+    /// Warn of the function that the expression `id` calls or names, at `span`.
+    private called(&this, id: HirExpressionId, span: SourceSpan, results: &TypeckResults) -> void {
+        match (results.functions.get(&id.index)) {
+            Option::Some(function_) => { this.use_of(function_.definition(this.ctx), span); }
+            Option::None            => { }
+        }
+    }
+
+    /// Warn of the field of `object`, named at `span`, that the expression `id` reads.
+    private member(&this, owner: &HirOwner, id: HirExpressionId, object: HirExpressionId, span: SourceSpan, results: &TypeckResults) -> void {
+        if (this.fields.is_empty()) { return; }
+        match (results.members.get(&id.index)) {
+            Option::Some(MemberAnswer::Field(position)) => { this.field(this.holder_of(results.adjusted_type(object)), position, span); }
+            _                                           => { }
+        }
+    }
+
+    /// Warn of the fields that the struct literal `id` gives `values`.
+    private values(&this, owner: &HirOwner, id: HirExpressionId, values: &[HirFieldValue], results: &TypeckResults) -> void {
+        if (this.fields.is_empty()) { return; }
+        const holder: DefId = this.holder_of(results.expressions[id.index as i64]);
+        for (value in values.iterate_references()) {
+            match (results.given_to.get(&value.value.index)) {
+                Option::Some(position) => { this.field(holder, position, value.span); }
+                Option::None           => { }
+            }
+        }
+    }
+
+    /// Warn of what the pattern at `at` names.
+    private pattern(&this, owner: &HirOwner, at: i64, results: &TypeckResults) -> void {
+        const answer: &PatternAnswer = match (results.patterns.get_reference(&(at as u32))) {
+            Option::Some(found) => { found }
+            Option::None        => { return; }
+        };
+        match (&owner.patterns[at].kind) {
+            HirPatternKind::Constant(path) | HirPatternKind::Variant(path, _) => {
+                this.base_of(&path);
+                const last: SourceSpan = if (path.relative.is_empty()) { path.name_span } else { path.relative[path.relative.length() - 1].span };
+                match (answer.named) {
+                    Option::Some(MemberAnswer::Variant(position))    => { this.variant(this.holder_of(answer.value), position, last); }
+                    Option::Some(MemberAnswer::Constant(definition)) => { this.use_of(definition, last); }
+                    _                                                => { }
+                }
+                match (&answer.held) {
+                    Option::Some(held) => { this.use_of(held.called.definition(this.ctx), last); }
+                    Option::None       => { }
+                }
+            }
+            HirPatternKind::Struct(path, fields, _) => {
+                this.base_of(&path);
+                if (this.fields.is_empty()) { return; }
+                for (taken in fields.iterate_references()) {
+                    match (results.patterns.get_reference(&taken.pattern.index)) {
+                        Option::Some(found) if (found.field.is_some()) => { this.field(this.holder_of(answer.value), found.field.unwrap(), taken.span); }
+                        _                                              => { }
+                    }
+                }
+            }
+            _ => { }
+        }
+    }
+
+    /// The type whose members a value of type `given` has: that of what it is an
+    /// address of.
+    private holder_of(&this, given: TypeRef) -> DefId {
+        mut held: TypeRef = given;
+        while (this.ctx.type_arena.kind_of(held) == TypeKind::Reference || this.ctx.type_arena.kind_of(held) == TypeKind::Pointer) {
+            held = this.ctx.type_arena.pointee_of(held);
+        }
+        return if (held.is_valid()) { this.ctx.decl_index.def_of(held, this.ctx.type_arena) } else { DefId::invalid() };
+    }
+
+    private variant(&this, holder: DefId, position: i64, span: SourceSpan) -> void {
+        if (!holder.is_valid()) { return; }
+        match (this.program.owner_of(this.ctx.defs.table_key(holder))) {
+            Option::Some(owner) => {
+                match (&this.program.owner(owner).item.kind) {
+                    HirItemKind::Enum(declared) if (position < declared.variants.length()) => { this.use_of(declared.variants[position].definition, span); }
+                    _                                                                      => { }
+                }
+            }
+            Option::None => { }
+        }
+    }
+
+    private field(&this, holder: DefId, position: i64, span: SourceSpan) -> void {
+        if (!holder.is_valid()) { return; }
+        match (this.fields.get_reference(&this.ctx.defs.table_key(holder))) {
+            Option::Some(fields) => {
+                for (field in fields.iterate_references()) { if (field.position == position) { this.warn(&field.of_field, span); } }
+            }
+            Option::None => { }
+        }
+    }
+
+    /// Warn of `definition`, named at `span`, where it is deprecated.
+    private use_of(&this, definition: DefId, span: SourceSpan) -> void {
+        if (!definition.is_valid()) { return; }
+        match (this.items.get_reference(&this.ctx.defs.table_key(definition))) {
+            Option::Some(found) => { this.warn(found, span); }
+            Option::None        => { }
+        }
+    }
+
+    /// Warn (W0028) of `used`, named at `span`.
+    private warn(&this, used: &Deprecated, span: SourceSpan) -> void {
+        if (span.has_location()) { LintWarnings { ctx: this.ctx }.deprecated(used.shown.as_str(), used.said, span, used.given); }
+    }
+}
