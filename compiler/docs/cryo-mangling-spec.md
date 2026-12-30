@@ -137,8 +137,9 @@ function such a table holds for a function type calls the function the value's
 address leads to; it is internal to the table's module and named `__cryo.table.`
 followed by the table's symbol.
 
-An object that requires `Send` has the table of the object that does not. In a
-type it has the argument `N$L4Send$G` before its trait: `virtual &Shape` is
+An object that requires `Send` or `Sync` has the table of the object that does
+not. In a type it has the argument `N$L4Send$G`, then `N$L4Sync$G`, for each of
+the two it requires before its trait: `virtual &Shape` is
 `N$L10VirtualRef$LN$L4Main.5Shape$G$G$G`, and the one that requires `Send` too is
 `N$L10VirtualRef$LN$L4Send$G_N$L4Main.5Shape$G$G$G`.
 

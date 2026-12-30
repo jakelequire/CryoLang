@@ -1,0 +1,188 @@
+///! HTTP handlers that are closures using outside variables: a router's
+///! routes and fallbacks, `HttpServer::new`, `HttpServer.with_ready` and
+///! `Http2Server.serve_one`.
+///!
+///! Each handler shares a counter with its test, so the count says that it is
+///! the closure that ran, and as often as it was asked.  What a handler owns
+///! is released once, with the router or the server that has it: the counter
+///! is shared by its test alone afterwards.
+
+![config(testing)]
+namespace CryoTests::Tests::Stdlib::HttpHandlersUseWhatIsAroundThem;
+
+import std::alloc::arc::{ Arc };
+import std::core::mem;
+import std::core::result::{ Result };
+import std::collections::string::{ String };
+import std::io::error::{ IoError };
+import std::net::address::socket_address::{ SocketAddress };
+import std::net::socket::tcp::{ TcpListener };
+import std::net::http::client::{ Client };
+import std::net::http::method::{ Method };
+import std::net::http::request::{ Request };
+import std::net::http::response::{ Response };
+import std::net::http::router::{ RouteKind, Router };
+import std::net::http::server::{ HttpServer };
+import std::net::http::status::{ StatusCode };
+import std::net::http2::server::{ Http2Server };
+import std::core::pair::{ Pair };
+import std::net::address::url::{ Url };
+import std::sync::atomic::{ Atomic, MemoryOrder };
+import std::test::error::{ TestError };
+import std::test::assert::{ bail, expect_equal };
+import std::future::combinator::{ Futures, Selected };
+import std::future::executor::{ Executor };
+
+type Count = Arc<Atomic<i64>>;
+
+function count_from(start: i64) -> Count { return Arc::new(Atomic::<i64>::new(start)); }
+function seen(count: &Count) -> i64 { return count.load(MemoryOrder::SeqCst); }
+function add(count: &Count, amount: i64) -> void { count.fetch_add(amount, MemoryOrder::SeqCst); }
+
+/// The body `router` answers a request with, as text.
+function answer(router: &Router, method: Method, path: string) -> String {
+    const response: Response = router.dispatch(Request::new(method, path));
+    return f"{response.status.as_u16()} {response.body.length()}";
+}
+
+![test]
+function a_router_calls_the_closures_it_is_given() -> Result<(), TestError> {
+    const count: Count = count_from(0);
+    {
+        mut router: Router = Router::new();
+        const a: Count = count.clone();
+        const greeting: String = f"hello {7}";
+        router.get("/a", move (req: Request) -> Response { add(&a, 1); return Response::text(StatusCode::ok(), greeting.as_str()); });
+        const b: Count = count.clone();
+        router.post("/b", move (req: Request) -> Response { add(&b, 10); return Response::text(StatusCode::ok(), "bb"); }, RouteKind::Prefix);
+        const c: Count = count.clone();
+        router.route(Method::Put, "/c", move (req: Request) -> Response { add(&c, 100); return Response::text(StatusCode::ok(), "ccc"); });
+        const d: Count = count.clone();
+        router.on_not_found(move (req: Request) -> Response { add(&d, 1000); return Response::text(StatusCode::ok(), "dddd"); });
+        const e: Count = count.clone();
+        router.on_method_not_allowed(move (req: Request) -> Response { add(&e, 10000); return Response::text(StatusCode::ok(), "eeeee"); });
+
+        expect_equal(count.strong_count(), 6)?;
+        expect_equal(answer(&router, Method::Get, "/a"), f"200 7")?;
+        expect_equal(answer(&router, Method::Get, "/a"), f"200 7")?;
+        expect_equal(answer(&router, Method::Post, "/b/deeper"), f"200 2")?;
+        expect_equal(answer(&router, Method::Put, "/c"), f"200 3")?;
+        expect_equal(answer(&router, Method::Get, "/none"), f"200 4")?;
+        expect_equal(answer(&router, Method::Get, "/c"), f"200 5")?;
+        expect_equal(seen(&count), 11112)?;
+    }
+    return expect_equal(count.strong_count(), 1);
+}
+
+function numbered(req: Request) -> Response { return Response::text(StatusCode::ok(), "one"); }
+function numbered(n: i32) -> i32 { return n; }
+function shown<T>(req: Request) -> Response { return Response::text(StatusCode::ok(), "generic"); }
+type struct Pages {
+    index: (Request) -> Response;
+    static about(req: Request) -> Response { return Response::text(StatusCode::ok(), "about us"); }
+}
+
+/// Every way to name a function is a handler still.
+![test]
+function a_router_calls_the_functions_it_is_given() -> Result<(), TestError> {
+    const pages: Pages = Pages { index: numbered };
+    const chosen: (Request) -> Response = if (count_from(1).strong_count() == 1) { Pages::about } else { shown::<i32> };
+    mut router: Router = Router::new();
+    router.get("/overload", numbered)
+          .get("/generic", shown::<i32>)
+          .get("/field", pages.index)
+          .get("/static", Pages::about)
+          .get("/variable", chosen)
+          .get("/closure", (req: Request) -> Response { return Response::text(StatusCode::ok(), "closure"); });
+    expect_equal(answer(&router, Method::Get, "/overload"), f"200 3")?;
+    expect_equal(answer(&router, Method::Get, "/generic"), f"200 7")?;
+    expect_equal(answer(&router, Method::Get, "/field"), f"200 3")?;
+    expect_equal(answer(&router, Method::Get, "/static"), f"200 8")?;
+    expect_equal(answer(&router, Method::Get, "/variable"), f"200 8")?;
+    return expect_equal(answer(&router, Method::Get, "/closure"), f"200 7");
+}
+
+/// The length of the body that a GET of `/` at `port` is answered with, or a
+/// negative step code.
+async function length_from(port: u16, client: Client) -> i64 {
+    const text: String = f"http://127.0.0.1:{port}/";
+    const response: Response = match (await client.get(Url::parse(text.as_str()).unwrap())) {
+        Result::Ok(got) => { got }
+        Result::Err(_)  => { return -20; }
+    };
+    return if (response.status.as_u16() == 200) { response.body.length() } else { -21 };
+}
+
+/// What two requests, each on a connection of its own, are answered with.
+async function two_from(port: u16) -> i64 {
+    const first: i64 = await length_from(port, Client::new().unwrap());
+    const second: i64 = await length_from(port, Client::new().unwrap());
+    return first * 100 + second;
+}
+
+async function served_by(server: HttpServer, listener: TcpListener, port: u16) -> i64 {
+    mut own: HttpServer = server;
+    const which: Selected<Result<(), IoError>, i64> = await Futures::select(own.run_concurrent_on(listener), two_from(port));
+    return match (which) {
+        Selected::First(failure) => { mem::drop(failure); -1 }
+        Selected::Second(answer) => { answer }
+    };
+}
+
+![test]
+function a_server_shares_its_closure_among_connections() -> Result<(), TestError> {
+    const count: Count = count_from(3);
+    {
+        mut listener: TcpListener = match (TcpListener::bind(SocketAddress::localhost_v4(0))) {
+            Result::Ok(bound) => { bound }
+            Result::Err(_)    => { return bail("bind 127.0.0.1:0 failed"); }
+        };
+        if (listener.set_nonblocking(true).is_err()) { return bail("set_nonblocking failed"); }
+        const port: u16 = match (listener.local_address()) {
+            Result::Ok(address) => { address.port }
+            Result::Err(_)      => { return bail("local_address failed"); }
+        };
+        const shared: Count = count.clone();
+        mut server: HttpServer = HttpServer::new(SocketAddress::localhost_v4(port), move (req: Request) -> Response {
+            add(&shared, 1);
+            const body: String = if (seen(&shared) == 5) { f"{12345}" } else { f"{123456}" };
+            return Response::text(StatusCode::ok(), body.as_str());
+        });
+        const ready: Count = count.clone();
+        server.with_ready(move () -> void { add(&ready, 1); });
+        mut executor: Executor = Executor::new();
+        const lengths: i64 = executor.block_on(served_by(server, listener, port));
+        expect_equal(lengths, 506)?;
+    }
+    expect_equal(seen(&count), 6)?;
+    return expect_equal(count.strong_count(), 1);
+}
+
+async function served_by_http2(server: Http2Server, port: u16, count: Count) -> i64 {
+    mut own: Http2Server = server;
+    const handler = move (req: Request) -> Response { add(&count, 1); return Response::text(StatusCode::ok(), "http/2"); };
+    const pair: Pair<i64, i64> = await Futures::join(served_once(own, handler), length_from(port, Client::new().unwrap().with_http2()));
+    return pair.first * 100 + pair.second;
+}
+
+async function served_once<F>(server: Http2Server, handler: F) -> i64 where F: (Request) -> Response {
+    mut own: Http2Server = server;
+    return if ((await own.serve_one(handler)).is_ok()) { 1 } else { -1 };
+}
+
+![test]
+function an_http2_server_calls_its_closure() -> Result<(), TestError> {
+    const count: Count = count_from(0);
+    const server: Http2Server = match (Http2Server::bind(SocketAddress::localhost_v4(0))) {
+        Result::Ok(bound) => { bound }
+        Result::Err(_)    => { return bail("bind 127.0.0.1:0 failed"); }
+    };
+    const port: u16 = match (server.local_address()) {
+        Result::Ok(address) => { address.port }
+        Result::Err(_)      => { return bail("local_address failed"); }
+    };
+    mut executor: Executor = Executor::new();
+    expect_equal(executor.block_on(served_by_http2(server, port, count.clone())), 106)?;
+    expect_equal(seen(&count), 1)?;
+    return expect_equal(count.strong_count(), 1);
+}

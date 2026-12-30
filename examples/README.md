@@ -16,7 +16,7 @@ builds and executes it.
 | 08 | [08-game-of-life](08-game-of-life/)    | 2D simulation on a torus, ANSI terminal output, `ArgumentParser`, `match` on a `Str`. |
 | 09 | [09-json-config](09-json-config/)      | `std::encoding::json` parsing into typed structs with a derived `FromValue`.  |
 | 10 | [10-expr-interpreter](10-expr-interpreter/) | Lexer + recursive-descent parser + evaluator over arithmetic.            |
-| 11 | [11-http-server](11-http-server/)      | `std::net::http` Router, four routes (a preview module).                      |
+| 11 | [11-http-server](11-http-server/)      | `std::net::http` Router, five routes (a preview module).                      |
 | 12 | [12-guessing-game](12-guessing-game/)  | Stdin reads (`stdin().line()`), `random::range`.                              |
 | 13 | [13-closures](13-closures/)            | Capturing closures: copied, borrowed and `move` captures; function-typed and callable-bounded parameters. |
 | 14 | [14-threads](14-threads/)              | Native threads: `thread::spawn`/`join` (move data in & out), `sync::channel` channels, scoped fork-join over a borrowed atomic. |

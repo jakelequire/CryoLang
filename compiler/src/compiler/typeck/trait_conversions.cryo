@@ -14,7 +14,7 @@ import compiler::declarations::{ ImplementationHead };
 import compiler::diag::{ DiagnosticSnapshot, SourceSpan };
 import compiler::hir::{ HirExpressionId, HirItemKind, HirOwner };
 import compiler::types::{
-    AssociatedType, DeclarationIndex, HeadBound, ObjectType, OverloadId, OwnershipQuery, ReferenceType, RefMutability, TemplateEntry, Type, TypeArena, TypeKind, TypeRef,
+    AssociatedType, DeclarationIndex, HeadBound, ObjectType, OverloadId, OwnershipQuery, ReferenceType, RefMutability, TemplateEntry, ThreadMarks, Type, TypeArena, TypeKind, TypeRef,
 };
 import compiler::names::{ DefId, LangItem };
 import compiler::typeck::{
@@ -80,26 +80,28 @@ implement struct BodyChecker {
         const arena: mut TypeArena* = this.ctx.type_arena;
         if (arena.kind_of(to) == TypeKind::Object) {
             const object: ObjectType* = arena.lookup(to).as_object();
-            if (this.is_without_send(from, to)) { return Option::Some(ObjectGiven { object: object, value: arena.pointee_of(from), is_owned: false }); }
+            if (this.says_less(from, to)) { return Option::Some(ObjectGiven { object: object, value: arena.pointee_of(from), is_owned: false }); }
             const lent: TypeRef = this.ctx.traits().object_value(object, from);
             return if (lent.is_valid()) { Option::Some(ObjectGiven { object: object, value: lent, is_owned: false }) } else { Option::None };
         }
         if (!this.is_box_of_object(to) || arena.inst_generic_base(from) != arena.inst_generic_base(to)) { return Option::None; }
         const owned: TypeRef = arena.inst_type_arg_at(from, 0);
-        if (arena.kind_of(owned) == TypeKind::VirtualValue && !this.is_without_send(owned, arena.inst_type_arg_at(to, 0))) { return Option::None; }
+        if (arena.kind_of(owned) == TypeKind::VirtualValue && !this.says_less(owned, arena.inst_type_arg_at(to, 0))) { return Option::None; }
         for (mut i: i64 = 1; i < arena.inst_type_arg_count(to); i++) {
             if (arena.inst_type_arg_at(to, i) != arena.inst_type_arg_at(from, i)) { return Option::None; }
         }
         return Option::Some(ObjectGiven { object: arena.lookup(arena.inst_type_arg_at(to, 0)).as_object(), value: owned, is_owned: true });
     }
 
-    /// Whether `to` is the object type `from` that does not say its value is
-    /// `Send`, which any that does say so is one of.
-    private is_without_send(&this, from: TypeRef, to: TypeRef) -> boolean {
+    /// Whether `to` is the object type `from` that leaves out part of what
+    /// `from` says of its value and threads.
+    private says_less(&this, from: TypeRef, to: TypeRef) -> boolean {
         const arena: mut TypeArena* = this.ctx.type_arena;
         const held: Type* = arena.lookup(from);
         if (held.kind != TypeKind::Object && held.kind != TypeKind::VirtualValue) { return false; }
-        return held.as_object().is_sendable && arena.without_send(held.as_object()) == to;
+        const wanted: Type* = arena.lookup(to);
+        if (wanted.kind != held.kind || !wanted.as_object().marks.beyond(held.as_object().marks).is_none()) { return false; }
+        return from != to && arena.object_marked(held.as_object(), wanted.as_object().marks) == to;
     }
 
     /// Whether `ty` is a box of the value behind a trait object.
@@ -245,8 +247,10 @@ implement struct BodyChecker {
             };
             if (this.implements_in_every_copy(object, held)) {
                 // Each copy is asked it of a type made of parameters.
-                if (!object.is_sendable || arena.kind_of(held) != TypeKind::GenericParam || this.is_sent_by_bound(held)) { return made; }
-                refusals.not_sendable(&wanted, &place, span);
+                if (arena.kind_of(held) != TypeKind::GenericParam) { return made; }
+                const missing: ThreadMarks = object.marks.beyond(this.marks_by_bound(held));
+                if (missing.is_none()) { return made; }
+                refusals.not_thread_safe(&wanted, missing, &place, span);
                 return Coercion::Left;
             }
             if (arena.kind_of(held) == TypeKind::GenericParam) {
@@ -277,13 +281,16 @@ implement struct BodyChecker {
                 return Coercion::Left;
             }
         }
-        return if (given.is_owned && refusals.borrows(&wanted, span) || refusals.lacks_send(&wanted, span)) { Coercion::Left } else { made };
+        return if (given.is_owned && refusals.borrows(&wanted, span) || refusals.lacks_marks(&wanted, span)) { Coercion::Left } else { made };
     }
 
-    /// Whether a bound of the body says that `value`, a type parameter, is
-    /// `Send`.
-    private is_sent_by_bound(&this, value: TypeRef) -> boolean {
-        return this.results.has_bound(this.ctx, value, this.ctx.declared.wellknown(LangItem::Send));
+    /// What the bounds of the body say of `value`, a type parameter, and
+    /// threads.
+    private marks_by_bound(&this, value: TypeRef) -> ThreadMarks {
+        return ThreadMarks {
+            is_send: this.results.has_bound(this.ctx, value, this.ctx.declared.wellknown(LangItem::Send)),
+            is_sync: this.results.has_bound(this.ctx, value, this.ctx.declared.wellknown(LangItem::Sync)),
+        };
     }
 
     /// Whether a `value` can be behind `object`: it implements the trait, or

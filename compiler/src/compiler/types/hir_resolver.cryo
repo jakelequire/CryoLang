@@ -26,7 +26,7 @@ import compiler::hir::{
 };
 import compiler::names::{ DefId, LangItem, ResBase, SymbolID, SymbolStr };
 import compiler::types::{
-    CallableBound, HeadBound, HeadUnifier, ConstantValue, HirConstants, RefMutability, ResolutionContext, TemplateEntry, TemplateKind, Type, TypeKind, TypeRef, TypeResolver,
+    CallableBound, HeadBound, HeadUnifier, ConstantValue, HirConstants, RefMutability, ResolutionContext, TemplateEntry, TemplateKind, ThreadMarks, Type, TypeKind, TypeRef, TypeResolver,
     TypeSubstitution, WrittenRun,
 };
 
@@ -103,7 +103,7 @@ implement struct TypeResolver {
                 return this.arena.get_function(returned, this.resolve_written_types(program, owner, &parameters, ctx), false);
             }
             HirTypeKind::Object(implemented, form, bounds) => {
-                return this.resolve_written_object(program, owner, implemented, form, !bounds.is_empty(), ctx);
+                return this.resolve_written_object(program, owner, implemented, form, this.marks_written(owner, &bounds), ctx);
             }
             HirTypeKind::ThisType => {
                 if (ctx.this_type.is_valid() || this.is_for_refused(program, owner)) { return ctx.this_type; }
@@ -700,10 +700,29 @@ implement struct TypeResolver {
         };
     }
 
+    /// What `bounds`, the traits after the `where` of an object type, say of
+    /// its value: name resolution refused any that is neither `Send` nor `Sync`.
+    private marks_written(&this, owner: &HirOwner, bounds: &[HirTypeId]) -> ThreadMarks {
+        mut marks: ThreadMarks = ThreadMarks::none();
+        for (bound in bounds.iterate_references()) {
+            match (&owner.type_at(*bound).kind) {
+                HirTypeKind::Path(path) => {
+                    match (path.base) {
+                        ResBase::Def(named) if (named == this.generic_registry.declared.wellknown(LangItem::Send)) => { marks.is_send = true; }
+                        ResBase::Def(named) if (named == this.generic_registry.declared.wellknown(LangItem::Sync)) => { marks.is_sync = true; }
+                        _                                                                                          => { }
+                    }
+                }
+                _                       => { }
+            }
+        }
+        return marks;
+    }
+
     /// `virtual Trait<A>` and its other forms: the trait the written path
     /// names, with its arguments, or the function type written.
     private resolve_written_object(&this, program: &HirProgram, owner: &HirOwner, implemented: HirTypeId,
-                                   form: ObjectForm, is_sendable: boolean, ctx: ResolutionContext*) -> TypeRef {
+                                   form: ObjectForm, marks: ThreadMarks, ctx: ResolutionContext*) -> TypeRef {
         match (&owner.type_at(implemented).kind) {
             HirTypeKind::Path(path) => {
                 if (!path.relative.is_empty()) { return TypeRef::invalid(); }
@@ -718,14 +737,14 @@ implement struct TypeResolver {
                             if (!arg.is_valid()) { return arg; }
                             args.push(arg);
                         }
-                        return this.arena.get_object(trait_def, trait_type, args, form, is_sendable);
+                        return this.arena.get_object(trait_def, trait_type, args, form, marks);
                     }
                     ResBase::GenericParam(_) | ResBase::PrimTy(_) | ResBase::TraitThis(_) => { return TypeRef::invalid(); }
                 }
             }
             HirTypeKind::Function(_, _) => {
                 const signature: TypeRef = this.resolve_written(program, owner, implemented, ctx);
-                return if (signature.is_valid()) { this.arena.get_function_object(signature, form, is_sendable) } else { signature };
+                return if (signature.is_valid()) { this.arena.get_function_object(signature, form, marks) } else { signature };
             }
             _ => { return TypeRef::invalid(); }
         }

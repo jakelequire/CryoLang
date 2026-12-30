@@ -9,7 +9,7 @@ namespace compiler::typeck::objects;
 import compiler::diag::{ Applicability, Diagnostic, ErrorCode, SourceSpan };
 import compiler::typeck::{ BoundPlace, BoundRefusals, ClosureRefusals, CompilationContext };
 import compiler::names::{ DefId, LangItem };
-import compiler::types::{ ObjectType, OwnershipQuery, TypeRef };
+import compiler::types::{ ObjectType, OwnershipQuery, ThreadMarks, TypeRef };
 import std::collections::string::{ String };
 
 /// An address given where a trait object is wanted.
@@ -111,35 +111,44 @@ type struct ObjectRefusals {
         return true;
     }
 
-    /// Refuse a value at `span` that is not `Send` where the object says its
-    /// value is.  Whether it was refused.
-    lacks_send(&this, wanted: &ObjectWanted, span: SourceSpan) -> boolean {
-        const send: DefId = this.ctx.declared.wellknown(LangItem::Send);
-        if (!wanted.object.is_sendable || this.ctx.traits().has_at(wanted.value, send, &[], &[])) { return false; }
-        this.not_sendable(wanted, &Option::None, span);
+    /// Refuse a value at `span` that is not `Send`, or not `Sync`, where the
+    /// object says its value is.  Whether it was refused.
+    lacks_marks(&this, wanted: &ObjectWanted, span: SourceSpan) -> boolean {
+        const has: ThreadMarks = ThreadMarks { is_send: this.has_marker(wanted.value, LangItem::Send), is_sync: this.has_marker(wanted.value, LangItem::Sync) };
+        const missing: ThreadMarks = wanted.object.marks.beyond(has);
+        if (missing.is_none()) { return false; }
+        this.not_thread_safe(wanted, missing, &Option::None, span);
         return true;
     }
 
-    /// Refuse a value at `span` that is not `Send`, or a type parameter no
-    /// bound says is.  `place` is where that bound goes, where one can be
-    /// written.
-    not_sendable(&this, wanted: &ObjectWanted, place: &Option<BoundPlace>, span: SourceSpan) -> void {
+    private has_marker(&this, value: TypeRef, marker: LangItem) -> boolean {
+        return this.ctx.traits().has_at(value, this.ctx.declared.wellknown(marker), &[], &[]);
+    }
+
+    /// Refuse a value at `span` that is not what `missing` says, or a type
+    /// parameter no bound says is.  `place` is where that bound goes, where
+    /// one can be written.
+    not_thread_safe(&this, wanted: &ObjectWanted, missing: ThreadMarks, place: &Option<BoundPlace>, span: SourceSpan) -> void {
+        // A value is told one thing at a time, and a bound writes all of it.
+        const lacked: string = if (place.is_none() && missing.is_send) { "Send" } else { missing.spelled() };
         const value: string = this.shown(wanted.value);
         const is_closure: boolean = (ClosureRefusals { ctx: this.ctx }).is_closure(wanted.value);
         const subject: String = if (is_closure) { String::from("this closure") } else { f"`{value}`" };
         const refusal: Diagnostic = Diagnostic::error(ErrorCode::E0315_OBJECT_CONVERSION, match (place) {
-            Option::Some(_) => { f"`{this.shown(wanted.from)}` cannot become `{this.shown(wanted.to)}`: `{value}` is a type parameter, and no bound in scope says it is `Send`" }
-            Option::None    => { f"{subject} is not `Send`, so it cannot become `{this.shown(wanted.to)}`" }
+            Option::Some(_) => { f"`{this.shown(wanted.from)}` cannot become `{this.shown(wanted.to)}`: `{value}` is a type parameter, and no bound in scope says it is `{lacked}`" }
+            Option::None    => { f"{subject} is not `{lacked}`, so it cannot become `{this.shown(wanted.to)}`" }
         }).at(span);
         match (place) {
             Option::Some(written) => {
-                this.ctx.diagnostics.emit((BoundRefusals { ctx: this.ctx }).with_fix(refusal, &written, value, "Send", Applicability::MachineApplicable));
+                this.ctx.diagnostics.emit((BoundRefusals { ctx: this.ctx }).with_fix(refusal, &written, value, lacked, Applicability::MachineApplicable));
             }
             Option::None          => {
                 this.ctx.diagnostics.emit(refusal.with_note(if (is_closure) {
-                    String::from("what a closure keeps goes with it, so it is `Send` where all of that is")
-                } else {
+                    f"what a closure keeps goes with it, so it is `{lacked}` where all of that is"
+                } else if (missing.is_send) {
                     f"a value of type `{value}` may not go to another thread"
+                } else {
+                    f"several threads may not have a value of type `{value}` at once"
                 }));
             }
         }
