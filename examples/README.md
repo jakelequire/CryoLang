@@ -28,6 +28,7 @@ builds and executes it.
 | 20 | [20-morse](20-morse/)                  | Tables built while compiling: `#f()` calls, a constant array and a constant `HashMap`, and `#const`, `#if` and `#error` checking them in the build. |
 | 21 | [21-lander](21-lander/)                | A game whose settings are the fields of a struct: `fields_of`, `variants_of` and `#for`, a field's comment as its help, and a macro that shows the expression it was given. |
 | 22 | [22-toolbox](22-toolbox/)              | A command-line tool whose commands are methods with `![command]` above them: an attribute of its own, `methods_of`, `has` and `get`, and `#for` among the arguments of a call. |
+| 23 | [23-kernel](23-kernel/)                | The inside of a small kernel, with no operating system and no C library: `no_std`, text formatted into a sink of its own, `volatile` registers and an `Atomic`. |
 
 ## Running
 
@@ -49,8 +50,9 @@ Reading the examples in numeric order doubles as a guided tour of
 the language. The first few cover only what's in the prelude plus
 `std::fmt`. By example 5, you've seen structs, enums, generics,
 traits, `Array<T>`, `String` and `Str`. The later examples layer in
-I/O, parsing, threads and a real network server, and the last two run
-code while the program is compiled.
+I/O, parsing, threads and a real network server, and three run
+code while the program is compiled. The last one uses no operating
+system at all.
 
 ## Notable patterns
 

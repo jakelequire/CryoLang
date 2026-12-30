@@ -367,7 +367,8 @@ Tests and gates
                          (from a Windows host, run inside WSL).
   make runtime-abi-check The lang-item registry (runtime/abi/lang_items.def)
                          against the runtime's three configurations, and the
-                         `__cryo_` names compiler/src and stdlib/ spell.
+                         `__cryo_` names compiler/src and stdlib/ spell; and
+                         std::core built without the rest of the library.
                          Builds each configuration first; a verify gate.
   make selfhost-check    Byte-identity fixed point.  Linux host: the Linux
                          chain, then the Windows chain under wine (a skipped
@@ -1260,7 +1261,8 @@ endif
 
 # The lang-item registry (runtime/abi/lang_items.def) against the runtime the
 # compiler under test builds in each configuration, and the `__cryo_` names
-# compiler/src and stdlib/ spell; `cryogate abi`, whose gate file's header
+# compiler/src and stdlib/ spell, and std::core built without the rest of the
+# library; `cryogate abi`, whose gate file's header
 # says what it refuses.
 runtime-abi-check: $(STAGE2_FILE) $(CRYOGATE)
 	@$(CRYOGATE_COMMAND) abi --cryo "$(STAGE2_FILE)"

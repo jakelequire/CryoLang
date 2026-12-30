@@ -1,0 +1,107 @@
+///! Kernel - the inside of a small kernel, with no operating system's library.
+///!
+///! Nothing here is linked but the program and Cryo's own small runtime: no C
+///! library, and no `std` but `std::core`, which needs neither. What a kernel
+///! is made of is real: a console that text is formatted into, an allocator of
+///! memory frames, a timer whose registers are `volatile`, and tasks that take
+///! turns. So that it runs as a program where you are, `machine.cryo` stands in
+///! for the hardware; it is the only file a real machine would have written
+///! another way.
+///!
+///! What this example demonstrates:
+///!   - `no_std` and `no_runtime` in `cryoconfig`.
+///!   - f-strings with no memory to allocate: they are written to a sink.
+///!   - `volatile` fields, for registers.
+///!   - `Atomic` in a global that starts at zero.
+///!   - `Option`, `Result`, `?`, iterators and deriving, which `std::core` has.
+///!
+///! Run with:  cryo run
+
+namespace Main;
+
+import Main::console::{ Console };
+import Main::frames::{ Frame, FrameAllocator, FrameError };
+import Main::machine::{ Timer };
+import Main::tasks::{ Scheduler, Task };
+import std::core::atomic::{ Atomic, MemoryOrder };
+import std::core::convert::{ From };
+import std::core::fmt::display::{ Debug };
+import std::core::fmt::error::{ FormatError };
+
+/// Why the kernel could not go on.
+type enum KernelError with [Debug] {
+    Console(FormatError);
+    Memory(FrameError);
+}
+
+implement trait From<FormatError> for enum KernelError {
+    static from(error: FormatError) -> KernelError { return KernelError::Console(error); }
+}
+
+implement trait From<FrameError> for enum KernelError {
+    static from(error: FrameError) -> KernelError { return KernelError::Memory(error); }
+}
+
+/// How often the timer has gone off. An interrupt handler writes it while the
+/// kernel reads it.
+mut ticks: Atomic<u64>;
+
+/// What runs when the timer goes off.
+function on_timer(timer: mut &Timer) -> void {
+    timer.acknowledge();
+    ticks.fetch_add(1, MemoryOrder::Relaxed);
+}
+
+function show_memory(console: mut &Console, frames: mut &FrameAllocator) -> Result<(), KernelError> {
+    console.write(f"memory: {frames.free():>3} frames free of {FrameAllocator::COUNT}\n")?;
+    const first: Frame = frames.take()?;
+    const second: Frame = frames.take()?;
+    console.write(f"memory: took {first.address():#010x} and {second.address():#010x}\n")?;
+    frames.give_back(first)?;
+    const again: Frame = frames.take()?;
+    console.write(f"memory: {again:?} is the first one again: {again == first}\n")?;
+    // Giving one back twice is a mistake that is said, and not a crash later.
+    frames.give_back(second)?;
+    match (frames.give_back(second)) {
+        Result::Ok(_)      => { console.write(f"memory: given back twice\n")?; }
+        Result::Err(error) => { console.write(f"memory: refused, {error:?}\n")?; }
+    }
+    return Result::Ok(());
+}
+
+function run_tasks(console: mut &Console, timer: mut &Timer) -> Result<(), KernelError> {
+    mut scheduler: Scheduler = Scheduler::of([
+        Task::new("disk", 2), Task::new("network", 3), Task::new("shell", 1),
+    ]);
+    loop {
+        const task: mut Task* = match (scheduler.next()) {
+            Option::Some(task) => { task }
+            Option::None       => { break; }
+        };
+        timer.wait();
+        on_timer(timer);
+        task.run();
+        console.write(f"tick {ticks.load(MemoryOrder::Relaxed)}: {task.name:<8}{task.left} left\n")?;
+    }
+    return Result::Ok(());
+}
+
+function kernel(console: mut &Console) -> Result<(), KernelError> {
+    console.write(f"booting\n")?;
+    mut frames: FrameAllocator = FrameAllocator::from(0x100000);
+    show_memory(console, &frames)?;
+    mut timer: Timer = Timer::started();
+    run_tasks(console, &timer)?;
+    const seconds: f64 = (ticks.load(MemoryOrder::Relaxed) as f64) / 100.0;
+    console.write(f"every task is done after {seconds:.2} s\n")?;
+    return Result::Ok(());
+}
+
+function main() -> i32 {
+    mut console: Console = Console::new();
+    // Without a console there is nowhere to say what failed.
+    return match (kernel(&console)) {
+        Result::Ok(_)      => { 0 }
+        Result::Err(error) => { if (console.write(f"kernel: {error:?}\n").is_ok()) { 1 } else { 2 } }
+    };
+}
