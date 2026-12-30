@@ -10,7 +10,7 @@ import compiler::mir::{ MirInstance, ObjectTable, TableMethod };
 import compiler::codegen::ops::{ AssemblyEmitter, FunctionCopy, StartedGlobal };
 import compiler::diag::{ SourceSpan };
 import compiler::typeck::{ CompilationContext };
-import compiler::types::{ MangledName, OverloadId, TypeArena, TypeRef };
+import compiler::types::{ MangledName, OverloadId, TypeArena, TypeKind, TypeRef };
 import compiler::names::{ DefId, SymbolStr };
 import std::fmt;
 import std::collections::str::{ Str };
@@ -117,7 +117,11 @@ type struct ModuleEmitter {
             LType::const_null(LType::pointer_to(LType::i8()))
         };
         mut methods: [LValue] = [];
-        for (mut i: i64 = 0; i < table.methods.length(); i++) { methods.push(this.table_method(&table.methods[i])); }
+        if (this.ctx.type_arena.kind_of(table.owner) == TypeKind::Function) {
+            methods.push(this.pending.pointed(table.owner));
+        } else {
+            for (mut i: i64 = 0; i < table.methods.length(); i++) { methods.push(this.table_method(&table.methods[i])); }
+        }
         this.cg.decl.define_object_table(table, release, &methods);
     }
 
@@ -146,9 +150,27 @@ type struct ModuleEmitter {
             this.cg.intrinsics.open_function(this.ctx.names.shown_path(declared));
             given.push(this.cg.intrinsics.location_global(this.ctx.defs.span_of(declared)).raw);
         }
-        const made: LValue = this.cg.builder.build_call(plan.llvm_fn_type, this.cg.resolver.resolve_decl(method.entry), given.as_pointer() as mut void*,
-            given.length() as u32, "");
-        this.cg.abi.apply_call_site_attrs_from_plan(made, &plan);
+        this.call_and_return(this.cg.resolver.resolve_decl(method.entry), &plan, &given);
+    }
+
+    /// Write `function_`, which calls the function of the type `signature`
+    /// that its first argument leads to with the rest.
+    private call_pointed(mut &this, function_: LValue, signature: TypeRef) -> void {
+        const plan: SignaturePlan = this.cg.resolver.plan_of(this.ctx.type_arena.lookup(signature).as_function(), false);
+        this.cg.builder.position_at_end(LBasicBlock::append(function_, "entry"));
+        // Where the result is written comes before the address.
+        const address_at: u32 = if (plan.sret_slot) { 1 } else { 0 };
+        const called: LValue = this.cg.builder.build_load(LType::pointer_to(LType::i8()), function_.get_param(address_at), "pointed");
+        mut given: [mut void*] = [];
+        const count: u32 = llvm::LLVMCountParamTypes(llvm::LLVMGlobalGetValueType(function_.raw));
+        for (mut i: u32 = 0; i < count; i++) { if (i != address_at) { given.push(function_.get_param(i).raw); } }
+        this.call_and_return(called, &plan, &given);
+    }
+
+    /// Call `called` with `given` as `plan` says, and return what it gives.
+    private call_and_return(mut &this, called: LValue, plan: &SignaturePlan, given: &[mut void*]) -> void {
+        const made: LValue = this.cg.builder.build_call(plan.llvm_fn_type, called, given.as_pointer() as mut void*, given.length() as u32, "");
+        this.cg.abi.apply_call_site_attrs_from_plan(made, plan);
         if (made.type_of().kind() == LTypeKind::Void) { this.cg.builder.build_ret_void(); } else { this.cg.builder.build_ret(made); }
     }
 
@@ -236,6 +258,7 @@ type struct ModuleEmitter {
                 emitter.write();
             }
             PendingOrigin::TableMethod(method) => { this.forward(waiting.function_, &method); }
+            PendingOrigin::Pointed(signature)  => { this.call_pointed(waiting.function_, signature); }
         }
         this.close(waiting.function_, SourceSpan::none());
     }

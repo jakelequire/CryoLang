@@ -8,11 +8,11 @@ namespace compiler::mir::instance_refusals;
 
 import compiler::diag::{ ErrorCode, SourceSpan };
 import compiler::declarations::{ DeclarationRefusals, UnmetClause };
-import compiler::typeck::{ CastOperand, CastRefusals, CompilationContext, TypeArgumentRefusals, UnmetBound, UnmetCallableBound };
+import compiler::typeck::{ CastOperand, CastRefusals, CompilationContext, Conversion, ObjectRefusals, ObjectWanted, TypeArgumentRefusals, UnmetBound, UnmetCallableBound };
 import compiler::hir::{ HirItem };
 import compiler::mir::{ MirInstance, MirOperand, MirPlace, MirStaticSwitch, MirStaticTest };
-import compiler::thir::{ ExpressionId, ThirBody };
-import compiler::types::{ TraitChecker, TypeChecker, TypeRef };
+import compiler::thir::{ ExpressionId, ThirBody, ThirExpressionKind };
+import compiler::types::{ TraitChecker, TypeArena, TypeChecker, TypeRef };
 
 type struct InstanceRefusals {
     ctx: mut CompilationContext*;
@@ -69,6 +69,28 @@ type struct InstanceRefusals {
         this.ctx.emit_error_at(ErrorCode::E0600_CODEGEN_FAILED,
             "`catch_unwind` requires the unwinding panic strategy; rebuild with `--panic=unwind` (or set `panic = \"unwind\"` in cryoconfig). Under `--panic=abort` a panic terminates the process, so there is nothing to catch.",
             span);
+    }
+
+    /// Refuse (E0315) the box `value` is read out of, made one of the value
+    /// behind the trait object put in `place`, where what it owns borrows for
+    /// the types of `instance`, or is not `Send` where the object says it is.  An object that is lent may.
+    boxed(&this, instance: MirInstance*, source: ThirBody*, value: &MirOperand, place: &MirPlace) -> void {
+        const made: ExpressionId = match (value) {
+            MirOperand::Copy(from) => { match (from.expression) { Option::Some(read) => { read } Option::None => { return; } } }
+            _                      => { return; }
+        };
+        const box: ExpressionId = match (&source.expression(made).kind) {
+            ThirExpressionKind::Convert(given, Conversion::Object) => { given }
+            _                                                      => { return; }
+        };
+        const arena: TypeArena* = this.ctx.type_arena;
+        const refusals: ObjectRefusals = ObjectRefusals { ctx: this.ctx };
+        const wanted: ObjectWanted = ObjectWanted {
+            from: instance.settled(source.expression(box).value_type), to: instance.settled(source.expression(made).value_type),
+            object: arena.lookup(instance.type_of_place(place)).as_object(), value: arena.pointee_of(instance.type_of_operand(value)),
+        };
+        const span: SourceSpan = source.expression(box).span;
+        if (!refusals.borrows(&wanted, span)) { refusals.lacks_send(&wanted, span); }
     }
 
     /// Refuse (E0208) the cast at `span` of `value` into `place`, to or from

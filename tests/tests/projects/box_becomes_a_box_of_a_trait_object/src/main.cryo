@@ -1,0 +1,154 @@
+// A `Box` of a type that implements a trait becomes a `Box` of the value
+// behind a trait object wherever one is expected.  It is the same block and
+// the same allocator, and the value is released once, by its own type.
+namespace Main;
+
+import std::alloc::allocator::{ AllocationError, Allocator, GlobalAllocator };
+import std::alloc::box::{ Box };
+import std::collections::hashmap::{ HashMap };
+import std::core::intrinsics;
+import std::core::layout::{ Layout };
+import std::core::panic_unwind::{ catch_unwind };
+import std::core::pointer::{ NonNull };
+import std::core::result::{ Result };
+import std::fmt::{ println };
+
+type trait Named { name(&this) -> string; }
+type trait Shape : Named {
+    area(&this) -> i32;
+    grow(mut &this, by: i32) -> void;
+}
+
+type struct Square { side: i32; label: String; }
+type struct Dot { }
+type struct Wide { a: u128; b: u128; }
+type struct Stack<T> { items: [T]; }
+
+implement trait Named for struct Square { name(&this) -> string { return "square"; } }
+implement trait Named for struct Dot { name(&this) -> string { return "dot"; } }
+implement trait Named for struct Wide { name(&this) -> string { return "wide"; } }
+implement<T> trait Named for struct Stack<T> { name(&this) -> string { return "stack"; } }
+implement trait Shape for struct Square {
+    area(&this) -> i32 { return this.side * this.side; }
+    grow(mut &this, by: i32) -> void { this.side += by; }
+}
+implement trait Shape for struct Dot {
+    area(&this) -> i32 { return 0; }
+    grow(mut &this, _by: i32) -> void { }
+}
+implement trait Shape for struct Wide {
+    area(&this) -> i32 { return (this.a + this.b) as i32; }
+    grow(mut &this, by: i32) -> void { this.a += by as u128; }
+}
+implement<T> trait Shape for struct Stack<T> {
+    area(&this) -> i32 { return this.items.length() as i32; }
+    grow(mut &this, _by: i32) -> void { }
+}
+implement trait Drop for struct Square { drop(mut &this) -> void { println(f"released {this.label}"); } }
+
+function square(side: i32, label: string) -> Square { return Square { side: side, label: label.to_string() }; }
+
+type struct Holder { first: Box<virtual Shape>; count: i32; }
+type enum Kept { Nothing; One(Box<virtual Shape>); }
+
+implement struct Holder {
+    take(mut &this, shape: Box<virtual Shape>) -> void { this.first = shape; }
+}
+
+function returned(is_big: boolean) -> Box<virtual Shape> {
+    if (is_big) { return Box::new(square(7, "returned")); }
+    return Box::new(Dot { });
+}
+function from_generic<S>(shape: S) -> Box<virtual Shape> where S: Shape { return Box::new(shape); }
+function made<T>(value: T) -> Box<T> { return Box::new(value); }
+function area_of(shape: Box<virtual Shape>) -> i32 { return shape.area(); }
+
+function in_a_list() -> void {
+    mut shapes: [Box<virtual Shape>] = [Box::new(square(3, "element")), Box::new(Dot { }), Box::new(Wide { a: 4, b: 5 })];
+    shapes.push(Box::new(Stack::<string> { items: ["x", "y"] }));
+    const own = Box::new(square(4, "a name"));
+    shapes.push(own);
+    shapes.push(from_generic(square(5, "generic")));
+    shapes[0].grow(1);
+    for (shape in shapes.iterate_references()) { println(f"{shape.name()} {shape.area()}"); }
+}
+
+function in_other_places() -> void {
+    const one: Box<virtual Shape> = Box::new(square(6, "initializer"));
+    println(f"{one.area()} {area_of(Box::new(square(8, "argument")))} {returned(true).area()} {returned(false).name()}");
+    mut held: Holder = Holder { first: Box::new(Dot { }), count: 1 };
+    held.first = Box::new(square(1, "assigned"));
+    held.take(Box::new(square(2, "method argument")));
+    const kept: Kept = Kept::One(Box::new(square(3, "payload")));
+    match (&kept) {
+        Kept::One(shape) => { println(f"payload {shape.area()}"); }
+        Kept::Nothing    => { }
+    }
+    const wrapped: Option<Box<virtual Shape>> = Option::Some(Box::new(square(9, "wrapped")));
+    println(f"wrapped {wrapped.is_some()}");
+    const inferred: Box<virtual Shape> = made(square(8, "inferred"));
+    const number: i32 = 4;
+    mut by_number: HashMap<i32, Box<virtual Shape>> = HashMap::new();
+    by_number.insert(number, Box::new(square(11, "map")));
+    match (by_number.get_reference(&number)) {
+        Option::Some(shape) => { println(f"map {shape.area()} {inferred.area()}"); }
+        Option::None        => { }
+    }
+}
+
+function tried() -> Result<i32, AllocationError> {
+    const shape: Box<virtual Shape> = Box::try_new(square(5, "tried"))?;
+    return Result::Ok(shape.area());
+}
+
+// ---- An allocator of its own ----
+
+mut given: u64 = 0;
+mut given_back: u64 = 0;
+
+type struct Counting { inner: GlobalAllocator; tag: String; }
+
+implement trait Allocator for struct Counting {
+    allocate(mut &this, block: Layout) -> Result<NonNull<u8>, AllocationError> {
+        given += block.size();
+        return this.inner.allocate(block);
+    }
+    deallocate(mut &this, at: NonNull<u8>, block: Layout) -> void {
+        given_back += block.size();
+        println(f"back through {this.tag}");
+        this.inner.deallocate(at, block);
+    }
+}
+implement trait Drop for struct Counting { drop(mut &this) -> void { println(f"{this.tag} gone"); } }
+
+function counting(tag: string) -> Counting { return Counting { inner: GlobalAllocator::new(), tag: tag.to_string() }; }
+
+function through_an_allocator() -> void {
+    {
+        const first: Box<virtual Shape, Counting> = Box::new_in(square(3, "counted"), counting("one"));
+        const second: Box<virtual Shape, Counting> = Box::new_in(Wide { a: 6, b: 1 }, counting("two"));
+        println(f"allocator {first.area()} {second.area()}");
+    }
+    println(f"all back {given == given_back && given == sizeof(Square) + sizeof(Wide)}");
+}
+
+// ---- A panic while a list is made ----
+
+function broken() -> Square { panic("no shape", intrinsics::location()); }
+
+function half_a_list() -> i32 {
+    const shapes: [Box<virtual Shape>] = [Box::new(square(1, "made first")), Box::new(square(2, "made second")), Box::new(broken())];
+    return shapes.length() as i32;
+}
+
+function main() -> i32 {
+    in_a_list();
+    in_other_places();
+    match (tried()) {
+        Result::Ok(area) => { println(f"tried {area}"); }
+        Result::Err(_)   => { return 1; }
+    }
+    through_an_allocator();
+    println(f"caught {catch_unwind(half_a_list).is_err()}");
+    return 0;
+}

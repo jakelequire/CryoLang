@@ -118,6 +118,7 @@ a digit.
 | `ti`   | Type info / RTTI        | `C$ti$` Path                 |
 | `mi`   | Module initializer      | `C$mi$` Path                 |
 | `vt`   | Trait-object table      | `C$vt$` Trait `$f` Path      |
+| `vf`   | Table of a called value | `C$vf$` Type                 |
 
 A trait-object table's symbol is the trait-impl method's without the member and
 signature: the trait's path with its arguments, then `$f` and the implementing
@@ -127,6 +128,19 @@ Main::Circle>`; two traits' tables for one type differ by the trait.  The
 function a table's first word points at, releasing the value, is internal to
 the table's module and named `__cryo.release.` followed by the table's symbol;
 it is no mangled symbol, and no other module links against it.
+
+The table of an object of a function type, `virtual (i32) -> i32`, is named after
+the type of the value behind it alone, which says what the value is called as: a
+closure's, or a function type for a named function and a lambda that captures
+nothing. `C$vf$F$Li$Gi` is demangled `<vtable for the call of fn(int) -> int>`. The
+function such a table holds for a function type calls the function the value's
+address leads to; it is internal to the table's module and named `__cryo.table.`
+followed by the table's symbol.
+
+An object that requires `Send` has the table of the object that does not. In a
+type it has the argument `N$L4Send$G` before its trait: `virtual &Shape` is
+`N$L10VirtualRef$LN$L4Main.5Shape$G$G$G`, and the one that requires `Send` too is
+`N$L10VirtualRef$LN$L4Send$G_N$L4Main.5Shape$G$G$G`.
 
 A type with no `Drop` implementation of its own that owns something through
 its fields, variant payloads or elements is released by its drop glue: a
