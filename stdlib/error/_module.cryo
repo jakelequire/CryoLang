@@ -1,0 +1,209 @@
+///! error: carriers any error converts into, so that errors of different types
+///! are returned as one.
+///!
+///! `ErrorReport` keeps the text of an error and of each of its sources;
+///! `BoxedError` keeps the error itself. Any `Error` converts into either, so
+///! `?` in a function returning `Result<T, ErrorReport>` passes it on:
+///!
+///! ```cryo
+///! function settings(path: Str) -> Result<String, ErrorReport> {
+///!     const text: String = File::read_text(path)?;
+///!     return Result::Ok(text);
+///! }
+///! ```
+///!
+///! Both own memory, so they are no part of `core`; the trait `Error` is, and
+///! is offered here too.
+
+namespace std::error;
+
+import std::core::convert::{ From };
+import std::core::drop::{ Drop };
+import std::core::option::{ Option };
+import std::core::result::{ Result };
+import std::core::iter::{ Iterator };
+import std::core::mem;
+import std::core::str::{ Str };
+import std::alloc::box::{ Box };
+import std::collections::array::{ Array };
+import std::collections::string::{ String };
+import std::fmt::error::{ FormatError };
+import std::fmt::display::{ Display, Debug, Formatter };
+
+export std::core::error::{ Error };
+
+/// An error kept as text: its own message and the message of each error in
+/// its chain of sources, outermost first. Any `Error` makes one
+/// (`from_error`). It prints its message and its causes joined by `: `,
+/// and through `Debug` each cause on a line of its own.
+public type struct ErrorReport {
+    private message: String;
+    private causes: Array<String>;
+
+    /// The report of `error`: its `Display` text and that of each source.
+    public static from_error<E>(error: &E) -> ErrorReport where E: Error {
+        const outermost: virtual &Error = error;
+        mut texts: Array<String> = Array::new();
+        mut next: Option<virtual &Error> = Option::Some(outermost);
+        loop {
+            match (next) {
+                Option::Some(current) => {
+                    mut text: String = String::new();
+                    mut formatter: Formatter = Formatter::new(&text);
+                    match (Display::fmt(current, &formatter)) {
+                        Result::Ok(_) => { }
+                        Result::Err(_) => { text.append(Str::new("(the error could not be formatted)")); }
+                    }
+                    texts.push(text);
+                    next = current.source();
+                }
+                Option::None => { break; }
+            }
+        }
+        const message: String = texts.remove(0);
+        return ErrorReport { message: message, causes: texts };
+    }
+
+    /// The error's own message.
+    public message(&this) -> Str {
+        return this.message.as_str();
+    }
+
+    /// The message of each error in the chain of sources, outermost first.
+    public causes(&this) -> implement Iterator<Str> {
+        return ErrorCauses { causes: this.causes.as_pointer(), index: 0, length: this.causes.length() };
+    }
+}
+
+/// Any error becomes its report (`ErrorReport::from_error`), which is how
+/// `?` passes an error on from a function returning `Result<T,
+/// ErrorReport>`.  A report is no `Error` itself, so this and `From<T>
+/// for T` never both convert one type.
+implement<E> trait From<E> for struct ErrorReport where E: Error {
+    static from(error: E) -> ErrorReport {
+        return ErrorReport::from_error(&error);
+    }
+}
+
+/// Any error, owned whole: the value of whatever type implements `Error`,
+/// moved to the heap and reached through its `Error` table. Any `Error`
+/// converts into one (`BoxedError::new`, or `From`), so `?` in a function
+/// returning `Result<T, BoxedError>` passes on errors of any types, and the
+/// caller still holds each error itself - its `source` chain included -
+/// where `ErrorReport` keeps only text. It prints as the error does.
+///
+/// A `BoxedError` is no `Error` itself, so `From<E>` for it and `From<T>
+/// for T` never both convert one type.
+public type struct BoxedError {
+    /// The heap allocation holding the error.
+    private value: mut u8*;
+    /// The error, through its `Error` table.
+    private object: virtual &Error;
+    /// Drops the error and frees `value`: the one function that knows its
+    /// type.
+    private release: (mut u8*) -> void;
+
+    /// `error`, moved into a carrier of its own.
+    public static new<E>(error: E) -> BoxedError where E: Error {
+        return carry(error);
+    }
+
+    /// The error carried, through its `Error` table: its `source` chain,
+    /// and its `Display` and `Debug` text.
+    public error(&this) -> virtual &Error {
+        return this.object;
+    }
+}
+
+/// `error` moved to the heap, with the function that releases it.
+private function carry<E>(error: E) -> BoxedError where E: Error {
+    const raw: mut E* = Box::new(error).into_raw();
+    const object: virtual &Error = &*raw;
+    return BoxedError { value: raw as mut u8*, object: object, release: release_carried::<E> };
+}
+
+/// Drop the `E` at `value` and free its allocation.
+private function release_carried<E>(value: mut u8*) -> void {
+    const _owner: Box<E> = Box::from_raw(value as mut E*);
+}
+
+/// Any error becomes a `BoxedError` holding it, which is how `?` passes an
+/// error on from a function returning `Result<T, BoxedError>`.
+implement<E> trait From<E> for struct BoxedError where E: Error {
+    static from(error: E) -> BoxedError {
+        return carry(error);
+    }
+}
+
+implement trait Drop for struct BoxedError {
+    drop(mut &this) -> void {
+        const release: (mut u8*) -> void = this.release;
+        release(this.value);
+    }
+}
+
+/// The error's own `Display` text.
+implement trait Display for struct BoxedError {
+    fmt(&this, f: mut &Formatter) -> Result<(), FormatError> {
+        return Display::fmt(this.object, f);
+    }
+}
+
+/// The error's `Display` text, then each error in its chain of sources on
+/// a line of its own, as an `ErrorReport` debugs.
+implement trait Debug for struct BoxedError {
+    fmt(&this, f: mut &Formatter) -> Result<(), FormatError> {
+        Display::fmt(this.object, f)?;
+        mut next: Option<virtual &Error> = this.object.source();
+        loop {
+            match (next) {
+                Option::Some(cause) => {
+                    f.write_str(Str::new("\ncaused by: "))?;
+                    Display::fmt(cause, f)?;
+                    next = cause.source();
+                }
+                Option::None => { return Result::Ok(()); }
+            }
+        }
+    }
+}
+
+/// A report's causes, each as a view of its message.
+private type struct ErrorCauses {
+    private causes: String*;
+    private index: i64;
+    private length: i64;
+}
+
+implement trait Iterator<Str> for struct ErrorCauses {
+    next(mut &this) -> Option<Str> {
+        if (this.index >= this.length) {
+            return Option::None;
+        }
+        const cause: String* = mem::const_offset(this.causes, this.index);
+        this.index = this.index + 1;
+        return Option::Some(cause.as_str());
+    }
+}
+
+implement trait Display for struct ErrorReport {
+    fmt(&this, f: mut &Formatter) -> Result<(), FormatError> {
+        f.write_str(this.message.as_str())?;
+        for (mut i: i64 = 0; i < this.causes.length(); i++) {
+            f.write_str(Str::new(": "))?;
+            f.write_str(this.causes[i].as_str())?;
+        }
+        return Result::Ok(());
+    }
+}
+
+implement trait Debug for struct ErrorReport {
+    fmt(&this, f: mut &Formatter) -> Result<(), FormatError> {
+        f.write_str(this.message.as_str())?;
+        for (mut i: i64 = 0; i < this.causes.length(); i++) {
+            f.write_str(Str::new("\ncaused by: "))?;
+            f.write_str(this.causes[i].as_str())?;
+        }
+        return Result::Ok(());
+    }
+}

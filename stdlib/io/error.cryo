@@ -23,13 +23,16 @@
 namespace std::io::error;
 
 import std::core::option::{ Option };
-import std::collections::str;
 import std::core::convert::{ From };
 import std::alloc::allocator::{ AllocationError };
 import std::fs::path::{ Path, PathBuf };
-import std::fmt::display::{ Debug };
+import std::fmt::display::{ Debug, Display, Formatter };
 import std::ffi::libc;
 import std::sys::syscall;
+import std::fmt::error::{ FormatError };
+import std::core::result::{ Result };
+import std::core::error::{ Error };
+import std::core::str::{ Str };
 
 // errno constants shared by Linux glibc and Windows msvcrt (identical values).
 private const ENOENT:        i32 = 2;
@@ -141,8 +144,8 @@ implement enum IoErrorKind {
     /// Short, stable diagnostic slug: `"not_found"`, `"permission_denied"`,
     /// etc. Mirrors `JsonErrorKind::label`. A view of static text: nothing
     /// to drop.
-    public label(&this) -> str::Str {
-        return str::Str::new(match (this) {
+    public label(&this) -> Str {
+        return Str::new(match (this) {
             IoErrorKind::NotFound           => { "not_found"            }
             IoErrorKind::PermissionDenied   => { "permission_denied"    }
             IoErrorKind::AlreadyExists      => { "already_exists"       }
@@ -176,8 +179,8 @@ implement enum IoErrorKind {
 
     /// What went wrong, as a phrase a person reads: `"not found"`,
     /// `"permission denied"`. A view of static text: nothing to drop.
-    public description(&this) -> str::Str {
-        return str::Str::new(match (this) {
+    public description(&this) -> Str {
+        return Str::new(match (this) {
             IoErrorKind::NotFound           => { "not found"                         }
             IoErrorKind::PermissionDenied   => { "permission denied"                 }
             IoErrorKind::AlreadyExists      => { "already exists"                    }
@@ -237,8 +240,8 @@ implement enum IoOperation {
     /// The operation as the verb phrase of `could not <verb> <path>`:
     /// `"open"`, `"read the metadata of"`. A view of static text: nothing
     /// to drop.
-    public verb(&this) -> str::Str {
-        return str::Str::new(match (this) {
+    public verb(&this) -> Str {
+        return Str::new(match (this) {
             IoOperation::Open            => { "open"                  }
             IoOperation::Create          => { "create"                }
             IoOperation::Read            => { "read"                  }
@@ -298,7 +301,7 @@ public type struct IoError {
     /// (`describe(&this) -> Str`). `Display` prints it after the operation
     /// and the path, when there are some. Borrows a static string literal,
     /// so the view outlives any `IoError`.
-    public describe(&this) -> str::Str {
+    public describe(&this) -> Str {
         return this.kind.description();
     }
 
@@ -435,5 +438,75 @@ public type struct IoError {
 implement trait From<AllocationError> for struct IoError {
     static from(err: AllocationError) -> IoError {
         return IoError::new(IoErrorKind::OutOfMemory, 0);
+    }
+}
+
+/// `could not open config.toml: not found` when the error records the
+/// operation and the path it failed on, the bare description otherwise.
+implement trait Display for struct IoError {
+    fmt(&this, f: mut &Formatter) -> Result<(), FormatError> {
+        match (this.operation()) {
+            Option::Some(operation) => {
+                f.write_str(Str::new("could not "))?;
+                f.write_str(operation.verb())?;
+                match (this.path()) {
+                    Option::Some(path) => {
+                        f.write_str(Str::new(" "))?;
+                        f.write_str(path.as_str())?;
+                    }
+                    Option::None => { }
+                }
+                f.write_str(Str::new(": "))?;
+            }
+            Option::None => { }
+        }
+        return f.write_str(this.describe());
+    }
+}
+
+/// The kind's slug and the operating system's code, then the operation
+/// and the path: `not_found (os 2): could not open config.toml`.
+implement trait Debug for struct IoError {
+    fmt(&this, f: mut &Formatter) -> Result<(), FormatError> {
+        f.write_str(this.kind.label())?;
+        f.write_str(Str::new(" (os "))?;
+        Display::fmt(&this.os_code, f)?;
+        f.write_str(Str::new(")"))?;
+        match (this.operation()) {
+            Option::Some(operation) => {
+                f.write_str(Str::new(": could not "))?;
+                f.write_str(operation.verb())?;
+            }
+            Option::None => { return Result::Ok(()); }
+        }
+        match (this.path()) {
+            Option::Some(path) => {
+                f.write_str(Str::new(" "))?;
+                return f.write_str(path.as_str());
+            }
+            Option::None => { return Result::Ok(()); }
+        }
+    }
+}
+
+implement trait Error for struct IoError { }
+
+/// A `FormatWrite` whose bytes go out by an `io::Write` passes its error on
+/// with `?`. A `FormatError` keeps nothing of it but that the sink refused.
+implement trait From<IoError> for enum FormatError {
+    static from(_error: IoError) -> FormatError {
+        return FormatError::Sink;
+    }
+}
+
+/// A failed write into a sink, seen by code that reports `IoError`: a write
+/// that was not taken (`WriteZero`), or the allocation failure as an
+/// `IoError`.
+implement trait From<FormatError> for struct IoError {
+    static from(err: FormatError) -> IoError {
+        match (err) {
+            FormatError::Sink => { return IoError::new(IoErrorKind::WriteZero, 0); }
+            FormatError::Allocation(e) => { return IoError::from(e); }
+        }
     }
 }
