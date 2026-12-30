@@ -115,9 +115,12 @@ public:
                     sb.append(Str::from_raw(next as u8*, nlen));
                     combined = sb.into_raw();
                     clen = clen + nlen;
+                    // What stands between two literals of a line is in the
+                    // text's place too.
+                    total_src_extent = if (tokens[j].line == start_line) { tokens[j].column - start_col } else { total_src_extent };
                     total_src_extent += tokens[j].source_length;
                 }
-                kept.push(Token::new_string(combined, clen, start_line, start_col, total_src_extent));
+                kept.push(Token::new_string(combined, clen, start_line, start_col, total_src_extent, tokens[j].is_raw));
             } else {
                 kept.push(tokens[j]);
             }
@@ -181,6 +184,12 @@ private:
             return this.lex_fstring();
         }
 
+        // Raw string prefix: `r"..."`, told from a name the same way.
+        if (c == 'r' && this.peek() == '"') {
+            this.advance(); // consume the opening quote
+            return this.lex_string(true);
+        }
+
         if (Lexer::is_identifier_start(c)) {
             return this.lex_identifier(start_line, start_col);
         }
@@ -190,7 +199,7 @@ private:
         }
 
         if (c == '"') {
-            return this.lex_string(c);
+            return this.lex_string(false);
         }
 
         if (c == '\'') {
@@ -371,18 +380,20 @@ private:
         return Token::new_number(lexeme, start_line, start_col, accepted_suffix, is_float);
     }
 
-    lex_string(mut &this, quote: char) -> Token {
-        // Capture the position of the opening quote.  The dispatcher
-        // consumed it via `advance()` immediately before calling
-        // `lex_string`, so `current_location.column` is one past it
-        // and `current` points to the first body byte.
+    /// Lex a string `"..."`, or with `is_raw` a raw one, `r"..."`: every byte
+    /// of that is what it spells, a backslash too, and the next `"` closes it.
+    lex_string(mut &this, is_raw: boolean) -> Token {
+        // The dispatcher consumed what opens the literal immediately before
+        // calling `lex_string`, so `current` points to the first body byte and
+        // the literal starts as many columns back.
+        const opening: int = if (is_raw) { 2 } else { 1 };
         const start_line: int = this.current_location.line;
-        const start_col:  int = this.current_location.column - 1;
+        const start_col:  int = this.current_location.column - opening;
 
         const start: string = this.current;
 
-        while (!this.at_end() && this.peek() != quote) {
-            if (this.peek() == '\\' && !this.at_end()) {
+        while (!this.at_end() && this.peek() != '"') {
+            if (this.peek() == '\\' && !is_raw) {
                 this.refuse_bad_escape();
                 this.advance(); // consume backslash
                 if (!this.at_end()) {
@@ -416,19 +427,18 @@ private:
         // `start` already points past the opening quote, so offset=0.
         // Subtract 1 for the closing quote that was just consumed.
         const raw_len: u64 = (this.current as i64 - start as i64 - 1) as u64;
-        const raw_text: string = String::from_str(Str::from_raw(start as u8*, raw_len as i64)).into_raw();
+        const written: String = String::from_str(Str::from_raw(start as u8*, raw_len as i64));
 
-        const processed: String = Lexer::process_escape_sequences(raw_text);
+        const processed: String = if (is_raw) { written } else { Lexer::process_escape_sequences(written.into_raw()) };
         const byte_length: i64 = processed.length() as i64;
 
-        // Source extent covers both quotes plus every byte between
-        // them (including escape digraphs, which the processed lexeme
-        // collapses to one byte).  Computing from raw_len + 2 keeps
-        // the math self-evident.
-        const source_length: int = (raw_len + 2 as u64) as int;
+        // Source extent covers what opens the literal, every byte of it
+        // (including escape digraphs, which the processed lexeme collapses
+        // to one byte) and the closing quote.
+        const source_length: int = raw_len as int + opening + 1;
 
         return Token::new_string(processed.into_raw(), byte_length,
-                                 start_line, start_col, source_length);
+                                 start_line, start_col, source_length, is_raw);
     }
 
     /// Lex an f-string `f"..."`.  The dispatcher consumed both the `f`
@@ -541,10 +551,12 @@ private:
     /// Runs to end-of-buffer if unterminated, leaving the caller to report
     /// the unterminated f-string.
     skip_fstring_nested_literal(mut &this, q: char) {
+        // The f-string's own `f"` stands before the literal at the least.
+        const is_raw: boolean = Lexer::opens_raw_string(this.current - 2, 2);
         this.advance(); // opening quote
         while (!this.at_end()) {
             const c: char = this.peek();
-            if (c == '\\') {
+            if (c == '\\' && !is_raw) {
                 this.advance();
                 if (!this.at_end()) { this.advance(); }
                 continue;
@@ -1240,21 +1252,26 @@ private:
     public static place_in_literal(source: Str, from: i64, to: i64) -> Option<(i64, i64)> {
         const text: string = source.as_pointer() as string;
         const length: i64 = source.length();
-        if (length == 0 || *text as char != '"') { return Option::None; }
-        mut at: i64 = 1;
+        mut at: i64 = Lexer::next_literal(text, 0, length) + 1;
+        if (at == 0) { return Option::None; }
+        mut is_raw: boolean = Lexer::opens_raw_string(text, at - 1);
         mut spelled: i64 = 0;
         mut first: i64 = -1;
         while (at < length) {
             const c: char = *(text + at) as char;
             if (c == '"') {
                 const next: i64 = Lexer::next_literal(text, at + 1, length);
-                if (next >= 0) { at = next + 1; continue; }
+                if (next >= 0) {
+                    at = next + 1;
+                    is_raw = Lexer::opens_raw_string(text, next);
+                    continue;
+                }
                 if (spelled < from || spelled < to) { return Option::None; }
                 return Option::Some((if (first < 0) { at } else { first }, at));
             }
             mut spanned: i64 = 1;
             mut bytes: i64 = 1;
-            if (c == '\\') {
+            if (c == '\\' && !is_raw) {
                 Lexer::escape_value(text, at, length, &spanned);
                 bytes = Lexer::process_escape_sequences(String::from_str(source.byte_substring(at, at + spanned)).into_raw()).length();
             }
@@ -1266,14 +1283,35 @@ private:
         return Option::None;
     }
 
-    /// Where the literal starts that is all that stands between `at` and it but
-    /// blanks and comments; -1 where something else does.
+    /// Whether the quote at `quote` of `text` opens a raw string: a `"` with an
+    /// `r` before it that ends no name.
+    public static opens_raw_string(text: string, quote: i64) -> boolean {
+        return quote > 0 && text[quote] == '"' && text[quote - 1] == 'r'
+            && (quote == 1 || !Lexer::is_identifier_continue(text[quote - 2]));
+    }
+
+    /// Where the string or character literal ends whose opening quote is at
+    /// `quote` of `text`: after its closing quote, or at `length` where it has
+    /// none.
+    public static end_of_literal(text: string, quote: i64, length: i64) -> i64 {
+        const is_raw: boolean = Lexer::opens_raw_string(text, quote);
+        mut at: i64 = quote + 1;
+        while (at < length) {
+            if (text[at] == text[quote]) { return at + 1; }
+            at += if (text[at] == '\\' && !is_raw) { 2 } else { 1 };
+        }
+        return length;
+    }
+
+    /// Where the opening quote is of the literal that is all that stands from
+    /// `at` on but blanks and comments; -1 where something else does.
     private static next_literal(text: string, at: i64, length: i64) -> i64 {
         mut i: i64 = at;
         while (i < length) {
             const c: char = *(text + i) as char;
             const next: char = if (i + 1 < length) { *(text + i + 1) as char } else { '\0' };
             if (c == '"') { return i; }
+            if (c == 'r' && next == '"') { return i + 1; }
             if (c == '/' && next == '/') {
                 while (i < length && *(text + i) as char != '\n') { i += 1; }
             } else if (c == '/' && next == '*') {

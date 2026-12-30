@@ -232,7 +232,15 @@ A string literal keeps every byte it spells, a NUL among them: the constant the 
 
 A string literal is a `string`, the C string, wherever no other type is asked of it: `const s = "hello";` declares a `string`. Where a `Str` is asked for - a `Str` binding, parameter or field - it is a `Str` ([section 16.1.1](#1611-implicit-converters)). The methods of `Str` are called on either: `"a,b".contains(",")`, `s.trim()` ([section 16.1.1](#1611-implicit-converters)).
 
-Raw strings (`r"..."`) are reserved but not yet implemented - see [section 21](#21-reserved-syntax).
+A raw string, `r"..."`, has no escapes: every byte between its quotes is what it spells, a backslash too. It suits a Windows path, a regular expression and a text that shows escapes:
+
+```cryo
+const HOME: string = r"C:\Users\new";      // the same text as "C:\\Users\\new"
+const NUMBER: string = r"\d+\.\d*";
+const DRIVE: string = r"C:\";              // a backslash keeps no string open
+```
+
+The first `"` after the opening one closes it, so a raw string holds no `"`. Literals written one after another are one text, and an ordinary one beside it holds the quote: `r"C:\Users\" "\"new\""`. A raw string is a string literal in every other way: it may run over several lines, and it stands where one does - a pattern, a format string, the argument of an attribute, a hole of an f-string. The `r` is written against the quote, as the `f` of an f-string is.
 
 #### f-strings (string interpolation)
 
@@ -406,7 +414,7 @@ Every value in Cryo has a known type at compile time. A binding's type is either
 | `void`                        | No value; what a function that produces none returns (below).                                                                                    | 0                        |
 | `boolean`                     | `true` / `false`. Not interchangeable with integers.                                                                                             | 1 byte                   |
 | `char`                        | 32-bit unsigned Unicode scalar value, `'\0'` to `'\u{10FFFF}'`.                                                                                  | 4 bytes                  |
-| `string`                      | NUL-terminated raw string (`u8*`). FFI-shaped.                                                                                                   | pointer                  |
+| `string`                      | NUL-terminated text (`u8*`). FFI-shaped.                                                                                                         | pointer                  |
 | `int`                         | Default signed integer; alias for `i32`.                                                                                                         | 4 bytes                  |
 | `i8` `i16` `i32` `i64` `i128` | Signed integers of fixed width.                                                                                                                  | 1 / 2 / 4 / 8 / 16 bytes |
 | `uint`                        | Default unsigned integer; alias for `u32`.                                                                                                       | 4 bytes                  |
@@ -9200,7 +9208,6 @@ The lexer and grammar reserve the following forms because the language plans to 
 
 | Reserved                                      | Status                                                                                                                                                                                                                                                                                           |
 | --------------------------------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------ |
-| Raw strings `r"..."`                          | Reserved. Will treat backslashes literally (no escape processing). Today an `r` prefix lexes as a separate identifier followed by an ordinary string literal.                                                                                                                                    |
 | `yield`                                       | The parser reads a `yield` expression, and it is refused (`E0209`); no generator semantics exist. `async` / `await` are fully implemented - see [section 18](#18-asynchronous-programming).                                                                                                                                     |
 | Spread `...` in calls / literals              | The token exists for variadic parameter declarations only.                                                                                                                                                                                                                                       |
 | Macros                                        | `macro` is a reserved word, so no program names anything `macro` (a member may, as it may with every keyword - [section 1.2](#12-keywords)). Macros and code that runs while compiling are described in [section 4.7](#47-macros) and [section 3.1](#31-running-code-while-compiling), and the attributes a program declares in [section 16.4](#164-attributes-a-program-declares) to [16.8](#168-finding-everything-with-an-attribute). An attribute or a macro whose name `$` inserts, the other forms `#` begins, and a `$` that names a declaration of a body or stands alone as a pattern are read and refused where they are written (`E0120`). The syntax is in [`grammar.md`](grammar.md). |
