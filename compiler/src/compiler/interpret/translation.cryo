@@ -13,7 +13,7 @@ import compiler::interpret::{
 };
 import compiler::mir::{
     AddressedLocals, ConversionStep, MirAggregateKind, MirAssert, MirBlock, MirBlockId, MirBody, MirCall, MirCallee, MirCheck, MirConstant, MirConstantValue, MirDrop, MirInstance,
-    MirLocalId, MirOperand, MirOperands, MirPlace, MirProjection, MirRvalue, MirStatementKind, MirSwitch, MirTerminatorKind, MirUnwind, PlaceVisitor, UsedCallee,
+    MirLocalId, MirOperand, MirOperands, MirOrigin, MirPlace, MirProjection, MirRvalue, MirStatementKind, MirSwitch, MirTerminatorKind, MirUnwind, PlaceVisitor, UsedCallee,
 };
 import compiler::names::{ DefId, IntrinsicKind };
 import compiler::thir::{ BinaryOperation, BodyOwner, IntegerKind, IntegerOperation, UnaryOperation };
@@ -78,7 +78,7 @@ type struct Failure {
     instruction: i64;
     field:       JumpField;
     check:       MirAssert*;
-    span:        SourceSpan*;
+    origin:      MirOrigin*;
     /// The instruction that counted its steps, and how many those were.
     counting:    i64;
     counted:     i64;
@@ -159,7 +159,7 @@ type struct Translation {
     private jumps:       [Jump];
     private failures:    [Failure];
     /// Where what is being translated comes from.
-    private span:        SourceSpan*;
+    private origin:      MirOrigin*;
     /// The instruction that counts the steps of what is being translated.
     private counting:    i64;
     /// The last instruction, where all it does is give a register a value;
@@ -182,7 +182,7 @@ type struct Translation {
         mut made: Translation = Translation {
             interpreter: interpreter, machine: &interpreter.machine, layout: layout, instance: instance, body: body, homes: Homes::of(instance, layout),
             addressed: AddressedLocals::of(body), reads: ReadCounts::of(instance), code: Code::new(instance), registers: [], starts: [], arrivals: [], pending: [],
-            jumps: [], failures: [], span: &body.source_scopes[0].span, counting: 0, defined: -1, onward: Onward::Chosen, window: 0, kept: 0, locals: 0, values: 0,
+            jumps: [], failures: [], origin: &body.blocks[0].terminator.origin, counting: 0, defined: -1, onward: Onward::Chosen, window: 0, kept: 0, locals: 0, values: 0,
             most_values: 0, outgoing: 0,
         };
         made.starts.resize(body.blocks.length(), -1);
@@ -294,7 +294,7 @@ type struct Translation {
 
     private emit(mut &this, operation: Operation, a: u32, b: u32, c: u32, d: i64) -> i64 {
         this.code.instructions.push(Instruction { operation: operation, a: a, b: b, c: c, d: d });
-        this.code.spans.push(this.span);
+        this.code.origins.push(this.origin);
         this.defined = -1;
         return this.code.instructions.length() - 1;
     }
@@ -356,9 +356,9 @@ type struct Translation {
         this.emit(Operation::Refuse, 0, 0, (this.code.refusals.length() - 1) as u32, 0);
     }
 
-    private violation(&this, text: string) -> Stop { return Machine::violation(text, *this.span); }
+    private violation(&this, text: string) -> Stop { return Machine::violation(text, this.origin.span); }
 
-    private not_covered(&this, text: string) -> Stop { return Machine::not_covered(text, *this.span); }
+    private not_covered(&this, text: string) -> Stop { return Machine::not_covered(text, this.origin.span); }
 
     // ---- Blocks ----
 
@@ -366,8 +366,8 @@ type struct Translation {
     /// the arguments that lie in it.
     private enter(mut &this) -> void {
         match (this.instance.owner) {
-            BodyOwner::Function(entry) if (this.machine.trace.covers(*this.span)) => {
-                this.code.entered = this.machine.trace.entered(this.interpreter.name_of(entry), *this.span);
+            BodyOwner::Function(entry) if (this.machine.trace.covers(this.body.source_scopes[0].span)) => {
+                this.code.entered = this.machine.trace.entered(this.interpreter.name_of(entry), this.body.source_scopes[0].span);
             }
             _ => { }
         }
@@ -424,7 +424,7 @@ type struct Translation {
                 this.starts[block] = this.here();
                 if (!goes_on || !is_only_way) {
                     const last: i64 = if (is_only_way) { this.defined } else { -1 };
-                    this.span = &this.body.blocks[block].terminator.origin.span;
+                    this.origin = &this.body.blocks[block].terminator.origin;
                     this.counting = this.emit(Operation::Steps, 0, 0, 0, 0);
                     this.defined = last;
                 }
@@ -455,11 +455,11 @@ type struct Translation {
         mut is_checked: boolean = false;
         for (mut i: i64 = 0; i < count; i++) {
             this.values = this.locals;
-            this.span = &written.statements[i].origin.span;
+            this.origin = &written.statements[i].origin;
             const made: Result<(), Stop> = match (&written.statements[i].kind) {
                 MirStatementKind::Assign(place, MirRvalue::CheckedBinary(operation, left, right)) => {
                     const check: MirAssert* = if (i == count - 1) { this.checking(&place, &written.terminator.kind) } else { null };
-                    match (this.checked_arithmetic(&place, operation, &left, &right, check, &written.terminator.origin.span)) {
+                    match (this.checked_arithmetic(&place, operation, &left, &right, check, &written.terminator.origin)) {
                         Result::Ok(fused) => {
                             is_checked = fused;
                             Result::Ok(())
@@ -478,7 +478,7 @@ type struct Translation {
             }
         }
         this.values = this.locals;
-        this.span = &written.terminator.origin.span;
+        this.origin = &written.terminator.origin;
         const next: Result<Option<MirBlockId>, Stop> = match (&written.terminator.kind) {
             MirTerminatorKind::Assert(made) if (is_checked) => {
                 this.onward = Onward::Falls;
@@ -618,7 +618,7 @@ type struct Translation {
         mut is_dense: boolean = true;
         for (mut i: i64 = 0; i < count; i++) { is_dense = is_dense && declared.variants[i].tag_value as i64 == i; }
         this.code.tags.push(TagUse {
-            owner: owner, tag: this.machine.integer_of(tag, *this.span)?, variant: variant, bits: this.tag_bits(owner, variant)?, dense: if (is_dense) { count as u64 } else { 0 },
+            owner: owner, tag: this.machine.integer_of(tag, this.origin.span)?, variant: variant, bits: this.tag_bits(owner, variant)?, dense: if (is_dense) { count as u64 } else { 0 },
             number: number,
         });
         return Result::Ok((this.code.tags.length() - 1) as u32);
@@ -634,7 +634,7 @@ type struct Translation {
 
     /// The tag of `variant` as an enum of type `owner` holds it.
     private tag_of(&this, owner: TypeRef, variant: i64) -> Result<Scalar, Stop> {
-        return this.machine.tag(variant, owner, this.layout.arena.enum_tag_type(this.layout.type_of(owner).as_enum()), *this.span);
+        return this.machine.tag(variant, owner, this.layout.arena.enum_tag_type(this.layout.type_of(owner).as_enum()), this.origin.span);
     }
 
     // ---- Memory ----
@@ -787,7 +787,7 @@ type struct Translation {
 
     private constant(&this, constant: &MirConstant) -> Result<Scalar, Stop> {
         const held: TypeRef = this.instance.settled(constant.constant_type);
-        const span: SourceSpan = *this.span;
+        const span: SourceSpan = this.origin.span;
         return match (constant.value) {
             MirConstantValue::Integer(_) | MirConstantValue::Least | MirConstantValue::Width(_) => {
                 const kind: IntegerKind = this.machine.integer_of(held, span)?;
@@ -1129,7 +1129,7 @@ type struct Translation {
                 return this.discriminant(&owner, held, into);
             }
             MirRvalue::TypeCode(named)   => {
-                const number: Scalar = this.machine.type_code(this.instance.settled(named), *this.span)?;
+                const number: Scalar = this.machine.type_code(this.instance.settled(named), this.origin.span)?;
                 return Result::Ok(Made { register: this.pooled(number), form: ScalarForm::Integer(IntegerKind::new(64, false)) });
             }
             MirRvalue::SizeOf(measured)  => { return this.count(this.layout.bytes(this.instance.settled(measured)), held); }
@@ -1143,12 +1143,12 @@ type struct Translation {
     }
 
     private count(mut &this, number: i64, held: TypeRef) -> Result<Made, Stop> {
-        const kind: IntegerKind = this.machine.integer_of(held, *this.span)?;
+        const kind: IntegerKind = this.machine.integer_of(held, this.origin.span)?;
         return Result::Ok(Made { register: this.pooled(Scalar::Integer(kind.reduce(number as u128), kind)), form: ScalarForm::Integer(kind) });
     }
 
     private discriminant(mut &this, owner: &FoundPlace, held: TypeRef, into: Option<u32>) -> Result<Made, Stop> {
-        const form: ScalarForm = ScalarForm::Integer(this.machine.integer_of(held, *this.span)?);
+        const form: ScalarForm = ScalarForm::Integer(this.machine.integer_of(held, this.origin.span)?);
         match (owner.lies) {
             Found::At(base, offset, _) => {
                 const tag: u32 = this.tag_use(owner.held, 0, held)?;
@@ -1327,7 +1327,7 @@ type struct Translation {
     /// Arithmetic that tells whether its result fits.  Whether `check`, which
     /// ends the block and asks just that, is done with it.
     private checked_arithmetic(mut &this, place: &MirPlace, operation: BinaryOperation, left: &MirOperand, right: &MirOperand, check: MirAssert*,
-                               check_span: SourceSpan*) -> Result<boolean, Stop> {
+                               check_origin: MirOrigin*) -> Result<boolean, Stop> {
         if (place.is_local() && this.homes.at(place.local) == LocalHome::Pair) {
             const into: u32 = this.registers[place.local.index as i64];
             const result: TypeRef = this.layout.field_type(this.instance.local_type(place.local), 0);
@@ -1336,9 +1336,9 @@ type struct Translation {
                 Option::Some(direct) => {
                     const first: u32 = this.scalar(left, Option::None)?;
                     const second: u32 = this.scalar(right, Option::None)?;
-                    const packed: i64 = Instruction::packed(this.machine.integer_of(result, *this.span)?);
+                    const packed: i64 = Instruction::packed(this.machine.integer_of(result, this.origin.span)?);
                     this.define(direct, into, first, second, packed << 32);
-                    this.fail_at(this.defined, JumpField::LowOfD, check, check_span);
+                    this.fail_at(this.defined, JumpField::LowOfD, check, check_origin);
                     return Result::Ok(true);
                 }
                 Option::None         => { }
@@ -1363,7 +1363,7 @@ type struct Translation {
     /// The instruction for arithmetic on two integers that goes elsewhere
     /// where the result does not fit, if there is one.
     private fitting(&this, operation: BinaryOperation, left: &MirOperand, right: &MirOperand, result: TypeRef) -> Result<Option<Operation>, Stop> {
-        const kind: IntegerKind = this.machine.integer_of(result, *this.span)?;
+        const kind: IntegerKind = this.machine.integer_of(result, this.origin.span)?;
         const form: ScalarForm = ScalarForm::Integer(kind);
         if (kind.width > 64 || this.form_of(left)? != form || this.form_of(right)? != form) { return Result::Ok(Option::None); }
         const is_word: boolean = kind.width == 64;
@@ -1622,20 +1622,20 @@ type struct Translation {
         if (this.form_of(&made.condition)? != ScalarForm::Boolean) { return Result::Err(this.violation("a check of a value that is no boolean")); }
         const branch: Branch = this.branch(this.scalar(&made.condition, Option::None)?);
         this.jump_to(branch.instruction, if (made.expected) { branch.if_true } else { branch.if_false }, made.target);
-        this.fail_at(branch.instruction, if (made.expected) { branch.if_false } else { branch.if_true }, made, this.span);
+        this.fail_at(branch.instruction, if (made.expected) { branch.if_false } else { branch.if_true }, made, this.origin);
         this.onward = Onward::Sent;
         return Result::Ok(Option::Some(made.target));
     }
 
-    /// `instruction` goes where `field` says once `check`, at `span`, failed.
-    private fail_at(mut &this, instruction: i64, field: JumpField, check: MirAssert*, span: SourceSpan*) -> void {
-        this.failures.push(Failure { instruction: instruction, field: field, check: check, span: span, counting: this.counting, counted: this.code.instructions[this.counting].d });
+    /// `instruction` goes where `field` says once `check`, from `origin`, failed.
+    private fail_at(mut &this, instruction: i64, field: JumpField, check: MirAssert*, origin: MirOrigin*) -> void {
+        this.failures.push(Failure { instruction: instruction, field: field, check: check, origin: origin, counting: this.counting, counted: this.code.instructions[this.counting].d });
     }
 
     /// Write where a check that failed panics.
     private write_failure(mut &this, failure: &Failure) -> void {
         this.values = this.locals;
-        this.span = failure.span;
+        this.origin = failure.origin;
         this.patch(failure.instruction, failure.field, this.here());
         this.defined = -1;
         const check: FailedCheck = match (this.failed(failure.check)) {

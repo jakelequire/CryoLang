@@ -1,0 +1,102 @@
+/// The calls that led to a panic, as its report shows them: line for line
+/// what the runtime of a compiled program writes (`runtime/panic/calls.cryo`).
+
+namespace compiler::interpret::shown_calls;
+
+import compiler::diag::{ PastedFrom, SourceSpan };
+import compiler::interpret::{ Stop, StoppedCall };
+import compiler::mir::{ MirScopeId, MirSourceScope };
+import compiler::typeck::{ CompilationContext };
+import std::collections::string::{ String };
+
+/// A place that a call was made at.
+private type struct CallPlace {
+    /// The function or the macro whose code it is in.
+    name:     String;
+    is_macro: boolean;
+    span:     SourceSpan;
+}
+
+type struct ShownCalls {
+    private ctx: CompilationContext*;
+
+    /// How many calls are shown from where the panic is on, and how many from
+    /// where the thread started, where there are more.
+    private const NEAREST:  i64 = 40;
+    private const FARTHEST: i64 = 24;
+
+    /// A line for each call that led to the panic `stop`, from the one of the
+    /// function it is in on.
+    static of(ctx: CompilationContext*, stop: &Stop) -> String {
+        const shown: ShownCalls = ShownCalls { ctx: ctx };
+        const panicked: SourceSpan = stop.span.outermost();
+        const panicked_in: string = shown.file(&panicked);
+        const count: i64 = stop.calls.length();
+        mut lines: String = String::new();
+        mut is_after_panic: boolean = false;
+        for (mut i: i64 = 0; i < count; i++) {
+            if (i >= ShownCalls::NEAREST && i + ShownCalls::FARTHEST < count) {
+                const left_out: i64 = count - ShownCalls::NEAREST - ShownCalls::FARTHEST;
+                lines.append(f"    ... {left_out} more call{if (left_out == 1) { "" } else { "s" }} ...\n".as_str());
+                i += left_out;
+            }
+            for (place in shown.places(&stop.calls[i]).iterate_references()) {
+                if (!is_after_panic && !place.is_macro && place.span.start_line == panicked.start_line && shown.file(&place.span) == panicked_in) {
+                    // The calls so far are of what the function called to panic.
+                    is_after_panic = true;
+                    lines.clear();
+                    continue;
+                }
+                lines.append(f"    called from {if (place.is_macro) { "macro " } else { "" }}{place.name}{shown.position(&place.span)}\n".as_str());
+            }
+        }
+        return lines;
+    }
+
+    /// Where the program was in `call`, the innermost first: more than one where
+    /// a macro's code is there, or the body of a function in place of its call.
+    private places(&this, call: &StoppedCall) -> [CallPlace] {
+        const scopes: &[MirSourceScope] = &call.body.body.source_scopes;
+        const around: SourceSpan = scopes[0].span;
+        mut places: [CallPlace] = [];
+        mut span: SourceSpan = call.span;
+        mut scope: MirScopeId = call.scope;
+        loop {
+            const from: PastedFrom* = span.placed_by();
+            if (from != null) {
+                // A text made while compiling is in no file: its code is where
+                // the program places it.
+                if (!from.is_text) {
+                    places.push(CallPlace { name: this.ctx.names.macro_path(from, this.ctx.names.module_of_file(around.file)), is_macro: true, span: span });
+                }
+                span = from.call;
+                continue;
+            }
+            const written: &MirSourceScope = &scopes[scope.index as i64];
+            match (&written.inside) {
+                Option::Some(put) => {
+                    places.push(CallPlace { name: String::from_string(put.name), is_macro: false, span: span });
+                    span = put.called_at;
+                    scope = written.parent.unwrap();
+                }
+                Option::None      => {
+                    match (written.parent) {
+                        Option::Some(parent) => { scope = parent; }
+                        Option::None         => {
+                            places.push(CallPlace { name: String::from_string(call.body.body.inside), is_macro: false, span: span });
+                            return places;
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    /// The file `span` is in, as the program names it.
+    private file(&this, span: &SourceSpan) -> string { return this.ctx.program_file_names.name_of(span.file); }
+
+    /// Where `span` is, as a line says it; nothing for one that is nowhere.
+    private position(&this, span: &SourceSpan) -> String {
+        return if (span.has_location()) { f" at {this.file(span)}:{span.start_line}" } else { String::new() };
+    }
+}

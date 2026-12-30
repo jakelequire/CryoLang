@@ -4,7 +4,10 @@
 namespace compiler::interpret::outcome;
 
 import compiler::diag::{ SourceSpan };
-import compiler::mir::{ MirInstance };
+import compiler::mir::{ MirInstance, MirScopeId };
+import compiler::interpret::{ ShownCalls };
+import compiler::typeck::{ CompilationContext };
+import std::alloc::box::{ Box };
 import std::collections::string::{ String };
 import std::fmt;
 
@@ -51,8 +54,11 @@ type enum StopKind with [Clone] {
 /// A call that was running when a run stopped: of what body, and where in
 /// it the program was.
 type struct StoppedCall {
-    body: MirInstance*;
-    span: SourceSpan;
+    body:  MirInstance*;
+    span:  SourceSpan;
+    scope: MirScopeId;
+    /// How many calls were running on its thread, it among them.
+    depth: i64;
 }
 
 /// A run stopped: why, where, and what to report.
@@ -63,6 +69,9 @@ type struct Stop {
     /// The calls that were running, the last one made first; none where it
     /// stopped before any.
     calls:   [StoppedCall];
+    /// The panic that was unwinding when this one was raised, which ended the
+    /// program.
+    during:  Option<Box<Stop>> = Option::None;
 
     static panic(message: String, span: SourceSpan) -> Stop {
         return Stop { kind: StopKind::Panic, message: message, span: span, calls: [] };
@@ -102,6 +111,13 @@ type struct Stop {
 
     /// This panic, ending the program with nothing more released.
     aborting(this) -> Stop { return Stop { kind: StopKind::Abort, message: this.message, span: this.span, calls: this.calls }; }
+
+    /// This panic, caught by the call that is the last of `depth`: what called
+    /// that is none of what led to it.
+    caught_at(mut this, depth: i64) -> Stop {
+        while (match (this.calls.last()) { Option::Some(call) => { call.depth <= depth } Option::None => { false } }) { this.calls.pop(); }
+        return this;
+    }
 
     /// Whether this is a panic the calls it passes through unwind.
     unwinds(&this) -> boolean {
@@ -143,7 +159,7 @@ type struct Stop {
         const stopped: SourceSpan = this.span.outermost();
         const at: String = f"{stopped.file}:{stopped.start_line}:{stopped.start_col}";
         return match (&this.kind) {
-            StopKind::Panic | StopKind::Abort => { f"interpret: panic: {this.message} at {at}" }
+            StopKind::Panic | StopKind::Abort => { f"interpret: panic{if (this.during.is_some()) { " while unwinding" } else { "" }}: {this.message} at {at}" }
             StopKind::Violation  => { f"interpret: violation: {this.message} at {at}" }
             StopKind::NotCovered => { f"interpret: not covered: {this.message} at {at}" }
             StopKind::StepLimit  => { String::from("interpret: step limit reached") }
@@ -155,6 +171,17 @@ type struct Stop {
         };
     }
 
-    /// Write the report line to standard error.
-    report(&this) -> void { fmt::eprintln(f"{this.line()}"); }
+    /// Write the report line to standard error, and for a panic the calls that
+    /// led to it in the program of `ctx`; before it, the panic it came during.
+    report(&this, ctx: CompilationContext*) -> void {
+        match (&this.during) {
+            Option::Some(first) => { first.report(ctx); }
+            Option::None        => { }
+        }
+        const calls: String = match (&this.kind) {
+            StopKind::Panic | StopKind::Abort => { ShownCalls::of(ctx, &this) }
+            _                                 => { String::new() }
+        };
+        fmt::eprint(f"{this.line()}\n{calls}");
+    }
 }
