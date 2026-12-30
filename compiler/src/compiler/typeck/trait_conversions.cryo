@@ -14,7 +14,7 @@ import compiler::declarations::{ ImplementationHead };
 import compiler::diag::{ DiagnosticSnapshot, SourceSpan };
 import compiler::hir::{ HirExpressionId, HirItemKind, HirOwner };
 import compiler::types::{
-    AssociatedType, DeclarationIndex, ObjectType, OverloadId, OwnershipQuery, ReferenceType, RefMutability, Type, TypeArena, TypeKind, TypeRef,
+    AssociatedType, DeclarationIndex, HeadBound, ObjectType, OverloadId, OwnershipQuery, ReferenceType, RefMutability, TemplateEntry, Type, TypeArena, TypeKind, TypeRef,
 };
 import compiler::names::{ DefId, LangItem };
 import compiler::typeck::{
@@ -250,7 +250,11 @@ implement struct BodyChecker {
                 return Coercion::Left;
             }
             if (arena.kind_of(held) == TypeKind::GenericParam) {
-                refusals.not_bounded(&wanted, &place, span);
+                // One more bound says nothing else of a type a bound gives the trait
+                // with other associated types: it has each of them once.
+                const is_written_apart: boolean = object.args.length() > this.ctx.type_resolver.trait_parameter_count(object.trait_def)
+                    && this.results.has_bound(this.ctx, held, object.trait_def);
+                refusals.not_bounded(&wanted, if (is_written_apart) { &Option::None } else { &place }, span);
             } else {
                 refusals.not_known(&wanted, span);
             }
@@ -279,7 +283,7 @@ implement struct BodyChecker {
     /// Whether a bound of the body says that `value`, a type parameter, is
     /// `Send`.
     private is_sent_by_bound(&this, value: TypeRef) -> boolean {
-        return this.is_named_by_bound(value, this.ctx.declared.wellknown(LangItem::Send), &[]);
+        return this.results.has_bound(this.ctx, value, this.ctx.declared.wellknown(LangItem::Send));
     }
 
     /// Whether a `value` can be behind `object`: it implements the trait, or
@@ -305,27 +309,56 @@ implement struct BodyChecker {
 
     /// Whether every copy of the body has an implementation of `object`'s
     /// trait for `value`, a type that names its parameters: one a bound
-    /// gives the trait, `This` in a method of the trait itself, or the
-    /// type an implementation of the trait is for, in a method of it.  For
-    /// one of a function type, a bound says what the parameter is called as.
+    /// gives the trait, `This` in a method of a trait, or the type an
+    /// implementation of a trait is for, in a method of it, where that trait
+    /// is the object's or inherits it.  For one of a function type, a bound
+    /// says what the parameter is called as.
     private implements_in_every_copy(&this, object: ObjectType*, value: TypeRef) -> boolean {
         match (object.called_as()) {
             Option::Some(signature) => { return this.called_as(value) == signature; }
             Option::None            => { }
         }
-        if (this.is_named_by_bound(value, object.trait_def, &object.args)) { return true; }
+        for (mut i: i64 = 0; i < this.results.bounds.length(); i++) {
+            const bound: &HeadBound = &this.results.bounds[i];
+            if (bound.subject == value && this.gives_object_trait(object, value, bound.definition, &bound.trait_arguments, &bound.associated)) { return true; }
+        }
         if (value != this.scope.this_type) { return false; }
         const holder: &HirOwner = match (this.program.holder_of(this.results.owner)) {
             Option::Some(id) => { this.program.owner(id) }
             Option::None     => { return false; }
         };
         return match (&holder.item.kind) {
-            HirItemKind::Trait(_)                => { object.args.is_empty() && holder.item.definition == object.trait_def }
+            HirItemKind::Trait(_)                => {
+                const template: const TemplateEntry* = this.ctx.generic_registry.template_of(holder.item.definition);
+                const parameters: [TypeRef] = if (template == null) { [] } else { template.param_types.clone() };
+                this.gives_object_trait(object, value, holder.item.definition, &parameters, &[])
+            }
             HirItemKind::Implementation(written) => {
                 const head: ImplementationHead = ImplementationHead::read(this.ctx, this.program, holder, &written);
-                head.implemented == object.trait_def && BodyChecker::agree(&head.trait_arguments, &object.args)
+                this.gives_object_trait(object, value, head.implemented, &head.trait_arguments, &head.associated)
             }
             _                                    => { false }
         };
+    }
+
+    /// Whether a `value` that has the trait `had` at `arguments`, its
+    /// associated types being `associated`, has the trait of `object` as the
+    /// object writes it.  An associated type nothing says is `value`'s own,
+    /// which only an object that writes it so can hold: a method called
+    /// through the table gives that type, whatever the object says.
+    private gives_object_trait(&this, object: ObjectType*, value: TypeRef, had: DefId, arguments: &[TypeRef], associated: &[TypeRef]) -> boolean {
+        if (!this.ctx.traits().recorded_traits_from(had).contains(&object.trait_def)) { return false; }
+        mut written: [TypeRef] = arguments.clone();
+        written.append(associated);
+        const along: [TypeRef] = this.ctx.type_resolver.recorded_arguments_to(had, &written, value, object.trait_def);
+        if (!BodyChecker::agree(&along, &object.args)) { return false; }
+        const count: i64 = this.ctx.type_resolver.trait_parameter_count(object.trait_def);
+        for (mut i: i64 = count; i < object.args.length(); i++) {
+            if (!object.args[i].is_valid() || (i < along.length() && along[i].is_valid())) { continue; }
+            const own: TypeRef = this.ctx.type_resolver.project_recorded(value, AssociatedType { declared_in: object.trait_def, slot: i - count },
+                &this.ctx.type_resolver.recorded_trait_arguments(had, arguments, value, object.trait_def));
+            if (own != object.args[i]) { return false; }
+        }
+        return true;
     }
 }
