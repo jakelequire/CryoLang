@@ -11,8 +11,8 @@ import compiler::mir::{
 };
 import compiler::ast::{ Directive, ReceiverForm };
 import compiler::declarations::{ InstanceTypes, ItemScope, LinkNames, NamedDefinition, TypeBounds, UnmetClause };
-import compiler::diag::{ SourceSpan };
-import compiler::typeck::{ CalledFunction, CompilationContext, INSTANTIATION_DEPTH_LIMIT, InstantiationDepth };
+import compiler::diag::{ CheckAround, Diagnostic, SourceSpan, UsedVersion };
+import compiler::typeck::{ BodyChecker, CalledFunction, CompilationContext, INSTANTIATION_DEPTH_LIMIT, InstantiationDepth };
 import compiler::hir::{ HirItem, HirItemKind, HirOwner, HirProgram, HirSignature, OwnerId };
 import compiler::modules::{ ModulePath };
 import compiler::types::{
@@ -53,6 +53,20 @@ type struct WaitingInstance {
     emitted_in: ModulePath;
     /// How many instances asked for one another before it.
     depth:      i64;
+    /// The copy it is, or is written in, among those asked for; none for what
+    /// runs as it is written.
+    copy:       Option<i64>;
+}
+
+/// A function made for the types it is used at, and what first asked for it.
+type struct AskedCopy {
+    function_: OwnerId;
+    bindings:  TypeSubstitution;
+    /// The use; no place where no code says it.
+    asked:     SourceSpan;
+    /// The copy the use is in, among those asked for; none for one in what
+    /// runs as it is written.
+    asked_in:  Option<i64>;
 }
 
 /// A function made for the types it is used at, and the module that defines
@@ -125,6 +139,9 @@ type struct MirInstances {
     functions: FunctionInstances;
     /// The depth of the instance being built; 0 for a body that is none.
     depth:     i64;
+    /// The copy being built, among those asked for; none for a body that is
+    /// none.
+    copy:      Option<i64>;
     /// The types judged so far, and those of them refused.
     judged:    HashSet<u64, GlobalAllocator, FnvHasher>;
     unusable:  HashSet<u64, GlobalAllocator, FnvHasher>;
@@ -139,6 +156,8 @@ type struct MirInstances {
     /// it was refused, or its check has not ended.
     lacks_body: boolean;
 private:
+    /// The copies asked for, in the order they were.
+    copies:    [AskedCopy];
     /// Whether each function that runs as it is written, and each global, is
     /// asked for where it is met: the program is of what it is asked for and
     /// not of everything written.
@@ -170,7 +189,7 @@ private:
 public:
     static new(ctx: mut CompilationContext*, shared: mut SharedMir*, bodies: mut MirBodies*, takes_written: boolean) -> MirInstances {
         return MirInstances {
-            ctx: ctx, program: &shared.thir, entries: &shared.entries, bodies: bodies, functions: FunctionInstances::new(ctx), depth: 0,
+            ctx: ctx, program: &shared.thir, entries: &shared.entries, bodies: bodies, functions: FunctionInstances::new(ctx), depth: 0, copy: Option::None, copies: [],
             takes_written: takes_written, begun: HashSet::<u64, GlobalAllocator, FnvHasher>::new(), called: HashSet::<u64, GlobalAllocator, FnvHasher>::new(), polled: HashSet::<u64, GlobalAllocator, FnvHasher>::new(), read: HashSet::<DefKey, GlobalAllocator, FnvHasher>::new(),
             waiting: [], unmet: HashSet::<u64, GlobalAllocator, FnvHasher>::new(), refused: false, endless: HashSet::<DefKey, GlobalAllocator, FnvHasher>::new(), asked: HashSet::<u64, GlobalAllocator, FnvHasher>::new(),
             judged: HashSet::<u64, GlobalAllocator, FnvHasher>::new(), unusable: HashSet::<u64, GlobalAllocator, FnvHasher>::new(), met: [], completed: 0, placed: [], tables: [], lacks_body: false, table_positions: HashMap::<u32, i64, GlobalAllocator, FnvHasher>::new(), named: [], reached: HashSet::<OverloadId, GlobalAllocator, FnvHasher>::new(),
@@ -179,6 +198,56 @@ public:
 
     /// An instance not built yet; none once every one asked for is.
     next(mut &this) -> Option<WaitingInstance> { return this.waiting.pop(); }
+
+    /// Begin on what runs as it is written, which is in no copy.
+    leave_copies(mut &this) -> void {
+        this.depth = 0;
+        this.copy = Option::None;
+    }
+
+    /// Keep that something at `asked`, in what is being built, asks for the
+    /// function `function_` at the types `bindings`: where it is among the
+    /// copies; none where it has no types of its own.
+    private ask(mut &this, function_: OwnerId, bindings: &TypeSubstitution, asked: SourceSpan) -> Option<i64> {
+        if (bindings.params.is_empty()) { return Option::None; }
+        this.copies.push(AskedCopy {
+            function_: function_, bindings: TypeSubstitution::from_params(&bindings.params, &bindings.replacements), asked: asked, asked_in: this.copy,
+        });
+        return Option::Some(this.copies.length() - 1);
+    }
+
+    /// The copy at `position` as a message names it, with the use that first
+    /// asked for it.  That of the `poll` of a future is the call that gave the
+    /// future.
+    private version_of(&this, position: i64) -> UsedVersion* {
+        mut copy: &AskedCopy = &this.copies[position];
+        if (!copy.asked.has_location()) {
+            for (other in this.copies.iterate_references()) {
+                if (other.asked.has_location() && other.function_ == copy.function_ && other.bindings.replacements == copy.bindings.replacements) {
+                    copy = other;
+                    break;
+                }
+            }
+        }
+        const asked: SourceSpan = match (copy.asked_in) {
+            Option::Some(around) => { copy.asked.code_of(this.version_of(around)) }
+            Option::None         => { copy.asked }
+        };
+        return new UsedVersion { shown: BodyChecker::version_shown(this.ctx, this.program.program, copy.function_, &copy.bindings), asked: asked };
+    }
+
+    /// Report `refused`, what is refused of the types of what is being built:
+    /// with the use that asked for these types where that is a copy.
+    report_refused(&this, refused: [Diagnostic]) -> void {
+        if (refused.is_empty()) { return; }
+        match (this.copy) {
+            Option::Some(position) => {
+                const version: UsedVersion* = this.version_of(position);
+                for (said in refused.iterate_references()) { this.ctx.emit_diagnostic(said.found_in(version)); }
+            }
+            Option::None           => { for (said in refused) { this.ctx.emit_diagnostic(said); } }
+        }
+    }
 
     /// Refuse each name written for a function that more than one is linked
     /// under, the copies made among them.
@@ -293,7 +362,7 @@ public:
             owner: BodyOwner::Function(entry), source: body, part: MirPart::Own, bindings: TypeSubstitution::from_params(&found.bindings.params,
             &found.bindings.replacements),
         };
-        this.wait(InstanceSource::Written(waiting), this.module_of(found), definition, &found.bindings.replacements);
+        this.wait(InstanceSource::Written(waiting), this.module_of(found), definition, &found.bindings.replacements, this.ask(found.function, &found.bindings, asked));
         return entry;
     }
 
@@ -318,7 +387,7 @@ public:
         // it is a part of.
         this.waiting.push(WaitingInstance {
             source: InstanceSource::Written(InstanceOfWritten { owner: BodyOwner::Function(entry), source: types.body, part: MirPart::Own, bindings: types.bindings }),
-            emitted_in: emitted_in, depth: this.depth,
+            emitted_in: emitted_in, depth: this.depth, copy: this.copy,
         });
         return entry;
     }
@@ -374,7 +443,8 @@ public:
         const waiting: InstanceOfWritten = InstanceOfWritten {
             owner: BodyOwner::Function(entry), source: source, part: MirPart::Poll, bindings: made.bindings_at(ctx, owner),
         };
-        this.wait(InstanceSource::Written(waiting), this.module_of_poll(made, owner), this.program.program.owner(made.function).item.definition, &[owner]);
+        this.wait(InstanceSource::Written(waiting), this.module_of_poll(made, owner), this.program.program.owner(made.function).item.definition, &[owner],
+            this.ask(made.function, &made.bindings_at(ctx, owner), SourceSpan::none()));
         return entry;
     }
 
@@ -412,7 +482,7 @@ public:
         }
         this.waiting.push(WaitingInstance {
             source: InstanceSource::Written(InstanceOfWritten { owner: BodyOwner::Function(entry), source: source, part: part, bindings: TypeSubstitution::empty() }),
-            emitted_in: this.ctx.names.declaring_module(this.program.program.owner(function_).item.definition), depth: 0,
+            emitted_in: this.ctx.names.declaring_module(this.program.program.owner(function_).item.definition), depth: 0, copy: Option::None,
         });
     }
 
@@ -456,7 +526,7 @@ public:
         }
         this.waiting.push(WaitingInstance {
             source: InstanceSource::Written(InstanceOfWritten { owner: source.owner, source: source, part: MirPart::Own, bindings: TypeSubstitution::empty() }),
-            emitted_in: this.ctx.names.declaring_module(definition), depth: 0,
+            emitted_in: this.ctx.names.declaring_module(definition), depth: 0, copy: Option::None,
         });
     }
 
@@ -578,7 +648,7 @@ public:
         const written_as: DefId = this.program.program.owner(found.function).item.definition;
         const source: ArrayMethod = ArrayMethod { entry: entry, inside: this.ctx.names.shown_path(written_as), of_slice: of_slice, lending: this.entry_of(&lending, asked), array: array };
         this.place(found, entry, true);
-        this.wait(InstanceSource::OfArray(source), this.module_of(found), written_as, &[array]);
+        this.wait(InstanceSource::OfArray(source), this.module_of(found), written_as, &[array], Option::None);
         return entry;
     }
 
@@ -685,13 +755,13 @@ private:
         });
     }
 
-    /// Leave `source`, a copy at the types `given`, to be built, unless it ends a
+    /// Leave `source`, `copy` at the types `given`, to be built, unless it ends a
     /// chain of instances each asking for the next that is taken to have no end.
-    wait(mut &this, source: InstanceSource, emitted_in: ModulePath, definition: DefId, given: &[TypeRef]) -> void {
+    wait(mut &this, source: InstanceSource, emitted_in: ModulePath, definition: DefId, given: &[TypeRef], copy: Option<i64>) -> void {
         if (this.endless.contains(&this.ctx.defs.table_key(definition))) { return; }
         const is_large: boolean = given.iter().any((ty: TypeRef) -> boolean { return this.is_too_large(ty); });
         if (this.depth < INSTANTIATION_DEPTH_LIMIT && !is_large) {
-            this.waiting.push(WaitingInstance { source: source, emitted_in: emitted_in, depth: this.depth + 1 });
+            this.waiting.push(WaitingInstance { source: source, emitted_in: emitted_in, depth: this.depth + 1, copy: copy });
             return;
         }
         this.refuse_endless_chain(definition, definition, is_large);
@@ -719,7 +789,9 @@ private:
         match (unmet) {
             Option::Some(clause) => {
                 this.unmet.insert(key);
+                const around: CheckAround = this.ctx.diagnostics.begin_keeping();
                 InstanceRefusals { ctx: this.ctx }.unmet(&program.owner(found.function).item, &clause, span);
+                this.report_refused(this.ctx.diagnostics.end_keeping(around));
             }
             Option::None         => { }
         }
