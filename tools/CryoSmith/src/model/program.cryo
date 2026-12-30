@@ -14,7 +14,7 @@ import cryosmith::model::items::{
     Variable, VariableRole, VariantDeclaration
 };
 import cryosmith::model::omissions::{ Omission };
-import cryosmith::model::statements::{ StatementKind, StatementNode };
+import cryosmith::model::statements::{ LoopShape, StatementKind, StatementNode };
 import cryosmith::model::types::{ CompositeShape, CompositeType, ValueType };
 
 /// A whole generated program.
@@ -484,18 +484,58 @@ public type struct Program {
     public pattern_element_at(&this, index: i64) -> PatternElement { return this.pattern_elements.get(index).unwrap(); }
 
     /// Whether the `count` pattern elements from `first` in the index lists
-    /// can fail to match a value of their variant: one is a variant
-    /// pattern, which matches only that variant of its enum.
+    /// can fail to match a value of their variant or struct: one is a variant
+    /// pattern, which matches only that variant of its enum, or tests a
+    /// `boolean`, or takes a struct apart by such an element.
     public elements_refutable(&this, first: i64, count: i64) -> boolean {
         mut index: i64 = 0;
         while (index < count) {
             match (this.pattern_element_at(this.list_at(first + index))) {
                 PatternElement::Variant(_, _, _, _) => { return true; }
+                PatternElement::Boolean(_)          => { return true; }
+                PatternElement::Structure(_, inner_first, inner_count) => {
+                    if (this.elements_refutable(inner_first, inner_count)) { return true; }
+                }
                 _ => { }
             }
             index = index + 1;
         }
         return false;
+    }
+
+    /// Whether the `match` of the arms from `first` is written as the
+    /// condition of an `if` or a `while`.
+    public is_condition(&this, first: i64) -> boolean { return this.arm_at(first).in_condition; }
+
+    /// The subject and the first arm of the `match` that is the condition of
+    /// the loop `shape` whose body starts at `body`; none for a loop of
+    /// another shape, or once a reducer took the `match` out.
+    public loop_test(&this, shape: LoopShape, body: i64) -> Option<(i64, i64)> {
+        match (shape) {
+            LoopShape::Tested => { }
+            _                 => { return Option::None; }
+        }
+        if (body < 0) { return Option::None; }
+        return match (this.statement_at(body).kind) {
+            StatementKind::Match(subject, first, _) => { Option::Some((subject, first)) }
+            _                                       => { Option::None }
+        };
+    }
+
+    /// Whether a field of the struct type `matched` can be tested by a
+    /// pattern: a `boolean`, or a value of an enum.
+    public has_tested_field(&this, matched: ValueType) -> boolean { return this.tested_field(matched) >= 0; }
+
+    /// The first such field, counted from the struct's first; -1 for none.
+    public tested_field(&this, matched: ValueType) -> i64 {
+        const declared: Structure = this.structure_at(matched.structure());
+        mut index: i64 = 0;
+        while (index < declared.field_count) {
+            const held: ValueType = this.field_at(declared.first_field + index).value_type;
+            if (held == ValueType::Boolean || held.is_enumeration()) { return index; }
+            index = index + 1;
+        }
+        return -1;
     }
 
     /// Whether evaluating the expression at `value` runs code of the
@@ -588,6 +628,7 @@ public type struct Program {
             ExpressionKind::Match(subject, first, count) => {
                 found.push(subject);
                 for (arm in first..first + count) {
+                    if (this.arm_at(arm).guard >= 0) { found.push(this.arm_at(arm).guard); }
                     this.add_observed(&found, this.arm_at(arm).observations);
                     found.push(this.arm_at(arm).body);
                 }

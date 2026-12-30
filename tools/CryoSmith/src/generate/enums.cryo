@@ -29,7 +29,7 @@ import cryosmith::configuration::{ Feature, WeightSite };
 import cryosmith::generate::generator::{ Generator };
 import cryosmith::generate::structs::{ MethodCandidate };
 import cryosmith::guarantees::{ Exhaustiveness };
-import cryosmith::model::{ Enumeration, ExpressionKind, MatchArm, PatternElement, StatementKind, TypeArgumentSpelling, ValueType, VariantDeclaration };
+import cryosmith::model::{ Enumeration, ExpressionKind, MatchArm, PatternElement, StatementKind, Structure, TypeArgumentSpelling, ValueType, VariantDeclaration };
 import cryosmith::random::{ RandomStream };
 import cryosmith::typing::{ TypeChoice };
 
@@ -63,6 +63,14 @@ const SUBJECT_FORM: i64 = 6;
 /// How often, in a hundred, an arm of a `match` statement on a `mut` local
 /// opens by assigning the local another variant.
 const SUBJECT_ASSIGNMENT_CHANCE: i64 = 60;
+
+/// How often, in a hundred, a `match` is over a struct with
+/// `struct-patterns`.
+const STRUCTURE_SUBJECT_CHANCE: i64 = 35;
+
+/// How often, in a hundred, a `match` is written as the condition of an `if`
+/// with `pattern-conditions`.
+const CONDITION_CHANCE: i64 = 40;
 
 implement struct Generator {
     /// Declare the program's enums, one or two, from their own stream.
@@ -225,10 +233,133 @@ implement struct Generator {
         return this.node(ExpressionKind::Variant(variant, spelling, first, shape.payload_count), wanted);
     }
 
-    /// Whether a `match` may be generated here: the feature is on and the
-    /// program has an enum to match on.
-    internal matches_enumerations(&this) -> boolean {
-        return this.options.features.has(Feature::Enums) && this.program.enumerations.length() > 0;
+    /// Whether a `match` may be generated here: the program has an enum to
+    /// match on, or with `struct-patterns` a struct.
+    internal has_matched_types(&this) -> boolean {
+        if (this.options.features.has(Feature::Enums) && this.program.enumerations.length() > 0) { return true; }
+        return this.options.features.has(Feature::StructPatterns) && !this.matched_structures().is_empty();
+    }
+
+    /// The structs a pattern may take apart: every one but an instance at a
+    /// generic body's own `T`, whose fields nothing here can observe.
+    private matched_structures(&this) -> Array<i64> {
+        mut found: Array<i64> = Array::<i64>::new();
+        mut index: i64 = 0;
+        while (index < this.program.structures.length()) {
+            if (!this.program.structure_at(index).is_own_instance()) { found.push(index); }
+            index = index + 1;
+        }
+        return found;
+    }
+
+    /// Whether some value of the type `matched` may fail a pattern, so that a
+    /// condition can test it: of an enum, or of a struct with such a field.
+    private is_testable(&this, matched: ValueType) -> boolean {
+        return matched.is_enumeration() || this.program.has_tested_field(matched);
+    }
+
+    /// The pattern a condition tests `subject` with: a variant of its enum,
+    /// mostly the one the subject is where it is written there, or 0 for a
+    /// struct.
+    private tested_pattern(mut &this, subject: i64) -> i64 {
+        const matched: ValueType = this.program.expression_at(subject).value_type;
+        if (matched.is_record()) { return 0; }
+        const drawn: i64 = this.random.below(this.program.enumeration_at(matched.enumeration()).variant_count);
+        return match (this.program.expression_at(subject).kind) {
+            ExpressionKind::Variant(written, _, _, _) => { if (this.random.chance(80)) { written } else { drawn } }
+            _                                         => { drawn }
+        };
+    }
+
+    /// Half the time, the plain condition after a condition's pattern, which
+    /// may read the bindings; -1 for none.
+    private pattern_guard(mut &this) -> i64 {
+        if (!this.random.chance(50)) { return -1; }
+        return this.boolean_expression(this.depth(), true);
+    }
+
+    /// The `match` a loop is written with, `while const P = v && .. { body }`:
+    /// its first arm the loop's body and `_`, which ends the loop.
+    internal loop_match(mut &this) -> i64 {
+        mut subject: i64 = this.match_subject(this.depth());
+        while (!this.is_testable(this.program.expression_at(subject).value_type)) { subject = this.match_subject(0); }
+        const matched: ValueType = this.program.expression_at(subject).value_type;
+        const pattern: i64 = this.tested_pattern(subject);
+        const scope: i64 = this.environment.mark();
+        mut bindings: Array<i64> = Array::<i64>::new();
+        const elements: Array<i64> = this.arm_elements(matched, pattern, true, true, &bindings);
+        const guard: i64 = this.pattern_guard();
+        const body: i64 = this.block_observing(&bindings);
+        this.environment.leave(scope);
+        const arms: Array<MatchArm> = [
+            MatchArm {
+                pattern: pattern, first_element: this.program.list_run(&elements), element_count: elements.length(),
+                observations: -1, body: body, subject_assignment: -1, in_condition: true, guard: guard,
+            },
+            MatchArm {
+                pattern: Exhaustiveness::wildcard(), first_element: 0, element_count: 0,
+                observations: -1, body: -1, subject_assignment: -1, in_condition: false, guard: -1,
+            },
+        ];
+        return this.program.statement(StatementKind::Match(subject, this.program.arm_run(&arms), 2));
+    }
+
+    /// Whether a loop may be written with a pattern in its condition: some
+    /// type has a pattern that a value may fail.
+    internal has_testable_types(&this) -> boolean {
+        return this.options.features.has(Feature::PatternConditions) && this.options.features.has(Feature::Enums) && this.program.enumerations.length() > 0;
+    }
+
+    /// The elements of an arm's pattern over the type `matched`, none for `_`:
+    /// a variant's payload, or a struct's fields.  With `tests`, a struct's
+    /// pattern is one that a value may fail; `whole` lets a field that is a
+    /// struct be bound whole.
+    private arm_elements(mut &this, matched: ValueType, pattern: i64, tests: boolean, whole: boolean, bindings: mut &Array<i64>) -> Array<i64> {
+        if (matched.is_record()) {
+            if (pattern < 0) { return Array::<i64>::new(); }
+            return this.field_elements(matched, if (tests) { this.program.tested_field(matched) } else { -1 }, whole, bindings);
+        }
+        return this.payload_elements(matched, pattern, this.options.features.has(Feature::NestedPatterns), bindings);
+    }
+
+    /// The elements of a pattern over the struct type `matched`, one for each
+    /// of its fields: left out a quarter of the time, as an array always is,
+    /// or bound, a `boolean` or an enum's value tested instead a third of the
+    /// time and a struct taken apart half the time.  The field `tested`,
+    /// counted from the struct's first, is always tested; -1 for none.
+    private field_elements(mut &this, matched: ValueType, tested: i64, whole: boolean, bindings: mut &Array<i64>) -> Array<i64> {
+        const declared: Structure = this.program.structure_at(matched.structure());
+        const nests: boolean = this.options.features.has(Feature::NestedPatterns);
+        mut elements: Array<i64> = Array::<i64>::new();
+        while (elements.length() < declared.field_count) {
+            const held: ValueType = this.program.field_at(declared.first_field + elements.length()).value_type;
+            const is_tested: boolean = elements.length() == tested;
+            if (!is_tested && (held.is_array() || this.random.chance(25))) {
+                elements.push(this.program.pattern_element(if (this.random.chance(70)) { PatternElement::LeftOut } else { PatternElement::Wildcard }));
+                continue;
+            }
+            if (held == ValueType::Boolean && (is_tested || this.random.chance(33))) {
+                elements.push(this.program.pattern_element(PatternElement::Boolean(this.random.chance(50))));
+                continue;
+            }
+            if (held.is_enumeration() && (is_tested || this.random.chance(33))) {
+                const variant: i64 = this.random.below(this.program.enumeration_at(held.enumeration()).variant_count);
+                const inner: Array<i64> = this.payload_elements(held, variant, nests, bindings);
+                const first: i64 = this.program.list_run(&inner);
+                elements.push(this.program.pattern_element(PatternElement::Variant(held, variant, first, inner.length())));
+                continue;
+            }
+            if (held.is_record() && (!whole || this.random.chance(50))) {
+                const inner: Array<i64> = this.field_elements(held, -1, whole, bindings);
+                const first: i64 = this.program.list_run(&inner);
+                elements.push(this.program.pattern_element(PatternElement::Structure(held, first, inner.length())));
+                continue;
+            }
+            const binding: i64 = this.environment.declare_binding(&this.program, held);
+            bindings.push(binding);
+            elements.push(this.program.pattern_element(PatternElement::Binding(binding)));
+        }
+        return elements;
     }
 
     /// `match (subject) { .. }` whose arms are values of `wanted`, each
@@ -237,14 +368,17 @@ implement struct Generator {
     internal match_expression(mut &this, wanted: ValueType, depth: i64) -> i64 {
         const subject: i64 = this.match_subject(depth);
         const matched: ValueType = this.program.expression_at(subject).value_type;
-        mut patterns: Array<i64> = this.match_patterns(matched);
+        const in_condition: boolean = this.options.features.has(Feature::PatternConditions) && this.options.features.has(Feature::IfExpressions)
+            && this.is_testable(matched) && this.random.chance(CONDITION_CHANCE);
+        mut patterns: Array<i64> = if (in_condition) { [this.tested_pattern(subject), Exhaustiveness::wildcard()] } else { this.match_patterns(matched) };
         mut arms: Array<MatchArm> = Array::<MatchArm>::new();
         mut position: i64 = 0;
         while (position < patterns.length()) {
             const pattern: i64 = patterns.get(position).unwrap();
             const scope: i64 = this.environment.mark();
             mut bindings: Array<i64> = Array::<i64>::new();
-            const elements: Array<i64> = this.payload_elements(matched, pattern, this.options.features.has(Feature::NestedPatterns), &bindings);
+            const elements: Array<i64> = this.arm_elements(matched, pattern, in_condition, false, &bindings);
+            const guard: i64 = if (in_condition && position == 0) { this.pattern_guard() } else { -1 };
             // An integer arm folds its value and then its bindings by `mix`,
             // converted back to its type: an observation in the arm is
             // overwritten when the `match` is part of a value being
@@ -264,10 +398,15 @@ implement struct Generator {
             }
             this.environment.leave(scope);
             const first_element: i64 = this.program.list_run(&elements);
-            if (this.program.elements_refutable(first_element, elements.length()) && patterns.get(patterns.length() - 1).unwrap() >= 0) { patterns.push(-1); }
+            const refutable: boolean = this.program.elements_refutable(first_element, elements.length());
+            if (refutable && patterns.get(patterns.length() - 1).unwrap() >= 0) { patterns.push(-1); }
+            // A struct has one form, so no value is left for an arm after one
+            // that every field fits.
+            if (!refutable && pattern >= 0 && matched.is_record()) { patterns = [pattern]; }
             arms.push(MatchArm {
                 pattern: pattern, first_element: first_element, element_count: elements.length(),
                 observations: this.program.block(&observations), body: body, subject_assignment: -1,
+                in_condition: in_condition && position == 0, guard: guard,
             });
             position = position + 1;
         }
@@ -281,14 +420,17 @@ implement struct Generator {
         const assigned: i64 = this.assignable_subject();
         const subject: i64 = if (assigned >= 0) { this.read(assigned) } else { this.match_subject(this.depth()) };
         const matched: ValueType = this.program.expression_at(subject).value_type;
-        mut patterns: Array<i64> = this.match_patterns(matched);
+        const in_condition: boolean = this.options.features.has(Feature::PatternConditions) && this.options.features.has(Feature::Branches)
+            && this.is_testable(matched) && this.random.chance(CONDITION_CHANCE);
+        mut patterns: Array<i64> = if (in_condition) { [this.tested_pattern(subject), Exhaustiveness::wildcard()] } else { this.match_patterns(matched) };
         mut arms: Array<MatchArm> = Array::<MatchArm>::new();
         mut position: i64 = 0;
         while (position < patterns.length()) {
             const pattern: i64 = patterns.get(position).unwrap();
             const scope: i64 = this.environment.mark();
             mut bindings: Array<i64> = Array::<i64>::new();
-            const elements: Array<i64> = this.payload_elements(matched, pattern, this.options.features.has(Feature::NestedPatterns), &bindings);
+            const elements: Array<i64> = this.arm_elements(matched, pattern, in_condition, true, &bindings);
+            const guard: i64 = if (in_condition && position == 0) { this.pattern_guard() } else { -1 };
             mut opening: Array<i64> = Array::<i64>::new();
             if (assigned >= 0 && pattern >= 0 && this.random.chance(SUBJECT_ASSIGNMENT_CHANCE)) {
                 opening.push(this.subject_assignment(assigned, pattern));
@@ -296,10 +438,15 @@ implement struct Generator {
             const body: i64 = this.block_opening(&opening, &bindings);
             this.environment.leave(scope);
             const first_element: i64 = this.program.list_run(&elements);
-            if (this.program.elements_refutable(first_element, elements.length()) && patterns.get(patterns.length() - 1).unwrap() >= 0) { patterns.push(-1); }
+            const refutable: boolean = this.program.elements_refutable(first_element, elements.length());
+            if (refutable && patterns.get(patterns.length() - 1).unwrap() >= 0) { patterns.push(-1); }
+            // A struct has one form, so no value is left for an arm after one
+            // that every field fits.
+            if (!refutable && pattern >= 0 && matched.is_record()) { patterns = [pattern]; }
             arms.push(MatchArm {
                 pattern: pattern, first_element: first_element, element_count: elements.length(),
                 observations: -1, body: body, subject_assignment: if (opening.length() > 0) { opening.get(0).unwrap() } else { -1 },
+                in_condition: in_condition && position == 0, guard: guard,
             });
             position = position + 1;
         }
@@ -341,6 +488,11 @@ implement struct Generator {
     /// reaches the `match` decides its arm there too.  Otherwise any value
     /// of a drawn enum, itself sometimes a `match` expression.
     private match_subject(mut &this, depth: i64) -> i64 {
+        if (this.options.features.has(Feature::StructPatterns)) {
+            const structures: Array<i64> = this.matched_structures();
+            const only: boolean = !this.options.features.has(Feature::Enums) || this.program.enumerations.is_empty();
+            if (!structures.is_empty() && (only || this.random.chance(STRUCTURE_SUBJECT_CHANCE))) { return this.structure_subject(&structures, depth); }
+        }
         mut held: Array<i64> = Array::<i64>::new();
         mut enumeration: i64 = 0;
         while (enumeration < this.program.enumerations.length()) {
@@ -355,6 +507,17 @@ implement struct Generator {
             return this.variant_chosen(matched, depth);
         }
         return this.expression(matched, depth, true);
+    }
+
+    /// What a `match` over one of `structures` matches on: mostly a variable
+    /// holding one, where one is in scope, or a value of any of them.
+    private structure_subject(mut &this, structures: &Array<i64>, depth: i64) -> i64 {
+        mut held: Array<i64> = Array::<i64>::new();
+        for (structure in structures.iter()) {
+            for (variable in this.environment.variables_of(&this.program, ValueType::Record(structure)).iter()) { held.push(variable); }
+        }
+        if (held.length() > 0 && this.random.chance(VARIABLE_SUBJECT_CHANCE)) { return this.read(held.get(this.random.below(held.length())).unwrap()); }
+        return this.expression(ValueType::Record(structures.get(this.random.below(structures.length())).unwrap()), depth, true);
     }
 
     /// `if (c) { E::Va } else { E::Vb }`: two different variants of
@@ -390,7 +553,7 @@ implement struct Generator {
             this.environment.leave(scope);
             arms.push(MatchArm {
                 pattern: arms.length(), first_element: this.program.list_run(&elements), element_count: elements.length(),
-                observations: -1, body: folded, subject_assignment: -1,
+                observations: -1, body: folded, subject_assignment: -1, in_condition: false, guard: -1,
             });
         }
         const first: i64 = this.program.arm_run(&arms);
@@ -442,6 +605,9 @@ implement struct Generator {
     /// A `match`'s patterns over the enum type `matched`: one to all of its
     /// variants in a shuffled order, then `_` when one is left.
     private match_patterns(mut &this, matched: ValueType) -> Array<i64> {
+        // A struct's arms are one or two patterns, cut short or followed by
+        // `_` as they turn out to fit every value or not.
+        if (matched.is_record()) { return if (this.random.chance(50)) { [0] } else { [0, 0] }; }
         const variant_count: i64 = this.program.enumeration_at(matched.enumeration()).variant_count;
         mut order: Array<i64> = Array::<i64>::new();
         while (order.length() < variant_count) { order.push(order.length()); }
