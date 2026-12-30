@@ -813,6 +813,8 @@ StringLit          ::= /* "..."  with implemented escapes; an f-prefix  */
                        /* (f"...{expr}...") is an interpolated string    */
                        /* literal - see cryo.md section 1.4.                    */
                      | /* r"..." with no escapes: any byte but a `"`     */
+                     | /* r#"..."# with one or more `#`, as many on each */
+                       /* side: any byte, up to a `"` with that many     */
 CharLit            ::= /* '.'    with implemented escapes           */
 BoolLit            ::= "true" | "false"
 Ident              ::= /* [a-zA-Z_][a-zA-Z0-9_]*                */

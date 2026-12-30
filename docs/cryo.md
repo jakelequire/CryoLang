@@ -240,7 +240,14 @@ const NUMBER: string = r"\d+\.\d*";
 const DRIVE: string = r"C:\";              // a backslash keeps no string open
 ```
 
-The first `"` after the opening one closes it, so a raw string holds no `"`. Literals written one after another are one text, and an ordinary one beside it holds the quote: `r"C:\Users\" "\"new\""`. A raw string is a string literal in every other way: it may run over several lines, and it stands where one does - a pattern, a format string, the argument of an attribute, a hole of an f-string. The `r` is written against the quote, as the `f` of an f-string is.
+The first `"` after the opening one closes it. A raw string that holds quotes is written between marks, `r#"..."#`, and only a `"` with a `#` after it closes that. Any number of marks may be written, as many on each side, so there is a form for every text:
+
+```cryo
+const JSON: string = r#"{"name": "cryo", "path": "C:\\Users"}"#;
+const FORM: string = r##"a raw string is r#"..."#"##;
+```
+
+A raw string is a string literal in every other way: it may run over several lines, and it stands where one does - a pattern, a format string, the argument of an attribute, a hole of an f-string. The `r`, the marks and the quote are written against each other, as the `f` of an f-string and its quote are.
 
 #### f-strings (string interpolation)
 
