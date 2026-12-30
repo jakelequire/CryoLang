@@ -5196,10 +5196,32 @@ const n: i32 = total([&sq, &r]);                 // 10
 
 **A box that owns the value.** `virtual Shape` with no `&` and no `*` is the value itself, of any type that implements `Shape`. Its size is not known where it is used, so the type is written in one place, as what a `Box` owns: `Box<virtual Shape>` keeps the value's address and its table's, releases the value as its own type is released, and gives its block back to the box's allocator.
 
+```cryo
+import std::alloc::box::{ Box };
+
+type trait Shape { area(&this) -> i32; }
+type struct Square { side: i32; }
+type struct Rect { w: i32; h: i32; }
+implement trait Shape for struct Square { area(&this) -> i32 { return this.side * this.side; } }
+implement trait Shape for struct Rect { area(&this) -> i32 { return this.w * this.h; } }
+
+function main() -> i32 {
+    mut shapes: [Box<virtual Shape>] = [Box::new(Square { side: 2 })];
+    shapes.push(Box::new(Rect { w: 2, h: 3 }));
+    mut sum: i32 = 0;
+    for (shape in shapes.iterate_references()) { sum += shape.area(); }
+    return sum;                                   // 10
+}
+```
+
 - `*shape` of such a box is a place: `&*shape` is a `virtual &Shape`, and `shape.area()` calls the method through the table. A box that may be written gives a `virtual mut &Shape` too.
 - Nothing takes the value itself: it is not copied, moved out, assigned to, compared or matched (`E0316`: "`virtual Shape` is used here as a value, and can be of any size").
 - A field, a local, a parameter, a result, an array element, an argument of any other generic type and `sizeof` all need the size, so `virtual Shape` is refused there (`E0316`: "`virtual Shape` can be a value of any size, so only a `Box` can hold it"). So is a function or a method that would be compiled for `virtual Shape` and needs its size, as `Box::new` and a function over `&Box<T>` do; a method of `Box` that only reads or gives its address, `get_reference` or `into_raw`, is not.
 - The box is `Send` where the trait requires `Send`, whatever the value in it is.
+- A `Box<Square>` becomes a `Box<virtual Shape>` wherever one is expected and `Square` implements `Shape`, as `&square` becomes a `virtual &Shape`. Nothing is allocated or copied for it: it is the same block, with the table put beside its address, and a box with an allocator of its own keeps that allocator, so a `Box<Square, Pool>` becomes a `Box<virtual Shape, Pool>`. The first box is moved. In `const shape: Box<virtual Shape> = Box::new(square)` the box is made for `Square`, then converted.
+- What goes in must borrow nothing: a value that holds a reference, a borrowed trait object or a closure that borrows is refused (`E0315`: "`Box<View>` cannot become `Box<virtual Shape>`: `View` holds a `&i32`, and a box that hides what it owns takes no value that borrows"). In a generic function this is asked of each copy. A raw pointer and a `Str` do not count: how long what they lead to lasts is the program's own to know.
+- A `Box<virtual Shape>` does not become a `Box<Square>` again, nor a box of a supertrait (`E0200`).
+- The two sides of a conditional and the arms of a `match` have one type before it is converted, as for the borrowed forms: make each a `Box<virtual Shape>` by itself, in a function that returns one or in a variable.
 
 **Type arguments.** The trait's arguments are written after its name, `virtual &Conv<i64>`: its type parameters first, then its associated types, each in the order the trait declares it, so `virtual mut &Iterator<i32>` binds `Iterator`'s `Item`. An object writes one argument for each of them, no more and no fewer (`E0317`, the wrong number of trait arguments, as for a bound that writes too many: "`Iterator` takes 1 type argument in an object type, and 0 are written"). A generic function's parameter is inferred through an object's arguments as through an instantiation's.
 

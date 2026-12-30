@@ -28,6 +28,7 @@
 
 namespace compiler::types::ownership;
 
+import compiler::ast::{ ObjectForm };
 import compiler::diag::{ SourceSpan };
 import compiler::typeck::{ InstantiationDepth };
 import compiler::types::{
@@ -787,6 +788,62 @@ type struct OwnershipQuery {
             }
             _                   => { false }
         };
+    }
+
+    /// The type of the first borrow a value of type `ty` holds, in itself or
+    /// in what it leads to: a reference, a borrowed trait object, or a closure
+    /// that borrows from the function it was made in.  None where it owns all
+    /// it uses.  A raw pointer is none: how long it is good for is the program's own to know.
+    static borrow_in(arena: mut TypeArena*, registry: GenericRegistry*, ty: TypeRef) -> Option<TypeRef> {
+        mut asked: AskedTypes = AskedTypes::new();
+        return OwnershipQuery::borrow_among(arena, registry, ty, &asked);
+    }
+
+    private static borrow_among(arena: mut TypeArena*, registry: GenericRegistry*, ty: TypeRef, asked: mut &AskedTypes) -> Option<TypeRef> {
+        const t: Type* = arena.lookup(ty);
+        if (t == null || !asked.insert(ty.table_key())) { return Option::None; }
+        return match (t.kind) {
+            TypeKind::Reference => { Option::Some(ty) }
+            TypeKind::Object    => { if (t.as_object().form == ObjectForm::Raw) { Option::None } else { Option::Some(ty) } }
+            TypeKind::Pointer   => { OwnershipQuery::borrow_among(arena, registry, t.as_pointer().pointee, asked) }
+            TypeKind::Volatile  => { OwnershipQuery::borrow_among(arena, registry, t.as_volatile().held, asked) }
+            TypeKind::Array     => { OwnershipQuery::borrow_among(arena, registry, t.as_array().element, asked) }
+            TypeKind::Optional  => { OwnershipQuery::borrow_among(arena, registry, t.as_optional().wrapped, asked) }
+            TypeKind::TypeAlias => { OwnershipQuery::borrow_among(arena, registry, t.as_alias().target, asked) }
+            TypeKind::Tuple     => { OwnershipQuery::borrow_in_parts(arena, registry, &t.as_tuple().elements, asked) }
+            TypeKind::Struct    => {
+                if (t.as_struct().borrows_frame) { return Option::Some(ty); }
+                mut held: [TypeRef] = [];
+                for (field in t.as_struct().fields.iterate_references()) { held.push(field.field_type); }
+                OwnershipQuery::borrow_in_parts(arena, registry, &held, asked)
+            }
+            TypeKind::Enum      => {
+                mut held: [TypeRef] = [];
+                for (variant in t.as_enum().variants.iterate_references()) { held.append(&variant.payload_types); }
+                OwnershipQuery::borrow_in_parts(arena, registry, &held, asked)
+            }
+            TypeKind::InstantiatedType => {
+                const instance: InstantiatedType* = t.as_instantiated();
+                if (instance.has_resolved_type()) { return OwnershipQuery::borrow_among(arena, registry, instance.resolved_type, asked); }
+                match (asked.parts_of(arena, registry, ty)) {
+                    Option::Some(components) => {
+                        const found: Option<TypeRef> = OwnershipQuery::borrow_in_parts(arena, registry, &components, asked);
+                        asked.leave();
+                        found
+                    }
+                    Option::None => { Option::None }
+                }
+            }
+            _                   => { Option::None }
+        };
+    }
+
+    private static borrow_in_parts(arena: mut TypeArena*, registry: GenericRegistry*, parts: &[TypeRef], asked: mut &AskedTypes) -> Option<TypeRef> {
+        for (part in parts.iterate_references()) {
+            const found: Option<TypeRef> = OwnershipQuery::borrow_among(arena, registry, *part, asked);
+            if (found.is_some()) { return found; }
+        }
+        return Option::None;
     }
 
     /// Whether a volatile place is part of a value of type `ty`, which is

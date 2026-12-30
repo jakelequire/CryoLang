@@ -1,21 +1,23 @@
-/// The refusals (E0315) of a value where a trait object is wanted: the type
-/// behind the address given does not implement the object's trait, or it is
-/// not known to.  Asked by the check of each body on the tree and by the one
-/// on HIR.
+/// The refusals (E0315) of a value where a trait object, or a box of the
+/// value behind one, is wanted: the type behind the address given does not
+/// implement the object's trait, or it is not known to, or what the box would
+/// own borrows.  Asked by the check of each body, and the last of each copy
+/// of a generic one.
 
 namespace compiler::typeck::objects;
 
 import compiler::diag::{ Applicability, Diagnostic, ErrorCode, SourceSpan };
 import compiler::typeck::{ BoundPlace, BoundRefusals, CompilationContext };
 import compiler::names::{ DefId };
-import compiler::types::{ ObjectType, TypeRef };
+import compiler::types::{ ObjectType, OwnershipQuery, TypeRef };
 import std::collections::string::{ String };
 
 /// An address given where a trait object is wanted.
 type struct ObjectWanted {
     from:  TypeRef;
-    /// The object's type.
+    /// The object's type, or the box's.
     to:    TypeRef;
+    object: ObjectType*;
     /// The type of what the address leads to.
     value: TypeRef;
 }
@@ -27,7 +29,7 @@ type struct ObjectRefusals {
 
     /// The trait of `wanted`'s object, at the arguments the object names.
     private trait_shown(&this, wanted: &ObjectWanted) -> string {
-        const object: ObjectType* = this.ctx.type_arena.lookup(wanted.to).as_object();
+        const object: ObjectType* = wanted.object;
         if (this.ctx.type_arena.lookup(object.trait_type) == null) { return this.shown(wanted.to); }
         return this.ctx.type_resolver.trait_message_display(object.trait_type, &object.args);
     }
@@ -74,11 +76,26 @@ type struct ObjectRefusals {
         this.refuse_lack(wanted, f"`{this.shown(wanted.value)}` does not implement `{this.trait_shown(wanted)}`, so `{this.shown(wanted.from)}` cannot become `{this.shown(wanted.to)}`", span);
     }
 
+    /// Refuse a value at `span` that a box would own and that holds a
+    /// borrow: the box says nothing of it, so nothing could keep the box from
+    /// outliving what is borrowed.  Whether it was refused.
+    borrows(&this, wanted: &ObjectWanted, span: SourceSpan) -> boolean {
+        const borrow: TypeRef = match (OwnershipQuery::borrow_in(this.ctx.type_arena, this.ctx.generic_registry, wanted.value)) {
+            Option::Some(found) => { found }
+            Option::None        => { return false; }
+        };
+        const value: string = this.shown(wanted.value);
+        const reason: String = if (borrow == wanted.value) { f"`{value}` borrows" } else { f"`{value}` holds a `{this.shown(borrow)}`" };
+        const refusal: Diagnostic = Diagnostic::error(ErrorCode::E0315_OBJECT_CONVERSION,
+            f"`{this.shown(wanted.from)}` cannot become `{this.shown(wanted.to)}`: {reason}, and a box that hides what it owns takes no value that borrows").at(span);
+        this.ctx.diagnostics.emit(refusal.help(f"let `{value}` own what it uses, or lend it as `virtual &{this.trait_shown(wanted)}`"));
+        return true;
+    }
+
     /// Refuse a value at `span` whose type implements the trait and not
     /// `missing`, one the trait inherits.
     not_inherited(&this, wanted: &ObjectWanted, missing: DefId, span: SourceSpan) -> void {
-        const object: ObjectType* = this.ctx.type_arena.lookup(wanted.to).as_object();
-        const arguments: [TypeRef] = this.ctx.type_resolver.object_trait_arguments(object, missing);
+        const arguments: [TypeRef] = this.ctx.type_resolver.object_trait_arguments(wanted.object, missing);
         const required: string = this.ctx.type_resolver.trait_message_display(this.ctx.decl_index.type_of_def(missing), &arguments);
         this.refuse_lack(wanted, f"`{this.shown(wanted.value)}` does not implement `{required}`, which `{this.trait_shown(wanted)}` requires, so `{this.shown(wanted.from)}` cannot become `{this.shown(wanted.to)}`", span);
     }

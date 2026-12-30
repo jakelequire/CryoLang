@@ -26,10 +26,21 @@ import compiler::typeck::{
 type enum TraitConversion {
     /// The slice a fixed array or a container lends of its elements.
     Slice;
-    /// A trait object of what an address leads to.
+    /// A trait object of what an address leads to, or a box of the value
+    /// behind one of what a box owns.
     Object;
     /// The `Copy` target of the value's `Deref`, read out of it.
     Dereferenced;
+}
+
+/// What a value given for a trait object, or for a box of the value behind
+/// one, makes it of.
+type struct ObjectGiven {
+    object: ObjectType*;
+    /// The type whose table the object holds.
+    value:  TypeRef;
+    /// Whether a box gives what it owns, and nothing is lent.
+    is_owned: boolean;
 }
 
 implement struct BodyChecker {
@@ -49,9 +60,8 @@ implement struct BodyChecker {
                 Option::None
             };
         }
-        if (target.kind == TypeKind::Object) {
-            return if (this.ctx.traits().object_value(target.as_object(), from).is_valid()) { Option::Some(TraitConversion::Object) } else { Option::None };
-        }
+        if (this.object_given(from, to).is_some()) { return Option::Some(TraitConversion::Object); }
+        if (target.kind == TypeKind::Object) { return Option::None; }
         const dereferences: DefId = this.ctx.declared.wellknown(LangItem::Deref);
         if (!dereferences.is_valid() || (source.kind != TypeKind::Struct && source.kind != TypeKind::Enum
                 && source.kind != TypeKind::InstantiatedType)) {
@@ -60,6 +70,33 @@ implement struct BodyChecker {
         const reached: TypeRef = this.ctx.type_resolver.recorded_member(from, AssociatedType { declared_in: dereferences, slot: 0 }, &[]);
         if (reached != to || !OwnershipQuery::is_copy(arena, this.ctx.generic_registry, this.ctx.intern_table, to)) { return Option::None; }
         return Option::Some(TraitConversion::Dereferenced);
+    }
+
+    /// The object a value of type `from` makes where a `to` is wanted: a
+    /// trait object of what an address leads to, or for a box the value
+    /// behind one of what the box owns, its allocator kept.  None where `to`
+    /// is neither, or `from` leads to no value of its own type.
+    private object_given(&this, from: TypeRef, to: TypeRef) -> Option<ObjectGiven> {
+        const arena: TypeArena* = this.ctx.type_arena;
+        if (arena.kind_of(to) == TypeKind::Object) {
+            const object: ObjectType* = arena.lookup(to).as_object();
+            const lent: TypeRef = this.ctx.traits().object_value(object, from);
+            return if (lent.is_valid()) { Option::Some(ObjectGiven { object: object, value: lent, is_owned: false }) } else { Option::None };
+        }
+        if (!this.is_box_of_object(to) || arena.inst_generic_base(from) != arena.inst_generic_base(to)) { return Option::None; }
+        const owned: TypeRef = arena.inst_type_arg_at(from, 0);
+        if (arena.kind_of(owned) == TypeKind::VirtualValue) { return Option::None; }
+        for (mut i: i64 = 1; i < arena.inst_type_arg_count(to); i++) {
+            if (arena.inst_type_arg_at(to, i) != arena.inst_type_arg_at(from, i)) { return Option::None; }
+        }
+        return Option::Some(ObjectGiven { object: arena.lookup(arena.inst_type_arg_at(to, 0)).as_object(), value: owned, is_owned: true });
+    }
+
+    /// Whether `ty` is a box of the value behind a trait object.
+    is_box_of_object(&this, ty: TypeRef) -> boolean {
+        const arena: TypeArena* = this.ctx.type_arena;
+        if (!arena.has_values_behind() || arena.kind_of(arena.inst_type_arg_at(ty, 0)) != TypeKind::VirtualValue) { return false; }
+        return arena.inst_generic_base(ty) == this.ctx.decl_index.type_of_def(this.ctx.declared.wellknown(LangItem::Box));
     }
 
     /// Whether a reference to a `lender` is lent as a slice of its elements,
@@ -83,9 +120,8 @@ implement struct BodyChecker {
                         return held.is_valid() && held == this.ctx.type_arena.inst_type_arg_at(this.checker.peel_indirection(to), 0);
                     }
                     TraitConversion::Object => {
-                        const object: ObjectType* = this.ctx.type_arena.lookup(to).as_object();
-                        const value: TypeRef = this.ctx.traits().object_value(object, from);
-                        return this.ctx.type_arena.contains_generic_param(value) || this.implements_for_object(object, value);
+                        const given: ObjectGiven = this.object_given(from, to).unwrap();
+                        return this.ctx.type_arena.contains_generic_param(given.value) || this.implements_for_object(given.object, given.value);
                     }
                     TraitConversion::Dereferenced => { }
                 }
@@ -173,14 +209,16 @@ implement struct BodyChecker {
 
     /// Make what `value` leads to the trait object `to`.  Its type
     /// implements the trait, and each the trait inherits, or is known to in
-    /// every copy of a generic body.
+    /// every copy of a generic body.  What a box owns borrows nothing, which
+    /// each copy is asked for its own types.
     private as_object(&this, value: HirExpressionId, from: TypeRef, to: TypeRef) -> Coercion {
         const arena: TypeArena* = this.ctx.type_arena;
-        const object: ObjectType* = arena.lookup(to).as_object();
-        const held: TypeRef = this.ctx.traits().object_value(object, from);
+        const given: ObjectGiven = this.object_given(from, to).unwrap();
+        const object: ObjectType* = given.object;
+        const held: TypeRef = given.value;
         const span: SourceSpan = this.owner.expression(value).span;
         const refusals: ObjectRefusals = ObjectRefusals { ctx: this.ctx };
-        const wanted: ObjectWanted = ObjectWanted { from: from, to: to, value: held };
+        const wanted: ObjectWanted = ObjectWanted { from: from, to: to, object: object, value: held };
         const made: Coercion = Coercion::Made([Adjustment { step: AdjustmentStep::Object, gives: to }]);
         if (arena.is_slice(held)) {
             refusals.of_a_slice(&wanted, span);
@@ -212,7 +250,7 @@ implement struct BodyChecker {
                 return Coercion::Left;
             }
         }
-        return made;
+        return if (given.is_owned && refusals.borrows(&wanted, span)) { Coercion::Left } else { made };
     }
 
     private implements_for_object(&this, object: ObjectType*, value: TypeRef) -> boolean {
