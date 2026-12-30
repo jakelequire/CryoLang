@@ -341,6 +341,10 @@ TargetType         ::= QualName GenericArgs?
                           primitive (E0320) *)
                      | Primitive
                      | "()"                              (* unit type *)
+                     | "(" Type "," ( Type ("," Type)* ","? )? ")"
+                       (* a tuple, in an implementation of a trait and
+                          with no kind before it; elsewhere it is
+                          refused (E0104) *)
 
 MethodImpl         ::= Directive* Visibility? "static"? "async"?
                        Ident Generics?

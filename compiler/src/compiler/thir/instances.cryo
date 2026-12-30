@@ -5,9 +5,9 @@
 
 namespace compiler::thir::instances;
 
-import compiler::declarations::{ RecordedHead };
+import compiler::declarations::{ ItemScope };
 import compiler::typeck::{ CalledFunction, CompilationContext, MethodHeads };
-import compiler::hir::{ HirItemKind, HirProgram, OwnerId };
+import compiler::hir::{ HirItemKind, HirOwner, HirProgram, HirSignature, OwnerId };
 import compiler::names::{ DefId, LangItem, QualifiedName, SymbolStr };
 import compiler::types::{
     GenericRegistry, HeadTerms, HeadUnifier, MangledName, MethodSubject, ObjectType, OverloadId, ResolutionContext, Type, TypeArena, TypeKind, TypeRef,
@@ -101,12 +101,11 @@ type struct GivenImplementation {
 type struct FunctionInstances {
     ctx:     mut CompilationContext*;
     program: &HirProgram;
-    heads:   &[RecordedHead];
     methods: MethodHeads;
 
     /// Those of the program `ctx` keeps.
     static new(ctx: mut CompilationContext*) -> FunctionInstances {
-        return FunctionInstances { ctx: ctx, program: &ctx.program, heads: &ctx.heads, methods: MethodHeads::new(ctx, &ctx.program) };
+        return FunctionInstances { ctx: ctx, program: &ctx.program, methods: MethodHeads::new(ctx, &ctx.program) };
     }
 
     /// The function `called` is on a value of type `owner`, its trait at
@@ -192,10 +191,9 @@ type struct FunctionInstances {
         const found: FunctionInstance = this.given_by(&by, method, owner, &[])?;
         const definition: DefId = this.program.owner(found.function).item.definition;
         if (by.for_every_type) {
-            const declared: TypeRef = this.ctx.decl_index.entry_signature(this.ctx.decl_index.entry_of_def(definition));
             return Option::Some(ThirFunctionUse {
                 called: CalledFunction::ForEveryType(method, by.position), owner: owner, arguments: [], lent: [], trait_arguments: [],
-                signature: this.ctx.type_resolver.apply_reduced(&found.bindings, declared),
+                signature: this.ctx.type_resolver.apply_reduced(&found.bindings, this.written_signature(found.function)),
             });
         }
         // The trait's own is copied for the type the implementation is for.
@@ -209,6 +207,30 @@ type struct FunctionInstances {
             called: CalledFunction::Declared(entry), owner: owner, arguments: [], lent: [], trait_arguments: [],
             signature: this.ctx.type_resolver.apply_reduced(&found.bindings, this.ctx.decl_index.entry_signature(entry)),
         });
+    }
+
+    /// The signature `method` is written with, of a method no entry records one
+    /// for: a trait's own, and that of an implementation for more than one type.
+    written_signature(&this, method: OwnerId) -> TypeRef {
+        const program: &HirProgram = this.program;
+        const owner: &HirOwner = program.owner(method);
+        const written: &HirSignature = match (&owner.item.kind) {
+            HirItemKind::Function(signature) => { &signature }
+            _                                => { return TypeRef::invalid(); }
+        };
+        const scope: ResolutionContext = ItemScope::of(this.ctx, program, method);
+        mut parameters: [TypeRef] = [];
+        for (parameter in written.parameters.iterate_references()) {
+            parameters.push(match (parameter.parameter_type) {
+                Option::Some(type_) => { this.ctx.type_resolver.resolve_written(program, owner, type_, &scope) }
+                Option::None        => { scope.this_type }
+            });
+        }
+        const result: TypeRef = match (written.result) {
+            Option::Some(type_) => { this.ctx.type_resolver.resolve_written(program, owner, type_, &scope) }
+            Option::None        => { this.ctx.type_arena.get_void() }
+        };
+        return this.ctx.type_arena.get_function(result, parameters, written.is_variadic);
     }
 
     /// The function `definition` with no type arguments.
@@ -384,10 +406,8 @@ type struct FunctionInstances {
 
     /// The implementation whose head is recorded at `position`.
     private recorded_at(&this, for_every_type: boolean, position: i64) -> Option<OwnerId> {
-        for (mut i: i64 = 0; i < this.heads.length(); i++) {
-            if (this.heads[i].for_every_type == for_every_type && this.heads[i].position == position) { return Option::Some(this.heads[i].implementation); }
-        }
-        return Option::None;
+        const registry: GenericRegistry* = this.ctx.generic_registry;
+        return (if (for_every_type) { &registry.blanket_heads } else { &registry.trait_heads })[position].written_as;
     }
 
     /// The trait that declares the method `function_`; none for any other

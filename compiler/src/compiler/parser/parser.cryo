@@ -3018,6 +3018,7 @@ implement struct Parser {
             });
         }
 
+        const opening: Token = this.current();
         // Accept identifier, primitive type keyword, or the empty tuple
         // `()` (the unit type) as the target type name.
         //   * Identifiers cover user-defined types.
@@ -3026,9 +3027,20 @@ implement struct Parser {
         //     containers bound `V: Drop` work for `V = ()` instantiations
         //     (e.g. `HashMap<T, ()>` underpinning `HashSet<T>`).
         //   * `$name` is the type it gives.
+        //   * `(A, B)` is a tuple of types, in an implementation of a trait;
+        //     anywhere else it is refused and read on.
         const is_unit: boolean = this.check(TokenType::LParen) && this.peek_at(1).kind == TokenType::RParen;
-        const target: ReadName = if (is_unit) { this.take_name(InsertedPart::Member) } else { this.read_member_name_or_code("type name") };
-        this.note_inserted_name(&target, InsertedPart::Implemented);
+        const is_tuple: boolean = !is_unit && this.check(TokenType::LParen) && this.insertion_length(0) == 0;
+        const elements: [TypeAnnotation*] = if (is_tuple) { this.parse_implemented_tuple() } else { [] };
+        if (is_tuple && (trait_ann == null || kind_keyword.is_some() || target_reference)) {
+            this.refuse_tuple_target(trait_ann != null, kind_keyword.is_some(), this.span_from(opening));
+        }
+        const target: ReadName = if (is_tuple) {
+            ReadName { name: WrittenName::spelled(this.ctx.intern_table.intern(TypeAnnotation::spell_tuple(&elements, this.ctx.intern_table))), token: opening, span: this.span_from(opening) }
+        }
+        else if (is_unit) { this.take_name(InsertedPart::Member) }
+        else { this.read_member_name_or_code("type name") };
+        if (!is_tuple) { this.note_inserted_name(&target, InsertedPart::Implemented); }
         mut type_name: WrittenName = target.name;
         // `()` is two tokens, and the name of the type is both.  It types the
         // `&this` receiver below: `(` alone names nothing.
@@ -3045,7 +3057,7 @@ implement struct Parser {
         // References are implemented for through a parameter of the head's
         // own, so that the head covers every type of the referent's kind;
         // a reference to one named type is not a target.
-        if (target_reference) {
+        if (target_reference && !is_tuple) {
             mut names_own_parameter: boolean = false;
             for (mut pi: i64 = 0; pi < leading_gen_params.length(); pi++) {
                 const gp: GenericParamDecl* = DeclarationNode::generic_param_of(leading_gen_params[pi]);
@@ -3063,6 +3075,8 @@ implement struct Parser {
         }
         node.target_reference = target_reference;
         node.target_reference_mutable = target_reference_mutable;
+        node.target_tuple = is_tuple;
+        node.target_args = elements;
         this.current_type_name = type_text;
 
         // Attach the trait annotation and the leading generic params (if any)
@@ -3088,7 +3102,7 @@ implement struct Parser {
         // instance.  On an inherent impl with no leading list the same list
         // DECLARES its names (`implement enum Option<T>` puts `T` in scope in
         // the body), and is recorded as the arguments it also is.
-        if (this.check(TokenType::LAngle)) {
+        if (this.check(TokenType::LAngle) && !is_tuple) {
             if (trait_ann == null && !writes_leading_list) {
                 const gen_list: GenericParameterList = this.parse_generic_params();
                 for (mut bi: i64 = 0; bi < gen_list.bounds.length(); bi++) {
@@ -3122,6 +3136,47 @@ implement struct Parser {
         this.current_type_name = "";
         decl.span = this.span_from(start);
         return decl;
+    }
+
+    /// Parse the tuple that a trait is implemented for, `(A, B)`; its elements.
+    private parse_implemented_tuple(mut &this) -> [TypeAnnotation*] {
+        const opening: Token = this.current();
+        const written: TypeAnnotation* = this.parse_type_annotation();
+        mut elements: [TypeAnnotation*] = [];
+        if (written == null) { return elements; }
+        match (*written) {
+            TypeAnnotation::Tuple(types) => { elements.append(&types.elements); return elements; }
+            _                            => { }
+        }
+        const at: SourceSpan = this.span_from(opening);
+        const refusal: Diagnostic = Diagnostic::error(ErrorCode::E0104_EXPECTED_TYPE,
+                f"a trait is implemented for a type that has a name or for a tuple, and `{TypeAnnotation::spell(written, this.ctx.intern_table)}` in parentheses is neither")
+            .at_with_label(at, "not the name of a type")
+            .help("write the type's name alone, or a tuple of types: `(A, B)`, and `(A,)` for one of a single element");
+        this.ctx.diagnostics.emit(refusal);
+        this.error_count += 1;
+        return [written];
+    }
+
+    /// Refuse (E0104) the tuple at `span` as the target of an implementation:
+    /// one of no trait, or of a trait for a struct, an enum or a union, or for
+    /// references.
+    private refuse_tuple_target(mut &this, is_of_trait: boolean, has_kind: boolean, span: SourceSpan) -> void {
+        const refusal: Diagnostic = if (!is_of_trait) {
+            Diagnostic::error(ErrorCode::E0104_EXPECTED_TYPE, "a tuple has no methods of its own, only those of the traits implemented for it")
+                .at_with_label(span, "a tuple of types")
+                .help("declare a trait with the methods and implement that for the tuple: `implement<A, B> trait Name for (A, B)`")
+        } else if (has_kind) {
+            Diagnostic::error(ErrorCode::E0104_EXPECTED_TYPE, "a tuple is no struct, enum or union")
+                .at_with_label(span, "a tuple of types")
+                .help("write the tuple alone after `for`")
+        } else {
+            Diagnostic::error(ErrorCode::E0104_EXPECTED_TYPE, "a trait implementation for references names a type parameter of its own after `&`, found a tuple")
+                .at_with_label(span, "not a type parameter of this implementation")
+                .help("implement the trait for the tuple itself: a method called on a reference to one is found there")
+        };
+        this.ctx.diagnostics.emit(refusal);
+        this.error_count += 1;
     }
 
     /// Parse the trait that an implementation's head names, with its arguments:

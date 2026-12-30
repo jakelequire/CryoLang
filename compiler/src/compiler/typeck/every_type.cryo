@@ -1,20 +1,22 @@
-/// The methods that an implementation written for every type, or for every
-/// reference, gives: `5.twice()` and `Meter::twice(&meter)` where
+/// The methods that an implementation written for every type, for every
+/// reference or for the tuples of a shape gives: `5.twice()` and `Meter::twice(&meter)` where
 /// `implement<T> trait Twice for T`.
 ///
 /// They are asked for after the methods the type's own declarations give it.
 /// Such an implementation is of the trait at arguments that name the type it
 /// is for (`implement<T> trait From<T> for T`), so the method is the one the
 /// trait declares, at those.  A type over the parameters of a generic body
-/// has only what its bounds give it.
+/// has only what its bounds give it, and a tuple of such types what an
+/// implementation for tuples gives it where those bounds meet its own.
 
 namespace compiler::typeck::every_type;
 
 import compiler::ast::{ ReceiverForm };
-import compiler::hir::{ HirItemKind, OwnerId };
+import compiler::hir::{ HirItemKind, HirOrigin, OwnerId };
 import compiler::names::{ DefId, SymbolStr };
-import compiler::typeck::{ BodyChecker, CalledFunction, MethodCandidate, MethodChoice, NamedMethods, PathCall, PathOwner, TraitMethod, TraitMethodOn };
-import compiler::types::{ HeadTerms, TraitImplHead, TypeKind, TypeRef };
+import compiler::diag::{ SourceSpan };
+import compiler::typeck::{ BodyChecker, CalledFunction, MethodCandidate, MethodChoice, NamedMethods, PathCall, PathOwner, TraitMethod, TraitMethodOn, WithheldMethod };
+import compiler::types::{ HeadBound, HeadTerms, TraitImplHead, TypeKind, TypeRef };
 
 implement struct BodyChecker {
     /// The methods `name` that the implementations for every type give a
@@ -23,9 +25,14 @@ implement struct BodyChecker {
     /// are arguments of it.  The receiver is a parameter with `by_path`.
     methods_for_every_type(&this, value: TypeRef, name: SymbolStr, required: DefId, asked: &[TypeRef], by_path: boolean) -> [MethodCandidate] {
         mut given: [MethodCandidate] = [];
-        if (!value.is_valid() || this.ctx.type_arena.contains_generic_param(value)) { return given; }
+        if (!value.is_valid()) { return given; }
+        const is_open: boolean = this.ctx.type_arena.contains_generic_param(value);
+        const is_tuple: boolean = this.is_tuple(value);
+        if (is_open && !is_tuple) { return given; }
         const heads: &[TraitImplHead] = &this.ctx.generic_registry.blanket_heads;
         for (mut i: i64 = 0; i < heads.length(); i++) {
+            const is_for_tuples: boolean = this.is_tuple(heads[i].terms.subject);
+            if (if (is_tuple) { is_open && !is_for_tuples } else { is_for_tuples }) { continue; }
             if (required.is_valid() && heads[i].trait_id != required) { continue; }
             const method: OwnerId = match (this.method_declared_in(heads[i].trait_id, name)) {
                 Option::Some(found) => { found }
@@ -40,7 +47,7 @@ implement struct BodyChecker {
                     const called: CalledFunction = CalledFunction::ForEveryType(this.program.owner(method).item.definition, i);
                     const declared: TraitMethod = TraitMethod { declared_in: heads[i].trait_id, method: method };
                     match (this.required_method(&declared, &signature, name, value, called, &arguments, by_path)) {
-                        Option::Some(candidate) => { given.push(candidate); }
+                        Option::Some(candidate) => { given.push(if (is_open) { this.asked_of_bounds(candidate, value, &arguments) } else { candidate }); }
                         Option::None            => { }
                     }
                 }
@@ -49,6 +56,37 @@ implement struct BodyChecker {
         }
         return given;
     }
+
+    /// `candidate`, which an implementation for tuples gives the tuple `value`
+    /// of types over the body's parameters by its trait at `arguments`, as the
+    /// bounds in scope give it: it waits for the copies where they do not.
+    private asked_of_bounds(&this, candidate: MethodCandidate, value: TypeRef, arguments: &[TypeRef]) -> MethodCandidate {
+        const is_given: boolean = this.is_given(&HeadBound {
+            subject: value, definition: candidate.given_by, trait_arguments: arguments.clone(), associated: [],
+            span: SourceSpan::none(), trait_span: SourceSpan::none(),
+        }, 0);
+        if (is_given) { return candidate; }
+        mut waiting: MethodCandidate = candidate;
+        waiting.waits = true;
+        if (this.owner.origin == HirOrigin::Written) { waiting.not_given = this.not_given_by(waiting.given_by, value); }
+        return waiting;
+    }
+
+    /// `methods_for_every_type`, and of a tuple why it has not another that
+    /// an implementation for its shape would give it.
+    named_for_every_type(&this, value: TypeRef, name: SymbolStr, required: DefId) -> NamedMethods {
+        mut named: NamedMethods = BodyChecker::given_alone(this.methods_for_every_type(value, name, required, &[], false));
+        if (!named.given.is_empty() || !this.is_tuple(value)) { return named; }
+        const heads: &[TraitImplHead] = &this.ctx.generic_registry.blanket_heads;
+        for (mut i: i64 = 0; i < heads.length(); i++) {
+            const is_asked: boolean = this.is_tuple(heads[i].terms.subject) && (!required.is_valid() || heads[i].trait_id == required);
+            if (!is_asked || !this.trait_declares(heads[i].trait_id, name) || this.heads().written_for_every_type(i, value, &[]).is_none()) { continue; }
+            named.withhold(WithheldMethod::Unmet(heads[i].trait_id, this.unmet_by(heads[i].trait_id, value)));
+        }
+        return named;
+    }
+
+    is_tuple(&this, ty: TypeRef) -> boolean { return this.ctx.type_arena.kind_of(ty) == TypeKind::Tuple; }
 
     /// The methods `name` that the implementations for every type give the
     /// generic type `owner`, whose instance is still to be found: of
