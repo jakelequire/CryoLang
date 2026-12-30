@@ -8787,7 +8787,7 @@ The prelude is auto-imported into every Cryo source file. Currently:
 | `core::common`       | `Error`, the trait every error implements (`Display` for the message, `Debug`, an optional `source`); `std::core::error`'s carriers, `ErrorReport` and `BoxedError`, are imported |
 | `core::drop`, `core::marker`, `core::cmp`, `core::clone` | `Drop`, the marker traits (`Copy`, `Send`, `Sync`), `Eq` / `Ord` / `Ordering`, `Clone` |
 | `collections::array` | `Array<T>`, the type `[T]` names                                                                                       |
-| `collections::string`, `collections::str` | `String` (owned text), `Str` (a borrowed view of text) and `Utf8Error` (what `from_utf8` refuses with; `String::from_utf8_lossy` reads any bytes, each one outside well-formed UTF-8 as U+FFFD) |
+| `collections::string`, `collections::str` | `String` (owned text), `Str` (a borrowed view of text; declared in `core::str`, and `collections::str` adds what gives a new `String`) and `Utf8Error` (what `from_utf8` refuses with; `String::from_utf8_lossy` reads any bytes, each one outside well-formed UTF-8 as U+FFFD) |
 | `core::slice`        | `Slice<T>`, backing the for-in lowering over fixed-size arrays (`for (x in arr)` where `arr: [T; N]`)                 |
 | `core::ops`          | `Range` / `RangeInclusive` / `RangeFrom` / `RangeTo` / `RangeFull`, backing range literals (`a..b` desugars to `Range::new`); `RangeBounds<T>`, implemented by all five forms (`RangeFull` for every `T`), answers each end as a `Bound<&T>` (`Included`, `Excluded`, `Unbounded`) |
 | `core::iter`         | `Iterator`, the trait the for-in sugar drives the scrutinee through                                                   |
@@ -10209,11 +10209,44 @@ A freestanding program gets:
   NUL-terminated strings ending in a null slot;
 - `new` and `delete`, through the allocator of section 26.5;
 - panics and failed checks, reported as in section 26.3 and ending the process with
-  101 (always the abort strategy);
+  101 (always the abort strategy); a program that defines `__cryo_panic` itself
+  handles both its own way (below);
 - `__cryo_backtrace()`, which writes `stack backtrace:` and one raw return address
   per frame to standard error;
-- `memcpy`, `memmove`, `memset` and `memcmp` (weak, so the program may define its
-  own), and on Windows the stack probe a large frame calls.
+- `memcpy`, `memmove`, `memset`, `memcmp`, `strlen` and `memchr`, each of which the
+  program may define itself, and on Windows the stack probe a large frame calls;
+- division of `i128` and `u128`, their conversions to and from floats, and `%` of
+  floats, which the processor has no instruction for.
+
+A program that defines `__cryo_panic` with `![no_mangle]` replaces the runtime's.
+Every panic and every failed check calls it, with the message and the place, and it
+must not return:
+
+```ini
+# cryoconfig for the program below
+[project]
+project_name = "own-panic"
+
+[[bin]]
+name = "own-panic"
+entry_point = "src/main.cryo"
+
+[compiler]
+no_std = true
+no_runtime = true
+```
+
+```cryo
+type struct Location { file: string; line: u32; column: u32; function: string; }
+
+![no_mangle]
+function __cryo_panic(message: string, location: Location*) -> never {
+    // Write the message where this machine shows it, then stop.
+    loop { }
+}
+
+function main() -> i32 { return 0; }
+```
 
 It does not get the standard library (no `println`, `String`, collections or
 threads), the C library, unwinding or `catch_unwind`, the crash handling of section

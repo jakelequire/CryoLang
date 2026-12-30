@@ -1,0 +1,346 @@
+///! 128-bit division, and the conversions between 128-bit integers and
+///! floats.
+///!
+///! The names are the backend's, and so is how each is called. Linux passes a
+///! 128-bit integer in two registers and returns it in two. Windows passes
+///! its address, and takes the result in `%xmm0`, which no Cryo signature
+///! says: there a naked entry has a function write the result to its own
+///! frame, and loads it.
+
+namespace CryoRt::Numbers::WideIntegers;
+
+import CryoRt::Numbers::Bits;
+
+intrinsic function clz64(value: u64) -> u32;
+
+// --- 128-bit division -------------------------------------------------------
+
+/// The quotient of `high:low` by `divisor`, which is above `high`, so that it
+/// fits; the remainder goes to `rest`.
+![config(no_runtime)]
+function divide_to_64(high: u64, low: u64, divisor: u64, rest: mut u64*) -> u64 {
+    mut quotient: u64 = low;
+    mut remaining: u64 = high;
+    ![arch(x86_64, intel)]
+    ![clobber(flags)]
+    asm {
+        mov rax, ${+quotient:"rax"}
+        mov rdx, ${+remaining:"rdx"}
+        div ${divisor:"rcx"}
+    }
+    *rest = remaining;
+    return quotient;
+}
+
+/// The quotient of `dividend` by `divisor`, not zero; the remainder goes to
+/// `rest`.
+![config(no_runtime)]
+function divide(dividend: u128, divisor: u128, rest: mut u128*) -> u128 {
+    const high: u64 = (dividend >> 64) as u64;
+    const low: u64 = dividend as u64;
+    const divisor_high: u64 = (divisor >> 64) as u64;
+    if (divisor_high == 0) {
+        // Long division by one digit of 64 bits: what the high digit leaves
+        // is below the divisor, as the second step needs.
+        const by: u64 = divisor as u64;
+        const first: u64 = high / by;
+        mut left: u64 = 0;
+        const second: u64 = divide_to_64(high % by, low, by, &left);
+        *rest = left as u128;
+        return ((first as u128) << 64) | (second as u128);
+    }
+    // The quotient fits in 64 bits.  Divided by the divisor's 64 leading bits,
+    // half of the dividend gives it exactly or one too large; one less is
+    // exact or one too small, and the remainder says which.
+    const shift: u32 = clz64(divisor_high);
+    const leading: u64 = ((divisor << shift) >> 64) as u64;
+    const half: u128 = dividend >> 1;
+    mut unused: u64 = 0;
+    mut quotient: u64 = divide_to_64((half >> 64) as u64, half as u64, leading, &unused);
+    quotient = (((quotient as u128) << shift) >> 63) as u64;
+    if (quotient != 0) { quotient = quotient - 1; }
+    mut left: u128 = dividend - (quotient as u128) * divisor;
+    if (left >= divisor) {
+        quotient = quotient + 1;
+        left = left - divisor;
+    }
+    *rest = left;
+    return quotient as u128;
+}
+
+/// The distance of `value` from zero.
+![config(no_runtime)]
+function magnitude(value: i128) -> u128 { return if (value < 0) { ~(value as u128) + 1 } else { value as u128 }; }
+
+/// `size`, below zero where `is_negative`.
+![config(no_runtime)]
+function signed(size: u128, is_negative: boolean) -> i128 {
+    return if (is_negative && size != 0) { (~size + 1) as i128 } else { size as i128 };
+}
+
+/// `dividend / divisor`, cut towards zero.
+![config(no_runtime)]
+function divide_signed(dividend: i128, divisor: i128) -> i128 {
+    mut rest: u128 = 0;
+    return signed(divide(magnitude(dividend), magnitude(divisor), &rest), (dividend < 0) != (divisor < 0));
+}
+
+/// `dividend % divisor`, with the sign of `dividend`.
+![config(no_runtime)]
+function remainder_signed(dividend: i128, divisor: i128) -> i128 {
+    mut rest: u128 = 0;
+    divide(magnitude(dividend), magnitude(divisor), &rest);
+    return signed(rest, dividend < 0);
+}
+
+// --- 128-bit integers and floats --------------------------------------------
+
+/// The 64 leading bits of `value`, at least 2^64, the last of them set where
+/// a bit below them is, so that rounding them once rounds `value`; how far
+/// they were moved goes to `moved`.
+![config(no_runtime)]
+function leading_bits(value: u128, moved: mut u32*) -> u64 {
+    const below: u32 = 64 - clz64((value >> 64) as u64);
+    const lost: u128 = value & (((1 as u128) << below) - 1);
+    *moved = below;
+    return (value >> below) as u64 | (if (lost != 0) { 1 } else { 0 });
+}
+
+/// Two to the power `exponent`, from 0 to 127.
+![config(no_runtime)]
+function power_of_two(exponent: u32) -> f64 { return Bits::float_of((exponent as u64 + 1023) << 52); }
+
+/// `value` as the nearest `f64`, the even one of two as near.
+![config(no_runtime)]
+function to_f64(value: u128) -> f64 {
+    if ((value >> 64) == 0) { return (value as u64) as f64; }
+    mut moved: u32 = 0;
+    const leading: u64 = leading_bits(value, &moved);
+    return (leading as f64) * power_of_two(moved);
+}
+
+/// `value` as the nearest `f32`, the even one of two as near. Rounded from its
+/// bits, not from an `f64`, which would round it twice.
+![config(no_runtime)]
+function to_f32(value: u128) -> f32 {
+    if ((value >> 64) == 0) { return (value as u64) as f32; }
+    mut moved: u32 = 0;
+    const leading: u64 = leading_bits(value, &moved);
+    return (leading as f32) * (power_of_two(moved) as f32);
+}
+
+/// The whole part of the distance of `value` from zero, where that is below
+/// `2^limit`; `2^limit - 1` where it is not, for what is no number too.
+![config(no_runtime)]
+function whole_part(value: f64, limit: u32) -> u128 {
+    const bits: u64 = Bits::bits_of(value);
+    const exponent: i64 = ((bits >> 52) & 0x7FF) as i64 - 1023;
+    if (exponent < 0) { return 0; }
+    if (exponent >= limit as i64) { return (~(0 as u128)) >> (128 - limit); }
+    const digits: u64 = (bits & 0xFFFFFFFFFFFFF) | 0x10000000000000;
+    return if (exponent <= 52) { (digits >> (52 - exponent) as u32) as u128 } else { (digits as u128) << (exponent - 52) as u32 };
+}
+
+/// `value` cut towards zero; the nearest a `u128` holds where that is outside
+/// its range.
+![config(no_runtime)]
+function to_u128(value: f64) -> u128 { return if (value < 0.0) { 0 } else { whole_part(value, 128) }; }
+
+/// `value` cut towards zero; the nearest an `i128` holds where that is outside
+/// its range.
+![config(no_runtime)]
+function to_i128(value: f64) -> i128 {
+    // Below -2^127 what is nearest is one further from zero than above.
+    if (value <= -170141183460469231731687303715884105728.0) { return ((1 as u128) << 127) as i128; }
+    return signed(whole_part(value, 127), value < 0.0);
+}
+
+// --- The backend's names, Linux ---------------------------------------------
+
+![weak] ![no_mangle] ![config(no_runtime)] ![config(linux)]
+function __udivti3(dividend: u128, divisor: u128) -> u128 { mut rest: u128 = 0; return divide(dividend, divisor, &rest); }
+
+![weak] ![no_mangle] ![config(no_runtime)] ![config(linux)]
+function __umodti3(dividend: u128, divisor: u128) -> u128 { mut rest: u128 = 0; divide(dividend, divisor, &rest); return rest; }
+
+![weak] ![no_mangle] ![config(no_runtime)] ![config(linux)]
+function __divti3(dividend: i128, divisor: i128) -> i128 { return divide_signed(dividend, divisor); }
+
+![weak] ![no_mangle] ![config(no_runtime)] ![config(linux)]
+function __modti3(dividend: i128, divisor: i128) -> i128 { return remainder_signed(dividend, divisor); }
+
+![weak] ![no_mangle] ![config(no_runtime)] ![config(linux)]
+function __floatuntidf(value: u128) -> f64 { return to_f64(value); }
+
+![weak] ![no_mangle] ![config(no_runtime)] ![config(linux)]
+function __floattidf(value: i128) -> f64 { return if (value < 0) { -to_f64(magnitude(value)) } else { to_f64(value as u128) }; }
+
+![weak] ![no_mangle] ![config(no_runtime)] ![config(linux)]
+function __floatuntisf(value: u128) -> f32 { return to_f32(value); }
+
+![weak] ![no_mangle] ![config(no_runtime)] ![config(linux)]
+function __floattisf(value: i128) -> f32 { return if (value < 0) { -to_f32(magnitude(value)) } else { to_f32(value as u128) }; }
+
+![weak] ![no_mangle] ![config(no_runtime)] ![config(linux)]
+function __fixunsdfti(value: f64) -> u128 { return to_u128(value); }
+
+![weak] ![no_mangle] ![config(no_runtime)] ![config(linux)]
+function __fixdfti(value: f64) -> i128 { return to_i128(value); }
+
+![weak] ![no_mangle] ![config(no_runtime)] ![config(linux)]
+function __fixunssfti(value: f32) -> u128 { return to_u128(value as f64); }
+
+![weak] ![no_mangle] ![config(no_runtime)] ![config(linux)]
+function __fixsfti(value: f32) -> i128 { return to_i128(value as f64); }
+
+// --- The backend's names, Windows -------------------------------------------
+//
+// Each naked entry is called with the operands where the function it calls
+// expects its second and third. It keeps the 32 bytes a callee may write to,
+// 16 for the result, and 8 that align the stack.
+
+![no_mangle] ![config(no_runtime)] ![config(windows)]
+function __cryo_u128_divide(result: mut u128*, dividend: u128*, divisor: u128*) -> void { mut rest: u128 = 0; *result = divide(*dividend, *divisor, &rest); }
+
+![no_mangle] ![config(no_runtime)] ![config(windows)]
+function __cryo_u128_remainder(result: mut u128*, dividend: u128*, divisor: u128*) -> void { divide(*dividend, *divisor, result); }
+
+![no_mangle] ![config(no_runtime)] ![config(windows)]
+function __cryo_i128_divide(result: mut i128*, dividend: i128*, divisor: i128*) -> void { *result = divide_signed(*dividend, *divisor); }
+
+![no_mangle] ![config(no_runtime)] ![config(windows)]
+function __cryo_i128_remainder(result: mut i128*, dividend: i128*, divisor: i128*) -> void { *result = remainder_signed(*dividend, *divisor); }
+
+![no_mangle] ![config(no_runtime)] ![config(windows)]
+function __cryo_f64_to_u128(result: mut u128*, value: f64) -> void { *result = to_u128(value); }
+
+![no_mangle] ![config(no_runtime)] ![config(windows)]
+function __cryo_f64_to_i128(result: mut i128*, value: f64) -> void { *result = to_i128(value); }
+
+![naked] ![weak] ![no_mangle] ![config(no_runtime)] ![config(windows)]
+function __udivti3() {
+    ![arch(x86_64, att)]
+    asm {
+        subq $56, %rsp
+        movq %rdx, %r8
+        movq %rcx, %rdx
+        leaq 32(%rsp), %rcx
+        callq __cryo_u128_divide
+        movaps 32(%rsp), %xmm0
+        addq $56, %rsp
+        retq
+    }
+}
+
+![naked] ![weak] ![no_mangle] ![config(no_runtime)] ![config(windows)]
+function __umodti3() {
+    ![arch(x86_64, att)]
+    asm {
+        subq $56, %rsp
+        movq %rdx, %r8
+        movq %rcx, %rdx
+        leaq 32(%rsp), %rcx
+        callq __cryo_u128_remainder
+        movaps 32(%rsp), %xmm0
+        addq $56, %rsp
+        retq
+    }
+}
+
+![naked] ![weak] ![no_mangle] ![config(no_runtime)] ![config(windows)]
+function __divti3() {
+    ![arch(x86_64, att)]
+    asm {
+        subq $56, %rsp
+        movq %rdx, %r8
+        movq %rcx, %rdx
+        leaq 32(%rsp), %rcx
+        callq __cryo_i128_divide
+        movaps 32(%rsp), %xmm0
+        addq $56, %rsp
+        retq
+    }
+}
+
+![naked] ![weak] ![no_mangle] ![config(no_runtime)] ![config(windows)]
+function __modti3() {
+    ![arch(x86_64, att)]
+    asm {
+        subq $56, %rsp
+        movq %rdx, %r8
+        movq %rcx, %rdx
+        leaq 32(%rsp), %rcx
+        callq __cryo_i128_remainder
+        movaps 32(%rsp), %xmm0
+        addq $56, %rsp
+        retq
+    }
+}
+
+![naked] ![weak] ![no_mangle] ![config(no_runtime)] ![config(windows)]
+function __fixunsdfti() {
+    ![arch(x86_64, att)]
+    asm {
+        subq $56, %rsp
+        movaps %xmm0, %xmm1
+        leaq 32(%rsp), %rcx
+        callq __cryo_f64_to_u128
+        movaps 32(%rsp), %xmm0
+        addq $56, %rsp
+        retq
+    }
+}
+
+![naked] ![weak] ![no_mangle] ![config(no_runtime)] ![config(windows)]
+function __fixdfti() {
+    ![arch(x86_64, att)]
+    asm {
+        subq $56, %rsp
+        movaps %xmm0, %xmm1
+        leaq 32(%rsp), %rcx
+        callq __cryo_f64_to_i128
+        movaps 32(%rsp), %xmm0
+        addq $56, %rsp
+        retq
+    }
+}
+
+![naked] ![weak] ![no_mangle] ![config(no_runtime)] ![config(windows)]
+function __fixunssfti() {
+    ![arch(x86_64, att)]
+    asm {
+        subq $56, %rsp
+        cvtss2sd %xmm0, %xmm1
+        leaq 32(%rsp), %rcx
+        callq __cryo_f64_to_u128
+        movaps 32(%rsp), %xmm0
+        addq $56, %rsp
+        retq
+    }
+}
+
+![naked] ![weak] ![no_mangle] ![config(no_runtime)] ![config(windows)]
+function __fixsfti() {
+    ![arch(x86_64, att)]
+    asm {
+        subq $56, %rsp
+        cvtss2sd %xmm0, %xmm1
+        leaq 32(%rsp), %rcx
+        callq __cryo_f64_to_i128
+        movaps 32(%rsp), %xmm0
+        addq $56, %rsp
+        retq
+    }
+}
+
+![weak] ![no_mangle] ![config(no_runtime)] ![config(windows)]
+function __floatuntidf(value: u128*) -> f64 { return to_f64(*value); }
+
+![weak] ![no_mangle] ![config(no_runtime)] ![config(windows)]
+function __floattidf(value: i128*) -> f64 { return if (*value < 0) { -to_f64(magnitude(*value)) } else { to_f64(*value as u128) }; }
+
+![weak] ![no_mangle] ![config(no_runtime)] ![config(windows)]
+function __floatuntisf(value: u128*) -> f32 { return to_f32(*value); }
+
+![weak] ![no_mangle] ![config(no_runtime)] ![config(windows)]
+function __floattisf(value: i128*) -> f32 { return if (*value < 0) { -to_f32(magnitude(*value)) } else { to_f32(*value as u128) }; }
