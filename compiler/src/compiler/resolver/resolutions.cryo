@@ -259,6 +259,8 @@ type enum GivenAnswer {
     GivenType;
     /// Code asks what of the whole program has an attribute on it.
     AskedProgram;
+    /// Code runs outside every body, for more than what its pass was given.
+    CodeRun;
     /// A method is named and not the type it is of, by the number of its name; 0 for one
     /// that code gives.
     MethodNamed(u32);
@@ -302,7 +304,7 @@ type struct TrialExtent {
 }
 
 /// The definitions an item names.
-type struct NamedDefinitions {
+type struct NamedDefinitions with [Clone] {
     all:       [DefId];
     /// Those named by code that runs to say what the item declares: such code
     /// needs them declared before it.
@@ -322,13 +324,16 @@ type struct NamedDefinitions {
     /// Whether code in it asks what of the whole program has an attribute on it, but for
     /// that in the macros it calls.
     asks_program: boolean;
+    /// Whether code in it runs outside the bodies of its functions, for more than to give
+    /// what the pass it is in was given: that is known before anything runs.
+    runs_code: boolean;
     /// What an attribute whose code runs is written on, which that code is told of.
     told_of:    [DefId];
     /// The numbers of the names of the methods it may call, each once; 0 for a name that
     /// code gives.
     methods:    [u32];
 
-    static none() -> NamedDefinitions { return NamedDefinitions { all: [], by_runs: [], by_values: [], by_constants: [], by_sizes: [], names_later: false, gives_type: false, asks_program: false, told_of: [], methods: [] }; }
+    static none() -> NamedDefinitions { return NamedDefinitions { all: [], by_runs: [], by_values: [], by_constants: [], by_sizes: [], names_later: false, gives_type: false, asks_program: false, runs_code: false, told_of: [], methods: [] }; }
 }
 
 type struct Resolutions {
@@ -415,6 +420,8 @@ private:
     deciding:    Option<DecidedItem>;
     /// That of the body whose names are being resolved.
     runs_here:   WrittenRuns;
+    /// How many bodies the code whose names are being resolved is in.
+    bodies_around: i64;
     has_program_question: boolean;
     /// How many answers were recorded, for the stamping's own check: one
     /// for each node given a definition, a binding, a name, a member or a
@@ -457,7 +464,7 @@ private:
             GivenAnswer::InType(at)     => { this.in_types.remove(&at); }
             GivenAnswer::ThisOf(at)     => { this.this_of.remove(&at); }
             GivenAnswer::Enclosing(_) | GivenAnswer::ToldOf(_) => { }
-            GivenAnswer::NamedLater | GivenAnswer::GivenType | GivenAnswer::AskedProgram | GivenAnswer::MethodNamed(_) => { }
+            GivenAnswer::NamedLater | GivenAnswer::GivenType | GivenAnswer::AskedProgram | GivenAnswer::CodeRun | GivenAnswer::MethodNamed(_) => { }
         }
     }
 
@@ -516,7 +523,7 @@ public:
             block_names: HashMap::<u64, NamesOfBlock, GlobalAllocator, FnvHasher>::new(),
             runs: HashMap::<u64, WrittenRuns, GlobalAllocator, FnvHasher>::new(),
             in_types: HashMap::<u64, u64, GlobalAllocator, FnvHasher>::new(), this_of: HashMap::<u64, ItemInPass, GlobalAllocator, FnvHasher>::new(),
-            runs_here: WrittenRuns::none(), has_program_question: false,
+            runs_here: WrittenRuns::none(), bodies_around: 0, has_program_question: false,
             asked_about: HashMap::<u64, [SymbolID], GlobalAllocator, FnvHasher>::new(), asked_first: HashMap::<u64, SymbolID, GlobalAllocator, FnvHasher>::new(),
             deciding: Option::None,
             recorded: 0, deferred: false, trial: Option::None,
@@ -647,6 +654,7 @@ public:
             match (given) {
                 GivenAnswer::ToldOf(d)    => { named.told_of.push(d); }
                 GivenAnswer::AskedProgram => { named.asks_program = true; }
+                GivenAnswer::CodeRun      => { named.runs_code = true; }
                 GivenAnswer::MethodNamed(n)  => { if (methods.insert(n)) { named.methods.push(n); } }
                 _                         => { }
             }
@@ -669,8 +677,8 @@ public:
     /// Say that what is resolved names all that the attribute `node` does, which was
     /// answered before.
     name_attribute_again(mut &this, node: NodeInPass) -> void {
-        const (all, by_constants, methods, names_later, gives_type, asks_program): ([DefId], [DefId], [u32], boolean, boolean, boolean) = match (this.attribute_names.get_reference(&node.position())) {
-            Option::Some(known) => { (known.all.clone(), known.by_constants.clone(), known.methods.clone(), known.names_later, known.gives_type, known.asks_program) }
+        const (all, by_constants, methods, names_later, gives_type, asks_program, runs_code): ([DefId], [DefId], [u32], boolean, boolean, boolean, boolean) = match (this.attribute_names.get_reference(&node.position())) {
+            Option::Some(known) => { (known.all.clone(), known.by_constants.clone(), known.methods.clone(), known.names_later, known.gives_type, known.asks_program, known.runs_code) }
             Option::None        => { return; }
         };
         for (each in all.iter()) { this.note(GivenAnswer::Enclosing(each)); }
@@ -681,6 +689,7 @@ public:
         if (names_later) { this.note(GivenAnswer::NamedLater); }
         if (gives_type) { this.give_type(); }
         if (asks_program) { this.note(GivenAnswer::AskedProgram); }
+        if (runs_code) { this.note(GivenAnswer::CodeRun); }
     }
 
     /// Add the definitions that `answers` name to `named`.
@@ -1118,6 +1127,7 @@ public:
     /// Record that the call `node` is the macro's call `call`.
     call_macro(mut &this, node: NodeInPass, call: MacroCall) -> void {
         for (called in call.macros.iterate_references()) { this.runs_here.macros.push(called.definition); }
+        if (this.bodies_around == 0) { this.note(GivenAnswer::CodeRun); }
         this.use_attribute(node, call);
     }
 
@@ -1154,12 +1164,20 @@ public:
     open_body(mut &this) -> WrittenRuns {
         mut around: WrittenRuns = WrittenRuns::none();
         mem::swap(&around, &this.runs_here);
+        this.bodies_around += 1;
         return around;
     }
 
     /// Say that the code whose names are being resolved holds some that runs
     /// while compiling.
     note_run(mut &this) -> void {
+        this.insert_given();
+        if (this.bodies_around == 0) { this.note(GivenAnswer::CodeRun); }
+    }
+
+    /// Say that the code whose names are being resolved inserts what the pass it is in was
+    /// given.
+    insert_given(mut &this) -> void {
         this.runs_here.holds_one = true;
         this.runs_here.decides = true;
     }
@@ -1200,6 +1218,7 @@ public:
     close_body(mut &this, declaration: NodeInPass, around: WrittenRuns) -> void {
         mut found: WrittenRuns = around;
         mem::swap(&found, &this.runs_here);
+        this.bodies_around -= 1;
         if (found.holds_one || found.names_later || found.asks_program || !found.macros.is_empty()) {
             this.runs.insert(declaration.position(), found);
             this.note(GivenAnswer::Runs(declaration.position()));

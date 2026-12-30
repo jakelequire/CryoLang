@@ -40,7 +40,7 @@
 
 namespace compiler::driver::rounds;
 
-import compiler::ast::{ AppliedAttribute, CodePass, CompileTimeForm, cryo_alloc_arena_is_active, cryo_alloc_arena_set_active, DeclarationNode, DirectiveNode, ExpressionNode, ExprKind, FunctionDecl, ImplBlock, ImplementationToCome, ItemsOfCode, Listed, MacroDecl, MethodDecl, NamesToCome, Node, NodeInPass, ProgramNode, Stmt, TraitDecl, VarDecl };
+import compiler::ast::{ AppliedAttribute, CodePass, CompileTimeForm, cryo_alloc_arena_is_active, cryo_alloc_arena_set_active, DeclarationNode, DirectiveNode, ExpressionNode, ExprKind, FormEntries, FunctionDecl, ImplBlock, ImplementationToCome, ItemsOfCode, Listed, MacroDecl, MethodDecl, NamesToCome, Node, NodeInPass, ProgramNode, Stmt, TraitDecl, VarDecl };
 import compiler::declarations::{ ContentDeclarations, FutureDeclarations };
 import compiler::diag::{ Diagnostic, DiagnosticMark, DiagnosticSnapshot, ErrorCode, SourceSpan };
 import compiler::driver::{ CircularWaits, CompilerInstance, CompileTimeRuns, NeedKind, ProgramModules, RoundNeed, RoundOrder };
@@ -90,6 +90,13 @@ type struct RoundBody {
     waiting:      WaitingBody;
     /// The blocks that `$` inserts in the bodies of its item.
     inserted:     [NodeInPass];
+}
+
+/// An item that was lowered while no code could come to it.
+type struct PassedItem {
+    place: ItemPlace;
+    item:  Node;
+    named: NamedDefinitions;
 }
 
 /// What code comes to that runs what an item declares, or a method that it gives.
@@ -261,6 +268,8 @@ type struct Rounds {
     /// The bodies that are left, and what was lowered while code could still come to it.
     bodies:  [RoundBody];
     lowered: LeadingItems;
+    /// What was lowered before that, which is added to `lowered` once code can come to it.
+    passed:  [PassedItem];
     /// The `import` and `export` lines that forms left, which are read again in each
     /// round, and lowered in the last.
     lines:   [RoundItems];
@@ -320,7 +329,7 @@ type struct Rounds {
     static of(ctx: mut CompilationContext*, modules: mut ProgramModules*, program: mut HirProgram*, runs: mut CompileTimeRuns*, checked: mut CheckedItems*,
               stamps: mut StampCheck*) -> Rounds {
         return Rounds {
-            ctx: ctx, modules: modules, program: program, runs: runs, checked: checked, stamps: stamps, next: [], bodies: [], lowered: LeadingItems::new(), lines: [], replaceable: [], undecided_types: HashSet::<u64>::new(), calls: [], unready: HashMap::<u64, [AskedName]>::new(), forms: HashMap::<u32, FormPlace, GlobalAllocator, FnvHasher>::new(),
+            ctx: ctx, modules: modules, program: program, runs: runs, checked: checked, stamps: stamps, next: [], bodies: [], lowered: LeadingItems::new(), passed: [], lines: [], replaceable: [], undecided_types: HashSet::<u64>::new(), calls: [], unready: HashMap::<u64, [AskedName]>::new(), forms: HashMap::<u32, FormPlace, GlobalAllocator, FnvHasher>::new(),
             declared: [], positions: HashMap::<u32, [i64], GlobalAllocator, FnvHasher>::new(),
             undeclared: HashSet::<DefKey>::new(), made_by_run: HashSet::<DefKey>::new(), names_later: HashSet::<DefKey>::new(), asking: HashSet::<DefKey>::new(), asking_program: HashSet::<DefKey>::new(), told: HashSet::<u64>::new(), has_running_attribute: false, has_code: false, has_undecided: false, is_misdirected: false, undecided: [],
             was_refused: ctx.diagnostics.has_errors(), before: ctx.diagnostics.snapshot(), holding_none: 0,
@@ -340,6 +349,7 @@ type struct Rounds {
     private declare_all(mut &this) -> boolean {
         this.open_modules();
         mut kind: RoundKind = RoundKind::Strict;
+        mut has_reread: boolean = false;
         loop {
             const is_stuck: boolean = kind == RoundKind::Last;
             const has_form: boolean = this.has_form();
@@ -375,16 +385,18 @@ type struct Rounds {
             if (kind == RoundKind::Last) { break; }
             const decided_from: i64 = this.next.length();
             this.decide(&added);
+            if (!this.name_left(decided_from)) { return false; }
             this.leave_unreplaced();
             // What the next round runs may need the fields that a struct is left with.
             if (!this.declare(&[], true)) { return false; }
             has_taken = this.open_code_of_contents() || has_taken;
             if (!this.bring_in(this.take_lines(decided_from))) { return false; }
-            // Each round after the first reads again what is left of the program, and keeps
+            // Each round after the second reads again what the one before it did, and keeps
             // little of it.  The arena gives nothing back before the target ends, so what
             // they allocate lies outside it.  What an analysis of the language server keeps
             // is given back with its arena alone.
-            if (!this.ctx.options.mode.lies_in_servers_arena()) { cryo_alloc_arena_set_active(false); }
+            if (has_reread && !this.ctx.options.mode.lies_in_servers_arena()) { cryo_alloc_arena_set_active(false); }
+            has_reread = true;
             kind = if (!added.is_empty() || has_taken) { RoundKind::Strict } else {
                 match (kind) {
                     RoundKind::Strict         => { RoundKind::GivenConstants }
@@ -441,8 +453,12 @@ type struct Rounds {
 
     /// Whether `item` declares an attribute that runs code, or may leave one that does.
     private static may_run_attribute(item: Node) -> boolean {
+        const form: CompileTimeForm* = CompileTimeForm::in_place_of(item);
         const declared: MacroDecl* = DeclarationNode::macro_of(item.as_decl());
-        return CompileTimeForm::in_place_of(item) != null || (declared != null && declared.is_attribute && !declared.is_tag());
+        if (form == null) { return declared != null && declared.is_attribute && !declared.is_tag(); }
+        const lists: [FormEntries*] = form.lists();
+        // What a macro puts is not written here.
+        return lists.is_empty() || lists.iterate_references().any((list: &FormEntries*) -> boolean { return list.entries.iterate_references().any((entry: &Node) -> boolean { return Rounds::may_run_attribute(*entry); }); });
     }
 
     /// Add `items`, which stand at `place`, the first of them at `within`, to what is
@@ -689,7 +705,28 @@ type struct Rounds {
 
     /// Whether code that runs may still come to what is not there yet: then what each item
     /// leads to is followed.
-    private is_followed(&this) -> boolean { return this.has_body_left() || this.has_form(); }
+    private is_followed(&this) -> boolean {
+        return this.has_body_left() || this.next.iterate_references().any((held: &RoundItems) -> boolean {
+            return held.items.iterate_references().any((open: &OpenItem) -> boolean { return this.runs_to_say(open); });
+        });
+    }
+
+    /// Add what was lowered while no code could come to it to what leads code on.
+    private follow_passed(mut &this) -> void {
+        mut passed: [PassedItem] = [];
+        mem::swap(&passed, &this.passed);
+        for (each in passed.iterate_references()) {
+            NameResolutionPass::enter(this.ctx.names, each.place.module_index);
+            this.follow_lowered(each.item, &each.place, &each.named, NameResolutionPass::declared_by(this.ctx.names, each.item, each.place.pass));
+        }
+    }
+
+    /// Add `item`, which stands at `place` in the module stood in, names `named` and
+    /// declares `declares`, to what is lowered and leads code on.
+    private follow_lowered(mut &this, item: Node, place: &ItemPlace, named: &NamedDefinitions, declares: [DefId]) -> void {
+        const given_to: MethodsFor = NameResolutionPass::gives_methods_to(this.ctx.names, item, place.names, place.pass);
+        this.lowered.add(this.ctx.defs, LeadingItem::of_item(this, declares, given_to, named, -1));
+    }
 
     /// Whether a form is among the items not lowered yet.
     private has_form(&this) -> boolean {
@@ -712,11 +749,26 @@ type struct Rounds {
     runs(&this, open: &OpenItem) -> boolean { return Rounds::runs_code(open) || this.names_any(&open.named.by_values, &this.asking); }
 
     /// Whether code runs to say what `open` declares or, where it is a form, leaves.
-    runs_to_say(&this, open: &OpenItem) -> boolean { return if (CompileTimeForm::in_place_of(open.item) != null) { !this.only_puts(open) } else { this.runs(open) }; }
+    runs_to_say(&this, open: &OpenItem) -> boolean { return if (CompileTimeForm::in_place_of(open.item) != null) { !this.is_said_by_names(open) } else { this.runs(open) }; }
+
+    /// Whether what `open`, a form, leaves is known once the names in it are: it only puts
+    /// code, or gives each pass an item that is written out, or waits for the names that
+    /// `$` inserts in items of a pass, which that was given.
+    is_said_by_names(&this, open: &OpenItem) -> boolean {
+        return match (*CompileTimeForm::in_place_of(open.item)) {
+            CompileTimeForm::For(repeated) => { repeated.is_written_out() }
+            CompileTimeForm::Named(items)  => {
+                !open.named.runs_code && items.entries.iterate_references().all((item: &Node) -> boolean { return DeclarationNode::member_forms(item.as_decl()).is_empty(); })
+            }
+            _                              => { this.only_puts(open) }
+        };
+    }
 
     private static runs_code(open: &OpenItem) -> boolean {
         const declaration: DeclarationNode* = open.item.as_decl();
-        return declaration != null && declaration.runs_code;
+        if (declaration == null || !declaration.runs_code) { return false; }
+        // What it does is known once its names are.
+        return open.named.runs_code || (!open.is_resolved && open.asked.is_empty());
     }
 
     /// Say what the items that are next declare, and what of it code that runs
@@ -811,6 +863,7 @@ type struct Rounds {
                 return true;
             }
         }
+        this.follow_passed();
         mut waits: CircularWaits = CircularWaits::new(this.ctx.defs, this.ctx.intern_table, this.ctx.resolver.open_names);
         for (held in this.next.iterate_references()) {
             NameResolutionPass::enter(this.ctx.names, held.place.module_index);
@@ -1034,6 +1087,7 @@ type struct Rounds {
     private want_needed(mut &this, are_forms_wanted: boolean) -> void {
         this.ctx.names.waiting.clear();
         if (!are_forms_wanted && this.ctx.names.needed.is_empty()) { return; }
+        this.follow_passed();
         mut wanted: FoundItems = FoundItems::none(this.ctx);
         for (held in this.next.iterate_references()) {
             NameResolutionPass::enter(this.ctx.names, held.place.module_index);
@@ -1107,6 +1161,7 @@ type struct Rounds {
     /// Take the items that can be lowered in a round of `kind` out of those that
     /// are next.
     private take_known(mut &this, kind: RoundKind) -> [KnownItems] {
+        mut is_followed: boolean = false;
         this.undeclared.clear();
         this.made_by_run.clear();
         this.ctx.names.waiting.clear();
@@ -1117,10 +1172,11 @@ type struct Rounds {
             // A function may go ahead of its body, and what runs it waits for what that names.
             if (this.has_body_left()) { this.note_names_later(false); }
             if (this.ctx.resolutions.asks_program()) { this.note_asking_program(); }
-            this.let_go();
+            is_followed = this.is_followed();
+            if (is_followed) { this.follow_passed(); }
+            this.let_go(is_followed);
             this.note_names_later(true);
         }
-        const is_followed: boolean = this.is_followed();
         mut open_items: [RoundItems] = [];
         mem::swap(&open_items, &this.next);
         mut known: [KnownItems] = [];
@@ -1143,10 +1199,8 @@ type struct Rounds {
                 taken.push(open.item);
                 if (is_followed) {
                     const replaced: DefId = this.replaced_by(&open, &place);
-                    const given_to: MethodsFor = NameResolutionPass::gives_methods_to(this.ctx.names, open.item, place.names, place.pass);
-                    const declares: [DefId] = if (replaced.is_valid()) { [replaced] } else { NameResolutionPass::declared_by(this.ctx.names, open.item, place.pass) };
-                    this.lowered.add(this.ctx.defs, LeadingItem::of_item(this, declares, given_to, &open.named, -1));
-                }
+                    this.follow_lowered(open.item, &place, &open.named, if (replaced.is_valid()) { [replaced] } else { NameResolutionPass::declared_by(this.ctx.names, open.item, place.pass) });
+                } else if (this.has_code && kind != RoundKind::Last) { this.passed.push(PassedItem { place: place, item: open.item, named: open.named.clone() }); }
                 mut bodies: [WaitingBody] = [];
                 mem::swap(&bodies, &open.bodies);
                 for (body in bodies) {
@@ -1235,8 +1289,8 @@ type struct Rounds {
 
     /// Find which of the items that are next go ahead, and resolve for good each of
     /// them that cannot wait for a form that may give a name in it another meaning.
-    private let_go(mut &this) -> void {
-        mut waits: RoundWaits = RoundWaits::of(this);
+    private let_go(mut &this, is_followed: boolean) -> void {
+        mut waits: RoundWaits = RoundWaits::of(this, is_followed);
         const goes_ahead: [boolean] = waits.order.go_ahead();
         mut at: i64 = 0;
         mut body: i64 = 0;
@@ -1307,6 +1361,10 @@ type struct Rounds {
     /// What the items and the bodies declare that are known, or go ahead where it is
     /// `only_ahead`, and name what `is_one` says, or name what does.
     private leading_to<F>(&this, only_ahead: boolean, is_one: F) -> HashSet<DefKey> where F: (&NamedDefinitions) -> boolean {
+        const has_any: boolean = this.bodies.iterate_references().any((held: &RoundBody) -> boolean { return is_one(&held.waiting.named); }) || this.next.iterate_references().any((held: &RoundItems) -> boolean {
+            return held.items.iterate_references().any((open: &OpenItem) -> boolean { return is_one(&open.named) || open.bodies.iterate_references().any((left: &WaitingBody) -> boolean { return is_one(&left.named); }); });
+        });
+        if (!has_any) { return HashSet::<DefKey>::new(); }
         mut later: FoundItems = FoundItems::none(this.ctx);
         for (held in this.next.iterate_references()) {
             NameResolutionPass::enter(this.ctx.names, held.place.module_index);
@@ -1720,6 +1778,43 @@ type struct Rounds {
         this.close_runs();
     }
 
+    /// Decide the forms among what is next, from the one at `from` on, that only wait for
+    /// the names which `$` inserts in items of a pass, where the pass was given each: they
+    /// need nothing of the rest of the program, so what they leave is resolved in the next
+    /// round.  Whether none was refused.
+    private name_left(mut &this, from: i64) -> boolean {
+        const start: i64 = TimeTrace::now();
+        mut left: [RoundItems] = [];
+        while (this.next.length() > from) { left.push(this.next.pop().unwrap()); }
+        left.reverse();
+        mut has_known: boolean = false;
+        for (each in left) {
+            mut held: RoundItems = each;
+            const form: CompileTimeForm* = if (held.items.length() == 1) { CompileTimeForm::in_place_of(held.items[0].item) } else { null };
+            const is_named: boolean = form != null && match (*form) { CompileTimeForm::Named(_) => { true } _ => { false } };
+            if (is_named) {
+                NameResolutionPass::enter(this.ctx.names, held.place.module_index);
+                NameResolutionPass::resolve_items(this.ctx.names, &held.items, held.place.names, held.place.pass, held.place.put, UnknownName::Waits, false, false);
+            }
+            if (!is_named || !held.items[0].is_resolved || !held.items[0].given.is_empty() || !this.is_said_by_names(&held.items[0])) {
+                this.next.push(held);
+                continue;
+            }
+            has_known = true;
+            const open: OpenItem = held.items.pop().unwrap();
+            mut known: KnownItems = KnownItems { place: held.place, items: [open.item], positions: [Rounds::position_in(&held.within, open.position)], forms: HashMap::<i64, OpenItem>::new() };
+            known.forms.insert(0, open);
+            this.stamps.check_items(&known.items, known.place.pass);
+            this.lower(&known);
+        }
+        TimeTrace::span("stage", Str::new("resolve names of items"), Str::new(""), start);
+        if (!has_known) { return true; }
+        const added: [AddedItems] = this.added();
+        if (!this.declare(&added, true)) { return false; }
+        this.decide(&added);
+        return true;
+    }
+
     /// Have the form at `found`, which is the item `id`, run again once the types have
     /// what they hold that it `asked` for, or run once all of the program is known.
     private run_again(mut &this, id: OwnerId, found: mut &FormPlace, asked: &AskedEarly) -> void {
@@ -2080,7 +2175,7 @@ type struct RoundWaits {
     every:       Option<i64>;
     every_ahead: Option<i64>;
 
-    static of(rounds: &Rounds) -> RoundWaits {
+    static of(rounds: &Rounds, is_followed: boolean) -> RoundWaits {
         mut waits: RoundWaits = RoundWaits {
             order: RoundOrder::new(), blocks: HashMap::<u64, i64>::new(), bodies: [], lacking: [], runs: HashMap::<DefKey, i64>::new(), free: -1, unnamed_by: HashMap::<u32, i64>::new(), unsaid: -1, unnamed: -1, giving: HashMap::<DefKey, i64>::new(), leading: LeadingItems::new(), given_by: HashMap::<LeadingAt, i64>::new(), ahead: [], declare: HashMap::<DefKey, [i64]>::new(), extend: HashMap::<DefKey, [i64]>::new(),
             forms: HashMap::<u64, i64>::new(), coming: HashMap::<NameToCome, i64>::new(), implementing: HashMap::<u64, i64>::new(),
@@ -2100,7 +2195,7 @@ type struct RoundWaits {
         }
         waits.add_given(rounds);
         waits.add_blocks(rounds);
-        if (rounds.is_followed()) { waits.add_bodies(rounds); }
+        if (is_followed) { waits.add_bodies(rounds); }
         mut at: i64 = 0;
         for (held in rounds.next.iterate_references()) {
             for (open in held.items.iterate_references()) {
@@ -2176,7 +2271,7 @@ type struct RoundWaits {
 
     /// Whether `open` is a form in which code is given a type: that may ask what the
     /// type implements, or what methods it has.
-    private static asks_of_types(rounds: &Rounds, open: &OpenItem) -> boolean { return CompileTimeForm::in_place_of(open.item) != null && open.named.gives_type && !rounds.only_puts(open); }
+    private static asks_of_types(rounds: &Rounds, open: &OpenItem) -> boolean { return CompileTimeForm::in_place_of(open.item) != null && open.named.gives_type && !rounds.is_said_by_names(open); }
 
     private add_blocks(mut &this, rounds: &Rounds) -> void {
         for (held in rounds.calls.iterate_references()) {
@@ -2200,7 +2295,7 @@ type struct RoundWaits {
     private add_item(mut &this, rounds: &Rounds, at: i64, open: &OpenItem) -> void {
         this.wait_for_names(rounds, at, &open.asked, !open.is_resolved);
         this.note_where_from(rounds, at, &open.lacks, open.is_resolved);
-        const puts: boolean = rounds.only_puts(open);
+        const puts: boolean = CompileTimeForm::in_place_of(open.item) != null && rounds.is_said_by_names(open);
         const runs: boolean = rounds.runs_to_say(open);
         for (named in open.named.all.iter()) {
             this.wait_for(rounds, at, named, &this.declare, NeedKind::Must, false);
