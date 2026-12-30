@@ -33,6 +33,17 @@
 ///!       }
 ///!   }
 ///!
+///! Handlers that use something
+///! A handler is anything called with a `Request` that gives a `Response`: a
+///! function, or a closure that owns what it uses. Requests may be handled on
+///! several threads at once, so what it uses must be `Send` and `Sync`.
+///!
+///!   const hits: Atomic<u64> = Atomic::<u64>::new(0);
+///!   router.get("/", move (req: Request) -> Response {
+///!       hits.fetch_add(1, MemoryOrder::Relaxed);
+///!       return Response::text(StatusCode::ok(), "hello");
+///!   });
+///!
 ///! Custom fallbacks
 ///! `Router::on_not_found` and `Router::on_method_not_allowed` accept
 ///! a handler for 404 / 405 responses. Without them, the router emits
@@ -45,6 +56,8 @@ import std::core::result;
 import std::core::hash;
 import std::core::cmp;
 import std::core::drop::{ Drop };
+import std::core::marker::{ Send, Sync };
+import std::alloc::box::{ Box };
 import std::collections::array::{ Array };
 import std::collections::str::{ Str };
 import std::collections::string::{ String };
@@ -70,13 +83,10 @@ public type enum RouteKind with [Eq, Clone] {
 ///
 /// `pattern` is a *borrowed* `Str`. Its backing bytes (typically a
 /// string literal) must outlive the `Router` that holds this entry.
-/// Because `Str` is two words (pointer + length) with no heap
-/// ownership, `Route` is trivially copyable; `Array::push` and
-/// `Array::get` can work with it safely.
 private type struct Route {
     private method:  Method;
     private pattern: Str;
-    private handler: (Request) -> Response;
+    private handler: Box<virtual (Request) -> Response where Send + Sync>;
     private kind:    RouteKind;
 }
 
@@ -213,8 +223,8 @@ private function match_path(
 /// outlive the server (declare both in the same scope).
 public type struct Router {
     private routes:                     Array<Route>;
-    private not_found_handler:          Option<(Request) -> Response>;
-    private method_not_allowed_handler: Option<(Request) -> Response>;
+    private not_found_handler:          Option<Box<virtual (Request) -> Response where Send + Sync>>;
+    private method_not_allowed_handler: Option<Box<virtual (Request) -> Response where Send + Sync>>;
 
     /// Create an empty router with no registered routes and built-in
     /// fallback handlers (plain-text 404 / 405).
@@ -229,179 +239,104 @@ public type struct Router {
     // route registration
 
     /// Register a `GET` exact route.
-    public get(mut &this, pattern: Str, handler: (Request) -> Response) -> mut &Router {
-        this.routes.push(Route {
-            method:  Method::Get,
-            pattern: pattern,
-            handler: handler,
-            kind:    RouteKind::Exact
-        });
-        return &this;
+    public get<F>(mut &this, pattern: Str, handler: F) -> mut &Router
+    where F: (Request) -> Response + Send + Sync {
+        return this.add(Method::Get, pattern, Box::new(handler), RouteKind::Exact);
     }
 
     /// Register a `GET` route with explicit `kind`; pass `RouteKind::Prefix`
     /// to match any path that begins with `pattern`.
-    public get(mut &this, pattern: Str, handler: (Request) -> Response, kind: RouteKind) -> mut &Router {
-        this.routes.push(Route {
-            method:  Method::Get,
-            pattern: pattern,
-            handler: handler,
-            kind:    kind
-        });
-        return &this;
+    public get<F>(mut &this, pattern: Str, handler: F, kind: RouteKind) -> mut &Router
+    where F: (Request) -> Response + Send + Sync {
+        return this.add(Method::Get, pattern, Box::new(handler), kind);
     }
 
     /// Register a `POST` exact route.
-    public post(mut &this, pattern: Str, handler: (Request) -> Response) -> mut &Router {
-        this.routes.push(Route {
-            method:  Method::Post,
-            pattern: pattern,
-            handler: handler,
-            kind:    RouteKind::Exact
-        });
-        return &this;
+    public post<F>(mut &this, pattern: Str, handler: F) -> mut &Router
+    where F: (Request) -> Response + Send + Sync {
+        return this.add(Method::Post, pattern, Box::new(handler), RouteKind::Exact);
     }
 
     /// Register a `POST` route with explicit `kind`.
-    public post(mut &this, pattern: Str, handler: (Request) -> Response, kind: RouteKind) -> mut &Router {
-        this.routes.push(Route {
-            method:  Method::Post,
-            pattern: pattern,
-            handler: handler,
-            kind:    kind
-        });
-        return &this;
+    public post<F>(mut &this, pattern: Str, handler: F, kind: RouteKind) -> mut &Router
+    where F: (Request) -> Response + Send + Sync {
+        return this.add(Method::Post, pattern, Box::new(handler), kind);
     }
 
     /// Register a `PUT` exact route.
-    public put(mut &this, pattern: Str, handler: (Request) -> Response) -> mut &Router {
-        this.routes.push(Route {
-            method:  Method::Put,
-            pattern: pattern,
-            handler: handler,
-            kind:    RouteKind::Exact
-        });
-        return &this;
+    public put<F>(mut &this, pattern: Str, handler: F) -> mut &Router
+    where F: (Request) -> Response + Send + Sync {
+        return this.add(Method::Put, pattern, Box::new(handler), RouteKind::Exact);
     }
 
     /// Register a `PUT` route with explicit `kind`.
-    public put(mut &this, pattern: Str, handler: (Request) -> Response, kind: RouteKind) -> mut &Router {
-        this.routes.push(Route {
-            method:  Method::Put,
-            pattern: pattern,
-            handler: handler,
-            kind:    kind
-        });
-        return &this;
+    public put<F>(mut &this, pattern: Str, handler: F, kind: RouteKind) -> mut &Router
+    where F: (Request) -> Response + Send + Sync {
+        return this.add(Method::Put, pattern, Box::new(handler), kind);
     }
 
     /// Register a `DELETE` exact route.
-    public delete(mut &this, pattern: Str, handler: (Request) -> Response) -> mut &Router {
-        this.routes.push(Route {
-            method:  Method::Delete,
-            pattern: pattern,
-            handler: handler,
-            kind:    RouteKind::Exact
-        });
-        return &this;
+    public delete<F>(mut &this, pattern: Str, handler: F) -> mut &Router
+    where F: (Request) -> Response + Send + Sync {
+        return this.add(Method::Delete, pattern, Box::new(handler), RouteKind::Exact);
     }
 
     /// Register a `DELETE` route with explicit `kind`.
-    public delete(mut &this, pattern: Str, handler: (Request) -> Response, kind: RouteKind) -> mut &Router {
-        this.routes.push(Route {
-            method:  Method::Delete,
-            pattern: pattern,
-            handler: handler,
-            kind:    kind
-        });
-        return &this;
+    public delete<F>(mut &this, pattern: Str, handler: F, kind: RouteKind) -> mut &Router
+    where F: (Request) -> Response + Send + Sync {
+        return this.add(Method::Delete, pattern, Box::new(handler), kind);
     }
 
     /// Register a `PATCH` exact route.
-    public patch(mut &this, pattern: Str, handler: (Request) -> Response) -> mut &Router {
-        this.routes.push(Route {
-            method:  Method::Patch,
-            pattern: pattern,
-            handler: handler,
-            kind:    RouteKind::Exact
-        });
-        return &this;
+    public patch<F>(mut &this, pattern: Str, handler: F) -> mut &Router
+    where F: (Request) -> Response + Send + Sync {
+        return this.add(Method::Patch, pattern, Box::new(handler), RouteKind::Exact);
     }
 
     /// Register a `PATCH` route with explicit `kind`.
-    public patch(mut &this, pattern: Str, handler: (Request) -> Response, kind: RouteKind) -> mut &Router {
-        this.routes.push(Route {
-            method:  Method::Patch,
-            pattern: pattern,
-            handler: handler,
-            kind:    kind
-        });
-        return &this;
+    public patch<F>(mut &this, pattern: Str, handler: F, kind: RouteKind) -> mut &Router
+    where F: (Request) -> Response + Send + Sync {
+        return this.add(Method::Patch, pattern, Box::new(handler), kind);
     }
 
     /// Register a `HEAD` exact route.
-    public head(mut &this, pattern: Str, handler: (Request) -> Response) -> mut &Router {
-        this.routes.push(Route {
-            method:  Method::Head,
-            pattern: pattern,
-            handler: handler,
-            kind:    RouteKind::Exact
-        });
-        return &this;
+    public head<F>(mut &this, pattern: Str, handler: F) -> mut &Router
+    where F: (Request) -> Response + Send + Sync {
+        return this.add(Method::Head, pattern, Box::new(handler), RouteKind::Exact);
     }
 
     /// Register a `HEAD` route with explicit `kind`.
-    public head(mut &this, pattern: Str, handler: (Request) -> Response, kind: RouteKind) -> mut &Router {
-        this.routes.push(Route {
-            method:  Method::Head,
-            pattern: pattern,
-            handler: handler,
-            kind:    kind
-        });
-        return &this;
+    public head<F>(mut &this, pattern: Str, handler: F, kind: RouteKind) -> mut &Router
+    where F: (Request) -> Response + Send + Sync {
+        return this.add(Method::Head, pattern, Box::new(handler), kind);
     }
 
     /// Register an `OPTIONS` exact route.
-    public options(mut &this, pattern: Str, handler: (Request) -> Response) -> mut &Router {
-        this.routes.push(Route {
-            method:  Method::Options,
-            pattern: pattern,
-            handler: handler,
-            kind:    RouteKind::Exact
-        });
-        return &this;
+    public options<F>(mut &this, pattern: Str, handler: F) -> mut &Router
+    where F: (Request) -> Response + Send + Sync {
+        return this.add(Method::Options, pattern, Box::new(handler), RouteKind::Exact);
     }
 
     /// Register an `OPTIONS` route with explicit `kind`.
-    public options(mut &this, pattern: Str, handler: (Request) -> Response, kind: RouteKind) -> mut &Router {
-        this.routes.push(Route {
-            method:  Method::Options,
-            pattern: pattern,
-            handler: handler,
-            kind:    kind
-        });
-        return &this;
+    public options<F>(mut &this, pattern: Str, handler: F, kind: RouteKind) -> mut &Router
+    where F: (Request) -> Response + Send + Sync {
+        return this.add(Method::Options, pattern, Box::new(handler), kind);
     }
 
     /// Register an exact route for an arbitrary `Method`.
-    public route(mut &this, method: Method, pattern: Str, handler: (Request) -> Response) -> mut &Router {
-        this.routes.push(Route {
-            method:  method,
-            pattern: pattern,
-            handler: handler,
-            kind:    RouteKind::Exact
-        });
-        return &this;
+    public route<F>(mut &this, method: Method, pattern: Str, handler: F) -> mut &Router
+    where F: (Request) -> Response + Send + Sync {
+        return this.add(method, pattern, Box::new(handler), RouteKind::Exact);
     }
 
     /// Register a route for an arbitrary `Method` with explicit `kind`.
-    public route(mut &this, method: Method, pattern: Str, handler: (Request) -> Response, kind: RouteKind) -> mut &Router {
-        this.routes.push(Route {
-            method:  method,
-            pattern: pattern,
-            handler: handler,
-            kind:    kind
-        });
+    public route<F>(mut &this, method: Method, pattern: Str, handler: F, kind: RouteKind) -> mut &Router
+    where F: (Request) -> Response + Send + Sync {
+        return this.add(method, pattern, Box::new(handler), kind);
+    }
+
+    private add(mut &this, method: Method, pattern: Str, handler: Box<virtual (Request) -> Response where Send + Sync>, kind: RouteKind) -> mut &Router {
+        this.routes.push(Route { method: method, pattern: pattern, handler: handler, kind: kind });
         return &this;
     }
 
@@ -410,8 +345,9 @@ public type struct Router {
     /// Set a custom 404 handler. Called when no registered route
     /// matches the request path at all. The handler receives the
     /// original request with an empty params map.
-    public on_not_found(mut &this, handler: (Request) -> Response) -> mut &Router {
-        this.not_found_handler = Option::Some(handler);
+    public on_not_found<F>(mut &this, handler: F) -> mut &Router
+    where F: (Request) -> Response + Send + Sync {
+        this.not_found_handler = Option::Some(Box::new(handler));
         return &this;
     }
 
@@ -419,8 +355,9 @@ public type struct Router {
     /// at least one registered route but none of those routes accept
     /// the request method. The handler receives the original request
     /// with an empty params map.
-    public on_method_not_allowed(mut &this, handler: (Request) -> Response) -> mut &Router {
-        this.method_not_allowed_handler = Option::Some(handler);
+    public on_method_not_allowed<F>(mut &this, handler: F) -> mut &Router
+    where F: (Request) -> Response + Send + Sync {
+        this.method_not_allowed_handler = Option::Some(Box::new(handler));
         return &this;
     }
 
@@ -454,7 +391,7 @@ public type struct Router {
                             // and dispatch.  The assignment releases the
                             // params it replaces.
                             req_local.params = params;
-                            return (route.handler)(req_local);
+                            return route.handler(req_local);
                         } else {
                             path_hit = true;
                         }
@@ -467,8 +404,8 @@ public type struct Router {
 
         // Path matched but no route accepted the method: 405.
         if (path_hit) {
-            match (this.method_not_allowed_handler) {
-                Option::Some(h) => { return (h)(req_local); }
+            match (&this.method_not_allowed_handler) {
+                Option::Some(h) => { return h(req_local); }
                 Option::None    => {
                     return Response::text(
                         StatusCode::method_not_allowed(),
@@ -479,8 +416,8 @@ public type struct Router {
         }
 
         // Nothing matched: 404.
-        match (this.not_found_handler) {
-            Option::Some(h) => { return (h)(req_local); }
+        match (&this.not_found_handler) {
+            Option::Some(h) => { return h(req_local); }
             Option::None    => {
                 return Response::text(
                     StatusCode::not_found(),
