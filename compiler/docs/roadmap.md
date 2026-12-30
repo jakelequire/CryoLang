@@ -114,8 +114,7 @@ A forced unwind will also release what the frame that catches it owns.
 - Compound-assignment traits, so `s += x` on a `String` appends in place.
 - Loops over `&[T]` and iterators that yield `&T`; a `for` loop in a generic
   body over a parameter bounded by `Iterable`.
-- Methods on string literals, `==` between a `string` and a `Str`, and tuples
-  with `Eq`, `Clone`, `Debug` and `Display`.
+- Tuples with `Eq`, `Clone`, `Debug` and `Display`.
 - Primitive type names stop being keywords.
 - `![deprecated]` and `![allow]`, so a stable library can evolve.
 - Designed, not yet scheduled: compile-time execution, and a scope that sets
