@@ -965,7 +965,31 @@ that).
 > **Note:** a leading `[` in a type starts an array type, `[T]` or `[T; N]`,
 > so `[T, U]` is refused (E0104). Write `(T, U)`.
 
-A trait is implemented for tuples as for any other type
+A tuple of up to 12 elements has `Eq`, `Ord`, `Hash`, `Clone`, `Default`,
+`Display` and `Debug` where every element has them. The elements are compared in
+order and the first that differs decides:
+
+```cryo
+import std::fmt;
+
+function main() -> i32 {
+    const version = (2, 0, "beta");
+    if (version == (2, 0, "beta") && version < (2, 1, "alpha")) {
+        fmt::println(f"{version}");      // (2, 0, beta)
+        fmt::println(f"{version:?}");    // (2, 0, "beta")
+    }
+    return 0;
+}
+```
+
+So a tuple can be the key of a `HashMap`, a list of tuples can be sorted, and a
+type with a tuple field can derive these traits
+([section 10.8](#108-derived-implementations-with-)). A comparison that one
+element has no trait for is refused with that element named (`E0358`):
+`(1.5, 2) < (2.5, 3)`, since a float has no `Ord`. Two tuples of different types are not compared (`E0229`). A
+generic body that compares or copies a tuple of its own type parameters bounds
+them, as it does for any other value: `where T: Eq` for `(T, i32)`. A trait of
+your own is implemented for tuples as for any other type
 ([section 10.2](#102-implementing-a-trait)).
 
 #### Tuple patterns
