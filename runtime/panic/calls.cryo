@@ -1,0 +1,217 @@
+///! runtime/panic/calls: the calls that led to a panic, which its report shows.
+///!
+///! A panic that unwinds is reported once the frames it came through are gone,
+///! so where each of their calls returns to is recorded as it is raised.  That
+///! allocates nothing.  What the addresses are is looked up when the report is
+///! written, in the debug information of the program's own file; a program
+///! built without it, and one whose file is gone, reports the panic alone.
+///!
+///! A freestanding program has neither an unwinder nor a file it could read:
+///! its report is the panic's line, and `__cryo_backtrace` writes the addresses.
+
+namespace CryoRt::Panic::Calls;
+
+import CryoRt::Sys;
+![config(not(no_runtime))]
+import CryoRt::DebugInfo::OwnFile::{ Image };
+![config(not(no_runtime))]
+import CryoRt::DebugInfo::OwnFile;
+![config(not(no_runtime))]
+import CryoRt::DebugInfo::Dwarf::{ CodePlace, CodePlaces };
+![config(not(no_runtime))]
+import CryoRt::DebugInfo::Dwarf;
+
+/// Report a panic that ends the process where it is raised, with the calls that
+/// led here.
+![config(no_runtime)]
+function write_report_here(opening: string, msg: string, loc: Sys::Location*) -> void {
+    Sys::write_panic_report(opening, msg, loc);
+}
+
+![config(not(no_runtime))]
+function write_report_here(opening: string, msg: string, loc: Sys::Location*) -> void {
+    mut calls: RecordedCalls = no_calls();
+    record(&calls);
+    write_report(opening, msg, loc, &calls);
+}
+
+/// How many calls are kept from where the panic is on, and how many from where
+/// the thread started: a recursion that does not end has both.
+![config(not(no_runtime))]
+const NEAREST: u64 = 40;
+![config(not(no_runtime))]
+const FARTHEST: u64 = 24;
+
+/// Where each of the calls that led to a panic returns to.
+![config(not(no_runtime))]
+type struct RecordedCalls {
+    /// The nearest, from the panic on.
+    nearest:  [u64; 40];
+    /// The last ones after those; the one at `i` of all is at
+    /// `(i - NEAREST) % FARTHEST`.
+    farthest: [u64; 24];
+    /// How many there were.
+    count:    u64;
+    /// How many of them are the panic's: those up to what catches it.
+    shown:    u64;
+    /// Whether the last of those catches it.
+    caught:   boolean;
+}
+
+![config(not(no_runtime))]
+function no_calls() -> RecordedCalls { return RecordedCalls { nearest: [0; 40], farthest: [0; 24], count: 0, shown: 0, caught: false }; }
+
+/// The unwinder's walk of the stack, which calls `visit` with each frame and
+/// `given`, the innermost first, until it answers other than 0.
+![config(not(no_runtime))]
+extern "C" {
+    function _Unwind_Backtrace(visit: (i64, i64) -> i32, given: i64) -> i32;
+    function _Unwind_GetIP(context: i64) -> i64;
+}
+
+/// Fill `calls` with those that led here.
+![config(not(no_runtime))]
+function record(calls: mut RecordedCalls*) -> void {
+    calls.count = 0;
+    _Unwind_Backtrace(record_frame, calls as i64);
+    calls.shown = calls.count;
+    calls.caught = false;
+}
+
+![config(not(no_runtime))]
+function record_frame(context: i64, given: i64) -> i32 {
+    const calls: mut RecordedCalls* = given as mut RecordedCalls*;
+    const address: u64 = _Unwind_GetIP(context) as u64;
+    if (address == 0) { return 0; }
+    if (calls.count < NEAREST) { calls.nearest[calls.count] = address; } else { calls.farthest[(calls.count - NEAREST) % FARTHEST] = address; }
+    calls.count = calls.count + 1;
+    return 0;
+}
+
+/// Whether the call at `i` was kept.
+![config(not(no_runtime))]
+function is_kept(calls: RecordedCalls*, i: u64) -> boolean { return i < NEAREST || i + FARTHEST >= calls.count; }
+
+![config(not(no_runtime))]
+function call_at(calls: RecordedCalls*, i: u64) -> u64 {
+    return if (i < NEAREST) { calls.nearest[i] } else { calls.farthest[(i - NEAREST) % FARTHEST] };
+}
+
+/// Say that the call returning to `address` catches the panic: what called
+/// that is of the catch, the start of a thread say.  Code that catches does so
+/// wherever it is called from, so the first such call is the one.
+![config(not(no_runtime))]
+function end_at_catch(calls: mut RecordedCalls*, address: u64) -> void {
+    mut i: u64 = 0;
+    while (i < calls.count) {
+        if (is_kept(calls, i) && call_at(calls, i) == address) {
+            calls.shown = i + 1;
+            calls.caught = true;
+            return;
+        }
+        i = i + 1;
+    }
+}
+
+/// Room for the report: the panic's own line and one for each call.
+![config(not(no_runtime))]
+const REPORT_CAPACITY: u64 = 16384;
+
+/// Report a panic (`Sys::write_panic_report`) and, a line for each, the calls
+/// that led to it, from the one of the function the panic's line names on.
+/// All of it is one write, so two threads do not mix theirs.  A call whose line
+/// has no room ends the list.
+![config(not(no_runtime))]
+function write_report(opening: string, msg: string, loc: Sys::Location*, calls: RecordedCalls*) -> void {
+    mut report: [u8; 16384] = [0; 16384];
+    mut length: u64 = Sys::panic_report(&report[0], opening, msg, loc);
+    const image: Image = OwnFile::open_image();
+    if (!image.functions.is_none()) {
+        const start: u64 = length;
+        mut is_after_panic: boolean = false;
+        mut left_out: u64 = 0;
+        mut places: CodePlaces = CodePlaces::none();
+        mut i: u64 = 0;
+        while (i < calls.shown) {
+            if (!is_kept(calls, i)) {
+                left_out = left_out + 1;
+                i = i + 1;
+                continue;
+            }
+            // An address a call returns to is past the call.
+            Dwarf::places_of(&image, call_at(calls, i) - 1, &places);
+            i = i + 1;
+            // The function that catches is none of the calls, but what stands in
+            // line in it may be.
+            const count: u64 = if (calls.caught && i == calls.shown && places.count > 0) { places.count - 1 } else { places.count };
+            mut p: u64 = 0;
+            while (p < count) {
+                const place: CodePlace* = &places.places[p];
+                p = p + 1;
+                if (place.is_made) { continue; }
+                if (!is_after_panic && is_named(loc.function, place.function_name)) {
+                    // The calls so far are of what the function called to panic.
+                    is_after_panic = true;
+                    length = start;
+                    continue;
+                }
+                if (left_out > 0) { length = left_out_line(&report[0], length, left_out); }
+                left_out = 0;
+                length = call_line(&report[0], length, place);
+            }
+        }
+    }
+    OwnFile::close_image(&image);
+    Sys::write_all(&report[0] as i64, length);
+}
+
+/// Whether `written`, the function a panic's line names, is `name`: a macro's
+/// code there is told after the function, `main, from macro ...`.
+![config(not(no_runtime))]
+function is_named(written: string, name: string) -> boolean {
+    if (written == null || name[0] == 0) { return false; }
+    mut i: u64 = 0;
+    while (name[i] != 0 && written[i] == name[i]) { i = i + 1; }
+    return name[i] == 0 && (written[i] == 0 || written[i] == 44);   // ','
+}
+
+/// Add the line for the call at `place` to `report`, which holds `length`
+/// bytes; how many it holds then.
+![config(not(no_runtime))]
+function call_line(report: mut u8*, length: u64, place: CodePlace*) -> u64 {
+    mut end: u64 = length;
+    Sys::append_report_text(report, &end, REPORT_CAPACITY, if (place.is_macro) { "    called from macro " } else { "    called from " });
+    Sys::append_report_text(report, &end, REPORT_CAPACITY, place.function_name);
+    if (place.file[0] != 0) {
+        Sys::append_report_text(report, &end, REPORT_CAPACITY, " at ");
+        if (place.directory[0] != 0) {
+            Sys::append_report_text(report, &end, REPORT_CAPACITY, place.directory);
+            Sys::append_report_text(report, &end, REPORT_CAPACITY, "/");
+        }
+        Sys::append_report_text(report, &end, REPORT_CAPACITY, place.file);
+        if (place.line != 0 && end + 21 < REPORT_CAPACITY) {
+            Sys::append_report_text(report, &end, REPORT_CAPACITY, ":");
+            Sys::append_u64(report, &end, place.line);
+        }
+    }
+    return ended_line(report, length, end);
+}
+
+/// Add the line for `count` calls that were not kept, as `call_line` does.
+![config(not(no_runtime))]
+function left_out_line(report: mut u8*, length: u64, count: u64) -> u64 {
+    mut end: u64 = length;
+    Sys::append_report_text(report, &end, REPORT_CAPACITY, "    ... ");
+    if (end + 20 < REPORT_CAPACITY) { Sys::append_u64(report, &end, count); }
+    Sys::append_report_text(report, &end, REPORT_CAPACITY, if (count == 1) { " more call ..." } else { " more calls ..." });
+    return ended_line(report, length, end);
+}
+
+/// End the line that `report` holds from `start` to `end`, or leave it out
+/// where it filled the report; how many bytes that holds then.
+![config(not(no_runtime))]
+function ended_line(report: mut u8*, start: u64, end: u64) -> u64 {
+    if (end + 1 >= REPORT_CAPACITY) { return start; }
+    report[end] = 10;   // '\n'
+    return end + 1;
+}

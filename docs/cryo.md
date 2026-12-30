@@ -2453,7 +2453,7 @@ function main() -> i32 {
 }
 ```
 
-`panic` takes the place as a `Location`, `panic(message, intrinsics::location())`, and a panic's report names all of it: `panicked at <file>:<line>:<column> in <function>: <message>`, here the file, line and column of `expect_positive(-1)` and the qualified name of `main`.  The checks the compiler inserts (division by zero, a `match` with no arm for its value, an out-of-range index) report their place the same way.  A place with no column leaves it out, and one with no function leaves out `in ...`. In code a macro pasted, the place is the call of the macro that the program writes, and `<function>` goes on to say which macro's code it is and the line there: ``main, from macro `check` at src/tools.cryo:4:9``; `location().function()` answers the same.  Code that is handed to a macro is the caller's: its place is its own line, wherever the macro puts it.
+`panic` takes the place as a `Location`, `panic(message, intrinsics::location())`, and a panic's report names all of it in its first line: `panicked at <file>:<line>:<column> in <function>: <message>`, here the file, line and column of `expect_positive(-1)` and the qualified name of `main`.  The checks the compiler inserts (division by zero, a `match` with no arm for its value, an out-of-range index) report their place the same way.  A place with no column leaves it out, and one with no function leaves out `in ...`. In code a macro pasted, the place is the call of the macro that the program writes, and `<function>` goes on to say which macro's code it is and the line there: ``main, from macro `check` at src/tools.cryo:4:9``; `location().function()` answers the same.  Code that is handed to a macro is the caller's: its place is its own line, wherever the macro puts it.
 
 ### 4.6 Overloading
 
@@ -9238,7 +9238,7 @@ is refused with `E0900`, which names `CRYO_RUNTIME`.
 A panic - `panic`, a failed `expect` or `unwrap` - ends in the runtime's
 panic funnel, which reports `panicked at <file>:<line>:<column> in <function>:
 <message>` on stderr (no column when it is unknown, no function when it has no
-name). What happens next is the build's panic strategy, `panic = "unwind"` or
+name), and below it the calls that led there ([section 26.3](#263-panics)). What happens next is the build's panic strategy, `panic = "unwind"` or
 `"abort"` in `[compiler]`, or `--panic=unwind|abort` on the command line, which
 takes precedence:
 
@@ -9256,7 +9256,7 @@ takes precedence:
   once. No destructor runs, and `catch_unwind` does not compile.
 - A freestanding build (`no_runtime = true`) always aborts.
 
-The report is one write of one line (cut short, before its newline, past 2047
+The report is one write (its first line cut short, before its newline, past 2047
 bytes), so reports from two threads do not interleave. The process ends once:
 the first panic to reach its exit ends it; a panic on another thread after
 that writes its report and waits for the process to end; a panic on the same
@@ -9950,10 +9950,12 @@ either.
 
 A panic - `panic`, a failed `unwrap`, `expect` or `assert`, `unreachable()`,
 `todo()`, or a failed check the compiler inserts (an index out of bounds, a
-division by zero, a `match` no arm takes) - writes one line to standard error:
+division by zero, a `match` no arm takes) - writes a report to standard error:
+a line that says where it was and why, then one for each call that led there.
 
 ```text
 panicked at <file>:<line>:<column> in <function>: <message>
+    called from <function> at <file>:<line>
 ```
 
 ```cryo
@@ -9979,10 +9981,54 @@ panics because of what its caller passed - `unwrap`, `expect`, `assert`,
 `unreachable`, `todo`, an index `xs[i]`, and every function that rejects an
 argument out of its range - names the line of the call, not a line of its own
 ([section 4.5](#45-intrinsic-functions)). The column is left out where it is not
-known, and `in <function>` where the place has no function. The line is written
+known, and `in <function>` where the place has no function. The report is written
 straight to the standard-error descriptor, not through a buffer, in one write, so
-two threads panicking at once do not interleave their reports; a report longer
+two threads panicking at once do not interleave their reports; a first line longer
 than 2047 bytes is cut short.
+
+The calls start with the one of the function that the first line names, and go out
+from there to `main`, or to where the thread was started:
+
+```cryo
+type struct Player {
+    level: i32;
+
+    load(&this, saved: Option<i32>) -> i32 { return this.level + saved.unwrap(); }   // panics
+}
+
+function open() -> i32 {
+    const player: Player = Player { level: 1 };
+    return player.load(Option::None);
+}
+
+function main() -> i32 {
+    return open();
+}
+```
+
+```text
+panicked at main.cryo:4:66 in main::Player::load: called Option::unwrap() on a None value
+    called from main::open at main.cryo:9
+    called from main::main at main.cryo:13
+```
+
+- A closure has the name of the function it is written in, and so has an `async`
+  function when it goes on after a wait: the one that awaits it comes next. The
+  code of a macro is a call of its own, `called from macro <name>`, where it calls
+  a function that panics.
+- The functions of the standard library in between are shown. Those that panic for
+  the program, such as `unwrap`, are not, and neither is what starts `main`.
+- Of more than 64 calls, those nearest the panic and those the thread started with
+  are shown, with `... 945 more calls ...` between them.
+- A panic that `catch_unwind` stops writes nothing, so no calls either.
+- The names come from the debug information in the program's own file, so a debug
+  build always shows them, and a release build only with `-g`. There the calls of
+  functions put in line are shown too, but the optimizer may leave a call out, or
+  join two so that the line of neither is known. A program without debug
+  information, or whose file is no longer where it was started from, writes the
+  first line alone.
+- A freestanding program writes the first line alone. `__cryo_backtrace()` gives
+  the addresses there ([section 26.7](#267-freestanding-programs)).
 
 A panic ends the process with **exit code 101**, on both systems, unless a catch
 stops it. What happens between the report and the exit is the build's panic
