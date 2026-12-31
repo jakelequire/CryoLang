@@ -1,0 +1,172 @@
+/// Doc comments in code that is written once and put into the program several
+/// times: `$name` in one is what the name holds where the code is put.
+
+namespace compiler::typeck::filled_comments;
+
+import compiler::ast::{ CodeQuestion };
+import compiler::diag::{ SourceSpan };
+import compiler::hir::{ HirEnvironmentId, HirEnvironments, HirGivenCode, HirItem, HirItemKind, HirMeaning };
+import compiler::lex::{ Lexer };
+import compiler::names::{ DefId, SymbolID };
+import compiler::typeck::{ CapturedValue, CodeAnswer, CodeQuestions, CodeValue, CompilationContext, MethodHeads };
+import compiler::types::{ CompileTimeValue, ProgramNames, StaticData, TypeKind, TypeRef };
+import std::collections::str::{ Str };
+import std::collections::string::{ String };
+
+/// The names that a doc comment may insert, and what each holds.
+type struct FilledComments {
+    private ctx:         mut CompilationContext*;
+    private environment: HirEnvironmentId;
+    private names:       [SymbolID];
+
+    /// The doc comment `written` above the declaration at `declared`: itself where no
+    /// form, macro or attribute put the declaration there.
+    static above(ctx: mut CompilationContext*, written: string, declared: &SourceSpan) -> String {
+        const comment: Str = Str::from(written);
+        if (declared.pasted == null || !comment.contains("$")) { return String::from_str(comment); }
+        return match (ctx.pasting.lowering.environments.environment_put_by(declared.pasted)) {
+            Option::Some(environment) => { FilledComments::within(ctx, comment, environment) }
+            Option::None              => { String::from_str(comment) }
+        };
+    }
+
+    /// The doc comment `written` above what declares `definition`.
+    static above_item(ctx: mut CompilationContext*, written: string, definition: DefId) -> String {
+        return match (MethodHeads::new(ctx, &ctx.program).owner_defining(definition)) {
+            Option::Some(owner) => { FilledComments::above(ctx, written, &owner.item.span) }
+            Option::None        => { String::from_string(written) }
+        };
+    }
+
+    /// The doc comment `written` above the field or the variant at `position` of the
+    /// type `definition`.
+    static above_member(ctx: mut CompilationContext*, written: string, definition: DefId, position: i64) -> String {
+        const declared: Option<SourceSpan> = match (MethodHeads::new(ctx, &ctx.program).owner_defining(definition)) {
+            Option::Some(owner) => {
+                match (&owner.item.kind) {
+                    HirItemKind::Struct(shape) | HirItemKind::Union(shape) if (position < shape.fields.length()) => { Option::Some(shape.fields[position].span) }
+                    HirItemKind::Enum(shape) if (position < shape.variants.length())                             => { Option::Some(shape.variants[position].span) }
+                    _                                                                                            => { Option::None }
+                }
+            }
+            Option::None        => { Option::None }
+        };
+        return match (declared) {
+            Option::Some(span) => { FilledComments::above(ctx, written, &span) }
+            Option::None       => { String::from_string(written) }
+        };
+    }
+
+    /// The doc comment `written` in code of the environment `environment`.  A `$` before
+    /// anything else than a name known there, or before one whose value has no text of
+    /// one line, stays as it is.
+    static within(ctx: mut CompilationContext*, written: Str, environment: HirEnvironmentId) -> String {
+        if (!written.contains("$")) { return String::from_str(written); }
+        const comments: FilledComments = FilledComments { ctx: ctx, environment: environment, names: ctx.pasting.lowering.environments.names_in(environment) };
+        mut filled: String = String::with_capacity(written.length());
+        mut copied_to: i64 = 0;
+        mut at: i64 = 0;
+        while (at < written.length()) {
+            if (written.byte_at(at).unwrap() != '$' as u8) {
+                at += 1;
+                continue;
+            }
+            const end: i64 = FilledComments::end_of_name(written, at + 1);
+            match (comments.held_by(written.byte_substring(at + 1, end))) {
+                Option::Some(text) => {
+                    filled.append(written.byte_substring(copied_to, at));
+                    filled.append(text);
+                    copied_to = end;
+                }
+                Option::None       => { }
+            }
+            at = end;
+        }
+        filled.append(written.byte_substring(copied_to, written.length()));
+        return filled;
+    }
+
+    /// Where the name that starts at `start` of `text` ends; `start` where none does.
+    private static end_of_name(text: Str, start: i64) -> i64 {
+        if (start >= text.length() || !Lexer::is_identifier_start(text.byte_at(start).unwrap() as char)) { return start; }
+        mut end: i64 = start + 1;
+        while (end < text.length() && Lexer::is_identifier_continue(text.byte_at(end).unwrap() as char)) { end += 1; }
+        return end;
+    }
+
+    /// What the name `written` holds, as text of one line; none for one that is not
+    /// known, and for a value with no such text.
+    private held_by(&this, written: Str) -> Option<String> {
+        if (written.is_empty()) { return Option::None; }
+        for (name in this.names.iter()) {
+            if (Str::from(this.ctx.intern_table.resolve(this.ctx.resolver.get_symbol(name).name)) != written) { continue; }
+            const text: String = this.text_of(name)?;
+            return if (text.contains("\n")) { Option::None } else { Option::Some(text) };
+        }
+        return Option::None;
+    }
+
+    private text_of(&this, name: SymbolID) -> Option<String> {
+        const environments: &HirEnvironments = &this.ctx.pasting.lowering.environments;
+        match (environments.code_of(this.environment, name)) {
+            Option::Some(given) => { return Option::Some(CodeQuestions::text_given(this.ctx, &given)); }
+            Option::None        => { }
+        }
+        match (environments.pieces_of(this.environment, name)) {
+            Option::Some(given) => {
+                mut texts: [string] = [];
+                for (piece in given.pieces.iterate_references()) { texts.push(CodeQuestions::text_given(this.ctx, piece).into_raw()); }
+                return Option::Some(texts.join(", "));
+            }
+            Option::None        => { }
+        }
+        match (this.ctx.type_resolver.made_parameters.get(&environments.parameter_of(this.environment, name).table_key())) {
+            Option::Some(named) => { return Option::Some(this.type_text(named)); }
+            Option::None        => { }
+        }
+        return match (environments.meaning_of(this.environment, name)?) {
+            HirMeaning::Captured(value) => { this.value_text(&this.ctx.code_values.captured[value.index as i64]) }
+            _                           => { Option::None }
+        };
+    }
+
+    private type_text(&this, named: TypeRef) -> String { return String::from_string(ProgramNames { ctx: this.ctx, is_short: true }.type_name(named)); }
+
+    /// `value` where it is a number, a truth, a character or a text, or a piece of the
+    /// program: a type, some code, or what has a name.
+    private value_text(&this, value: &CapturedValue) -> Option<String> {
+        const kind: TypeKind = this.ctx.type_arena.kind_of(value.held);
+        match (value.constant.value) {
+            CompileTimeValue::Integer(number) if (this.ctx.type_arena.holds_code(value.held)) => { return this.piece_text(number.bits as u64); }
+            CompileTimeValue::Integer(number)                                                => {
+                return match (kind) {
+                    TypeKind::Int if (number.negative) => { Option::Some(f"{number.bits as i128}") }
+                    TypeKind::Int                      => { Option::Some(f"{number.bits}") }
+                    TypeKind::Bool                     => { Option::Some(f"{number.bits != 0}") }
+                    TypeKind::Char                     => { Option::Some(f"{number.bits as u32 as char}") }
+                    _                                  => { Option::None }
+                };
+            }
+            CompileTimeValue::Real(number)                                                   => { return Option::Some(f"{number}"); }
+            CompileTimeValue::Stored(block)                                                  => {
+                if (kind == TypeKind::String) { return this.ctx.const_table.text_given(&value.constant); }
+                return if (this.ctx.is_view(value.held)) { this.ctx.const_table.text_viewed(&this.ctx.const_table.blocks[block.index].contents) } else { Option::None };
+            }
+        }
+    }
+
+    private piece_text(&this, number: u64) -> Option<String> {
+        const asked: CodeQuestions = CodeQuestions::asked_in(this.ctx);
+        return match (asked.ctx.code_values.at(number)?) {
+            CodeValue::Type(named)      => { Option::Some(this.type_text(named)) }
+            CodeValue::Row(_)           => { Option::None }
+            CodeValue::Code(code)       => { Option::Some(CodeQuestions::text_of(&code)) }
+            _                           => {
+                match (asked.answer(CodeQuestion::Name, number, 0, SourceSpan::none())) {
+                    CodeAnswer::Text(name) => { Option::Some(String::from_string(name)) }
+                    _                      => { Option::None }
+                }
+            }
+        };
+    }
+}

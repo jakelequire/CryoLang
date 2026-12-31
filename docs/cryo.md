@@ -2335,6 +2335,19 @@ function main() -> i32 {
 
 The fields, variants, methods and constants of the passes are those of one type, so each needs a name of its own (`E0356` for a field, `E0205` for a variant). What the `#for` goes through may ask what the condition of an `#if` among members may ([section 3.2](#32-choosing-code)).
 
+**Documenting what is repeated.** A doc comment in code that a `#for`, a macro or an attribute puts among declarations is filled in as the code is: `$name` there is what the name holds.
+
+```cryo
+#for ((T, name, least) in [(#type i8, "tiny", -128), (#type u8, "byte", 0)]) {
+    /// The least `$T`, $least.
+    function ($"least_" + name)() -> $T { return least as $T; }
+}
+
+function main() -> i32 { return least_tiny() as i32 + 128 + least_byte() as i32; }
+```
+
+The editor shows "The least `i8`, -128." for `least_tiny`, which is also its `documentation` and what `cryo expand` and the documentation tools read. A text and a character stand there without quotes, a piece of the program by its name, and code as it is written. A `$` before anything else stays as it is, and so does a name whose value has no text of one line, such as an array.
+
 ## 4. Functions
 
 ### 4.1 Function Declarations
