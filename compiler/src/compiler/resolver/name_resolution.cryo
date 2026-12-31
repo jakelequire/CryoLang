@@ -43,6 +43,10 @@ type struct ParamProjection {
     param:  SymbolID;
     ann:    NamedAnnotation*;
     proj:   ProjectionAnnotation*;
+    /// What is written with the type arguments of the member, `C::Row<i64>`,
+    /// and how many they are; `ann` alone and none where none are.
+    given:   GenericAnnotation*;
+    written: i64;
     /// Whether it is in code that is lowered later (`Resolutions::defer`).
     deferred: boolean;
 }
@@ -370,7 +374,7 @@ type struct NameResolver {
             // naming its own parameter or a later one has nothing to be filled
             // from.
             if (gp.has_default_annotation()) {
-                this.stamp_annotation(gp.default_annotation);
+                this.stamp_argument(gp.default_annotation);
                 if (defaulted == null) { defaulted = gp_decl; }
             } else if (defaulted != null) {
                 this.refuse_parameter_after_default(gp_decl, defaulted);
@@ -391,8 +395,26 @@ type struct NameResolver {
                     this.ctx.diagnostics.emit(d);
                 }
             }
-            this.ctx.resolutions.bind(this.pass.of(gp_decl.id), this.resolver.declare_generic_param(gp.name.spelling(this.pass), gp_decl.span));
+            if (gp.is_constant()) { this.stamp_constant_type(gp); }
+            this.ctx.resolutions.bind(this.pass.of(gp_decl.id), this.resolver.declare_generic_param(gp.name.spelling(this.pass), gp_decl.name_span, gp.is_constant()));
         }
+    }
+
+    /// Stamp the type of the constant that `parameter` stands for, and refuse one
+    /// whose values are not each written in one way: a type argument is compared
+    /// by what it is.
+    private stamp_constant_type(mut &this, parameter: GenericParamDecl*) -> void {
+        const written: TypeAnnotation* = parameter.constant_annotation;
+        this.stamp_annotation(written);
+        const is_refused: boolean = match (*written) {
+            TypeAnnotation::Named(named) => { match (this.ctx.resolutions.name(this.pass.of(named.id))) { ResSlot::Answered(Res::Err) => { true } _ => { false } } }
+            _                            => { false }
+        };
+        if (is_refused || ResBase::types_an_argument(this.resolver.intern_table.resolve(this.ctx.resolutions.primitive_written(written, this.pass)))) { return; }
+        const shown: string = TypeAnnotation::spell(written, this.resolver.intern_table);
+        mut d: Diagnostic = Diagnostic::error(ErrorCode::E0325_CONSTANT_ARGUMENT, f"a type parameter cannot stand for a constant of type `{shown}`");
+        d = d.at_with_label(annotation_span(written), "not an integer type, `boolean` or `char`");
+        this.ctx.diagnostics.emit(d.help("an array's length is an `i64`: `<const N: i64>`"));
     }
 
     /// Declare the type parameters `parameters` of `item`, in a scope of their own,
@@ -402,7 +424,7 @@ type struct NameResolver {
         this.resolver.enter_scope(ScopeKind::TypeBody, "<members>", item.span);
         mut symbols: [SymbolID] = [];
         for (parameter in parameters.iter()) {
-            const symbol: SymbolID = this.resolver.declare_generic_param(DeclarationNode::generic_param_of(parameter).name.spelling(this.pass), parameter.span);
+            const symbol: SymbolID = this.resolver.declare_generic_param(DeclarationNode::generic_param_of(parameter).name.spelling(this.pass), parameter.name_span, DeclarationNode::generic_param_of(parameter).is_constant());
             this.ctx.resolutions.bind(this.pass.of(parameter.id), symbol);
             symbols.push(symbol);
         }
@@ -645,13 +667,13 @@ type struct NameResolver {
 
     /// The definition the methods of the implementation `node`, written at
     /// `span`, belong to: the type its head names, or the primitive.  A head
-    /// that names neither - `for &T`, `for (A, B)`, `for T` - leaves the methods
+    /// that names neither - `for &T`, `for (A, B)`, `for [T; N]`, `for T` - leaves the methods
     /// no type to belong to, so the implementation is registered here as a
     /// definition of its own, in the module it is written in, and they
     /// belong to it.  Invalid for a head the name layer refused or did not
     /// answer: its own error has been reported.
     impl_owner_def(&this, decl: DeclarationNode*, node: ImplBlock*, span: SourceSpan) -> DefId {
-        if (node.target_tuple) { return this.define_implementation(node, span); }
+        if (!node.target_shape.is_named()) { return this.define_implementation(node, span); }
         return match (this.ctx.resolutions.name(this.pass.of(decl.id))) {
             ResSlot::Answered(r) => {
                 match (r) {
@@ -1541,7 +1563,7 @@ type struct NameResolver {
                 _                                                           => { }
             }
             if (bare == null || !node.is_trait_impl()) {
-                this.stamp_annotation(arg);
+                this.stamp_argument(arg);
                 continue;
             }
             match (this.ctx.resolutions.name(this.pass.of(bare.id))) {
@@ -1585,7 +1607,7 @@ type struct NameResolver {
             fmt::format("this impl head names %s, which %s declared nowhere",
                    listed, if (undeclared.length() == 1) { "is" } else { "are" }));
         diag = diag.at_with_label(span, "a trait impl head declares its parameters in a leading list");
-        const written: string = if (node.target_tuple) { target } else { f"{target}<{target_args}>".into_raw() };
+        const written: string = if (!node.target_shape.is_named()) { target } else { f"{target}<{target_args}>".into_raw() };
         diag = diag.with_note(f"write the parameters: `implement<{head_params}> trait {trait_part} for {written}`");
         this.ctx.diagnostics.emit(diag);
     }
@@ -2874,7 +2896,7 @@ type struct NameResolver {
             for (mut j: i64 = 0; j < b.trait_refs.length(); j++) {
                 const tref: TraitRef* = &b.trait_refs[j];
                 this.stamp_trait_ref_identity(tref);
-                this.stamp_annotation_list(&tref.type_args);
+                this.stamp_arguments(&tref.type_args);
                 this.resolver.record_param_bound(this.subject_param(b), this.ctx.resolutions.trait_of(tref, this.pass), &tref.type_args);
             }
         }
@@ -2953,6 +2975,73 @@ type struct NameResolver {
         }
     }
 
+    /// Stamp the type arguments `args`, each a type or a constant.
+    private stamp_arguments(mut &this, args: &[TypeAnnotation*]) -> void {
+        for (argument in args.iterate_references()) { this.stamp_argument(*argument); }
+    }
+
+    /// Stamp one type argument: a type, or a constant by its name.  Whether the
+    /// parameter it is for stands for the one or the other is asked once both are
+    /// resolved.
+    private stamp_argument(mut &this, argument: TypeAnnotation*) -> void {
+        match (*argument) {
+            TypeAnnotation::Named(named) if (named.inserted(this.pass) == null && named.language_item.is_none()) => {
+                match (this.constant_named(named)) {
+                    Option::Some(constant) => { this.ctx.resolutions.answer(this.pass.of(named.id), constant); return; }
+                    Option::None           => { }
+                }
+            }
+            _ => { }
+        }
+        this.stamp_annotation(argument);
+    }
+
+    /// The constant that `named`, a type argument, names; none where it names a type,
+    /// or nothing.
+    private constant_named(&this, named: NamedAnnotation*) -> Option<Res> {
+        match (this.type_spelling_res(&named.path, named.span)) {
+            ResSlot::Answered(Res::GenericParam(symbol)) if (this.resolver.get_symbol(symbol).stands_for_constant) => { return Option::Some(Res::GenericParam(symbol)); }
+            ResSlot::Answered(_)                                                                                   => { return Option::None; }
+            _                                                                                                      => { }
+        }
+        if (named.path.length() > 1) {
+            return match (this.walk_module_rooted(&named.path, Namespace::Value, this.ctx.module_of_file(named.span.file), named.span, null)) {
+                ResSlot::Answered(constant) => { Option::Some(constant) }
+                _                           => { Option::None }
+            };
+        }
+        const name: SymbolStr = named.path.leaf(this.pass);
+        const bound: SymbolID = this.resolver.lookup_value(name, this.resolver.current_scope);
+        return match (this.bare_name_res(this.resolver.value_target(bound))) {
+            ResSlot::Answered(Res::Def(definition)) if (this.resolver.defs.kind_of(definition) == DefKind::Value) => {
+                this.resolver.note_use(bound);
+                Option::Some(Res::Def(definition))
+            }
+            ResSlot::Answered(Res::Local(local))                                                                  => {
+                const shown: string = this.resolver.intern_table.resolve(name);
+                this.ctx.diagnostics.emit(Diagnostic::error(ErrorCode::E0325_CONSTANT_ARGUMENT, f"`{shown}` is a local, and a type argument is a type or a constant")
+                    .at_with_label(named.span, "neither a type nor a constant")
+                    .also_at(this.resolver.get_symbol(local).declaring_span, "declared here")
+                    .help(f"declare `const {shown}` outside the function to use it in a type"));
+                Option::Some(Res::Err)
+            }
+            _                                                                                                     => { Option::None }
+        };
+    }
+
+    /// Refuse `named`, written where a type goes, when it is a type parameter that
+    /// stands for a constant.
+    private refuse_constant_as_type(&this, named: NamedAnnotation*) -> void {
+        const parameter: SymbolID = this.ctx.resolutions.name(this.pass.of(named.id)).generic_param_sym();
+        if (!parameter.is_valid() || !this.resolver.get_symbol(parameter).stands_for_constant) { return; }
+        this.ctx.resolutions.restate(this.pass.of(named.id), Res::Err);
+        const shown: string = named.path.text(this.resolver.intern_table, this.pass);
+        this.ctx.diagnostics.emit(Diagnostic::error(ErrorCode::E0325_CONSTANT_ARGUMENT, f"`{shown}` is a constant, not a type")
+            .at_with_label(named.span, "a type goes here")
+            .also_at(this.resolver.get_symbol(parameter).declaring_span, f"`{shown}` stands for a constant")
+            .with_note("such a parameter is a value in code, the length of an array, or a type argument for another that stands for a constant"));
+    }
+
     /// Stamp the type arguments a call, a path, a method or a struct literal
     /// writes.  These are the positions the arguments are inferred at when
     /// none is written, so a whole argument may be `_`, inferred there too;
@@ -2965,7 +3054,7 @@ type struct NameResolver {
                 // What it is an argument of says whether that is a box, once
                 // the body is checked.
                 TypeAnnotation::Object(o) => { this.stamp_object(o); }
-                _                         => { this.stamp_annotation(args[i]); }
+                _                         => { this.stamp_argument(args[i]); }
             }
         }
     }
@@ -3085,7 +3174,7 @@ type struct NameResolver {
         for (mut i: i64 = 0; i < args.length(); i++) {
             match (*args[i]) {
                 TypeAnnotation::Object(o) if (owns && i == 0) => { this.stamp_object(o); }
-                _                                             => { this.stamp_annotation(args[i]); }
+                _                                             => { this.stamp_argument(args[i]); }
             }
         }
     }
@@ -3108,7 +3197,10 @@ type struct NameResolver {
     stamp_annotation_tree(mut &this, ann: TypeAnnotation*) -> void {
         if (ann == null) { return; }
         match (*ann) {
-            TypeAnnotation::Named(n) if (n.inserted(this.pass) == null) => { this.stamp_named_annotation(n); }
+            TypeAnnotation::Named(n) if (n.inserted(this.pass) == null) => { this.stamp_named_annotation(n); this.refuse_constant_as_type(n); }
+            // A literal: whether a type argument is what stands here is asked of
+            // what it is an argument of.
+            TypeAnnotation::Constant(c)    => { this.walk_part(c.value, MadeOf::Value); }
             TypeAnnotation::Named(_) | TypeAnnotation::Pasted(_)        => { this.stamp_type_given(TypeAnnotation::given_by(ann, this.pass)); }
             TypeAnnotation::Inferred(placeholder) => { this.refuse_misplaced_placeholder(placeholder.span); }
             TypeAnnotation::Pointer(p)     => {
@@ -3145,6 +3237,7 @@ type struct NameResolver {
                 const is_of_decided: boolean = this.members_decided.is_some() && (match (*pj.base) { TypeAnnotation::ThisType(_) => { true } _ => { false } });
                 if (is_of_decided) { this.refuse_member_of_decided(pj); return; }
                 this.stamp_annotation_tree(pj.base);
+                this.stamp_arguments(&pj.arguments);
                 match (*pj.base) {
                     TypeAnnotation::ThisType(_t) => {
                         if (this.this_means.of_trait.is_valid()) {
@@ -3156,7 +3249,7 @@ type struct NameResolver {
                         const p: SymbolID = this.ctx.resolutions.name(this.pass.of(bn.id)).generic_param_sym();
                         if (p.is_valid()) {
                             this.param_projections.push(ParamProjection {
-                                param: p, ann: null, proj: pj, deferred: this.ctx.resolutions.is_deferred(),
+                                param: p, ann: null, proj: pj, given: null, written: pj.arguments.length(), deferred: this.ctx.resolutions.is_deferred(),
                             });
                         }
                     }
@@ -3181,9 +3274,15 @@ type struct NameResolver {
                     "an optional type", "write the type without `?`");
             }
             TypeAnnotation::Generic(g)     => {
+                const projections: i64 = this.param_projections.length();
                 match (*g.base) {
                     TypeAnnotation::Named(n) if (n.inserted(this.pass) != null) => { this.ctx.resolutions.answer(this.pass.of(n.id), this.given_by_head(&n.path, 0).unwrap()); }
                     _                                                           => { this.stamp_annotation_tree(g.base); }
+                }
+                if (this.param_projections.length() > projections) {
+                    const named: mut ParamProjection* = &this.param_projections[projections];
+                    named.given = g;
+                    named.written = g.args.length();
                 }
                 const owns: boolean = match (*g.base) {
                     TypeAnnotation::Named(n) => { this.is_box(this.ctx.resolutions.name(this.pass.of(n.id))) }
@@ -3205,11 +3304,11 @@ type struct NameResolver {
             TypeAnnotation::Code(code)     => { this.stamp_annotation_list(&code.parameters); }
             TypeAnnotation::Several(s)     => {
                 this.stamp_annotation(s.each);
-                // Values are held as a `[T]`; pieces of code are not held at all.
+                // A macro holds values as a `[T]`; pieces of code are not held at all.
                 const is_code: boolean = match (*s.each) { TypeAnnotation::Code(_) => { true } _ => { false } };
                 const growable: DefId = this.ctx.declared.wellknown(LangItem::Array);
                 if (!is_code && growable.is_valid()) { this.ctx.resolutions.name_unwritten(growable); }
-                if (!is_code && !growable.is_valid()) {
+                if (s.is_of_macro && !is_code && !growable.is_valid()) {
                     this.refuse_unclaimed_item(LangItem::Array, s.span, "a parameter that takes any number of values", "this type",
                                                "take the code of each instead, `#expression...`, and paste it in a `#for`");
                 }
@@ -3903,6 +4002,31 @@ type struct NameResolver {
         }
     }
 
+    /// E0316 at an object of a trait that declares, or inherits, a type with
+    /// parameters of its own: an object type says what each type of its trait is,
+    /// and that one is another for each argument.  Whether it was refused.
+    private refuse_object_of_generic_member(&this, o: ObjectAnnotation*, trait_def: DefId) -> boolean {
+        const traits: [DefId] = this.ctx.declared.trait_and_supertraits(trait_def);
+        for (declaring in traits.iter()) {
+            const decl: TraitDecl* = this.ctx.declared.get_trait_decl(declaring);
+            if (decl == null) { continue; }
+            const pass: CodePass = this.ctx.declared.pass_of(declaring);
+            for (listed in decl.assoc_types.iterate_references()) {
+                const (declared, within): (AssocTypeDeclNode*, CodePass) = listed.at(pass);
+                if (declared.parameters.is_empty()) { continue; }
+                this.ctx.resolutions.refuse(this.pass.of(o.id));
+                const member: string = declared.name.text(this.resolver.intern_table, within);
+                mut refusal: Diagnostic = Diagnostic::error(ErrorCode::E0316_VIRTUAL_MISUSE,
+                    f"no trait object can be of `{this.name_shown(trait_def)}`: its type `{member}` has type parameters");
+                refusal = refusal.at_with_label(o.span, f"an object type cannot say what `{member}` is for every argument");
+                refusal = refusal.with_note_at(f"`{member}` is declared here", declared.span);
+                this.ctx.diagnostics.emit(refusal.help(f"take a type parameter bound by `{this.name_shown(trait_def)}` instead of an object"));
+                return true;
+            }
+        }
+        return false;
+    }
+
     /// E0317 at an object type that writes a number of type arguments other
     /// than its trait's parameters and associated types together: the
     /// object binds every one of them, the parameters first and then the
@@ -3914,7 +4038,8 @@ type struct NameResolver {
             TypeAnnotation::Generic(g) => { g.args.length() }
             _                          => { 0 }
         };
-        const expected: i64 = decl.generic_params.length() + decl.assoc_types.length();
+        if (this.refuse_object_of_generic_member(o, trait_def)) { return; }
+        const expected: i64 = decl.generic_params.length() + decl.plain_assoc_types(this.ctx.declared.pass_of(trait_def)).length();
         if (written == expected) { return; }
         this.ctx.resolutions.refuse(this.pass.of(o.id));
         const names: string = this.trait_positions_shown(trait_def);
@@ -3941,7 +4066,7 @@ type struct NameResolver {
         const trait_def: DefId = this.ctx.resolutions.trait_of(tref, this.pass);
         const decl: TraitDecl* = this.ctx.declared.get_trait_decl(trait_def);
         if (decl == null) { return; }
-        const most: i64 = decl.generic_params.length() + decl.assoc_types.length();
+        const most: i64 = decl.generic_params.length() + decl.plain_assoc_types(this.ctx.declared.pass_of(trait_def)).length();
         const written: i64 = tref.type_args.length();
         if (written <= most) { return; }
         this.ctx.resolutions.refuse(this.pass.of(tref.id));
@@ -4001,8 +4126,8 @@ type struct NameResolver {
         this.ctx.diagnostics.emit(d);
     }
 
-    /// The trait's type parameters, then its associated types, as a
-    /// diagnostic lists them: "`Idx`, `Output`".
+    /// The trait's type parameters, then its associated types that have no
+    /// parameters of their own, as a diagnostic lists them: "`Idx`, `Output`".
     trait_positions_shown(&this, trait_def: DefId) -> string {
         const decl: TraitDecl* = this.ctx.declared.get_trait_decl(trait_def);
         const pass: CodePass = this.ctx.declared.pass_of(trait_def);
@@ -4014,6 +4139,7 @@ type struct NameResolver {
         }
         for (mut i: i64 = 0; i < decl.assoc_types.length(); i++) {
             const (declared, within): (AssocTypeDeclNode*, CodePass) = decl.assoc_types[i].at(pass);
+            if (!declared.parameters.is_empty()) { continue; }
             names = names + (if (names.length() > 0) { ", " } else { "" }) + "`" + declared.name.text(intern, within) + "`";
         }
         return names;
@@ -4164,7 +4290,7 @@ type struct NameResolver {
                 match (r) {
                     Res::TypeRelative(ResBase::GenericParam(p), 1) => {
                         this.param_projections.push(ParamProjection {
-                            param: p, ann: n, proj: null, deferred: this.ctx.resolutions.is_deferred(),
+                            param: p, ann: n, proj: null, given: null, written: 0, deferred: this.ctx.resolutions.is_deferred(),
                         });
                     }
                     _ => {}
@@ -4208,7 +4334,12 @@ type struct NameResolver {
                 found = traits[t];
             }
         }
-        if (found.is_valid() && !ambiguous) { return; }
+        if (found.is_valid() && !ambiguous) {
+            if (this.refuse_member_argument_count(found, "This", pj.member.spelling(this.pass), pj.arguments.length(), pj.span)) {
+                this.ctx.resolutions.refuse(this.pass.of(pj.id));
+            }
+            return;
+        }
         const member: string = pj.member.text(this.resolver.intern_table, this.pass);
         mut d: Diagnostic = Diagnostic::error(ErrorCode::E0203_UNDEFINED_TYPE,
             if (ambiguous) {
@@ -4231,6 +4362,24 @@ type struct NameResolver {
         this.ctx.resolutions.refuse(this.pass.of(pj.id));
     }
 
+    /// E0307 at `span`, where the associated type `member` of the trait
+    /// `declaring` is named on `base` with `written` type arguments, when it
+    /// has another number of parameters.  Whether it was refused.
+    private refuse_member_argument_count(&this, declaring: DefId, base: string, member: SymbolStr, written: i64, span: SourceSpan) -> boolean {
+        const pass: CodePass = this.ctx.declared.pass_of(declaring);
+        const decl: TraitDecl* = this.ctx.declared.get_trait_decl(declaring);
+        const (declared, _): (AssocTypeDeclNode*, CodePass) = decl.assoc_types[decl.assoc_type_index(member, pass)].at(pass);
+        const parameters: i64 = declared.parameters.length();
+        if (written == parameters) { return false; }
+        const shown: string = f"{base}::{this.resolver.intern_table.resolve(member)}".into_raw();
+        mut refusal: Diagnostic = Diagnostic::wrong_type_argument_count(shown, parameters, written);
+        refusal = refusal.at_with_label(span, if (written > parameters) { "too many type arguments" } else { "too few type arguments" });
+        refusal = refusal.with_note_at("declared here", declared.span);
+        if (parameters == 0) { refusal = refusal.help(f"`{shown}` is not generic: remove the type arguments"); }
+        this.ctx.diagnostics.emit(refusal);
+        return true;
+    }
+
     /// Refuse each projection on a type parameter that no bound of the
     /// parameter answers: none of its bounds declares the associated type
     /// (E0203), or two different bounds do (E0203 too).
@@ -4246,7 +4395,7 @@ type struct NameResolver {
             } else {
                 pp.proj.member.spelling(this.pass)
             };
-            const span: SourceSpan = if (pp.ann != null) { pp.ann.span } else { pp.proj.span };
+            const span: SourceSpan = if (pp.given != null) { pp.given.span } else { if (pp.ann != null) { pp.ann.span } else { pp.proj.span } };
             const bounds: [DefId] = this.resolver.bounds_of_param(pp.param);
             // Each bound answers through itself and every trait it inherits:
             // `Item` under `I: DoubleEnded` is `Iterator`'s when `DoubleEnded`
@@ -4266,9 +4415,12 @@ type struct NameResolver {
                     found = traits[t];
                 }
             }
-            if (found.is_valid() && !ambiguous) { continue; }
-            const member: string = this.resolver.intern_table.resolve(member_sym);
             const param: string = this.resolver.intern_table.resolve(this.resolver.get_symbol(pp.param).name);
+            if (found.is_valid() && !ambiguous) {
+                if (this.refuse_member_argument_count(found, param, member_sym, pp.written, span)) { this.refuse_projection(&pp); }
+                continue;
+            }
+            const member: string = this.resolver.intern_table.resolve(member_sym);
             mut d: Diagnostic = Diagnostic::error(ErrorCode::E0203_UNDEFINED_TYPE,
                 if (ambiguous) {
                     fmt::format("ambiguous associated type `%s` in bounds of `%s`", member, param)
@@ -4281,12 +4433,16 @@ type struct NameResolver {
                 fmt::format("no bound of `%s` declares `%s`", param, member)
             });
             this.ctx.diagnostics.emit(d);
-            const outside: boolean = this.ctx.resolutions.defer(pp.deferred);
-            if (pp.ann != null) { this.ctx.resolutions.restate(this.pass.of(pp.ann.id), Res::Err); }
-            if (pp.proj != null) { this.ctx.resolutions.refuse(this.pass.of(pp.proj.id)); }
-            this.ctx.resolutions.defer(outside);
+            this.refuse_projection(&pp);
         }
         this.param_projections = [];
+    }
+
+    private refuse_projection(&this, refused: &ParamProjection) -> void {
+        const outside: boolean = this.ctx.resolutions.defer(refused.deferred);
+        if (refused.ann != null) { this.ctx.resolutions.restate(this.pass.of(refused.ann.id), Res::Err); }
+        if (refused.proj != null) { this.ctx.resolutions.refuse(this.pass.of(refused.proj.id)); }
+        this.ctx.resolutions.defer(outside);
     }
 
 
@@ -4693,10 +4849,22 @@ type struct NameResolver {
     pattern_constant(mut &this, name: SymbolStr, span: SourceSpan) -> ResSlot {
         this.asks_at(span);
         const bound: SymbolID = this.resolver.constant_binding(name, this.resolver.current_scope);
-        if (!bound.is_valid()) { return ResSlot::Pending; }
+        if (!bound.is_valid()) { return if (this.refuse_parameter_in_pattern(name, span)) { ResSlot::Answered(Res::Err) } else { ResSlot::Pending }; }
         this.resolver.note_use(bound);
         if (this.refuse_ambiguous_import(bound, name, span, Namespace::Value)) { return ResSlot::Answered(Res::Err); }
         return this.bare_name_res(this.resolver.value_target(bound));
+    }
+
+    /// Refuse (E0113) the pattern `name` at `span` where it is a type parameter that
+    /// stands for a constant: which values such an arm covers, each use would say.
+    private refuse_parameter_in_pattern(&this, name: SymbolStr, span: SourceSpan) -> boolean {
+        const bound: SymbolID = this.resolver.lookup_value(name, this.resolver.current_scope);
+        if (!bound.is_valid() || !this.resolver.get_symbol(bound).stands_for_constant) { return false; }
+        const parameter: string = this.resolver.intern_table.resolve(name);
+        this.ctx.diagnostics.emit(Diagnostic::error(ErrorCode::E0113_INVALID_PATTERN, f"`{parameter}` is a type parameter, and a pattern compares with a constant of one value")
+            .at_with_label(span, "each use gives this another value")
+            .help(f"compare in the arm's condition: `value if (value == {parameter}) => {{ ... }}`"));
+        return true;
     }
 
     /// Refuse a name in `ns` that two imports from different modules bind, and say
@@ -5631,7 +5799,7 @@ implement trait Walk for struct NameResolver {
         for (mut i: i64 = 0; i < node.base_traits.length(); i++) {
             const base: TraitRef* = &node.base_traits[i];
             this.stamp_trait_ref_identity(base);
-            this.stamp_annotation_list(&base.type_args);
+            this.stamp_arguments(&base.type_args);
         }
 
         // An associated type's declared bound (`type Item: Copy;`) names a
@@ -5639,10 +5807,13 @@ implement trait Walk for struct NameResolver {
         for (listed in node.assoc_types.iterate_references()) {
             const (declared, within): (AssocTypeDeclNode*, CodePass) = listed.at(this.pass);
             const around_member: AroundMember = this.open_member(declared.id, within, declared.span, around);
+            this.resolver.enter_scope(ScopeKind::Block, "<associated type>", declared.span);
+            this.declare_generics(&declared.parameters);
             for (tref in declared.bounds.iterate_references()) {
                 this.stamp_trait_ref_identity(tref);
-                this.stamp_annotation_list(&tref.type_args);
+                this.stamp_arguments(&tref.type_args);
             }
+            this.resolver.exit_scope();
             this.close_member(&around_member);
         }
 
@@ -5686,13 +5857,13 @@ implement trait Walk for struct NameResolver {
         // The head of an implementation that a `with` clause asks for is not
         // written, and a report about it is one about the clause's entry.
         const target_span: SourceSpan = if (node.target_type_span.has_location()) { node.target_type_span } else { decl.span };
-        // A tuple has no name: its elements are what the head names.
+        // A tuple and an array have no name: their elements are what the head names.
         const target_path: WrittenPath = WrittenPath::single(node.target_type, target_span);
-        match (if (node.target_tuple) { ResSlot::Pending } else { this.type_spelling_res(&target_path, decl.span) }) {
+        match (if (!node.target_shape.is_named()) { ResSlot::Pending } else { this.type_spelling_res(&target_path, decl.span) }) {
             ResSlot::Answered(r) => {
                 this.ctx.resolutions.answer(this.pass.of(decl.id), r);
             }
-            _ if (node.target_tuple) => { }
+            _ if (!node.target_shape.is_named()) => { }
             _                    => {
                 if (this.refuse_unbound_type(&target_path, target_span)) { this.ctx.resolutions.answer(this.pass.of(decl.id), Res::Err); }
             }
@@ -5736,7 +5907,10 @@ implement trait Walk for struct NameResolver {
         for (listed in node.assoc_bindings.iterate_references()) {
             const (binding, within): (AssociatedTypeBinding*, CodePass) = listed.at(this.pass);
             const around_member: AroundMember = this.open_member(binding.id, within, binding.span, around);
+            this.resolver.enter_scope(ScopeKind::Block, "<associated type>", binding.span);
+            this.declare_generics(&binding.parameters);
             this.stamp_annotation(binding.annotation);
+            this.resolver.exit_scope();
             this.close_member(&around_member);
         }
         this.stamp_trait_bounds(&node.where_bounds);
@@ -6319,7 +6493,7 @@ implement trait Walk for struct NameResolver {
             Option::None        => { this.answer_new(e, node, variant != null); }
         }
         this.walk_inserted_name(variant, NameOwner::BeforeIt);
-        this.stamp_annotation_list(&node.generic_args);
+        this.stamp_arguments(&node.generic_args);
         if (node.has_array_size()) { this.walk_expr(node.array_size); }
         this.ctx.resolutions.defer(outside);
     }

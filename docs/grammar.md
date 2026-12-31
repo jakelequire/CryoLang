@@ -182,7 +182,8 @@ Param              ::= BindingName ":" Type
                        (* A method that is not `static` writes its receiver
                           first; one with none is refused (E0118), and one
                           written after another parameter (E0119). *)
-VariadicParam      ::= Ident ":" Type "..."
+VariadicParam      ::= Ident ":" Type "..."         (* any number of arguments, each a Type *)
+                     | Ident "..."                  (* as C has it *)
 
 WhereClause        ::= Ident ":" BoundEntry ("+" BoundEntry)*
                        ("," Ident ":" BoundEntry ("+" BoundEntry)*)*
@@ -310,7 +311,7 @@ TraitMember        ::= "static"? "async"? Ident Generics?
                                           implements the trait; with a value,
                                           an implementation may leave it out *)
                      | AssocTypeDecl
-AssocTypeDecl      ::= "type" Ident (":" TraitBound ("+" TraitBound)*)? ";"
+AssocTypeDecl      ::= "type" Ident Generics? (":" TraitBound ("+" TraitBound)*)? ";"
                        (* `type Item;` or `type Item: Copy;`.  A projection
                           `T::Item` is answered by `T`'s bounds, including
                           the traits a bound's trait inherits; one no bound
@@ -353,13 +354,16 @@ MethodImpl         ::= Directive* Visibility? "static"? "async"?
                        Ident Generics?
                        "(" ParamList? ")" ("->" Type)?
                        ("where" WhereClause)? Block
-                     | "type" Ident "=" Type ";"   (* binds a trait's associated type *)
+                     | "type" Ident Generics? "=" Type ";"   (* binds a trait's associated type *)
                      | Visibility? MemberConstant  (* the type's own constant, or one
                                                        the trait declares *)
 
 Generics           ::= "<" GenericParam ("," GenericParam)* ">"
 GenericParam       ::= Ident (":" BoundEntry ("+" BoundEntry)*)? ("=" Type)?
-                       (* `<T: Ord + Hash>` is the WhereClause entry
+                     | "const" Ident ":" Type ("=" ConstantArg)?
+                       (* A `const` parameter stands for a constant: its
+                          Type is an integer type, `boolean` or `char`.
+                          `<T: Ord + Hash>` is the WhereClause entry
                           `T: Ord + Hash`, and merges with the declaration's
                           own WhereClause; it is accepted wherever a
                           WhereClause is (not on a trait or a type alias).
@@ -367,7 +371,9 @@ GenericParam       ::= Ident (":" BoundEntry ("+" BoundEntry)*)? ("=" Type)?
                           e.g. `<A = GlobalAllocator>`, `<Rhs = This>` on a
                           trait; a parameter without one may not follow one
                           with one (E0321). *)
-GenericArgs        ::= "<" Type ("," Type)* ">"
+GenericArgs        ::= "<" (Type | ConstantArg) ("," (Type | ConstantArg))* ">"
+ConstantArg        ::= "-"? NumLit | BoolLit | CharLit
+                       (* the name of a constant is written as a Type *)
 TurbofishArgs      ::= "::" "<" TypeArg ("," TypeArg)* ">"
                        (* generic arguments in EXPRESSION position: `<`
                           opens them only immediately after `::`, and is
@@ -375,7 +381,7 @@ TurbofishArgs      ::= "::" "<" TypeArg ("," TypeArg)* ">"
                           expression.  `Vec::<i32>::new()`, `f::<T>(x)`,
                           `o.m::<T>()`, `Pair::<A, B> { .. }`, `f::<T>` as a
                           value.  Type position uses GenericArgs directly. *)
-TypeArg            ::= Type | "_"
+TypeArg            ::= Type | ConstantArg | "_"
                        (* `_` leaves that argument to inference; a list
                           writes one TypeArg for each type parameter (one
                           with a default may be left off the end).  `_`
@@ -422,9 +428,10 @@ PostfixOp          ::= "(" ArgList? ")"
                      | "?"                              (* error propagation / try *)
                      | "++" | "--"
 
-ArgList            ::= Arg ("," Arg)*
-                       (* what only a macro's call is given, MacroArgs under
-                          Macros, is read here too, and refused (E0111) *)
+ArgList            ::= Arg ("," Arg)* ("," "..." Expr)? | "..." Expr
+                       (* `...` gives the elements of a list, one by one.  What
+                          only a macro's call is given, MacroArgs under Macros,
+                          is read here too, and refused (E0111) *)
 Arg                ::= (MemberName ":")? Expr         (* by the name of its parameter, after
                                                          those given in order (E0214) *)
 

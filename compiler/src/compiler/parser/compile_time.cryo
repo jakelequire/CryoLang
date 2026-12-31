@@ -178,16 +178,22 @@ implement struct Parser {
         this.ctx.diagnostics.emit(diag.help("give the attribute another name"));
     }
 
-    /// Refuse the `...` after the type of `parameter`, which a function takes: only
-    /// a macro takes any number of values of a type.
-    refuse_several_of_a_type(mut &this, parameter: VarDecl*) -> void {
-        if (!this.check(TokenType::Ellipsis) || parameter.type_annotation == null) { return; }
-        const written: SourceSpan = this.span_from_token(this.advance());
-        const each: string = this.written_text_of(annotation_span(parameter.type_annotation));
-        mut diag: Diagnostic = Diagnostic::error(ErrorCode::E0111_INVALID_SYNTAX, "only a macro takes any number of values of a type");
-        diag = diag.at_with_label(written, "this declares no macro");
-        this.error_count += 1;
-        this.ctx.diagnostics.emit(diag.help(f"take `&Slice<{each}>`, which a call gives as `&[..]`, or write a macro"));
+    /// Read the `...` after the type of the parameter `declaration`, where one is
+    /// written: it takes any number of arguments, each of that type.
+    take_several(mut &this, declaration: DeclarationNode*) -> void {
+        const parameter: mut VarDecl* = Expansion::writable(DeclarationNode::var_of(declaration));
+        const each: TypeAnnotation* = parameter.type_annotation;
+        if (!this.check(TokenType::Ellipsis) || each == null) { return; }
+        const mark: SourceSpan = this.span_from_token(this.advance());
+        if (parameter.is_receiver()) {
+            this.error_count += 1;
+            this.ctx.diagnostics.emit(Diagnostic::error(ErrorCode::E0111_INVALID_SYNTAX, "the `this` of a method is one value")
+                .at_with_label(mark, "a method is called on no more than one").suggest(Suggestion::machine_applicable(mark, "", "remove the `...`")));
+            return;
+        }
+        const span: SourceSpan = SourceSpan::covering(annotation_span(each), mark);
+        parameter.set_type_annotation(new TypeAnnotation::Several(new SeveralAnnotation { each: each, span: span, is_of_macro: false }));
+        Expansion::writable(declaration).span = SourceSpan::covering(declaration.span, mark);
     }
 
     /// Refuse the `async` at the cursor, written before a macro.
@@ -463,7 +469,7 @@ implement struct Parser {
             this.advance();
             const each: TypeAnnotation* = parameter.type_annotation;
             const span: SourceSpan = SourceSpan::covering(annotation_span(each), this.end_of_last_consumed());
-            parameter.set_type_annotation(new TypeAnnotation::Several(new SeveralAnnotation { each: each, span: span }));
+            parameter.set_type_annotation(new TypeAnnotation::Several(new SeveralAnnotation { each: each, span: span, is_of_macro: true }));
             declaration.span = this.span_from(start);
         }
         this.refuse_default_value(parameter, if (of_attribute) { "give the value where the attribute is written, or declare a second attribute without the parameter" } else {
@@ -505,11 +511,42 @@ implement struct Parser {
         }
     }
 
+    /// Refuse the `...` at the cursor after `each`, the type of a parameter that
+    /// takes one argument, as `refusal` says.
+    refuse_several_in_type(mut &this, each: TypeAnnotation*, refusal: string) -> void {
+        if (!this.check(TokenType::Ellipsis)) { return; }
+        const span: SourceSpan = SourceSpan::covering(annotation_span(each), this.span_from_token(this.advance()));
+        this.error_count += 1;
+        this.ctx.diagnostics.emit(Diagnostic::error(ErrorCode::E0111_INVALID_SYNTAX, refusal)
+            .at_with_label(span, "only a function with a name takes any number of arguments, and as a value it takes a slice")
+            .suggest(Suggestion::machine_applicable(span, f"&Slice<{this.written_text_of(annotation_span(each))}>".into_raw(), "take a slice of them")));
+    }
+
+    /// Refuse the last parameter of `declaration`, a function that another library
+    /// has, where it takes any number of arguments of a type: there is no such
+    /// parameter outside this language.
+    refuse_several_of_extern(mut &this, declaration: DeclarationNode*) -> void {
+        const declared: FunctionDecl* = if (declaration == null) { null } else { DeclarationNode::fn_of(declaration) };
+        if (declared == null || declared.parameters.is_empty()) { return; }
+        const last: DeclarationNode* = declared.parameters[declared.parameters.length() - 1];
+        const parameter: VarDecl* = DeclarationNode::var_of(last);
+        if (!parameter.is_several()) { return; }
+        this.error_count += 1;
+        this.ctx.diagnostics.emit(Diagnostic::error(ErrorCode::E0111_INVALID_SYNTAX, "a function of another library takes no `T...`")
+            .at_with_label(annotation_span(parameter.type_annotation), "such a parameter is a slice, which only a function written in this language takes")
+            .help("write `args...` for a function that takes any number of arguments as C has it, or its pointer and its length for one that takes a list"));
+    }
+
     /// Refuse `parameter`, written after the parameters `declared` has, where
     /// the last of those takes every argument that is left.
     private check_after_several(mut &this, parameter: DeclarationNode*, declared: MacroDecl*) -> void {
-        if (!declared.takes_any_number()) { return; }
-        const several: DeclarationNode* = declared.parameters[declared.parameters.length() - 1];
+        if (!declared.parameters.is_empty()) { this.refuse_after_several(parameter, declared.parameters[declared.parameters.length() - 1]); }
+    }
+
+    /// Refuse `parameter`, written after `several`, where that takes every argument
+    /// that is left.
+    refuse_after_several(mut &this, parameter: DeclarationNode*, several: DeclarationNode*) -> void {
+        if (!DeclarationNode::var_of(several).is_several()) { return; }
         const name: string = DeclarationNode::var_of(several).name.text(this.ctx.intern_table, CodePass::as_written());
         this.error_count += 1;
         mut diag: Diagnostic = Diagnostic::error(ErrorCode::E0111_INVALID_SYNTAX, f"a parameter follows `{name}`, which takes every argument that is left");
@@ -1673,7 +1710,7 @@ implement struct Parser {
         mut found: SourceSpan = after;
         mut edits: [SuggestionPart] = [SuggestionPart::new(after, "()")];
         if (mark.kind == TokenType::BangBracket) {
-            const arguments: [Node] = this.parse_argument_entries(TokenType::RSquare);
+            const arguments: [Node] = this.parse_argument_entries(TokenType::RSquare, null);
             for (mut i: i64 = 0; i < arguments.length(); i++) { written.add_argument(arguments[i].as_expr()); }
             found = after.part(after.start_line, after.start_col - 1, after.end_line, after.end_col);
             edits = [SuggestionPart::new(found, "("), SuggestionPart::new(this.current_span(), ")")];
@@ -1709,7 +1746,7 @@ implement struct Parser {
     /// Parse the arguments of `call` through the `)` that ends them, which
     /// is returned; the cursor is after their `(`.
     parse_arguments(mut &this, call: mut CallExpr*) -> Token {
-        const arguments: [Node] = this.parse_argument_entries(TokenType::RParen);
+        const arguments: [Node] = this.parse_argument_entries(TokenType::RParen, if (call.calls_macro() || ExpressionNode::insertion_of(call.callee) != null) { null } else { call });
         for (mut i: i64 = 0; i < arguments.length(); i++) { call.add_argument(arguments[i].as_expr()); }
         const last: Token = this.tokens[this.last_consumed_index()];
         if (last.kind == TokenType::Comma && this.check(TokenType::RParen)) {
@@ -1718,8 +1755,9 @@ implement struct Parser {
         return this.consume(TokenType::RParen, "`)`");
     }
 
-    /// Parse the arguments of a call, or of a form among them, up to `close`.
-    private parse_argument_entries(mut &this, close: TokenType) -> [Node] {
+    /// Parse the arguments of `call`, or of a form among them, up to `close`.  Null
+    /// for what no list is given to as several arguments: a macro, and a form.
+    private parse_argument_entries(mut &this, close: TokenType, call: mut CallExpr*) -> [Node] {
         mut arguments: [Node] = [];
         while (!this.check(close)) {
             if (this.at_form()) {
@@ -1727,19 +1765,50 @@ implement struct Parser {
                 this.match_tok(TokenType::Comma);
                 continue;
             }
+            const mark: SourceSpan = if (this.check(TokenType::Ellipsis)) { this.span_from_token(this.advance()) } else { SourceSpan::none() };
             const argument: ExpressionNode* = this.parse_argument();
             if (argument != null) {
                 arguments.push(Node::Expr(argument));
-                this.refuse_several_given(argument);
+                if (mark.has_location()) { this.take_spread(argument, mark, call); } else { this.refuse_several_given(argument, call); }
             }
             if (!this.match_tok(TokenType::Comma)) { break; }
         }
         return arguments;
     }
 
-    /// Refuse the `...` after `given`, an argument: only a parameter is written
-    /// with it.
-    private refuse_several_given(mut &this, given: ExpressionNode*) -> void {
+    /// Refuse the `...` at the cursor, after the name of a parameter at `named`.
+    private refuse_named_spread(mut &this, named: SourceSpan) -> void {
+        const mark: SourceSpan = this.span_from_token(this.advance());
+        this.error_count += 1;
+        this.ctx.diagnostics.emit(Diagnostic::error(ErrorCode::E0111_INVALID_SYNTAX, "the arguments that `...` gives have no name").at_with_label(named, "a name for one argument")
+            .suggest(Suggestion::machine_applicable(SourceSpan::covering(named, mark), "...", "write `...` and the list alone, after the other arguments")));
+    }
+
+    /// Keep that the elements of `given` are arguments of `call`, as the `...` at
+    /// `mark` before it says.
+    private take_spread(mut &this, given: ExpressionNode*, mark: SourceSpan, call: mut CallExpr*) -> void {
+        const named: SourceSpan = match (given.kind) { ExprKind::NamedArgument(argument) => { argument.name_span } _ => { SourceSpan::none() } };
+        const refusal: Diagnostic = if (named.has_location()) {
+            Diagnostic::error(ErrorCode::E0111_INVALID_SYNTAX, "the arguments that `...` gives have no name").at_with_label(named, "a name for one argument")
+                .help("write `...` and the list alone, after the other arguments")
+        } else if (call == null) {
+            Diagnostic::error(ErrorCode::E0111_INVALID_SYNTAX, "a list is given as several arguments to a function alone").at_with_label(mark, "this is no call of a function, or one that `#if` or `#for` writes")
+                .help("a macro is given code: `#for` writes a call for each part of it")
+        } else if (call.spread != null) {
+            Diagnostic::error(ErrorCode::E0111_INVALID_SYNTAX, "a call gives one list with `...`").at_with_label(mark, "a second one").also_at(call.spread_mark, "the first")
+                .help("make one list of them before the call")
+        } else {
+            call.spread = given;
+            call.spread_mark = mark;
+            return;
+        };
+        this.error_count += 1;
+        this.ctx.diagnostics.emit(refusal);
+    }
+
+    /// Refuse the `...` after `given`, an argument of `call`: it is written before a
+    /// list, and only a parameter has it after its type.
+    private refuse_several_given(mut &this, given: ExpressionNode*, call: CallExpr*) -> void {
         if (!this.check(TokenType::Ellipsis)) { return; }
         const written: SourceSpan = SourceSpan::covering(given.span, this.span_from_token(this.advance()));
         const insertion: InsertionExpr* = ExpressionNode::insertion_of(given);
@@ -1747,6 +1816,12 @@ implement struct Parser {
         mut diag: Diagnostic = Diagnostic::error(ErrorCode::E0111_INVALID_SYNTAX, "a list is not given as several arguments");
         diag = diag.at_with_label(written, "one argument is written here");
         this.error_count += 1;
+        if (call != null) {
+            const mark: SourceSpan = this.span_from_token(this.tokens[this.last_consumed_index()]);
+            this.ctx.diagnostics.emit(diag.suggest(Suggestion::multipart([SuggestionPart::new(given.span.start_point(), "..."), SuggestionPart::new(mark, "")],
+                "write the `...` before the list", Applicability::MachineApplicable)));
+            return;
+        }
         this.ctx.diagnostics.emit(if (insertion == null) { diag.help("`...` is written after the type of a parameter") } else {
             diag.help(f"make a call for each of them: `#for (part in {list}) {{ ... }}`, with `$part` in the call")
         });
@@ -1778,6 +1853,7 @@ implement struct Parser {
         if (length == 0 || this.peek_at(length).kind != TokenType::Colon) { return this.parse_argument_value(); }
         const name: ReadName = this.take_name(InsertedPart::Value);
         this.advance(); // consume ':'
+        if (this.check(TokenType::Ellipsis)) { this.refuse_named_spread(name.span); }
         const value: ExpressionNode* = this.parse_argument_value();
         if (value == null) { return null; }
         return ExpressionNode::of(ExprKind::NamedArgument(new NamedArgumentExpr { name: name.name, name_span: name.span, value: value }),
@@ -3227,7 +3303,7 @@ implement struct Parser {
             ListKind::Arms(is_value) => { this.parse_match_arms(is_value) }
             ListKind::TypeArms      => { this.parse_static_match_arms() }
             ListKind::Elements      => { this.parse_elements(TokenType::RBrace) }
-            ListKind::Arguments     => { this.parse_argument_entries(TokenType::RBrace) }
+            ListKind::Arguments     => { this.parse_argument_entries(TokenType::RBrace, null) }
             ListKind::Fields        => {
                 mut fields: [Node] = [];
                 for (field in this.parse_fields_given()) {

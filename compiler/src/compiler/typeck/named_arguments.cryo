@@ -1,4 +1,6 @@
-/// The arguments a call gives by name: `resize(3, height: 4)`.
+/// The arguments a call does not give one for each parameter in order: by name,
+/// `resize(3, height: 4)`, or any number of them, `total(1, 2, 3)` and
+/// `total(...list)`.
 ///
 /// A call gives arguments in order and then by name, those in any order.  They
 /// are put in the order of the parameters before their types are asked, and
@@ -8,15 +10,20 @@
 /// The names are those the function is declared with, and those of the trait
 /// for a method an implementation gives: a call through a bound, through an
 /// object and of the type itself read alike.
+///
+/// What a call gives a last parameter `T...` is gathered into one argument: a
+/// reference to an array of them, or to the list written `...list`.  A function
+/// of the name that has a parameter for each argument goes before one that
+/// gathers them.
 
 namespace compiler::typeck::named_arguments;
 
 import compiler::ast::{ ReceiverForm };
 import compiler::diag::{ Diagnostic, ErrorCode, SourceSpan };
-import compiler::hir::{ HirArgumentName, HirExpressionId, HirItemKind, HirLocalId, HirMethodCall, HirOwner, HirSignature, OwnerId };
-import compiler::names::{ DefId, SymbolStr };
+import compiler::hir::{ HirArgumentName, HirExpressionId, HirExpressionKind, HirExtent, HirSpread, HirItemKind, HirLocalId, HirMethodCall, HirOwner, HirSignature, OwnerId };
+import compiler::names::{ DefId, LangItem, SymbolStr };
 import compiler::typeck::{ BodyChecker, CalledFunction, MethodCandidate, NamedFunction, NamedMethods, PathCall, PathOwner, TraitMethod, TraitMethodOn };
-import compiler::types::{ OverloadId, TypeKind, TypeRef };
+import compiler::types::{ FunctionType, OverloadId, TypeKind, TypeRef };
 import std::collections::string::{ String };
 
 /// A parameter of a function of the program.
@@ -41,8 +48,13 @@ type struct NamedParameters {
     /// Whether the first is the receiver, which a path takes and no name gives.
     has_receiver: boolean;
     is_variadic: boolean;
+    /// Whether the last takes every argument that is left.
+    takes_several: boolean;
     /// The trait whose names they have; invalid where the function has its own.
     trait_:      DefId;
+
+    /// How many arguments it is given one by one, before those it gathers.
+    fixed(&this) -> i64 { return this.parameters.length() - if (this.takes_several) { 1 } else { 0 }; }
 
     name_of(&this, position: i64) -> SymbolStr { return this.declared.local(this.parameters[position]).name; }
 
@@ -55,8 +67,15 @@ type struct NamedParameters {
 
 /// How arguments are for the parameters of one function.
 type enum ArgumentsPlaced {
-    /// The argument for each parameter, by position.
+    /// The argument for each parameter, by position; -1 for the last where that
+    /// takes those that are left.
     Placed([i64]);
+    /// This one gives by name a parameter that takes any number of them.
+    Gathered(i64);
+    /// This one is a list whose elements no parameter takes.
+    Spread(i64);
+    /// This one is a list whose elements are given beside others.
+    Beside(i64);
     /// No parameter has the name of this one.
     Unknown(i64);
     /// This one is for a parameter that one before it is for.
@@ -79,6 +98,27 @@ implement struct BodyChecker {
     gives_names(&this, arguments: &[HirExpressionId]) -> boolean {
         if (this.owner.argument_names.is_empty()) { return false; }
         for (argument in arguments.iterate_references()) { if (this.name_given(*argument).is_some()) { return true; } }
+        return false;
+    }
+
+    /// The `...` of the argument `argument`, where it is a list whose elements are
+    /// given one by one.
+    spread_given(&this, argument: HirExpressionId) -> Option<SourceSpan> {
+        for (spread in this.owner.spreads.iterate_references()) { if (spread.list == argument) { return Option::Some(spread.mark); } }
+        return Option::None;
+    }
+
+    /// Whether `arguments`, given to a function `name`, may be other than one for
+    /// each of its parameters in order.
+    are_placed(&this, arguments: &[HirExpressionId], name: SymbolStr) -> boolean {
+        return this.program.has_taking_several(name) || this.is_marked(arguments);
+    }
+
+    /// Whether one of `arguments` is given by name, or as `...list`.
+    is_marked(&this, arguments: &[HirExpressionId]) -> boolean {
+        if (this.gives_names(arguments)) { return true; }
+        if (this.owner.spreads.is_empty()) { return false; }
+        for (argument in arguments.iterate_references()) { if (this.spread_given(*argument).is_some()) { return true; } }
         return false;
     }
 
@@ -111,7 +151,8 @@ implement struct BodyChecker {
         mut parameters: [HirLocalId] = [];
         for (mut i: i64 = if (has_receiver && !by_path) { 1 } else { 0 }; i < signature.parameters.length(); i++) { parameters.push(signature.parameters[i].local); }
         return Option::Some(NamedParameters {
-            entry: entry, declared: declared, parameters: parameters, has_receiver: has_receiver && by_path, is_variadic: signature.is_variadic, trait_: trait_,
+            entry: entry, declared: declared, parameters: parameters, has_receiver: has_receiver && by_path, is_variadic: signature.is_variadic,
+            takes_several: signature.takes_several(), trait_: trait_,
         });
     }
 
@@ -119,17 +160,25 @@ implement struct BodyChecker {
     private placed_in(&this, arguments: &[HirExpressionId], taken: &NamedParameters) -> ArgumentsPlaced {
         mut placed: [i64] = [];
         placed.resize(taken.parameters.length(), -1);
+        const fixed: i64 = taken.fixed();
         for (mut i: i64 = 0; i < arguments.length(); i++) {
+            const is_left: boolean = taken.takes_several && i >= fixed;
+            if (this.spread_given(arguments[i]).is_some()) {
+                if (!is_left) { return ArgumentsPlaced::Spread(i); }
+                if (arguments.length() > fixed + 1) { return ArgumentsPlaced::Beside(i); }
+            }
             const position: i64 = match (this.name_given(arguments[i])) {
-                Option::Some(given) => { taken.named(given.name) }
-                Option::None        => { if (i < placed.length()) { i } else { return ArgumentsPlaced::Beyond(i); } }
+                Option::Some(given)     => { taken.named(given.name) }
+                Option::None if (is_left) => { continue; }
+                Option::None            => { if (i < fixed) { i } else { return ArgumentsPlaced::Beyond(i); } }
             };
             if (position < 0) { return ArgumentsPlaced::Unknown(i); }
+            if (position >= fixed) { return ArgumentsPlaced::Gathered(i); }
             if (placed[position] >= 0) { return ArgumentsPlaced::Again(i, placed[position]); }
             placed[position] = i;
         }
         mut missing: [i64] = [];
-        for (mut p: i64 = 0; p < placed.length(); p++) { if (placed[p] < 0) { missing.push(p); } }
+        for (mut p: i64 = 0; p < fixed; p++) { if (placed[p] < 0) { missing.push(p); } }
         return if (missing.is_empty()) { ArgumentsPlaced::Placed(placed) } else { ArgumentsPlaced::Missing(missing) };
     }
 
@@ -139,9 +188,17 @@ implement struct BodyChecker {
     /// left out of what the call may mean.
     private put_in_order(mut &this, id: HirExpressionId, arguments: &[HirExpressionId], offered: &[NamedParameters], callee: string) -> Option<[HirExpressionId]> {
         if (this.refuse_order_after_name(arguments)) { return this.refused_by_name(arguments); }
+        const taking_several: [i64] = this.gathering(id, arguments, offered, callee)?;
+        const is_only: boolean = offered.length() == 1 && offered[0].takes_several;
+        if (taking_several.is_empty() && !is_only && !this.is_marked(arguments)) {
+            // Each argument is for a parameter in order, or the count is wrong.
+            this.results.placed.insert(id.index, arguments.clone());
+            return Option::Some(arguments.clone());
+        }
         mut order: Option<[i64]> = Option::None;
         mut taking: [i64] = [];
         for (mut i: i64 = 0; i < offered.length(); i++) {
+            if (if (taking_several.is_empty()) { offered[i].takes_several } else { !taking_several.contains(&i) }) { continue; }
             match (this.placed_in(arguments, &offered[i])) {
                 ArgumentsPlaced::Placed(placed) => {
                     match (&order) {
@@ -174,6 +231,10 @@ implement struct BodyChecker {
         const taken: &NamedParameters = &offered[taking[0]];
         mut in_order: [HirExpressionId] = [];
         for (mut p: i64 = 0; p < placed.length(); p++) {
+            if (placed[p] < 0) {
+                in_order.push(this.gathered_from(id, arguments, p)?);
+                continue;
+            }
             const argument: HirExpressionId = arguments[placed[p]];
             in_order.push(argument);
             if (this.name_given(argument).is_some()) {
@@ -182,6 +243,103 @@ implement struct BodyChecker {
         }
         this.results.placed.insert(id.index, in_order.clone());
         return Option::Some(in_order);
+    }
+
+    /// Which of `offered`, each `callee`, gather some of the `arguments` of the call
+    /// `id`: of several that would, those whose parameters are of the types given,
+    /// and of these the one with the most parameters.  Empty where one has a
+    /// parameter for each argument or none takes them; none where the call is refused.
+    private gathering(mut &this, id: HirExpressionId, arguments: &[HirExpressionId], offered: &[NamedParameters], callee: string) -> Option<[i64]> {
+        mut found: [i64] = [];
+        for (mut i: i64 = 0; i < offered.length(); i++) {
+            match (this.placed_in(arguments, &offered[i])) {
+                ArgumentsPlaced::Placed(_) if (offered[i].takes_several) => { found.push(i); }
+                ArgumentsPlaced::Placed(_)                               => { return Option::Some([]); }
+                _                                                        => { }
+            }
+        }
+        if (found.length() < 2) { return Option::Some(found); }
+        const given: [TypeRef] = this.arguments_for(arguments, &[]);
+        mut best: i64 = -1;
+        for (position in found.iterate_references()) {
+            const one: &NamedParameters = &offered[*position];
+            if (this.gathers(one, arguments, &given) && (best < 0 || one.fixed() > offered[best].fixed())) { best = *position; }
+        }
+        if (best >= 0) { return Option::Some([best]); }
+        if (given.iterate_references().all((type_: &TypeRef) -> boolean { return type_.is_valid(); })) {
+            mut diag: Diagnostic = Diagnostic::error(ErrorCode::E0214_ARGUMENT_MISMATCH, f"no {callee} takes these arguments").at_with_label(this.owner.expression(id).span, "their types choose which is meant");
+            for (position in found.iterate_references()) { 
+                const other: &NamedParameters = &offered[*position];
+                diag = diag.with_note_at(f"this one takes other types: {this.names_of(other)}", other.declared.item.name_span);
+            }
+            this.ctx.emit_diagnostic(diag);
+        }
+        return Option::None;
+    }
+
+    /// Whether `taken`, which gathers those that are left, takes `arguments`, of the
+    /// types `given`, as they are.
+    private gathers(&this, taken: &NamedParameters, arguments: &[HirExpressionId], given: &[TypeRef]) -> boolean {
+        const signature: FunctionType* = match (taken.entry) {
+            Option::Some(entry) => { this.signature_rules().function(this.ctx.decl_index.entry_signature(entry)) }
+            Option::None        => { return true; }
+        };
+        const before: i64 = signature.param_types.length() - taken.parameters.length();
+        for (mut i: i64 = 0; i < arguments.length(); i++) {
+            const position: i64 = match (this.name_given(arguments[i])) { Option::Some(name) => { taken.named(name.name) } Option::None => { i } };
+            const wanted: TypeRef = if (position < taken.fixed()) { signature.param_types[before + position] } else {
+                this.element_of(signature.param_types[signature.param_types.length() - 1])
+            };
+            const type_: TypeRef = if (this.spread_given(arguments[i]).is_some()) { this.element_of(given[i]) } else { given[i] };
+            if (!type_.is_valid() || (!this.ctx.type_arena.contains_generic_param(wanted) && !this.signature_rules().takes_exactly(wanted, type_))) { return false; }
+        }
+        return true;
+    }
+
+    /// Whether `argument`, once put in place, is a list given with `...`.
+    is_spread(&this, argument: HirExpressionId) -> boolean {
+        return match (&this.owner.expression(argument).kind) {
+            HirExpressionKind::Borrow(list) => { this.spread_given(argument).is_some() || this.spread_given(list).is_some() }
+            _                               => { this.spread_given(argument).is_some() }
+        };
+    }
+
+    /// The type of the elements of `list`, a list or a reference to one; invalid for
+    /// any other type.
+    element_of(&this, list: TypeRef) -> TypeRef {
+        const held: TypeRef = this.checker.behind_indirections(list);
+        const viewed: TypeRef = this.ctx.type_arena.slice_element(held);
+        if (viewed.is_valid()) { return viewed; }
+        return if (this.ctx.type_arena.kind_of(held) == TypeKind::Array) { this.ctx.type_arena.lookup(held).as_array().element } else {
+            this.ctx.type_resolver.recorded_slice_element(held, this.ctx.declared.wellknown(LangItem::AsSlice))
+        };
+    }
+
+    /// The one argument that those of `arguments` from `first` on are, which the call
+    /// `id` gives a parameter for any number of them; none where it was refused.
+    private gathered_from(mut &this, id: HirExpressionId, arguments: &[HirExpressionId], first: i64) -> Option<HirExpressionId> {
+        const count: i64 = arguments.length() - first;
+        const last: SourceSpan = if (count == 0) { this.owner.expression(id).span.end_point() } else { this.owner.expression(arguments[arguments.length() - 1]).span };
+        const before: HirExtent = this.owner.extent();
+        mut gathered: HirExpressionId = if (count > 0) { arguments[first] } else { id };
+        if (count == 1 && this.spread_given(gathered).is_some()) {
+            // A reference to a list is given as it is.
+            const list: TypeRef = this.expression(gathered, TypeRef::invalid());
+            if (list.is_valid() && !this.element_of(list).is_valid() && !this.ctx.type_arena.contains_generic_param(list)) {
+                this.ctx.emit_diagnostic(Diagnostic::error(ErrorCode::E0214_ARGUMENT_MISMATCH, "`...` gives the elements of a list, and this is none")
+                    .at_with_label(this.owner.expression(gathered).span, f"`{this.ctx.type_resolver.message_display(list)}` is no array, slice or other list with its elements side by side")
+                    .help("give a value alone without the `...`, and collect what an iterator gives into a `[T]` first"));
+                return Option::None;
+            }
+            if (list.is_valid() && this.ctx.type_arena.kind_of(list) == TypeKind::Reference) { return Option::Some(gathered); }
+            gathered = this.ctx.pasting.lend(this.owner.id, gathered, last);
+        } else {
+            mut values: [HirExpressionId] = [];
+            for (mut i: i64 = first; i < arguments.length(); i++) { values.push(arguments[i]); }
+            gathered = this.ctx.pasting.gather(this.owner.id, values, if (count == 0) { last } else { SourceSpan::covering(this.owner.expression(arguments[first]).span, last) });
+        }
+        this.make_room(&before);
+        return Option::Some(gathered);
     }
 
     /// What `arguments` of a refused call are is checked on its own.
@@ -218,10 +376,10 @@ implement struct BodyChecker {
         return this.put_in_order(id, arguments, &offered, f"function `{shown}`".into_raw());
     }
 
-    /// Whether the method call `id` gives arguments by name that are not put in
-    /// order yet.
+    /// Whether the arguments of the method call `id` may be other than one for each
+    /// parameter in order, and are not put in order yet.
     is_out_of_order(&this, id: HirExpressionId, call: &HirMethodCall) -> boolean {
-        return this.gives_names(&call.arguments) && !this.results.placed.contains_key(&id.index);
+        return this.are_placed(&call.arguments, call.method.name) && !this.results.placed.contains_key(&id.index);
     }
 
     /// The method call `id`, `call` on a value of type `value`, with its
@@ -241,7 +399,7 @@ implement struct BodyChecker {
     /// order of the method's parameters, where some are given by name; whether
     /// they are not refused.
     put_path_in_order(mut &this, owner: &PathOwner, call: mut &PathCall) -> boolean {
-        if (!this.gives_names(&call.arguments) || this.calls_constant(owner, call.name, call.required, &call.asked)) { return true; }
+        if (!this.are_placed(&call.arguments, call.name) || this.calls_constant(owner, call.name, call.required, &call.asked)) { return true; }
         const offered: [NamedParameters] = this.offered_to_names(owner, call.name, call.required, &call.asked, true);
         if (offered.is_empty()) { return true; }
         match (this.put_in_order(call.id, &call.arguments, &offered, f"function `{call.shown}`".into_raw())) {
@@ -300,8 +458,24 @@ implement struct BodyChecker {
                 }
                 Option::None        => { }
             }
+            match (this.spread_given(*argument)) {
+                Option::Some(mark) => {
+                    this.ctx.emit_diagnostic(Diagnostic::spread_for_nothing(if (callee == "") { "what is called here" } else { f"`{callee}`".into_raw() }, mark));
+                    return true;
+                }
+                Option::None       => { }
+            }
         }
         return false;
+    }
+
+    /// Refuse the names and the list that the call `id` of `callee` gives, which
+    /// takes its `arguments` in order alone, and check what they are; whether it
+    /// gives one.
+    refuse_marked(mut &this, id: HirExpressionId, arguments: &[HirExpressionId], callee: string) -> boolean {
+        if (!this.is_marked(arguments) || !this.refuse_unplaced_names(id, arguments, callee)) { return false; }
+        this.arguments_for(arguments, &[]);
+        return true;
     }
 
     /// Refuse (E0214) the first of `arguments` given in order after one given by
@@ -311,7 +485,7 @@ implement struct BodyChecker {
         for (argument in arguments.iterate_references()) {
             const given: Option<HirArgumentName> = this.name_given(*argument);
             match (before) {
-                Option::Some(named) if (given.is_none()) => {
+                Option::Some(named) if (given.is_none() && this.spread_given(*argument).is_none()) => {
                     this.ctx.emit_diagnostic(Diagnostic::error(ErrorCode::E0214_ARGUMENT_MISMATCH, "an argument given in order follows one given by name")
                         .at_with_label(this.owner.expression(*argument).span, "for no parameter in particular").also_at(named.span, "given by name")
                         .help("give it by name too, or write it before those given by name"));
@@ -346,6 +520,28 @@ implement struct BodyChecker {
         const help: string = this.names_of(taken);
         match (this.placed_in(arguments, taken)) {
             ArgumentsPlaced::Placed(_) => { }
+            ArgumentsPlaced::Gathered(argument) => {
+                const given: HirArgumentName = this.name_given(arguments[argument]).unwrap();
+                this.ctx.emit_diagnostic(Diagnostic::error(ErrorCode::E0111_INVALID_SYNTAX, f"`{this.ctx.resolve_str(given.name)}` takes any number of arguments, which are not given by name")
+                    .at_with_label(given.span, "a name for one argument").also_at(taken.declared.local(taken.parameters[taken.fixed()]).span, "takes every argument that is left")
+                    .help("write the arguments alone, in order, after the others"));
+            }
+            ArgumentsPlaced::Spread(argument) => {
+                const mark: SourceSpan = this.spread_given(arguments[argument]).unwrap();
+                if (taken.takes_several) {
+                    this.ctx.emit_diagnostic(Diagnostic::error(ErrorCode::E0214_ARGUMENT_MISMATCH, f"`{this.ctx.resolve_str(taken.name_of(argument))}` of the {callee} takes one argument")
+                        .at_with_label(mark, "gives the elements of a list one by one").help(help));
+                } else {
+                    mut diag: Diagnostic = Diagnostic::spread_for_nothing(callee, mark);
+                    if (taken.is_variadic) { diag = diag.with_note("its `...` is that of a C function, which is not told how many arguments a call gives, nor of what types"); }
+                    this.ctx.emit_diagnostic(diag);
+                }
+            }
+            ArgumentsPlaced::Beside(argument) => {
+                this.ctx.emit_diagnostic(Diagnostic::error(ErrorCode::E0214_ARGUMENT_MISMATCH, "a list given with `...` is given alone")
+                    .at_with_label(this.spread_given(arguments[argument]).unwrap(), f"`{this.ctx.resolve_str(taken.name_of(taken.fixed()))}` is given more than this list")
+                    .help("make one list of them before the call: it takes memory, which `...` alone does not"));
+            }
             ArgumentsPlaced::Unknown(argument) => {
                 const given: HirArgumentName = this.name_given(arguments[argument]).unwrap();
                 const name: string = this.ctx.resolve_str(given.name);
@@ -358,7 +554,7 @@ implement struct BodyChecker {
                     return;
                 }
                 mut free: [string] = [];
-                for (mut p: i64 = if (taken.has_receiver) { 1 } else { 0 }; p < taken.parameters.length(); p++) {
+                for (mut p: i64 = if (taken.has_receiver) { 1 } else { 0 }; p < taken.fixed(); p++) {
                     if (p >= arguments.length() || this.name_given(arguments[p]).is_some()) { free.push(this.ctx.resolve_str(taken.name_of(p))); }
                 }
                 this.ctx.emit_diagnostic(diag.did_you_mean(name, free, "parameter", given.span, true));
@@ -369,7 +565,7 @@ implement struct BodyChecker {
                     .at_with_label(given.span, "given again").also_at(this.owner.expression(arguments[first]).span, "first given here").help(help));
             }
             ArgumentsPlaced::Beyond(argument) => {
-                this.ctx.emit_diagnostic(Diagnostic::wrong_count(callee, taken.parameters.length(), taken.is_variadic, arguments.length())
+                this.ctx.emit_diagnostic(Diagnostic::wrong_count(callee, taken.fixed(), taken.is_variadic || taken.takes_several, arguments.length())
                     .at_with_label(this.owner.expression(arguments[argument]).span, "unexpected argument").help(help));
             }
             ArgumentsPlaced::Missing(missing) => {
@@ -377,7 +573,7 @@ implement struct BodyChecker {
                 for (position in missing.iterate_references()) {
                     names.push(if (taken.has_receiver && *position == 0) { "the value it is called on" } else { f"`{this.ctx.resolve_str(taken.name_of(*position))}`".into_raw() });
                 }
-                this.ctx.emit_diagnostic(Diagnostic::wrong_count(callee, taken.parameters.length(), taken.is_variadic, arguments.length())
+                this.ctx.emit_diagnostic(Diagnostic::wrong_count(callee, taken.fixed(), taken.is_variadic || taken.takes_several, arguments.length())
                     .at_with_label(span, f"{names.join(" and ")} {if (names.length() == 1) { "is" } else { "are" }} missing").help(help));
             }
         }

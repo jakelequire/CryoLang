@@ -11,7 +11,7 @@ import compiler::diag::{ SourceSpan };
 import compiler::hir::{ HirBlock, HirImplementation,
     HirBound, HirContents, HirExpression, HirExpressionId, HirExpressionKind, HirField, HirFieldPattern, HirGivenType, HirItem, HirItemKind, HirLocal, HirLocalId, HirNodeList, HirNodes, HirOrigin, HirPattern,
     HirPatternId, HirPatternKind, HirRun, HirRunPlace, HirStatement, HirStatementId, HirStatementKind, HirTraitReference, HirType, HirTypeId, HirTypeKind, OwnerId,
-    HirArgumentName, UnmarkedArguments, WrittenExpression, WrittenPattern,
+    HirArgumentName, HirSpread, UnmarkedArguments, WrittenExpression, WrittenPattern,
 };
 import compiler::names::{ DefId, DefKey, ResBase, SymbolID, SymbolKey, SymbolStr };
 import std::alloc::allocator::{ GlobalAllocator };
@@ -56,6 +56,8 @@ type struct HirOwner {
     unmarked:    [UnmarkedArguments];
     /// The arguments of functions that are given by name.
     argument_names: [HirArgumentName] = [];
+    /// The arguments of functions whose elements are given one by one.
+    spreads:     [HirSpread] = [];
     /// The expressions that run while compiling, or name what ran, each after
     /// those it holds.
     runs:        [HirExpressionId];
@@ -111,6 +113,7 @@ type struct HirOwner {
         this.version_lambdas = nodes.version_lambdas;
         for (unmarked in nodes.unmarked) { this.unmarked.push(unmarked); }
         this.argument_names.append(&nodes.argument_names);
+        this.spreads.append(&nodes.spreads);
         this.runs.append(&nodes.runs);
         for (place in nodes.run_places) { this.run_places.push(place); }
         this.runs_code = this.runs_code || nodes.runs_code;
@@ -354,6 +357,9 @@ private:
     /// The constants that traits and generic types have (`HirSignature.is_constant`), by
     /// the number of their name.
     held_constants: HashMap<u32, [OwnerId], GlobalAllocator, FnvHasher>;
+    /// The numbers of the names of the functions whose last parameter takes any
+    /// number of arguments.
+    taking_several: HashSet<u32>;
 
 public:
     static new() -> HirProgram {
@@ -362,7 +368,7 @@ public:
             attribute_code: HashMap::<DefKey, OwnerId, GlobalAllocator, FnvHasher>::new(),
             by_parameter: HashMap::<SymbolKey, [HirParameterBound], GlobalAllocator, FnvHasher>::new(),
             holders: HashMap::<u32, OwnerId, GlobalAllocator, FnvHasher>::new(),
-            held_constants: HashMap::<u32, [OwnerId], GlobalAllocator, FnvHasher>::new(),
+            held_constants: HashMap::<u32, [OwnerId], GlobalAllocator, FnvHasher>::new(), taking_several: HashSet::<u32>::new(),
         };
     }
 
@@ -378,6 +384,14 @@ public:
         owner.append(nodes);
         owner.pasted.push(root);
     }
+
+    /// Add `nodes` to the body of `id`, numbered from where its own end, for what
+    /// the program writes in it already.
+    add_nodes(mut &this, id: OwnerId, nodes: HirNodes) -> void { this.owners[id.index as i64].get_mutable().append(nodes); }
+
+    /// Whether a function `name` of the program takes any number of arguments in its
+    /// last parameter.
+    has_taking_several(&this, name: SymbolStr) -> boolean { return !this.taking_several.is_empty() && this.taking_several.contains(&name.id); }
 
     /// Say that the body of `id` is lowered later.
     leave_body(mut &this, id: OwnerId) -> void { this.owners[id.index as i64].get_mutable().is_body_left = true; }
@@ -658,6 +672,7 @@ public:
         if (owner.item.original_of.is_none()) { this.index_bounds(&owner, id); }
         const members: &Slice<OwnerId> = owner.item.members();
         for (mut i: i64 = 0; i < members.length(); i++) { this.holders.insert(members[i].index, id); }
+        if (owner.item.takes_several()) { this.taking_several.insert(owner.item.name.id); }
         if (owner.item.is_constant_function()) {
             match (this.held_constants.get_mutable(&owner.item.name.id)) {
                 Option::Some(named) => { named.push(id); }

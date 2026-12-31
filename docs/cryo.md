@@ -2500,7 +2500,44 @@ function smaller<T>(a: T, b: T) -> T
 
 ### 4.3 Variadic Functions
 
-A trailing `...` marks a function as variadic. The signature mirrors C's variadic calling convention, so variadic functions stay ABI-compatible with the `printf`-family at the FFI boundary.
+The last parameter of a function may take any number of arguments of one type, written with `...` after the type:
+
+```cryo
+import std::fmt;
+
+function total(numbers: i32...) -> i32 {
+    mut sum: i32 = 0;
+    for (number in numbers) { sum += number; }
+    return sum;
+}
+
+function longest(first: Str, others: Str...) -> Str {
+    mut found: Str = first;
+    for (other in others) { if (other.length() > found.length()) { found = other; } }
+    return found;
+}
+
+function main() -> i32 {
+    fmt::println(f"{total(1, 2, 3)} {total()} {longest("sun", "moonlight", "star")}");   // 6 0 moonlight
+
+    const scores: [i32] = [10, 20, 30];
+    fmt::println(f"{total(...scores)}");                                                 // 60
+    return 0;
+}
+```
+
+In the function, `numbers` is a `&Slice<i32>`: it has a length, is looped over and is read by an index. A call puts its arguments side by side in memory of its own and lends them, so it allocates nothing, and what they own is released after the call. The function may read the values and not take them; one that keeps them takes a `[T]`.
+
+**A list as the arguments.** `...` before the last argument gives the elements of a list where they are, without copying them: an array of either kind, a slice, and any type that implements `AsSlice`. It gives the whole list, so nothing else is given to that parameter beside it (`E0214`), and the list is still there after the call. What an iterator gives is collected into an array first.
+
+- Methods, static functions, methods of a trait and functions with type parameters may have such a parameter, and an implementation has it where its trait does (`E0312`). It comes last, and takes no name in a call (`E0111`); the parameters before it may be given by theirs.
+- `...` before an argument is refused where no parameter takes any number of them (`E0214`). It is not a way to give a list to parameters that take one argument each.
+- A function that has a parameter for each argument of a call goes before one that takes any number of them. Of several that take any number, the types of the arguments choose, and among those that fit, the one with the most parameters before it.
+- As a value, `total` is a `(&Slice<i32>) -> i32`. The type of a function, a closure and a function of another library have no such parameter (`E0111`).
+
+A macro's last parameter is written in the same way, and holds an array of its own ([section 4.7](#47-macros)).
+
+**As C has it.** A trailing `...` marks a function as variadic. The signature mirrors C's variadic calling convention, so variadic functions stay ABI-compatible with the `printf`-family at the FFI boundary.
 
 ```cryo
 // An FFI declaration: a bare `...` bucket, no body.
@@ -9708,7 +9745,7 @@ The lexer and grammar reserve the following forms because the language plans to 
 | Reserved                                      | Status                                                                                                                                                                                                                                                                                           |
 | --------------------------------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------ |
 | `yield`                                       | The parser reads a `yield` expression, and it is refused (`E0209`); no generator semantics exist. `async` / `await` are fully implemented - see [section 18](#18-asynchronous-programming).                                                                                                                                     |
-| Spread `...` in calls / literals              | The token exists for variadic parameter declarations only.                                                                                                                                                                                                                                       |
+| `...` among the elements of an array          | `[1, ...rest]` is refused (`E0102`). `...` gives a list as the arguments of a call ([section 4.3](#43-variadic-functions)).                                                                                                                                                                      |
 | Macros                                        | `macro` is a reserved word, so no program names anything `macro` (a member may, as it may with every keyword - [section 1.2](#12-keywords)). Macros and code that runs while compiling are described in [section 4.7](#47-macros) and [section 3.1](#31-running-code-while-compiling), and the attributes a program declares in [section 16.4](#164-attributes-a-program-declares) to [16.8](#168-finding-everything-with-an-attribute). An attribute or a macro whose name `$` inserts, the other forms `#` begins, and a `$` that names a declaration of a body or stands alone as a pattern are read and refused where they are written (`E0120`). The syntax is in [`grammar.md`](grammar.md). |
 | `![const]`                                    | Reserved. No function needs it to run while compiling: `#` before a call does that ([section 3.1](#31-running-code-while-compiling)).                                                                                                                                                            |
 | `![noreturn]`                                 | Reserved. Will declare a function that never returns normally.                                                                                                                                                                                                                                   |
