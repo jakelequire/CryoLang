@@ -621,12 +621,14 @@ public type struct Smoke {
         mut one: Array<String> = Array::<String>::new();
         one.push(String::from_str(Str::new("two_modules")));
         const nothing: Array<String> = Array::<String>::new();
-        const single: Option<u64> = this.peak_after(tally, f"{label}, one project".as_str(), &one, &nothing);
+        const single: Option<u64> = this.peak_after(tally, f"{label}, one project".as_str(), &one, &nothing, 0);
+        const saved_twice: Option<u64> = this.peak_after(tally, f"{label}, one project saved twice".as_str(), &one, &nothing, 2);
+        const saved: Option<u64> = this.peak_after(tally, f"{label}, one project saved many times".as_str(), &one, &nothing, 30);
         mut opened: Array<String> = Array::<String>::new();
         for (name in Str::new("two_modules names positions for_in").split(" ")) { opened.push(String::from_str(name)); }
         mut watched: Array<String> = Array::<String>::new();
         for (name in Str::new("function_values keyword_members derive_clause missing_bound").split(" ")) { watched.push(String::from_str(name)); }
-        const several: Option<u64> = this.peak_after(tally, f"{label}, several projects".as_str(), &opened, &watched);
+        const several: Option<u64> = this.peak_after(tally, f"{label}, several projects".as_str(), &opened, &watched, 0);
         match (single) {
             Option::Some(base) => {
                 match (several) {
@@ -640,16 +642,22 @@ public type struct Smoke {
             }
             Option::None => { tally.check(false, f"{label}: the first server's peak memory is reported".as_str(), Str::new("")); }
         }
+        // While a save is analysed the server holds the analysis before it too.
+        const (few, many): (u64, u64) = (saved_twice.unwrap_or(0), saved.unwrap_or(0));
+        tally.check(few > 0 && 4 * many < 5 * few,
+                    f"{label}: a project saved thirty times peaks below five quarters of what two saves take".as_str(),
+                    f"two saves {few / 1048576} MB, thirty {many / 1048576} MB".as_str());
     }
 
     /// Start a server over the fixtures, tell it that the main file of each
     /// fixture in `watched` changed on disk, then open each fixture's main
-    /// file in `opened` in turn, waiting for its diagnostics and closing it
-    /// before the next; shut it down, and return its peak memory.  The
+    /// file in `opened` in turn, waiting for its diagnostics, saving it
+    /// `saves` times and closing it before the next; shut it down, and return
+    /// its peak memory.  The
     /// changes on disk arrive before the first open, so a server that
     /// analyses the projects they name does so before that open's
     /// diagnostics are published.
-    private peak_after(&this, tally: mut &Tally, label: Str, opened: &Array<String>, watched: &Array<String>) -> Option<u64> {
+    private peak_after(&this, tally: mut &Tally, label: Str, opened: &Array<String>, watched: &Array<String>, saves: i64) -> Option<u64> {
         const failed_before: i64 = tally.failed;
         mut server: Server = this.start(tally, this.fixtures.as_str(), this.stdlib.as_str(), Option::None)?;
         const _: Value = Smoke::initialize(&server, this.fixtures.as_str(), tally, label);
@@ -666,6 +674,12 @@ public type struct Smoke {
             Smoke::open_document(&server, uri.as_str(), text.as_str());
             const published: Option<i64> = Smoke::wait_published(&server, uri.as_str(), Smoke::COLD_SECONDS);
             tally.check(published.is_some(), f"{label}: {name.as_str()} is analysed on open".as_str(), Smoke::server_state(&server).as_str());
+            mut last: Option<i64> = published;
+            for (mut save: i64 = 0; save < saves && last.is_some(); save++) {
+                server.notify(Str::new("textDocument/didSave"), Smoke::document(uri.as_str()).as_str());
+                last = Smoke::wait_published_after(&server, uri.as_str(), last.unwrap_or(-1), Smoke::COLD_SECONDS * 1000);
+            }
+            if (saves > 0) { tally.check(last.is_some(), f"{label}: {name.as_str()} is analysed on every save".as_str(), Smoke::server_state(&server).as_str()); }
             server.notify(Str::new("textDocument/didClose"), Smoke::document(uri.as_str()).as_str());
         }
         Smoke::shutdown(&server, tally, label);
@@ -773,6 +787,24 @@ public type struct Smoke {
         }
         tally.check(own_use && project_use, f"{label}: references from a library file reach its own uses and the project's".as_str(),
                     f"got {Judges::listed_first(&seen, 12).as_str()}".as_str());
+
+        // The analysis checked no function of the library that the project has no use for:
+        // those of the open file are checked for what is asked in it, and those of the
+        // others for the uses of what the library declares.
+        const called: String = Smoke::first_uri(&server, Str::new("definition"), error_uri, &Smoke::find_position(error_text, Str::new("match (this.operation())"), 12), Str::new(""));
+        tally.check(called.as_str().ends_with("stdlib/io/error.cryo"), f"{label}: a method called in a library function is found".as_str(), f"got '{called.as_str()}'".as_str());
+        const method: Position = Smoke::find_position(error_text, Str::new("public with_context("), 7);
+        const uses_params: String = f"{{\"textDocument\":{{\"uri\":{Frames::quoted(error_uri).as_str()}}},\"position\":{method.json().as_str()},\"context\":{{\"includeDeclaration\":false}}}}";
+        const uses: Option<Value> = server.request(Str::new("textDocument/references"), uses_params.as_str(), 60);
+        const in_others: boolean = match (&uses) {
+            Option::Some(response) => {
+                Reading::elements(&response, Str::new("result")).iterate_references().any((location: &Value*) -> boolean {
+                    return Reading::text(*location, Str::new("uri")).ends_with("stdlib/fs/metadata.cryo");
+                })
+            }
+            Option::None           => { false }
+        };
+        tally.check(in_others, f"{label}: the uses of a library method in files that are not open are found".as_str(), f"got {Smoke::shown(&uses).as_str()}".as_str());
 
         // A library file opened after the analysis that holds it is dimmed
         // where it is gated to the other OS, and only there.

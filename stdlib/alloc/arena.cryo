@@ -6,6 +6,10 @@
 ///! (free them). When the active chunk runs out, the Arena allocates a
 ///! new one from the platform allocator.
 ///!
+///! The arena every allocation of a program goes to while it is routed there
+///! (`GlobalArena`) also uses again a block that was given back before the
+///! release.
+///!
 ///! The usage pattern is "allocate a pile of stuff with related
 ///! lifetimes; throw them away together." Compiler passes, per-request
 ///! web handlers, and parse trees fit this shape; long-lived caches
@@ -44,6 +48,17 @@ import std::core::drop::{ Drop };
 /// small, and the mapping is demand-paged: untouched pages cost no RSS, so
 /// small arenas stay cheap despite the larger nominal chunk.
 public const DEFAULT_CHUNK_SIZE: u64 = 1048576;
+
+/// The least size of a block that is worth keeping once it is given back.
+private const SPARE_SIZE: u64 = 64;
+/// How many powers of two the sizes of spare blocks are told apart by.
+private const SPARE_KINDS: u64 = 64;
+
+/// What a block that was given back holds until it is used again.
+private type struct SpareBlock {
+    next: mut SpareBlock*;
+    size: u64;
+}
 
 // Chunk: one contiguous region of an Arena
 
@@ -159,11 +174,13 @@ public type struct Arena {
     // first chunk is allocated.
     private current: mut Chunk*;
     private chunk_size: u64;
+    // The blocks given back, by the power of two that their size reaches.
+    private spare: [mut SpareBlock*; SPARE_KINDS];
 
     /// Create an arena whose chunks are `DEFAULT_CHUNK_SIZE` bytes each.
     ![pure]
     public static new() -> Arena {
-        return Arena { chunks: null, count: 0, room: 0, current: null, chunk_size: DEFAULT_CHUNK_SIZE };
+        return Arena { chunks: null, count: 0, room: 0, current: null, chunk_size: DEFAULT_CHUNK_SIZE, spare: [null; SPARE_KINDS] };
     }
 
     /// Create an arena with a custom chunk size. Requests larger than
@@ -175,7 +192,7 @@ public type struct Arena {
         if (chunk_size == 0) {
             panic("Arena::with_chunk_size: chunk_size must be non-zero", intrinsics::location());
         }
-        return Arena { chunks: null, count: 0, room: 0, current: null, chunk_size: chunk_size };
+        return Arena { chunks: null, count: 0, room: 0, current: null, chunk_size: chunk_size, spare: [null; SPARE_KINDS] };
     }
 
     /// Reset every chunk's high-water mark to zero, making the arena's
@@ -193,6 +210,7 @@ public type struct Arena {
         // Rewind the allocation frontier so the next `bump` reuses the
         // chunks we just emptied rather than adding new ones.
         this.current = if (this.count > 0) { this.chunks[0] } else { null };
+        this.spare = [null; SPARE_KINDS];
     }
 
     /// Total bytes currently held in chunks (including unused tail).
@@ -274,6 +292,33 @@ public type struct Arena {
         return fit;
     }
 
+    /// Take back the block of `size` bytes at `pointer`, which nothing uses any more, for
+    /// `bump_or_reuse` to hand out again.  A small one is left where it is.
+    internal take_back(mut &this, pointer: mut void*, size: u64) -> void {
+        if (size < SPARE_SIZE || pointer as u64 % 16 != 0) { return; }
+        const kind: u64 = 63 - size.leading_zeros() as u64;
+        const block: mut SpareBlock* = pointer as mut SpareBlock*;
+        *block = SpareBlock { next: this.spare[kind], size: size };
+        this.spare[kind] = block;
+    }
+
+    /// Hand out `size` bytes as `bump` does, from a block that was taken back where one
+    /// is large enough.
+    ![caller_location]
+    internal bump_or_reuse(mut &this, size: u64, alignment: u64) -> mut void* {
+        if (size < SPARE_SIZE || alignment > 16) { return this.bump(size, alignment); }
+        const room: u64 = (size + 15) & ~15;
+        for (mut kind: u64 = 63 - room.leading_zeros() as u64; kind < SPARE_KINDS; kind++) {
+            const block: mut SpareBlock* = this.spare[kind];
+            // One of the size's own power of two may be too small, and only the last is asked.
+            if (block == null || block.size < room) { continue; }
+            this.spare[kind] = block.next;
+            this.take_back((block as mut u8* + room) as mut void*, block.size - room);
+            return block as mut void*;
+        }
+        return this.bump(size, alignment);
+    }
+
     /// How many chunks start at or below `address`.
     ![pure]
     private starting_by(&this, address: u64) -> u64 {
@@ -350,7 +395,7 @@ public type struct Arena {
         }
 
         // Fallback: fresh allocation + copy. Old block is stranded until reset.
-        const np: mut void* = this.bump(new_size, alignment);
+        const np: mut void* = this.bump_or_reuse(new_size, alignment);
         if (np == null) { return null; }
         mut copy: u64 = old_size;
         if (new_size < copy) { copy = new_size; }
@@ -368,6 +413,7 @@ public type struct Arena {
         this.count = 0;
         this.room = 0;
         this.current = null;
+        this.spare = [null; SPARE_KINDS];
     }
 }
 
@@ -415,7 +461,7 @@ public type struct GlobalArena {
     /// Serve a fresh allocation from the global arena.  Caller must have
     /// checked `routing()`.
     internal static take(size: u64, alignment: u64) -> mut void* {
-        return g_alloc_arena.bump(size, alignment);
+        return g_alloc_arena.bump_or_reuse(size, alignment);
     }
 
     /// True when `pointer` lives in the global arena.  Consulted by free/realloc
@@ -426,8 +472,16 @@ public type struct GlobalArena {
         return g_alloc_arena.owns(pointer);
     }
 
+    /// Take back an arena-owned block for a later request.  Only while requests go to
+    /// the arena: then one thread alone uses it.  Caller must have checked `holds`.
+    internal static take_back(pointer: mut void*, size: u64) -> void {
+        if (g_alloc_arena_active) { g_alloc_arena.take_back(pointer, size); }
+    }
+
     /// Grow an arena-owned block.  Caller must have checked `holds`.
     internal static grow(pointer: mut void*, old_size: u64, new_size: u64, alignment: u64) -> mut void* {
-        return g_alloc_arena.grow(pointer, old_size, new_size, alignment);
+        const grown: mut void* = g_alloc_arena.grow(pointer, old_size, new_size, alignment);
+        if (grown != null && grown != pointer) { GlobalArena::take_back(pointer, old_size); }
+        return grown;
     }
 }
