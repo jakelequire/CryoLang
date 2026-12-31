@@ -35,6 +35,12 @@
 /// nothing else goes ahead, so that what it is told is all there is.  Code that is made
 /// from the answer may declare more, and other code may ask then.
 ///
+/// The standard library names nothing of the program, so its items go first, and those
+/// of the other modules follow once they are declared, or none of them can go ahead.
+/// Where the other modules have no form, they join what is left when the library has none
+/// left.  A program is then declared, and what is wrong with it said, as if the library
+/// had no form.
+///
 /// A program with no form among its items, and no code that runs outside the
 /// bodies of its functions, has one round, the last.
 
@@ -45,7 +51,7 @@ import compiler::declarations::{ ContentDeclarations, FutureDeclarations };
 import compiler::diag::{ Diagnostic, DiagnosticMark, DiagnosticSnapshot, ErrorCode, SourceSpan };
 import compiler::driver::{ CircularWaits, CompilerInstance, CompileTimeRuns, NeedKind, ProgramModules, RoundNeed, RoundOrder };
 import compiler::hir::{ HirCarriedAttribute, HirEntriesOf, HirEnvironmentId, HirItemBeside, HirItemGroup, HirItemList, HirLeftItems, HirLowering, HirModule, HirPlacedEntries, HirPrinter, HirProgram, OwnerId };
-import compiler::modules::{ ModulePath };
+import compiler::modules::{ ModuleOrigin, ModulePath };
 import compiler::options::{ EmittedForm };
 import compiler::names::{ DefId, DefKey, DefKind, DefTable, Res, ResBase, ResSlot, SymbolID, SymbolStr };
 import compiler::resolver::{ AskedAs, AskedName, GivenBlock, GivenLater, GivenNames, LeftLine, LeftOutBy, MethodsFor, MissingName, NamedDefinitions, NamedType, NameResolutionPass, NameToCome, OpenItem, PlacedNames, PutCode, ScopeID, StampCheck, TrialEnd, UnknownName, WaitingAttribute, WaitingBody, WrittenRuns };
@@ -289,6 +295,10 @@ type struct Rounds {
     forms:   HashMap<u32, FormPlace, GlobalAllocator, FnvHasher>;
     /// How many items of each module were declared, by its position.
     declared: [i64];
+    /// The modules outside the standard library whose items wait for those of it.
+    held_back: [u32];
+    /// Whether no item of another module was resolved yet.
+    has_library_alone: boolean;
     /// Where each item was written, as `WrittenItem` says it, by the number of the
     /// owner it is; none in a program that has one round.
     positions: HashMap<u32, [i64], GlobalAllocator, FnvHasher>;
@@ -331,7 +341,7 @@ type struct Rounds {
               stamps: mut StampCheck*) -> Rounds {
         return Rounds {
             ctx: ctx, modules: modules, program: program, runs: runs, checked: checked, stamps: stamps, next: [], bodies: [], lowered: LeadingItems::new(), passed: [], lines: [], replaceable: [], undecided_types: HashSet::<u64>::new(), calls: [], unready: HashMap::<u64, [AskedName]>::new(), forms: HashMap::<u32, FormPlace, GlobalAllocator, FnvHasher>::new(),
-            declared: [], positions: HashMap::<u32, [i64], GlobalAllocator, FnvHasher>::new(),
+            declared: [], held_back: [], has_library_alone: true, positions: HashMap::<u32, [i64], GlobalAllocator, FnvHasher>::new(),
             undeclared: HashSet::<DefKey>::new(), made_by_run: HashSet::<DefKey>::new(), names_later: HashSet::<DefKey>::new(), asking: HashSet::<DefKey>::new(), asking_program: HashSet::<DefKey>::new(), told: HashSet::<u64>::new(), has_running_attribute: false, has_code: false, has_undecided: false, is_misdirected: false, undecided: [],
             was_refused: ctx.diagnostics.has_errors(), before: ctx.diagnostics.snapshot(), holding_none: 0,
         };
@@ -353,9 +363,11 @@ type struct Rounds {
         mut has_reread: boolean = false;
         loop {
             const is_stuck: boolean = kind == RoundKind::Last;
+            if (this.has_only_lines()) { this.open_after_library(); }
+            if (!this.has_form() && !this.has_run() && this.replaceable.is_empty() && !this.holds_back_code()) { this.open_held_back(); }
             const has_form: boolean = this.has_form();
             // An attribute on what a type holds is a form once the type has it.
-            if (has_form || this.has_run() || !this.replaceable.is_empty()) { this.has_code = true; } else { kind = RoundKind::Last; }
+            if (!this.held_back.is_empty() || has_form || this.has_run() || !this.replaceable.is_empty()) { this.has_code = true; } else { kind = RoundKind::Last; }
             const unknown: UnknownName = if (kind != RoundKind::Last) { UnknownName::Waits } else {
                 if ((is_stuck && has_form) || this.has_undecided) { UnknownName::Unsaid } else { UnknownName::Refused }
             };
@@ -400,11 +412,12 @@ type struct Rounds {
             has_reread = true;
             kind = if (!added.is_empty() || has_taken) { RoundKind::Strict } else {
                 match (kind) {
-                    RoundKind::Strict         => { RoundKind::GivenConstants }
-                    RoundKind::GivenConstants => { RoundKind::LeftBodies }
+                    RoundKind::Strict            => { RoundKind::GivenConstants }
+                    RoundKind::GivenConstants    => { RoundKind::LeftBodies }
+                    _ if (this.open_held_back()) => { RoundKind::Strict }
                     // All is known that is known without what waits for it.
-                    _ if (this.tell())        => { RoundKind::Strict }
-                    _                         => { RoundKind::Last }
+                    _ if (this.tell())           => { RoundKind::Strict }
+                    _                            => { RoundKind::Last }
                 }
             };
         }
@@ -434,7 +447,8 @@ type struct Rounds {
         return !this.is_misdirected;
     }
 
-    /// Open each module declared since, whose items are resolved next.
+    /// Open each module declared since, whose items are resolved next, or after those of
+    /// the standard library as long as it has those alone.
     private open_modules(mut &this) -> void {
         const from: i64 = this.declared.length();
         const count: i64 = this.ctx.module_graph.module_count() as i64;
@@ -446,10 +460,46 @@ type struct Rounds {
         }
         for (module_index in this.ctx.module_graph.topo_order.iter()) {
             if ((module_index as i64) < from) { continue; }
-            const written: ProgramNode* = this.ctx.module_graph.get_module_ast(module_index);
-            const place: ItemPlace = ItemPlace { module_index: module_index, names: Option::None, environment: Option::None, pass: CodePass::as_written(), put: null };
-            this.open_items(&written.items(), place, []);
+            const waits: boolean = this.has_library_alone && this.ctx.module_graph.get_module(module_index as i64).origin != ModuleOrigin::Stdlib;
+            if (waits) { this.held_back.push(module_index); } else { this.open_module(module_index); }
         }
+    }
+
+    private open_module(mut &this, module_index: u32) -> void {
+        const written: ProgramNode* = this.ctx.module_graph.get_module_ast(module_index);
+        const place: ItemPlace = ItemPlace { module_index: module_index, names: Option::None, environment: Option::None, pass: CodePass::as_written(), put: null };
+        this.open_items(&written.items(), place, []);
+    }
+
+    /// Whether a module that is held back has a form among its items, an attribute
+    /// that puts one there, or code that runs outside the bodies of its functions.
+    private holds_back_code(&this) -> boolean {
+        return this.has_running_attribute || this.held_back.iterate_references().any((module_index: &u32) -> boolean {
+            const items: [Node] = this.ctx.module_graph.get_module_ast(*module_index).items();
+            return items.iterate_references().any((item: &Node) -> boolean {
+                const declaration: DeclarationNode* = item.as_decl();
+                return CompileTimeForm::in_place_of(*item) != null || (declaration != null && declaration.runs_code);
+            });
+        });
+    }
+
+    /// Have the items that were held back resolved next, once all is declared that the
+    /// library declares.  A name in its code that is known only once that is checked can
+    /// mean nothing of the program, so what it may mean is there: nothing of the program
+    /// waits on account of such a name.
+    private open_after_library(mut &this) -> void {
+        if (this.has_library_alone && !this.has_body_left()) { this.names_later.clear(); }
+        this.open_held_back();
+    }
+
+    /// Have the items of the modules that were held back resolved next; whether there
+    /// were any.
+    private open_held_back(mut &this) -> boolean {
+        mut opened: [u32] = [];
+        mem::swap(&opened, &this.held_back);
+        for (module_index in opened.iter()) { this.open_module(module_index); }
+        this.has_library_alone = this.has_library_alone && opened.is_empty();
+        return !opened.is_empty();
     }
 
     /// Whether `item` declares an attribute that runs code, or may leave one that does.
@@ -750,6 +800,14 @@ type struct Rounds {
     private follow_lowered(mut &this, item: Node, place: &ItemPlace, named: &NamedDefinitions, declares: [DefId]) -> void {
         const given_to: MethodsFor = NameResolutionPass::gives_methods_to(this.ctx.names, item, place.names, place.pass);
         this.lowered.add(this.ctx.defs, LeadingItem::of_item(this, declares, given_to, named, -1));
+    }
+
+    /// Whether nothing is left but `import` and `export` lines, which wait for the last
+    /// round.
+    private has_only_lines(&this) -> boolean {
+        return this.next.iterate_references().all((held: &RoundItems) -> boolean {
+            return held.items.iterate_references().all((open: &OpenItem) -> boolean { return DeclarationNode::import_of(open.item.as_decl()) != null; });
+        });
     }
 
     /// Whether a form is among the items not lowered yet.
@@ -2227,8 +2285,8 @@ type struct RoundWaits {
                 waits.wait_for_implementation(at, open, held.place.pass);
                 if (open.is_held) { waits.wait_for_contents(rounds, at, rounds.ctx.resolutions.definition(held.place.pass.of(DeclarationNode::impl_of(open.item.as_decl()).asked_by.declared.id))); }
                 match (waits.given_any) {
-                    Option::Some(group) if (RoundWaits::asks(rounds, open) || RoundWaits::asks_of_types(rounds, open)) => { waits.order.wait(at, RoundNeed { on: group, kind: NeedKind::May, is_before: true }); }
-                    _                                                       => { }
+                    Option::Some(group) if (RoundWaits::asks(rounds, open) || RoundWaits::asks_of_types(rounds, open) || RoundWaits::calls_by_name(rounds, open)) => { waits.order.wait(at, RoundNeed { on: group, kind: NeedKind::May, is_before: true }); }
+                    _ => { }
                 }
                 at++;
             }
@@ -2296,6 +2354,10 @@ type struct RoundWaits {
     /// Whether `open` is a form in which code is given a type: that may ask what the
     /// type implements, or what methods it has.
     private static asks_of_types(rounds: &Rounds, open: &OpenItem) -> boolean { return CompileTimeForm::in_place_of(open.item) != null && open.named.gives_type && !rounds.is_said_by_names(open); }
+
+    /// Whether code that runs to say what `open` declares, or leaves, may call a method that
+    /// is known by its name alone: a form may be about to give it to the type.
+    private static calls_by_name(rounds: &Rounds, open: &OpenItem) -> boolean { return !open.named.methods.is_empty() && rounds.runs_to_say(open) && rounds.may_call(open); }
 
     private add_blocks(mut &this, rounds: &Rounds) -> void {
         for (held in rounds.calls.iterate_references()) {
