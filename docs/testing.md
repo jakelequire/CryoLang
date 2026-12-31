@@ -944,6 +944,10 @@ the comparison reads:
   every program is replayed from its record compares the runtime those
   programs linked without building it; a run that builds programs lists
   the runtime again and merges it into the record.
+- `removed-runtime:<configuration>/<member>` in `tests/started-passing` - a
+  member that the change takes out of one configuration's runtime archive
+  (`removed-runtime:freestanding/Dwarf.o`).  It must be in the baseline's
+  archive, once, and not in the tree's.
 
 `ARGS="--baseline REV --baseline-stdlib --require-identical"` builds the
 baseline compiler and its programs against REV's own stdlib instead, in a
