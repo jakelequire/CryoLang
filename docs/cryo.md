@@ -437,7 +437,7 @@ No value has type `void`, so nothing that holds one is declared with it: a varia
 
 In performance-sensitive or cross-platform code, prefer the explicit-width forms (`i32`, `u64`, `f64`) so the layout is unambiguous. The shorthand aliases exist for ergonomics.
 
-A `char` answers what it is in any language: `is_alpha`, `is_alphanumeric`, `is_uppercase`, `is_lowercase` and `is_whitespace` are true of `é`, `Ж` and `語` as they are of `a`, by what the Unicode Character Database says of each. The same questions of ASCII alone are `is_ascii_alpha`, `is_ascii_alphanumeric`, `is_ascii_uppercase`, `is_ascii_lowercase` and `is_ascii_whitespace`, which is what a parser of a file format asks. `is_digit` (`0`-`9`) and `is_hex_digit` are of ASCII, and so are the case folds `to_ascii_lowercase` and `to_ascii_uppercase`, which leave every other `char` as it is.
+A `char` answers what it is in any language: `is_alpha`, `is_alphanumeric`, `is_uppercase`, `is_lowercase` and `is_whitespace` are true of `é`, `Ж` and `語` as they are of `a`, by what the Unicode Character Database, version 17, says of each. The same questions of ASCII alone are `is_ascii_alpha`, `is_ascii_alphanumeric`, `is_ascii_uppercase`, `is_ascii_lowercase` and `is_ascii_whitespace`, which is what a parser of a file format asks. `is_digit` (`0`-`9`) and `is_hex_digit` are of ASCII, and so are the case folds `to_ascii_lowercase` and `to_ascii_uppercase`, which leave every other `char` as it is.
 
 The other case of a letter may be more than one `char`, so a text is what has it: `to_uppercase` and `to_lowercase` give a new `String`.
 
