@@ -105,10 +105,10 @@ type struct ImplementationHead {
             Option::Some(reference) => {
                 implemented = reference.definition;
                 trait_arguments = ImplementationHead::arguments_given(ctx, program, owner, &reference, &scope);
-                const bound: [Option<HirTypeId>] = ImplementationHead::bindings(ctx, declared, &reference);
+                const bound: [Option<HirTypeId>] = ImplementationHead::bindings(ctx, owner, declared, &reference);
                 for (mut i: i64 = 0; i < bound.length(); i++) {
                     const given: TypeRef = match (bound[i]) {
-                        Option::Some(id) => { ctx.type_resolver.resolve_written(program, owner, id, &scope) }
+                        Option::Some(id) => { ImplementationHead::bound_type(ctx, program, owner, declared, implemented, i, id, &scope) }
                         Option::None     => { ImplementationHead::method_future(ctx, program, declared, implemented, i, scope.this_type, &trait_arguments) }
                     };
                     associated.push(given);
@@ -126,6 +126,21 @@ type struct ImplementationHead {
             trait_arguments: trait_arguments,
             associated:      associated,
         };
+    }
+
+    /// The type written at `id` for the associated type of the trait
+    /// `implemented` at `slot`.  The parameters the implementation gives it are
+    /// those of the trait's declaration under names of its own.
+    private static bound_type(ctx: mut CompilationContext*, program: &HirProgram, owner: &HirOwner, declared: &HirImplementation, implemented: DefId,
+                              slot: i64, id: HirTypeId, scope: &ResolutionContext) -> TypeRef {
+        const parameters: &[TypeRef] = &ctx.type_resolver.recorded_trait(implemented).assoc_parameters[slot];
+        if (parameters.is_empty()) { return ctx.type_resolver.resolve_written(program, owner, id, scope); }
+        mut within: ResolutionContext = scope.clone();
+        for (written in declared.associated_types.iterate_references()) {
+            if (written.bound_type != id) { continue; }
+            for (mut i: i64 = 0; i < written.generics.length() && i < parameters.length(); i++) { within.add_binding(written.generics[i].symbol, parameters[i]); }
+        }
+        return ctx.type_resolver.resolve_written(program, owner, id, &within);
     }
 
     /// The future of the `async` method of the trait `implemented` that its
@@ -160,10 +175,10 @@ type struct ImplementationHead {
     }
 
     /// What the implementation writes for each associated type of its
-    /// trait, by position; none for one it does not bind.  The one
+    /// trait, by position; none for one it does not bind, or binds by itself.  The one
     /// associated type of a trait with no parameters may be written as the
-    /// trait's argument: `Iterator<i32>`.
-    static bindings(ctx: CompilationContext*, declared: &HirImplementation, reference: &HirTraitReference) -> [Option<HirTypeId>] {
+    /// trait's argument, `Iterator<i32>`, where it has no parameters either.
+    static bindings(ctx: CompilationContext*, owner: &HirOwner, declared: &HirImplementation, reference: &HirTraitReference) -> [Option<HirTypeId>] {
         mut bound: [Option<HirTypeId>] = [];
         const implemented: TraitType* = ctx.type_resolver.recorded_trait(reference.definition);
         if (implemented == null) { return bound; }
@@ -171,15 +186,39 @@ type struct ImplementationHead {
         for (mut i: i64 = 0; i < names.length(); i++) {
             mut written: Option<HirTypeId> = Option::None;
             for (mut j: i64 = 0; j < declared.associated_types.length(); j++) {
-                if (declared.associated_types[j].name == names[i]) { written = Option::Some(declared.associated_types[j].bound_type); }
+                if (declared.associated_types[j].name == names[i] && !ImplementationHead::is_by_itself(owner, declared, j)) { written = Option::Some(declared.associated_types[j].bound_type); }
             }
-            if (written.is_none() && names.length() == 1 && reference.arguments.length() == 1
+            if (written.is_none() && names.length() == 1 && implemented.assoc_parameters[i].is_empty() && reference.arguments.length() == 1
                 && ctx.type_resolver.trait_parameter_count(reference.definition) == 0) {
                 written = Option::Some(reference.arguments[0]);
             }
             bound.push(written);
         }
         return bound;
+    }
+
+    /// Whether what the implementation `owner` writes for its associated type at
+    /// `at` leads back to that type, `type Row<T> = This::Row<[T]>`, so that it
+    /// is no type.
+    static is_by_itself(owner: &HirOwner, declared: &HirImplementation, at: i64) -> boolean {
+        mut reached: [i64] = [];
+        mut open: [HirTypeId] = [declared.associated_types[at].bound_type];
+        while (!open.is_empty()) {
+            const id: HirTypeId = open.pop().unwrap();
+            open.append(&owner.parts_of(id));
+            match (&owner.type_at(id).kind) {
+                HirTypeKind::Projection(projection) if (owner.type_at(projection.base).kind.is_this()) => {
+                    for (mut i: i64 = 0; i < declared.associated_types.length(); i++) {
+                        if (declared.associated_types[i].name != projection.member.name || reached.contains(&i)) { continue; }
+                        if (i == at) { return true; }
+                        reached.push(i);
+                        open.push(declared.associated_types[i].bound_type);
+                    }
+                }
+                _ => { }
+            }
+        }
+        return false;
     }
 
     /// The arguments the trait `reference` names is given by the head that
@@ -260,7 +299,7 @@ type struct HeadDeclarations {
                 if (this.ctx.type_resolver.written_by_later_stage(owner, reference.arguments[i])) { this.waiting += 1; }
             }
         }
-        const bindings: [Option<HirTypeId>] = ImplementationHead::bindings(this.ctx, declared, reference);
+        const bindings: [Option<HirTypeId>] = ImplementationHead::bindings(this.ctx, owner, declared, reference);
         for (mut i: i64 = 0; i < bindings.length(); i++) {
             match (bindings[i]) {
                 Option::Some(id) => { if (this.ctx.type_resolver.written_by_later_stage(owner, id)) { this.waiting += 1; } }

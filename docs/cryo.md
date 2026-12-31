@@ -5089,6 +5089,58 @@ in bounds of `T`"):
 function both<T>(t: &T) -> T::Out where T: Get<i64>, T: Get<boolean> { ... }   // error[E0203]
 ```
 
+**A type with parameters.** An associated type may have type parameters of its
+own, and is then one type for each argument. Each use writes the arguments,
+`This::Row<i64>` or `S::Row<string>`, and an implementation writes the type
+over them:
+
+```cryo
+type trait Shelf {
+    type Row<T>;
+    static row<T>(first: T) -> This::Row<T>;
+    static count<T>(row: &This::Row<T>) -> i64;
+}
+
+type struct Lists {}
+type struct Pairs {}
+
+implement trait Shelf for struct Lists {
+    type Row<T> = [T];
+    static row<T>(first: T) -> [T] { return [first]; }
+    static count<T>(row: &[T]) -> i64 { return row.length(); }
+}
+
+implement trait Shelf for struct Pairs {
+    type Row<Item> = (Item, i32);          // the parameter's name is the implementation's own
+    static row<T>(first: T) -> (T, i32) { return (first, 7); }
+    static count<T>(row: &(T, i32)) -> i64 { return row.1 as i64; }
+}
+
+type struct Holder<S, T> where S: Shelf { held: S::Row<T>; }
+
+function counted<S>(shelf: &S) -> i64 where S: Shelf {
+    const texts: S::Row<string> = S::row("one");
+    const numbers: S::Row<i64> = S::row(1);
+    return S::count(&texts) + S::count(&numbers);     // 2 for `Lists`, 14 for `Pairs`
+}
+```
+
+A parameter may stand for a constant, `type Grid<const N: i64>;`
+([section 11.9](#119-constant-parameters)). It has no bound and no default, as
+a type alias's parameter has none (`E0101`): what an implementation needs of
+it is a bound on the methods that use the type, `static row<T>(first: T) ->
+This::Row<T> where T: Hash`. A use with another number of arguments is refused
+where it is written (`E0307`, "`S::Row` has 1 type parameter, and no type
+arguments are written"), and so is an implementation that gives the type other
+parameters than the trait does (`E0312`, "`Row` has 1 type parameter in trait
+`Shelf`, but 0 here").
+
+A call finds a type argument through such a type once it knows what the base
+is: with `function put<S, T>(shelf: &S, row: S::Row<T>)`, `put(&Lists {}, [1,
+2])` has `T` as `i32`. Neither a bound nor an object can say by position what
+such a type is, so a bound leaves it out, and no object is made of a trait that
+declares or inherits one (`E0316`).
+
 **Binding the associated type.** An implementation binds each associated type
 in one of two ways:
 
@@ -5111,6 +5163,11 @@ implement trait Iterator for struct Steps {
     next(mut &this) -> Option<i32> { this.n = this.n + 2; return Option::Some(this.n); }
 }
 ```
+
+What an implementation writes may name another of the trait's types,
+`type First<T> = [This::Second];`, in any order. One that leads back to itself,
+`type Row<T> = This::Row<[T]>;`, is no type and is refused (`E0236`, "`Row`
+names no type: what it is here comes back to `Row`").
 
 The positional form scales to where-clause adapters, whose element flows from
 the source: `implement<I, A> trait Iterator<A> for struct TakeIterator<I> where I:
@@ -5165,7 +5222,8 @@ it is refused the same way.
 
 **Declaration-site bounds.** An associated type may carry a bound
 (`type Item: Copy;`). Every impl's concrete binding is checked against it - an
-impl whose `Item` does not satisfy the bound is rejected with `E0306`:
+impl whose `Item` does not satisfy the bound is rejected with `E0306`. A
+generic body still names the bound it needs, `where S: Seq, S::Item: Copy`:
 
 ```cryo
 import std::collections::string::{ String };
@@ -8056,7 +8114,9 @@ The same goes for a value that the function releases: its type's `drop`, and tho
 
 **Traits.** A trait's method without a body that is marked `![pure]` asks it of every implementation, and may then be called through any trait object in a pure function. On a method with a default body the mark is that body's alone: an implementation that writes its own is free to do more. An implementation may mark its own method where the trait does not ask.
 
-**Trait objects.** Through a `virtual mut &Trait` that a parameter leads to, a pure function may call every method: what those do is what the caller gave the object for. Where a pure function makes such an object itself, the methods of the value's type must be pure.
+**Trait objects.** Through a `virtual mut &Trait` that a parameter leads to, a pure function may call every method: what those do is what the caller gave the object for. Where a pure function makes such an object itself, the methods of the value's type must be pure. That is how text is formatted in a pure function: an f-string is pure where the `fmt` of each value in it is.
+
+**The standard library.** Its functions are marked where they are pure. Those that are not, though they look it: making a `HashMap` or a `HashSet` with the hasher they have by themselves, whose seed is another in each program, and cloning an `Rc` or an `Arc`, which counts in what is shared. A `BTreeMap` and a `BTreeSet` are pure where their keys' `compare` is.
 
 **C functions.** The compiler does not see what a function of an `extern "C"` block does. One marked `![pure]` there is taken at its word.
 

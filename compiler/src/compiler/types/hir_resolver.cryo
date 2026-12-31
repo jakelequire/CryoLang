@@ -26,7 +26,7 @@ import compiler::hir::{
 };
 import compiler::names::{ DefId, LangItem, ResBase, SymbolID, SymbolStr };
 import compiler::types::{
-    CallableBound, HeadBound, HeadUnifier, ConstantValue, HirConstants, RefMutability, ResolutionContext, TemplateEntry, TemplateKind, ThreadMarks, Type, TypeKind, TypeRef, TypeResolver,
+    CallableBound, HeadBound, HeadUnifier, ConstantValue, HirConstants, ProjectedMember, RefMutability, ResolutionContext, TemplateEntry, TemplateKind, ThreadMarks, Type, TypeKind, TypeRef, TypeResolver,
     TypeSubstitution, WrittenRun,
 };
 
@@ -184,6 +184,7 @@ implement struct TypeResolver {
     written_by_later_stage(&this, owner: &HirOwner, id: HirTypeId) -> boolean {
         match (&owner.type_at(id).kind) {
             HirTypeKind::Path(path) => {
+                for (segment in path.relative.iterate_references()) { if (this.any_written_by_later_stage(owner, &segment.arguments)) { return true; } }
                 return this.any_written_by_later_stage(owner, &path.arguments);
             }
             HirTypeKind::Pointer(inner, _)   => { return this.written_by_later_stage(owner, inner); }
@@ -195,7 +196,7 @@ implement struct TypeResolver {
                 return this.written_by_later_stage(owner, result) || this.any_written_by_later_stage(owner, &parameters);
             }
             HirTypeKind::Object(implemented, _, _) => { return this.written_by_later_stage(owner, implemented); }
-            HirTypeKind::Projection(projection) => { return this.written_by_later_stage(owner, projection.base); }
+            HirTypeKind::Projection(projection) => { return this.written_by_later_stage(owner, projection.base) || this.any_written_by_later_stage(owner, &projection.member.arguments); }
             HirTypeKind::ImplementationOf(_) => { return true; }
             HirTypeKind::TypeOf(_) | HirTypeKind::Given(_) | HirTypeKind::ThisType | HirTypeKind::Code(_) | HirTypeKind::Constant(_) | HirTypeKind::Inferred | HirTypeKind::Error(_) => { return false; }
         }
@@ -244,6 +245,9 @@ implement struct TypeResolver {
                     _                                                                    => { }
                 }
                 if (this.misgives_arguments(program, owner, &path)) { return true; }
+                for (segment in path.relative.iterate_references()) {
+                    for (argument in segment.arguments.iter()) { if (this.written_refused(program, owner, argument)) { return true; } }
+                }
                 for (mut i: i64 = 0; i < path.arguments.length(); i++) {
                     if (this.written_refused(program, owner, path.arguments[i])) { return true; }
                 }
@@ -279,7 +283,10 @@ implement struct TypeResolver {
                 return this.written_refused(program, owner, result);
             }
             HirTypeKind::Object(implemented, _, _) => { return this.written_refused(program, owner, implemented); }
-            HirTypeKind::Projection(projection) => { return this.written_refused(program, owner, projection.base); }
+            HirTypeKind::Projection(projection) => {
+                for (argument in projection.member.arguments.iter()) { if (this.written_refused(program, owner, argument)) { return true; } }
+                return this.written_refused(program, owner, projection.base);
+            }
             HirTypeKind::ThisType => { return !this.has_this(program, owner) || this.is_for_refused(program, owner); }
             HirTypeKind::Given(run) => {
                 return match (this.const_table.type_given(owner.id, run)) {
@@ -559,7 +566,7 @@ implement struct TypeResolver {
             match (path.base) {
                 ResBase::GenericParam(parameter) => {
                     if (path.relative.length() > 1) { return TypeRef::invalid(); }
-                    return this.resolve_written_member(program, parameter, path.relative[0].name, ctx);
+                    return this.at_written_arguments(program, owner, this.resolve_written_member(program, parameter, path.relative[0].name, ctx), &path.relative[0].arguments, ctx);
                 }
                 _ => { return TypeRef::invalid(); }
             }
@@ -633,15 +640,16 @@ implement struct TypeResolver {
     }
 
     /// `I::member`, the associated type of the trait among `parameter`'s
-    /// bounds that declares it, at the arguments the bound writes.
+    /// bounds that declares it, at the arguments the bound writes; none where
+    /// no bound does or what the parameter stands for is not known.
     resolve_written_member(&this, program: &HirProgram, parameter: SymbolID, member: SymbolStr,
-                           ctx: ResolutionContext*) -> TypeRef {
+                           ctx: ResolutionContext*) -> Option<ProjectedMember> {
         match (ctx.pasted_parameter(parameter)) {
             Option::Some(pasted) => { return this.resolve_written_member(program, pasted.declared, member, &ctx.heads[pasted.head]); }
             Option::None         => { }
         }
         const base: TypeRef = ctx.lookup_binding(parameter);
-        if (!base.is_valid()) { return base; }
+        if (!base.is_valid()) { return Option::None; }
         const bounds: [HirParameterBound] = program.bounds_of(parameter);
         for (mut i: i64 = 0; i < bounds.length(); i++) {
             const bound: &HirTraitReference = program.bounding_trait(bounds[i]);
@@ -653,12 +661,32 @@ implement struct TypeResolver {
                         written.push(this.resolve_argument(program, program.owner(bounds[i].owner), bound.arguments[a], template, a, ctx));
                     }
                     const given: [TypeRef] = this.recorded_trait_arguments(bound.definition, &written, base, named.declared_in);
-                    return this.project_recorded(base, named, &given);
+                    return Option::Some(ProjectedMember { named: named, over: this.project_recorded(base, named, &given) });
                 }
                 Option::None => { }
             }
         }
-        return TypeRef::invalid();
+        return Option::None;
+    }
+
+    /// `member` at the type arguments `written` on it in `owner`; invalid where
+    /// there is no member, or one of them is not an argument it takes.
+    private at_written_arguments(&this, program: &HirProgram, owner: &HirOwner, member: Option<ProjectedMember>, written: &[HirTypeId],
+                                 ctx: ResolutionContext*) -> TypeRef {
+        const found: ProjectedMember = match (member) {
+            Option::Some(held) => { held }
+            Option::None       => { return TypeRef::invalid(); }
+        };
+        const parameters: &[TypeRef] = &this.recorded_trait(found.named.declared_in).assoc_parameters[found.named.slot];
+        if (parameters.is_empty() || !found.over.is_valid()) { return found.over; }
+        if (parameters.length() != written.length()) { return TypeRef::invalid(); }
+        mut arguments: [TypeRef] = [];
+        for (mut i: i64 = 0; i < written.length(); i++) {
+            const argument: TypeRef = this.fitted(owner, written[i], this.resolve_written(program, owner, written[i], ctx), parameters[i]);
+            if (!argument.is_valid()) { return argument; }
+            arguments.push(argument);
+        }
+        return this.member_at(found.named, found.over, &arguments);
     }
 
     /// `This::member`, the associated type of the trait `This` stands for,
@@ -670,7 +698,9 @@ implement struct TypeResolver {
         match (&owner.type_at(projection.base).kind) {
             HirTypeKind::Path(path) => {
                 match (path.base) {
-                    ResBase::GenericParam(parameter) => { return this.resolve_written_member(program, parameter, projection.member.name, ctx); }
+                    ResBase::GenericParam(parameter) => {
+                        return this.at_written_arguments(program, owner, this.resolve_written_member(program, parameter, projection.member.name, ctx), &projection.member.arguments, ctx);
+                    }
                     _                                => { return TypeRef::invalid(); }
                 }
             }
@@ -680,7 +710,9 @@ implement struct TypeResolver {
         match (this.recorded_associated_type(projection.declared_in, projection.member.name)) {
             Option::Some(named) => {
                 const bound: TypeRef = ctx.lookup_assoc_binding(named.declared_in, named.slot);
-                if (bound.is_valid()) { return bound; }
+                if (bound.is_valid()) {
+                    return this.at_written_arguments(program, owner, Option::Some(ProjectedMember { named: named, over: bound }), &projection.member.arguments, ctx);
+                }
                 if (!ctx.this_type.is_valid()) { return ctx.this_type; }
                 mut own: [TypeRef] = [];
                 const template: const TemplateEntry* = this.generic_registry.template_of(projection.declared_in);
@@ -689,7 +721,8 @@ implement struct TypeResolver {
                     own.push(if (given.is_valid()) { given } else { template.param_types[i] });
                 }
                 const given: [TypeRef] = this.recorded_trait_arguments(projection.declared_in, &own, ctx.this_type, named.declared_in);
-                return this.project_recorded(ctx.this_type, named, &given);
+                const over: TypeRef = this.project_recorded(ctx.this_type, named, &given);
+                return this.at_written_arguments(program, owner, Option::Some(ProjectedMember { named: named, over: over }), &projection.member.arguments, ctx);
             }
             Option::None => { return TypeRef::invalid(); }
         }
