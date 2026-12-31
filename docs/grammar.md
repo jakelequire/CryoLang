@@ -619,7 +619,7 @@ PatElem            ::= "_" | "mut"? Ident | Literal
    alone, and what `#` begins except `#return`, `#const`
    among statements, `#if` and `#for` among the declarations of a file,
    the members of what a file declares, statements, the arms of a `match`, the
-   elements of an array, the fields of a struct literal and the arguments of a
+   elements of an array or a tuple, the fields of a struct literal and the arguments of a
    call that is no macro's,
    `#error` and `#warning` in a body and among the declarations of a file, a
    call of the program's own function where a value, a statement, a type, a
@@ -684,9 +684,11 @@ InsertedText       ::= Expr                              (* a sum, a string lite
    entries of any of these: a file's items, a block's statements, the members
    of a struct, a union, a trait, an implement block or an extern block, the
    variants of an enum, the arms of a `match` or a `static match`, the
-   elements of an array, the arguments of a call and the fields of a struct
-   literal.  After a form in an array, among arguments or among the fields of a
-   literal the `,` may be left out.                                        *)
+   elements of an array or a tuple, the arguments of a call and the fields of a
+   struct literal.  After a form in an array or a tuple, among arguments or
+   among the fields of a literal the `,` may be left out.  Parentheses around
+   a `#for` make a tuple whatever it leaves; around an `#if` alone they make
+   none, and are refused (E0102).                                          *)
 Form               ::= FormIf | FormFor
                      | "#" VarDecl                       (* `#const` alone *)
                      | "#" "return" Expr? ";"            (* leaves the function the

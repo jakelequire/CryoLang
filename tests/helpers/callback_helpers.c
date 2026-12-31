@@ -38,6 +38,13 @@ int64_t callback_nested(Told f, void *data, int64_t count) {
     return count == 0 ? 0 : f(data, count) + callback_nested(f, data, count - 1);
 }
 
+// Calls that nest `count` deep in C alone, each with a KiB of the stack that it writes to.
+int64_t callback_descend(int64_t count) {
+    volatile char held[1024];
+    held[count % 1024] = 1;
+    return count == 0 ? 0 : callback_descend(count - 1) + held[count % 1024];
+}
+
 typedef struct Job { Told f; void *data; int64_t given, got; } Job;
 
 #ifdef _WIN32

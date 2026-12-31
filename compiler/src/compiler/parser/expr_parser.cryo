@@ -1428,6 +1428,10 @@ implement struct Parser {
 
         if (this.is_lambda_of_form()) { return this.parse_lambda_expression(start); }
 
+        // A `#for` makes a tuple however many elements it leaves.  An `#if` alone chooses
+        // one value, which a block gives.
+        if (this.is_form(0) && (this.peek_at(1).kind == TokenType::KwFor || this.group_holds(TokenType::Comma))) { return this.parse_tuple_rest(start, null); }
+
         // Impl-qualified path: `(Trait for Type)::member`.  A `for` at the
         // group's own depth is never an expression, so the shape is decided
         // before the lambda and tuple readings are tried.
@@ -1462,21 +1466,7 @@ implement struct Parser {
         }
 
         // Check for tuple: (expr, expr, ...)
-        if (this.check(TokenType::Comma)) {
-            mut tup_e: mut ExpressionNode* = ExpressionNode::tuple_expr(this.span_from_token(start));
-            mut tup: mut TupleExpr* = Expansion::writable(ExpressionNode::tuple_of(tup_e));
-            tup.add_element(first);
-            while (this.match_tok(TokenType::Comma)) {
-                if (this.check(TokenType::RParen)) { break; }
-                const elem: mut ExpressionNode* = this.parse_expression();
-                if (elem != null) {
-                    tup.add_element(elem);
-                }
-            }
-            this.consume(TokenType::RParen, "`)`");
-            tup_e.span = this.span_from(start);
-            return tup_e;
-        }
+        if (this.match_tok(TokenType::Comma)) { return this.parse_tuple_rest(start, first); }
 
         // Parenthesized expression.  A member access keeps that it was
         // written in parentheses: `(h.f)(x)` calls the field's value.
@@ -1485,6 +1475,18 @@ implement struct Parser {
         const member: mut MemberAccessExpr* = Expansion::writable(ExpressionNode::member_access_of(first));
         if (member != null) { member.parenthesized = true; }
         return first;
+    }
+
+    /// Parse what is left of the tuple that `start` opens, after `first`, the element
+    /// already read, if any.
+    private parse_tuple_rest(mut &this, start: Token, first: ExpressionNode*) -> mut ExpressionNode* {
+        const written: mut ExpressionNode* = ExpressionNode::tuple_expr(this.span_from_token(start));
+        const held: mut TupleExpr* = Expansion::writable(ExpressionNode::tuple_of(written));
+        if (first != null) { held.add_element(first); }
+        for (element in this.parse_elements(TokenType::RParen)) { held.add_element(element.as_expr()); }
+        this.consume(TokenType::RParen, "`)`");
+        written.span = this.span_from(start);
+        return written;
     }
 
     /// Lookahead: does the paren group just opened (the `(` already
@@ -1515,14 +1517,19 @@ implement struct Parser {
         return false;
     }
 
-    /// Lookahead: does the paren group just opened (the `(` consumed, `pos`
-    /// at its first token) hold a `for` at its own depth?  Nothing an
+    /// Lookahead: does the paren group just opened hold a `for` at its own
+    /// depth?  But for the `#for` among the elements of a tuple, nothing an
     /// expression can be has `for` inside its parentheses - a lambda body's
     /// `for` sits behind its `->` and braces - so the shape is an
     /// impl-qualified head, `(Trait for Type)`.  Bracketed groups the head's
     /// type arguments may carry (a tuple type) nest; a `for` inside one is
     /// no expression either, and is left to the type parser to refuse.
-    looks_like_impl_head(&this) -> boolean {
+    looks_like_impl_head(&this) -> boolean { return this.group_holds(TokenType::KwFor); }
+
+    /// Lookahead: does the paren group just opened (the `(` consumed, `pos`
+    /// at its first token) hold a `sought` at its own depth, one that no `#`
+    /// stands before?
+    private group_holds(&this, sought: TokenType) -> boolean {
         mut depth: int = 1;
         mut off:   int = 0;
         while (off < 4096) {
@@ -1533,7 +1540,7 @@ implement struct Parser {
             } else if (k == TokenType::RParen || k == TokenType::RSquare || k == TokenType::RBrace) {
                 depth -= 1;
                 if (depth == 0) { return false; }
-            } else if (k == TokenType::KwFor && depth == 1) {
+            } else if (k == sought && depth == 1 && (off == 0 || this.peek_at(off - 1).kind != TokenType::Hash)) {
                 return true;
             }
             off += 1;

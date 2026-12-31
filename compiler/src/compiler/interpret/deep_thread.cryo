@@ -1,0 +1,167 @@
+/// The host's threads that run a program.  The interpreter calls itself for each
+/// call of the program that no instruction makes, as C does, so such a thread
+/// needs a far deeper stack than a host gives, and most programs touch little
+/// of it.  A host with room to spare lets all of it be written to from the
+/// start.  One that counts what a stack may come to, and has less, gives it the
+/// addresses alone and then memory as the calls nest, so that it counts what
+/// the stack has come to.
+
+namespace compiler::interpret::deep_thread;
+
+import compiler::interpret::region::{ give_memory, release_addresses, reserve_addresses };
+import std::alloc::box::{ Box };
+import std::core::intrinsics;
+import std::ffi::libc;
+import std::thread;
+
+/// How deep the stack may come to be: enough for `Machine::DEEPEST_CALL` calls
+/// that each have the interpreter call itself.
+private const DEEPEST: u64 = 1 << 30;
+
+![target(unix)]
+private extern "C" {
+    function pthread_attr_setstack(attributes: mut u8*, lowest: mut u8*, bytes: u64) -> i32;
+}
+
+/// The addresses a thread's stack has, which grows from their end down.
+![target(unix)]
+private type struct DeepStack {
+    start: u64;
+    /// The lowest address with memory.
+    given: u64;
+
+    /// How much there is below any call the interpreter makes of itself, for
+    /// what happens until the next one: as much as the compiler's other
+    /// threads have, since what is run may have to be compiled first.
+    const LEFT: u64 = 64 << 20;
+
+    /// How much it is given at a time.
+    const STEP: u64 = 16 << 20;
+
+    /// What is never given memory, so that a stack that is used up stops the
+    /// thread.
+    const GUARD: u64 = 1 << 16;
+
+    /// Have memory for all of it where the host has as much again for the rest
+    /// of the program.  What C calls in C is seen by nothing here, so only then
+    /// may it nest as deep as the stack is.
+    take_whole(mut &this) -> void {
+        const beside: u64 = reserve_addresses(0, DEEPEST);
+        if (beside == 0) { return; }
+        const lowest: u64 = this.start + DeepStack::GUARD;
+        if (give_memory(beside, DEEPEST) && give_memory(lowest, this.given - lowest)) { this.given = lowest; }
+        release_addresses(beside, DEEPEST);
+    }
+
+    /// Have memory for what a call at `here` needs: whether the host had it.
+    /// A stack near its end has what is left.
+    has_room_below(mut &this, here: u64) -> boolean {
+        const lowest: u64 = this.start + DeepStack::GUARD;
+        if (this.given == lowest || here - this.given >= DeepStack::LEFT) { return true; }
+        const wanted: u64 = (here - DeepStack::LEFT) / DeepStack::STEP * DeepStack::STEP;
+        const next: u64 = if (wanted < lowest) { lowest } else { wanted };
+        if (!give_memory(next, this.given - next)) { return false; }
+        this.given = next;
+        return true;
+    }
+}
+
+/// The stack of the host's thread that runs this; null for one of C's own.
+![target(unix)]
+![thread_local]
+private mut g_stack: mut DeepStack* = null;
+
+/// What a thread is started with.
+![target(unix)]
+private type struct Started<F> {
+    work:  F;
+    stack: mut DeepStack*;
+}
+
+/// Where a thread begins.  A panic out of its work ends the compiler.
+![target(unix)]
+private function begin<F>(given: mut u8*) -> mut u8* where F: () -> () {
+    const started: Box<Started<F>> = Box::from_raw(given as mut Started<F>*);
+    g_stack = started.stack;
+    (started.work)();
+    return null;
+}
+
+/// Have memory for a call that the interpreter makes of itself here, and for
+/// what happens until the next: whether the host had it.
+![target(unix)]
+function has_room_below() -> boolean {
+    const stack: mut DeepStack* = g_stack;
+    return stack == null || stack.has_room_below(intrinsics::frame_address(0) as u64);
+}
+
+/// The host gives a stack its memory as it grows.
+![target(windows)]
+function has_room_below() -> boolean { return true; }
+
+/// A thread of the host, with a stack for calls that nest deeply.
+![target(unix)]
+type struct DeepThread {
+    private id:    u64;
+    private stack: mut DeepStack*;
+
+    /// Start one that does `work`.
+    static start<F>(work: F) -> Result<DeepThread, thread::SpawnError> where F: () -> () + Send {
+        const start: u64 = reserve_addresses(0, DEEPEST);
+        if (start == 0) { return Result::Err(thread::SpawnError::OutOfMemory); }
+        const stack: mut DeepStack* = Box::new(DeepStack { start: start, given: start + DEEPEST }).into_raw();
+        stack.take_whole();
+        const started: mut Started<F>* = Box::new(Started::<F> { work: work, stack: stack }).into_raw();
+        mut id: u64 = 0;
+        const refusal: i32 = if (stack.has_room_below(start + DEEPEST)) { DeepThread::create(&id, start, begin::<F> as void*, started as u8*) } else { libc::ENOMEM };
+        if (refusal != 0) {
+            Box::from_raw(started);
+            DeepThread::release(stack);
+            return Result::Err(thread::SpawnError::from_errno(refusal));
+        }
+        return Result::Ok(DeepThread { id: id, stack: stack });
+    }
+
+    /// Have the host start one on the stack at `start`: 0, or why it did not.
+    private static create(id: mut u64*, start: u64, entry: void*, given: u8*) -> i32 {
+        mut attributes: [u64; 7] = [0; 7];
+        const held: mut u8* = &attributes[0] as mut u8*;
+        const refusal: i32 = libc::pthread_attr_init(held);
+        if (refusal != 0) { return refusal; }
+        const refused: i32 = pthread_attr_setstack(held, start as mut u8*, DEEPEST);
+        const ended: i32 = if (refused != 0) { refused } else { libc::pthread_create(id as mut u8*, held, entry, given) };
+        libc::pthread_attr_destroy(held);
+        return ended;
+    }
+
+    private static release(stack: mut DeepStack*) -> void {
+        release_addresses(stack.start, DEEPEST);
+        Box::from_raw(stack);
+    }
+
+    /// Wait until its work is done.
+    join(this) -> void {
+        libc::pthread_join(this.id, null);
+        DeepThread::release(this.stack);
+    }
+
+    /// Wait for it no more: its work may never be done, and its stack stays
+    /// until the process ends.
+    detach(this) -> void { libc::pthread_detach(this.id); }
+}
+
+![target(windows)]
+type struct DeepThread {
+    private host: thread::JoinHandle<()>;
+
+    /// Start one that does `work`.
+    static start<F>(work: F) -> Result<DeepThread, thread::SpawnError> where F: () -> () + Send {
+        return Result::Ok(DeepThread { host: thread::Builder::new().stack_size(DEEPEST).try_spawn::<F, ()>(work)? });
+    }
+
+    /// Wait until its work is done.
+    join(this) -> void { this.host.join().unwrap(); }
+
+    /// Wait for it no more: its work may never be done.
+    detach(this) -> void { this.host.detach(); }
+}

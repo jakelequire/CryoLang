@@ -1632,7 +1632,7 @@ const SIZES: [i32; 3] = [1, #if (POINTER_BITS == 64) { 8, 16 } #else { 4, 8 }];
 function main() -> i32 { return widest(2) - SIZES[1] + name_of(3).length() as i32 - 5; }
 ```
 
-An `#if` stands among the declarations of a file, the members of a type, a trait, an `implement` block or an `extern` block, the statements of a body, the arms of a `match`, the elements of an array, the arguments of a call and the fields of a struct literal, and its braces hold what that list does: any number of entries, or none. Its condition is a `boolean` and may read what an argument of a `#` call may; `#else` needs its `#`. Of the code that is not chosen the names are checked and the types are not, so it may use what only the other case has. Statements in the braces are a block: what they declare ends with them, and a name used after them is refused with a note at its declaration (`E0201`). A macro whose last line is an `#if` has the value that ends the code chosen, and none where nothing is chosen.
+An `#if` stands among the declarations of a file, the members of a type, a trait, an `implement` block or an `extern` block, the statements of a body, the arms of a `match`, the elements of an array or a tuple, the arguments of a call and the fields of a struct literal, and its braces hold what that list does: any number of entries, or none. Its condition is a `boolean` and may read what an argument of a `#` call may; `#else` needs its `#`. Of the code that is not chosen the names are checked and the types are not, so it may use what only the other case has. Statements in the braces are a block: what they declare ends with them, and a name used after them is refused with a note at its declaration (`E0201`). A macro whose last line is an `#if` has the value that ends the code chosen, and none where nothing is chosen.
 
 A directive above an `#if`, a `#for` or a macro's call among declarations or members is one of each declaration that it leaves there: `![test] #for (i in 0..3) { ... }` makes a test of each function, and they run in their place among the other tests of the file. Where it does not apply to one of them it is refused, as it is when written on that one (`E0151`). A platform gate above it, `![config(linux)] #if (ready()) { ... }`, is decided first: where the gate does not hold, nothing is left there and the condition is not looked at. Fields and variants take no gate: a constant that is gated says which platform it is, and an `#if` around the field asks it.
 
@@ -1872,7 +1872,7 @@ Six functions are there in every program, with nothing to import and without the
 
 | Function | Gives |
 |---|---|
-| `fields_of(T)` | the fields of the struct or the union `T`, as `#field`s |
+| `fields_of(T)` | the fields of the struct or the union `T`, or the elements of the tuple `T`, as `#field`s |
 | `variants_of(T)` | the variants of the enum `T`, as `#variant`s |
 | `methods_of(T)` | the methods `T` is declared with and those of its `implement` blocks that implement no trait, as `#function`s |
 | `functions_with(![name])` | the functions and methods of the whole program with the attribute `![name]`, as `#function`s |
@@ -1895,6 +1895,8 @@ A piece answers these questions. A fact is asked without parentheses; what is do
 | `#type` | `text()`, `size` in bytes, `arguments`, `is(T)`, `implements(Trait)`, `is_struct()`, `is_union()`, `is_enum()`, `has(![name])`, `get(![name])` |
 | `#expression` | `text()`, `type`, `is_comparison()`, `left`, `right`, `operator`, `is_call()`, `called`, `arguments`, `is_name()`, `is_literal()` |
 | `#block`, `#loop` | `text()`, `statements`, `expressions` |
+
+An element of a tuple is a `#field` with its position for a `name`, `"0"` for the first. It has no documentation, no attribute, no default and no declaration, and is never private.
 
 A `#struct`, a `#union` and an `#enum` are what an attribute on such a type is given ([section 16.5](#165-attributes-that-add-code)). `declaration` is all that a field or a variant is written with, as code ([section 16.7](#167-attributes-that-replace-fields-or-variants)), and `body` the statements of a function ([section 16.6](#166-attributes-that-replace-a-body)).
 
@@ -2196,6 +2198,24 @@ function main() -> i32 {
     return name_of(&Color::Green).length() as i32 - 5;
 }
 ```
+
+Parentheses around a `#for` make a tuple, with as many elements as it leaves: a function over tuples of any length goes through what it is given and makes another.
+
+```cryo
+import std::fmt;
+
+function defaults<T>() -> T { return (#for (element in fields_of(T)) { ($element.type)::default() }); }
+
+function main() -> i32 {
+    mut counted: (i32, i64) = defaults::<(i32, i64)>();
+    #for (element in fields_of((i32, i64))) { counted.$element += 1; }
+    const marked: (i32, i64, boolean) = (#for (element in fields_of((i32, i64))) { counted.$element } true);
+    fmt::println(f"{marked}");
+    return 0;
+}
+```
+
+This prints `(1, 1, true)`.
 
 What it goes through is worked out while compiling, by the rules of a `#` call's arguments, and is whatever a `for` takes: a range, an array, the fields of a type, a value with an iterator of its own. In a freestanding program that is an array of a fixed length, or the pieces `fields_of` and the functions beside it give. An item may be taken apart, `#for ((name, value) in pairs())`. All the items are worked out before the code is written once, so a range needs an end: `#for (slot in 0..)` goes on until it has taken all the memory it may (`E0650`), and the build warns of it as it begins (`W0026`). A `#for` stands wherever an `#if` does ([section 3.2](#32-choosing-code)). A `match` with an arm for every variant needs no `_`.
 

@@ -17,7 +17,7 @@ import compiler::names::{ DefId, DefKind, LangItem, SymbolStr };
 import compiler::typeck::{ BodyChecker, CompilationContext, EarlyRefusals, FilledComments, InstanceParts, MethodHeads, StructShape };
 import compiler::types::{
     CompileTimeConstant, CompileTimeValue, EnumVariantInfo, FamilyOwner, GenericBinding, HeadBound, HeadUnifier, OverloadId, ProgramNames, ResolutionContext, StaticBlockId, StaticData,
-    TemplateEntry, TraitChecker, Type, TypeArena, TypeChecker, TypeKind, TypeRef, TypeSubstitution,
+    TemplateEntry, TraitChecker, Type, TypeArena, TypeChecker, TypeKind, TypeLayouts, TypeRef, TypeSubstitution,
 };
 import std::collections::str::{ Str };
 import std::collections::string::{ String };
@@ -824,8 +824,23 @@ type struct CodeQuestions {
         return if (base.is_valid()) { base } else { ty };
     }
 
+    /// What `ty`, a tuple, is made of; none for any other type.
+    elements_of(&this, ty: TypeRef) -> Option<&[TypeRef]> {
+        const held: Type* = this.ctx.type_arena.lookup(ty);
+        return if (held != null && held.kind == TypeKind::Tuple) { Option::Some(&held.as_tuple().elements) } else { Option::None };
+    }
+
     private fields_of(&this, ty: TypeRef) -> CodeAnswer {
         if (this.ctx.generic_registry.lacks_contents(ty)) { return CodeAnswer::Refused; }
+        match (this.elements_of(ty)) {
+            Option::Some(elements) => {
+                const count: i64 = elements.length();
+                mut fields: [u64] = [];
+                for (mut i: i64 = 0; i < count; i++) { fields.push(this.values().held(CodeValue::Field(ty, i))); }
+                return CodeAnswer::Several(fields);
+            }
+            Option::None           => { }
+        }
         match (StructShape::of(this.ctx, ty)) {
             Option::Some(shape) => {
                 mut fields: [u64] = [];
@@ -835,7 +850,7 @@ type struct CodeQuestions {
             Option::None        => { }
         }
         const name: string = this.written(ty);
-        return CodeAnswer::None(f"`{CodeQuestion::FieldsOf.name()}` takes a struct or a union, and `{name}` is {if (this.is_enum(ty)) { "an enum" } else { "neither" }}",
+        return CodeAnswer::None(f"`{CodeQuestion::FieldsOf.name()}` takes a struct, a union or a tuple, and `{name}` is {if (this.is_enum(ty)) { "an enum" } else { "none of these" }}",
             if (this.is_enum(ty)) { f"the variants of an enum are `{CodeQuestion::VariantsOf.name()}({this.written(ty)})`" } else { this.asked_first("is_struct()") });
     }
 
@@ -1033,7 +1048,31 @@ type struct CodeQuestions {
 
     // ---- Of a field ----
 
+    /// What is asked of the element at `position` of a tuple, of type `held`: its position is
+    /// its name, and it is written with nothing else.
+    private of_element(&this, question: CodeQuestion, owner: TypeRef, held: TypeRef, position: i64) -> CodeAnswer {
+        return match (question) {
+            CodeQuestion::Name          => { CodeAnswer::Text(f"{position}".into_raw()) }
+            CodeQuestion::Type          => { this.a_type(this.ctx.type_arena.value_held(held)) }
+            CodeQuestion::IsPrivate | CodeQuestion::IsInternal | CodeQuestion::HasDefault => { CodeAnswer::Truth(false) }
+            CodeQuestion::Default       => { CodeAnswer::None(String::from("an element of a tuple has no default"), String::from("check `has_default()` first")) }
+            CodeQuestion::Documentation => { CodeAnswer::Text("") }
+            CodeQuestion::Declaration   => { CodeAnswer::None(String::from("an element of a tuple is declared nowhere"), String::new()) }
+            CodeQuestion::Offset        => {
+                match (this.laid_out_as(owner, f"where `{position}` lies in a `{this.written(owner)}`")) {
+                    Result::Ok(stored) => { CodeAnswer::Number(TypeLayouts::element_offset(stored.as_tuple(), position, this.ctx.type_arena) as i64) }
+                    Result::Err(none)  => { none }
+                }
+            }
+            _                           => { CodeQuestions::unasked() }
+        };
+    }
+
     private of_field(&this, question: CodeQuestion, owner: TypeRef, position: i64) -> CodeAnswer {
+        match (this.elements_of(owner)) {
+            Option::Some(elements) => { return this.of_element(question, owner, elements[position], position); }
+            Option::None           => { }
+        }
         const shape: StructShape = StructShape::of(this.ctx, owner).unwrap();
         const written: Option<&HirField> = this.field_written(owner, position);
         return match (question) {
