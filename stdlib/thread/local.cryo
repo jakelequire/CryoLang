@@ -1,170 +1,237 @@
-///! ThreadLocal<T>: per-thread storage backed by `pthread_key`.
+///! ThreadLocal<T>: a value that each thread has its own of.
 ///!
-///! Each thread that touches a `ThreadLocal<T>` lazily gets its own
-///! heap-allocated `T` on first access; subsequent accesses by the
-///! same thread return a pointer to the same slot.  Threads never
-///! see each other's values.
+///! ## How it is kept
 ///!
-///! ## Implementation
+///! A thread has one table of the values it made, which it finds through a
+///! `![thread_local]` variable, and a `ThreadLocal` is a place in those
+///! tables. The system knows one key for all of them (a `pthread_key_t` on
+///! unix, a fiber-local slot on Windows, the kind that calls back), whose
+///! function it calls on the table of a thread that ends: so the values go
+///! with their thread, whoever started it, and there may be as many
+///! `ThreadLocal`s as memory has room for.
 ///!
-///! Built on POSIX `pthread_key_create` + `pthread_setspecific` /
-///! `pthread_getspecific`.  The per-thread value is heap-boxed and
-///! the `void*` slot in pthread's TLS table holds the box's raw
-///! pointer.  First access on a thread allocates and runs the
-///! `init: () -> T` function pointer supplied at construction.
-///!
-///! ## Cleanup discipline (v1 limitation)
-///!
-///! `pthread_key_create` accepts a destructor that pthread runs when
-///! a thread exits.  v1 passes **null** for that destructor, meaning
-///! per-thread allocations are NOT automatically freed when a thread
-///! exits.  Callers must invoke `clear()` from each thread before
-///! the thread terminates, or accept the leak.
-///!
-///! A future revision can wire a per-T monomorphized `extern "C"`
-///! destructor through the compiler's generic-monomorphization
-///! pipeline, eliminating the leak.  Until then, daemon-style
-///! threads (process-lifetime) make this limitation immaterial,
-///! and short-lived worker threads should call `clear()` at exit.
-///!
-///! ## Constraints
-///!
-///! - `init: () -> T` must be a function pointer (non-capturing
-///!   lambda or named function).  Capturing closures can't be passed
-///!   through a `() -> T` slot.
-///! - `T` must not depend on per-allocation alignment beyond what
-///!   `GlobalAllocator::allocate` provides for `Layout::of<T>()`.
+///! A place is given again once its `ThreadLocal` is dropped. The values
+///! other threads still have there are theirs to release: each one goes when
+///! its thread ends, or when that thread next uses the place.
 
 namespace std::thread::local;
 
 import std::core::intrinsics;
+import std::core::atomic::{ Atomic, MemoryOrder };
+import std::core::option::{ Option };
 import std::core::pointer::{ NonNull };
 import std::core::result::{ Result };
 import std::core::drop::{ Drop };
 import std::core::layout::{ Layout };
 import std::alloc::allocator::{ give_back_block, GlobalAllocator, take_block };
-import std::ffi::libc::{
-    pthread_getspecific, pthread_key_create, pthread_key_delete, pthread_setspecific
-};
+import std::alloc::box::{ Box };
+import std::collections::array::{ Array };
+import std::ffi::libc::{ pthread_key_create, pthread_key_delete, pthread_setspecific };
+import std::sync::static_lock::{ StaticLock };
 import std::sys::syscall;
 
 
-// Per-OS thread-local storage primitives.  POSIX pthread keys vs Win32 TLS
-// slots; both index the per-thread slot with a `u32`, so the `ThreadLocal`
-// struct is platform-agnostic and only these gated free functions differ.
-// ConfigGating only evaluates file-scope declarations, so the methods
-// delegate here.  (Like the POSIX path, the Windows path runs no per-thread
-// destructor at thread exit - the v1 leak note in the module doc applies to
-// both; call `clear()` from each worker thread.)
+// The system's key, whose function runs as a thread ends on what the thread
+// keeps under it: `key` is written, and false is answered where the system has
+// none left.
 
 ![target(unix)]
-private function os_tls_create(key: mut u32*) -> i32 {
-    return pthread_key_create(key, null);   // null destructor (see module doc)
-}
+private function os_make_key(key: mut u32*, ends: (mut u8*) -> void) -> boolean { return pthread_key_create(key, ends as void*) == 0; }
 ![target(windows)]
-private function os_tls_create(key: mut u32*) -> i32 {
-    const idx: u32 = syscall::TlsAlloc();
-    if (idx == 0xFFFFFFFF) { return 1; }   // TLS_OUT_OF_INDEXES
-    *key = idx;
-    return 0;
+private function os_make_key(key: mut u32*, ends: (mut u8*) -> void) -> boolean {
+    *key = syscall::FlsAlloc(ends as void*);
+    return *key != syscall::FLS_OUT_OF_INDEXES;
 }
 
 ![target(unix)]
-private function os_tls_get(key: u32) -> mut u8* { return pthread_getspecific(key); }
+private function os_keep(key: u32, kept: mut u8*) -> void { pthread_setspecific(key, kept); }
 ![target(windows)]
-private function os_tls_get(key: u32) -> mut u8* { return syscall::TlsGetValue(key); }
+private function os_keep(key: u32, kept: mut u8*) -> void { syscall::FlsSetValue(key, kept); }
 
 ![target(unix)]
-private function os_tls_set(key: u32, value: u8*) -> void { pthread_setspecific(key, value); }
+private function os_drop_key(key: u32) -> void { pthread_key_delete(key); }
 ![target(windows)]
-private function os_tls_set(key: u32, value: u8*) -> void { syscall::TlsSetValue(key, value); }
+private function os_drop_key(key: u32) -> void { syscall::FlsFree(key); }
 
+/// Whether it is the whole program that ends. Windows calls the function of a
+/// key then too, for the thread that ends it, where unix does not: what that
+/// thread keeps is left as a global's value is.
 ![target(unix)]
-private function os_tls_delete(key: u32) -> void { pthread_key_delete(key); }
+private function os_is_ending() -> boolean { return false; }
 ![target(windows)]
-private function os_tls_delete(key: u32) -> void { syscall::TlsFree(key); }
+private function os_is_ending() -> boolean { return syscall::RtlDllShutdownInProgress() != 0; }
 
 
-/// A value of type `T` that each thread has its own copy of, made by the
-/// `init` function on that thread's first `get`. Uses a pthread key on unix
-/// and a TLS slot on Windows. A thread's value is not freed when the thread
-/// exits: call `clear` from the thread before it ends, or it leaks.
+/// A value a thread made: of the `ThreadLocal` with the number `owner`, 0 for
+/// a place with none.
+private type struct Kept {
+    owner:   u64;
+    place:   mut u8*;
+    /// Releases what is at `place`, and the place.
+    release: (mut u8*) -> void;
+}
+
+/// The values of one thread, each where its `ThreadLocal` says.
+private type struct KeptValues {
+    values: Array<Kept>;
+
+    /// How often a thread that ends looks for values again: releasing one may
+    /// ask for another, which is made anew. What still comes after that many
+    /// rounds is not released.
+    private const ROUNDS: i32 = 4;
+
+    /// Release the value at `index`. Its place is empty before that runs.
+    release_at(mut &this, index: i64) -> void {
+        const kept: Kept = this.values[index];
+        if (kept.owner == 0) { return; }
+        this.values[index].owner = 0;
+        (kept.release)(kept.place);
+    }
+
+    /// The system calls this on the values of a thread that ends.
+    static thread_ends(kept: mut u8*) -> void {
+        if (os_is_ending()) { return; }
+        const all: mut KeptValues* = kept as mut KeptValues*;
+        for (mut round: i32 = 0; round < KeptValues::ROUNDS; round++) {
+            mut released: boolean = false;
+            // The last one made first: a value may use one it asked for as it
+            // was made. The length is read again, as it may grow.
+            for (mut i: i64 = all.values.length() - 1; i >= 0; i--) {
+                released = released || all.values[i].owner != 0;
+                all.release_at(i);
+            }
+            if (!released) { break; }
+        }
+        g_values = null;
+        const _: Box<KeptValues, GlobalAllocator> = Box::from_raw(all);
+    }
+
+    /// This thread's values, made with the first of them.
+    static of_this_thread() -> mut KeptValues* {
+        if (g_values != null) { return g_values; }
+        const key: u32 = KeptValues::key();
+        g_values = Box::new(KeptValues { values: Array::<Kept>::new() }).into_raw();
+        os_keep(key, g_values as mut u8*);
+        return g_values;
+    }
+
+    /// The system's key, made by the first thread that needs it.
+    private static key() -> u32 {
+        const known: u64 = KEY.load(MemoryOrder::Acquire);
+        if (known != 0) { return (known - 1) as u32; }
+        mut made: u32 = 0;
+        if (!os_make_key(&made, KeptValues::thread_ends)) { panic("the system has no more room for the values of threads (`ThreadLocal`)", intrinsics::location()); }
+        return match (KEY.compare_exchange(0, made as u64 + 1, MemoryOrder::AcqRel, MemoryOrder::Acquire)) {
+            Result::Ok(_)      => { made }
+            // Another thread was first.
+            Result::Err(other) => {
+                os_drop_key(made);
+                (other - 1) as u32
+            }
+        };
+    }
+}
+
+/// The running thread's values, null before the first.
+![thread_local]
+private mut g_values: mut KeptValues* = null;
+
+/// The system's key and 1, 0 before it is made.
+private const KEY: Atomic<u64> = #Atomic::<u64>::new(0);
+
+/// How many `ThreadLocal`s there have been.
+private const MADE: Atomic<u64> = #Atomic::<u64>::new(0);
+
+// The places dropped `ThreadLocal`s gave back, and how many there are in all.
+private mut g_places_lock: StaticLock = #StaticLock::new();
+private mut g_free_places: Array<i64> = #Array::<i64>::new();
+private mut g_places:      i64        = 0;
+
+
+/// A value of type `T` that each thread has its own of, made by a function on
+/// that thread's first `get`. A thread's value is released when the thread
+/// ends, or before that by `clear`; the value of the thread that ends the
+/// program is left as a global's is.
 ///
 /// ```cryo
 /// import std::thread::local::{ ThreadLocal };
 ///
-/// const calls: ThreadLocal<i64> = ThreadLocal::new(() -> i64 { return 0; });
-/// *calls.get() = *calls.get() + 1;     // this thread's value is now 1
-/// calls.clear();                       // free this thread's value
+/// const CALLS: ThreadLocal<i64> = ThreadLocal::new(() -> i64 { return 0; });
+///
+/// function count_call() -> i64 {
+///     *CALLS.get() += 1;
+///     return *CALLS.get();     // how often this thread called it
+/// }
 /// ```
 public type struct ThreadLocal<T> {
-    private key:  u32;
-    private init: () -> T;
+    /// No other `ThreadLocal` has the same, dropped ones included.
+    private number: u64;
+    private place:  i64;
+    private make:   () -> T;
 
-    /// Construct a `ThreadLocal<T>` whose per-thread value is produced
-    /// by calling `initialize` on first access from each thread.  Panics on
-    /// pthread key-creation failure (typically OOM in the kernel-side
-    /// key table; rare).
-    public static new(initialize: () -> T) -> ThreadLocal<T> {
-        mut key: u32 = 0;
-        // Null destructor: see the leak note in the module doc.
-        const rc: i32 = os_tls_create(&key);
-        if (rc != 0) {
-            panic("ThreadLocal::new: os_tls_create failed",
-                              intrinsics::location());
-        }
-        return ThreadLocal::<T> { key: key, init: initialize };
+    /// A `ThreadLocal` whose value `make` makes, on each thread that asks.
+    public static new(make: () -> T) -> ThreadLocal<T> {
+        g_places_lock.lock();
+        const place: i64 = match (g_free_places.pop()) {
+            Option::Some(free) => { free }
+            Option::None       => {
+                g_places += 1;
+                g_places - 1
+            }
+        };
+        g_places_lock.unlock();
+        return ThreadLocal::<T> { number: MADE.fetch_add(1, MemoryOrder::Relaxed) + 1, place: place, make: make };
     }
 
-    /// Get a raw pointer to the current thread's value, initializing
-    /// it via `init` on first access.  The pointer is stable for the
-    /// lifetime of the thread (or until `clear()` is called by the
-    /// same thread).
+    /// This thread's value, made on the first call. It stays where it is
+    /// until this thread ends or calls `clear`.
     public get(&this) -> mut T* {
-        const raw: mut u8* = os_tls_get(this.key);
-        if (raw != null) {
-            return raw as mut T*;
+        if (g_values != null && this.place < g_values.values.length()) {
+            const kept: Kept = g_values.values[this.place];
+            if (kept.owner == this.number) { return kept.place as mut T*; }
         }
-        // First access on this thread: allocate and initialize.
-        mut alloc: GlobalAllocator = GlobalAllocator::new();
-        const layout: Layout = Layout::of::<T>();
-        match (take_block(&alloc, layout)) {
-            Result::Ok(buf) => {
-                const tp: mut T* = buf.cast::<T>().as_pointer();
-                *tp = (this.init)();
-                os_tls_set(this.key, tp as u8*);
-                return tp;
-            }
-            Result::Err(_) => {
-                panic("ThreadLocal::get: allocation failed",
-                                  intrinsics::location());
-            }
-        }
+        return this.make_value();
     }
 
-    /// Free the current thread's value if it has been initialized.
-    /// Subsequent `get()` from this thread will re-run `init`.  Other
-    /// threads' values are untouched.
+    /// Release this thread's value, where it has one: its next `get` makes
+    /// another. The other threads' are untouched.
     public clear(&this) -> void {
-        const raw: mut u8* = os_tls_get(this.key);
-        if (raw == null) { return; }
-        // Release the stored value in place before reclaiming its storage,
-        // so owning fields (String, Box, ...) inside T are released rather
-        // than leaked.
-        const tp: T* = raw as T*;
-        pointer::drop_in_place::<T>(tp);
-        mut alloc: GlobalAllocator = GlobalAllocator::new();
-        const layout: Layout = Layout::of::<T>();
-        give_back_block(&alloc, NonNull::new(raw), layout);
-        os_tls_set(this.key, null);
+        if (g_values == null || this.place >= g_values.values.length() || g_values.values[this.place].owner != this.number) { return; }
+        g_values.release_at(this.place);
+    }
+
+    /// Make this thread's value and keep it.
+    private make_value(&this) -> mut T* {
+        // Before anything is kept: `make` may use other `ThreadLocal`s.
+        const value: T = (this.make)();
+        mut allocator: GlobalAllocator = GlobalAllocator::new();
+        const place: mut T* = match (take_block(&allocator, Layout::of::<T>())) {
+            Result::Ok(block) => { block.cast::<T>().as_pointer() }
+            Result::Err(_)    => { panic("ThreadLocal::get: allocation failed", intrinsics::location()) }
+        };
+        pointer::write::<T>(place, value);
+        const all: mut KeptValues* = KeptValues::of_this_thread();
+        while (all.values.length() <= this.place) { all.values.push(Kept { owner: 0, place: null, release: ThreadLocal::<T>::release }); }
+        // What a dropped `ThreadLocal` had there.
+        all.release_at(this.place);
+        all.values[this.place] = Kept { owner: this.number, place: place as mut u8*, release: ThreadLocal::<T>::release };
+        return place;
+    }
+
+    /// Release the `T` at `place`, and its memory.
+    private static release(place: mut u8*) -> void {
+        pointer::drop_in_place::<T>(place as mut T*);
+        mut allocator: GlobalAllocator = GlobalAllocator::new();
+        give_back_block(&allocator, NonNull::new(place), Layout::of::<T>());
     }
 }
 
-/// Releases the pthread TLS key.  Does NOT free per-thread values
-/// other threads may still hold - callers must coordinate cleanup
-/// via `clear()` from each thread before dropping the ThreadLocal.
+/// Releases this thread's value. Another thread's goes when that thread ends.
 implement<T> trait Drop for struct ThreadLocal<T> {
     drop(mut &this) -> void {
-        os_tls_delete(this.key);
+        this.clear();
+        g_places_lock.lock();
+        g_free_places.push(this.place);
+        g_places_lock.unlock();
     }
 }

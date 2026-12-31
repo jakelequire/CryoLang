@@ -1,0 +1,173 @@
+///! library: a library that is loaded while the program runs.
+///!
+///! A library the program always needs is named with `![link]`, and the system
+///! loads it before `main`. This is for one that may not be there, or whose
+///! name is known only then: a plugin, a driver, a newer function of the
+///! system.
+
+namespace std::ffi::library;
+
+import std::core::option::{ Option };
+import std::core::result::{ Result };
+import std::core::drop::{ Drop };
+import std::core::mem;
+import std::core::error::{ Error };
+import std::core::fmt::display::{ Debug, Display, Formatter };
+import std::core::fmt::error::{ FormatError };
+import std::ffi::libc;
+import std::collections::array::{ Array };
+import std::collections::str::{ Str };
+import std::collections::string::{ String };
+import std::fs::path::{ Path, PathBuf };
+import std::io::error::{ IoError };
+import std::sys::syscall;
+
+
+// The system's calls. A reason is asked for right after the call that failed.
+
+![target(unix)]
+private function os_open(path: Path) -> mut u8* {
+    const name: String = String::with_null(path.as_str());
+    return libc::dlopen(name.as_pointer(), libc::RTLD_NOW | libc::RTLD_LOCAL) as mut u8*;
+}
+![target(windows)]
+private function os_open(path: Path) -> mut u8* {
+    // What the library needs is looked for beside it, which takes a whole path
+    // written with `\`.
+    const name: Array<u16> = PathBuf::from(path.as_str().replace("/", "\\").as_str()).as_path().system_text();
+    const flags: u32 = if (path.is_absolute()) { syscall::LOAD_WITH_ALTERED_SEARCH_PATH } else { 0 };
+    return syscall::LoadLibraryExW(name.as_pointer(), null, flags) as mut u8*;
+}
+
+![target(unix)]
+private function os_symbol(library: mut u8*, name: Str) -> void* {
+    const text: String = String::with_null(name);
+    return libc::dlsym(library, text.as_pointer());
+}
+![target(windows)]
+private function os_symbol(library: mut u8*, name: Str) -> void* {
+    const text: String = String::with_null(name);
+    return syscall::GetProcAddress(library, text.as_pointer());
+}
+
+![target(unix)]
+private function os_close(library: mut u8*) -> void { libc::dlclose(library); }
+![target(windows)]
+private function os_close(library: mut u8*) -> void { syscall::FreeLibrary(library); }
+
+/// Why the last call failed.
+![target(unix)]
+private function os_reason() -> String {
+    const reason: u8* = libc::dlerror();
+    if (reason == null) { return String::from("it has no address"); }
+    return String::from(Str::from(reason));
+}
+![target(windows)]
+private function os_reason() -> String {
+    const code: u32 = syscall::GetLastError();
+    return match (code) {
+        syscall::ERROR_MOD_NOT_FOUND  => { String::from("the library, or one that it needs, was not found") }
+        syscall::ERROR_PROC_NOT_FOUND => { String::from("the library offers no such name") }
+        syscall::ERROR_BAD_EXE_FORMAT => { String::from("the file is not a library, or is one for another kind of machine") }
+        _                             => { f"{IoError::from_windows_error(code)}" }
+    };
+}
+
+
+/// A library that is loaded, until this is dropped. What `symbol` found in it
+/// must not be used after that.
+///
+/// ```cryo
+/// import std::ffi::library::{ Library, LibraryError };
+///
+/// function sum(a: i32, b: i32) -> Result<i32, LibraryError> {
+///     const library: Library = Library::open("plugin.dll")?;
+///     const add: (i32, i32) -> i32 = library.symbol("add")?;
+///     return Result::Ok(add(a, b));
+/// }
+/// ```
+public type struct Library {
+    /// The system's handle.
+    private handle: mut u8*;
+
+    /// Load the library at `path`, or find it where the system looks for
+    /// libraries when `path` is a name alone (`libz.so.1`, `version.dll`). One
+    /// that is loaded already is not loaded again. Loading one runs the code
+    /// it has for that.
+    public static open(path: Path) -> Result<Library, LibraryError> {
+        // The system would read a name with a NUL up to it, and an empty one
+        // as the program itself.
+        if (path.as_str().is_empty() || path.as_str().find_byte(0).is_some()) {
+            return Result::Err(LibraryError { subject: Subject::Library(String::from(path.as_str())), reason: String::from("this is not the name of a file") });
+        }
+        const handle: mut u8* = os_open(path);
+        if (handle == null) {
+            const reason: String = os_reason();
+            return Result::Err(LibraryError { subject: Subject::Library(String::from(path.as_str())), reason: reason });
+        }
+        return Result::Ok(Library { handle: handle });
+    }
+
+    /// The function or the variable that the library offers as `name`. `T` is
+    /// a function type for a function, and a pointer to the variable for a
+    /// variable:
+    ///
+    /// ```cryo
+    /// import std::ffi::library::{ Library, LibraryError };
+    ///
+    /// function use_plugin(library: &Library) -> Result<(), LibraryError> {
+    ///     const add: (i32, i32) -> i32 = library.symbol("add")?;
+    ///     const version: i32* = library.symbol("plugin_version")?;
+    ///     println(f"{add(1, *version)}");
+    ///     return Result::Ok(());
+    /// }
+    /// ```
+    ///
+    /// Nothing but its name is known of a symbol, so `T` is believed: a
+    /// function that takes something else is called wrongly.
+    public symbol<T>(&this, name: Str) -> Result<T, LibraryError> {
+        if (name.find_byte(0).is_some()) {
+            return Result::Err(LibraryError { subject: Subject::Symbol(String::from(name)), reason: String::from("no symbol has a NUL in its name") });
+        }
+        const found: void* = os_symbol(this.handle, name);
+        if (found == null) {
+            const reason: String = os_reason();
+            return Result::Err(LibraryError { subject: Subject::Symbol(String::from(name)), reason: reason });
+        }
+        return Result::Ok(mem::transmute::<void*, T>(found));
+    }
+}
+
+implement trait Drop for struct Library {
+    drop(mut &this) -> void { os_close(this.handle); }
+}
+
+
+/// What was not found.
+private type enum Subject {
+    Library(String);
+    Symbol(String);
+}
+
+/// Why a library was not loaded, or a symbol not found in it. Its text names
+/// the one or the other and gives the system's reason.
+public type struct LibraryError {
+    private subject: Subject;
+    private reason:  String;
+}
+
+implement trait Display for struct LibraryError {
+    fmt(&this, formatter: mut &Formatter) -> Result<(), FormatError> {
+        match (&this.subject) {
+            Subject::Library(name) => { formatter.write_str(f"could not load the library {name}: {this.reason}")?; }
+            Subject::Symbol(name)  => { formatter.write_str(f"could not find the symbol `{name}`: {this.reason}")?; }
+        }
+        return Result::Ok(());
+    }
+}
+
+implement trait Debug for struct LibraryError {
+    fmt(&this, formatter: mut &Formatter) -> Result<(), FormatError> { return formatter.write_str(f"{this}"); }
+}
+
+implement trait Error for struct LibraryError { }

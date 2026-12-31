@@ -1,0 +1,135 @@
+///! `OnceValue`: set once, by hand or by the first thread that asks.
+
+![config(testing)]
+namespace CryoTests::Tests::Stdlib::OnceValueTests;
+
+import std::core::option::{ Option };
+import std::core::intrinsics;
+import std::core::result::{ Result };
+import std::core::drop::{ Drop };
+import std::core::atomic::{ Atomic, MemoryOrder };
+import std::collections::string::{ String };
+import std::sync::once_value::{ OnceValue };
+import std::thread;
+import std::time::clock;
+import std::core::panic_unwind::{ catch_unwind, PanicInfo };
+import std::collections::str::{ Str };
+import std::time::duration::{ Duration };
+import std::test::error::{ TestError };
+import std::test::assert::{ bail, expect, expect_equal };
+
+const GREETING: OnceValue<String> = #OnceValue::<String>::new();
+const LATE:     OnceValue<i64>    = OnceValue::new();
+
+mut releases: i32 = 0;
+
+type struct Released { number: i32; }
+
+implement trait Drop for struct Released {
+    drop(mut &this) -> void { releases++; }
+}
+
+![test]
+function a_once_value_is_set_once() -> Result<(), TestError> {
+    const number: OnceValue<i64> = OnceValue::new();
+    expect(number.get().is_none(), "it is not set at first")?;
+    expect(number.set(7).is_ok(), "the first `set` sets it")?;
+    match (number.set(8)) {
+        Result::Ok(_)       => { return bail("a second `set` was taken"); }
+        Result::Err(refused) => { expect_equal(refused, 8)?; }
+    }
+    expect_equal(*number.get().unwrap(), 7)?;
+    expect_equal(*number.get_or_set(() -> i64 { return 9; }), 7)?;
+    return expect_equal(number.into_value().unwrap(), 7);
+}
+
+![test]
+function a_global_once_value_is_made_by_the_first_who_asks() -> Result<(), TestError> {
+    const asked: Atomic<i32> = Atomic::new(0);
+    for (_ in 0..3) {
+        const text: &String = GREETING.get_or_set(() -> String { asked.fetch_add(1, MemoryOrder::SeqCst); return String::from("hello"); });
+        expect(text.as_str() == "hello", "every one reads the same")?;
+    }
+    expect_equal(asked.load(MemoryOrder::SeqCst), 1)?;
+    expect(LATE.set(3).is_ok(), "one made before `main` is set as well")?;
+    return expect_equal(*LATE.get().unwrap(), 3);
+}
+
+![test]
+function a_once_value_releases_what_it_holds_once() -> Result<(), TestError> {
+    releases = 0;
+    {
+        const empty: OnceValue<Released> = OnceValue::new();
+        expect(empty.get().is_none(), "one that was never set")?;
+    }
+    expect_equal(releases, 0)?;
+    {
+        const held: OnceValue<Released> = OnceValue::new();
+        held.get_or_set(() -> Released { return Released { number: 1 }; });
+        match (held.set(Released { number: 2 })) {
+            Result::Ok(_)        => { return bail("it was set already"); }
+            Result::Err(refused) => { expect_equal(refused.number, 2)?; }
+        }
+        expect_equal(releases, 1)?;
+        expect_equal(held.get().unwrap().number, 1)?;
+    }
+    return expect_equal(releases, 2);
+}
+
+![test]
+function threads_that_ask_at_once_make_a_once_value_once() -> Result<(), TestError> {
+    const made: Atomic<i32> = Atomic::new(0);
+    for (round in 0..20) {
+        const value: OnceValue<String> = OnceValue::new();
+        const right: Atomic<i32> = Atomic::new(0);
+        made.store(0, MemoryOrder::SeqCst);
+        thread::scope((scope: mut &thread::Scope) -> void {
+            for (_ in 0..8) {
+                scope.spawn(() -> void {
+                    const text: &String = value.get_or_set(() -> String {
+                        made.fetch_add(1, MemoryOrder::SeqCst);
+                        if (round % 4 == 0) { clock::sleep(Duration::from_milliseconds(5)); }
+                        return f"round {round}";
+                    });
+                    const expected: String = f"round {round}";
+                    if (text.as_str() == expected.as_str()) { right.fetch_add(1, MemoryOrder::SeqCst); }
+                });
+            }
+        });
+        expect_equal(made.load(MemoryOrder::SeqCst), 1)?;
+        expect_equal(right.load(MemoryOrder::SeqCst), 8)?;
+    }
+    return Result::Ok(());
+}
+
+![test]
+function a_once_value_whose_making_panics_is_made_by_the_next() -> Result<(), TestError> {
+    const value: OnceValue<i64> = OnceValue::new();
+    const ended: Result<i64, PanicInfo> = catch_unwind(() -> i64 {
+        return *value.get_or_set(() -> i64 { panic("not today", intrinsics::location()); });
+    });
+    expect(ended.is_err(), "the panic goes on")?;
+    expect(value.get().is_none(), "and leaves the value unset")?;
+    return expect_equal(*value.get_or_set(() -> i64 { return 5; }), 5);
+}
+
+![test]
+function a_once_value_that_asks_for_itself_panics() -> Result<(), TestError> {
+    const value: OnceValue<i64> = OnceValue::new();
+    const ended: Result<i64, PanicInfo> = catch_unwind(() -> i64 {
+        return *value.get_or_set(() -> i64 { return *value.get_or_set(() -> i64 { return 1; }) + 1; });
+    });
+    match (ended) {
+        Result::Ok(_)      => { return bail("a value was made of itself"); }
+        Result::Err(panic) => { expect(Str::new(panic.msg).contains("asked for its value by the function that makes it"), "the panic says why")?; }
+    }
+    return Result::Ok(());
+}
+
+![test]
+function a_once_value_is_printed() -> Result<(), TestError> {
+    const value: OnceValue<i64> = OnceValue::new();
+    expect(f"{value:?}".as_str() == "OnceValue(<not set>)", "one that is not set")?;
+    value.get_or_set(() -> i64 { return 4; });
+    return expect(f"{value:?}".as_str() == "OnceValue(4)", "and one that is");
+}
