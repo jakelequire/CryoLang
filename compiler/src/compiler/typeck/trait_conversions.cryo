@@ -1,5 +1,6 @@
 /// The conversions a method or an implementation makes where a value is
-/// given for another type: the slice a container lends, a trait object, the
+/// given for another type: the slice a container lends, the growable array
+/// that a fixed one is moved into, a trait object, the
 /// `Copy` target a value's `Deref` reaches, and what an `![implicit]`
 /// function gives.
 ///
@@ -11,6 +12,7 @@
 namespace compiler::typeck::trait_conversions;
 
 import compiler::declarations::{ ImplementationHead };
+import compiler::ast::{ ObjectForm };
 import compiler::diag::{ DiagnosticSnapshot, SourceSpan };
 import compiler::hir::{ HirExpressionId, HirItemKind, HirOwner };
 import compiler::types::{
@@ -31,6 +33,8 @@ type enum TraitConversion {
     Object;
     /// The `Copy` target of the value's `Deref`, read out of it.
     Dereferenced;
+    /// A growable array of what a fixed one holds.
+    Grown;
 }
 
 /// What a value given for a trait object, or for a box of the value behind
@@ -41,6 +45,9 @@ type struct ObjectGiven {
     value:  TypeRef;
     /// Whether a box gives what it owns, and nothing is lent.
     is_owned: boolean;
+    /// Whether the value is behind an object already, by whose table the new
+    /// one finds its own.
+    is_behind_object: boolean;
 }
 
 implement struct BodyChecker {
@@ -52,6 +59,10 @@ implement struct BodyChecker {
         const arena: mut TypeArena* = this.ctx.type_arena;
         const source: Type* = arena.lookup(from);
         const target: Type* = arena.lookup(to);
+        if (source.kind == TypeKind::Array) {
+            const grown: TypeRef = arena.default_array_element(to);
+            if (grown.is_valid() && arena.concrete(grown) == arena.concrete(source.as_array().element)) { return Option::Some(TraitConversion::Grown); }
+        }
         if (target.is_wide_reference()) {
             if (source.kind != TypeKind::Reference || arena.is_slice(source.as_reference().referent)) { return Option::None; }
             return if (this.lends_slice(source.as_reference().referent, target.as_reference().is_mutable())) {
@@ -80,9 +91,9 @@ implement struct BodyChecker {
         const arena: mut TypeArena* = this.ctx.type_arena;
         if (arena.kind_of(to) == TypeKind::Object) {
             const object: ObjectType* = arena.lookup(to).as_object();
-            if (this.says_less(from, to)) { return Option::Some(ObjectGiven { object: object, value: arena.pointee_of(from), is_owned: false }); }
+            if (this.says_less(from, to)) { return Option::Some(ObjectGiven { object: object, value: arena.pointee_of(from), is_owned: false, is_behind_object: true }); }
             const lent: TypeRef = this.ctx.traits().object_value(object, from);
-            return if (lent.is_valid()) { Option::Some(ObjectGiven { object: object, value: lent, is_owned: false }) } else { Option::None };
+            return if (lent.is_valid()) { Option::Some(ObjectGiven { object: object, value: lent, is_owned: false, is_behind_object: false }) } else { Option::None };
         }
         if (!this.is_box_of_object(to) || arena.inst_generic_base(from) != arena.inst_generic_base(to)) { return Option::None; }
         const owned: TypeRef = arena.inst_type_arg_at(from, 0);
@@ -90,18 +101,31 @@ implement struct BodyChecker {
         for (mut i: i64 = 1; i < arena.inst_type_arg_count(to); i++) {
             if (arena.inst_type_arg_at(to, i) != arena.inst_type_arg_at(from, i)) { return Option::None; }
         }
-        return Option::Some(ObjectGiven { object: arena.lookup(arena.inst_type_arg_at(to, 0)).as_object(), value: owned, is_owned: true });
+        return Option::Some(ObjectGiven { object: arena.lookup(arena.inst_type_arg_at(to, 0)).as_object(), value: owned, is_owned: true, is_behind_object: arena.kind_of(owned) == TypeKind::VirtualValue });
     }
 
-    /// Whether `to` is the object type `from` that leaves out part of what
-    /// `from` says of its value and threads.
+    /// Whether an object of type `from` is one of type `to` as well, which says
+    /// less of it: of a supertrait, less of its value and threads, or that it is
+    /// only read.
     private says_less(&this, from: TypeRef, to: TypeRef) -> boolean {
         const arena: mut TypeArena* = this.ctx.type_arena;
+        if (from == to) { return false; }
         const held: Type* = arena.lookup(from);
-        if (held.kind != TypeKind::Object && held.kind != TypeKind::VirtualValue) { return false; }
         const wanted: Type* = arena.lookup(to);
-        if (wanted.kind != held.kind || !wanted.as_object().marks.beyond(held.as_object().marks).is_none()) { return false; }
-        return from != to && arena.object_marked(held.as_object(), wanted.as_object().marks) == to;
+        if (wanted.kind != held.kind || held.kind != TypeKind::Object && held.kind != TypeKind::VirtualValue) { return false; }
+        const given: ObjectType* = held.as_object();
+        const taken: ObjectType* = wanted.as_object();
+        if (!taken.marks.beyond(given.marks).is_none()) { return false; }
+        const read: ObjectForm = match (given.form) {
+            ObjectForm::MutableBorrowed => { ObjectForm::Borrowed }
+            _                           => { given.form }
+        };
+        if (taken.form != given.form && taken.form != read) { return false; }
+        if (given.called_as().is_some() || given.trait_def == taken.trait_def) {
+            return arena.object_as(arena.lookup(arena.object_marked(given, taken.marks)).as_object(), taken.form) == to;
+        }
+        return this.ctx.traits().object_reaches_trait(given, taken.trait_def)
+            && this.ctx.type_resolver.object_trait_arguments(given, taken.trait_def) == taken.args;
     }
 
     /// Whether `ty` is a box of the value behind a trait object.
@@ -133,10 +157,10 @@ implement struct BodyChecker {
                     }
                     TraitConversion::Object => {
                         const given: ObjectGiven = this.object_given(from, to).unwrap();
-                        if (this.ctx.type_arena.kind_of(given.value) == TypeKind::VirtualValue) { return true; }
+                        if (given.is_behind_object) { return true; }
                         return this.ctx.type_arena.contains_generic_param(given.value) || this.implements_for_object(given.object, given.value);
                     }
-                    TraitConversion::Dereferenced => { }
+                    TraitConversion::Dereferenced | TraitConversion::Grown => { }
                 }
                 return tier >= MethodRules::last_tier();
             }
@@ -171,6 +195,7 @@ implement struct BodyChecker {
         return match (how) {
             TraitConversion::Slice        => { this.lent_as_slice(value, from, to) }
             TraitConversion::Object       => { this.as_object(value, from, to) }
+            TraitConversion::Grown        => { Coercion::Made([Adjustment { step: AdjustmentStep::Grow, gives: to }]) }
             TraitConversion::Dereferenced => {
                 match (this.read_by_deref(from)) {
                     DerefAnswer::Reads(steps) => { Coercion::Made(steps) }
@@ -233,8 +258,7 @@ implement struct BodyChecker {
         const refusals: ObjectRefusals = ObjectRefusals { ctx: this.ctx };
         const wanted: ObjectWanted = ObjectWanted { from: from, to: to, object: object, value: held };
         const made: Coercion = Coercion::Made([Adjustment { step: AdjustmentStep::Object, gives: to }]);
-        // The value is behind an object already, by the same table.
-        if (arena.kind_of(held) == TypeKind::VirtualValue) { return made; }
+        if (given.is_behind_object) { return made; }
         if (arena.is_slice(held)) {
             refusals.of_a_slice(&wanted, span);
             return Coercion::Left;

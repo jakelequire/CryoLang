@@ -10,12 +10,12 @@
 
 namespace compiler::typeck::refusals;
 
-import compiler::ast::{ CodeKind, LiteralKind };
+import compiler::ast::{ CodeKind, LiteralKind, ObjectForm };
 import compiler::diag::{ Applicability, Diagnostic, ErrorCode, PastedFrom, SourceSpan, Suggestion };
 import compiler::typeck::{ CompilationContext };
 import compiler::hir::{ HirLiteral, HirUndone };
 import compiler::names::{ SymbolStr };
-import compiler::types::{ InstantiatedType, OwnershipQuery, Type, TypeChecker, TypeKind, TypeRef };
+import compiler::types::{ InstantiatedType, ObjectType, OwnershipQuery, Type, TypeChecker, TypeKind, TypeRef };
 import std::collections::string::{ String };
 import std::fmt;
 
@@ -158,18 +158,14 @@ type struct BodyRefusals {
 
     /// Refuse (E0306) the `for` loop of a generic body over a value of type
     /// `looped`, written at `span`, which the bounds in scope make `Iterable`
-    /// and not an `Iterator`: no bound says the `iteration` its `iterate`
-    /// gives is one, a bound written on the projection included, so no copy
-    /// of the body answers the loop's `next`.
+    /// and not an `Iterator`, where none says that `iteration`, which its
+    /// `iterate` gives, is one: the element's type is not known.
     iterable_in_generic_body(&this, looped: TypeRef, iteration: TypeRef, span: SourceSpan) -> void {
-        mut diag: Diagnostic = Diagnostic::error(ErrorCode::E0306_TRAIT_BOUND_NOT_SATISFIED,
-            fmt::format("`%s` cannot be looped over in a generic body: a loop over a parameter bounded by `Iterable` is not supported",
-                this.ctx.type_resolver.message_display(looped)));
-        diag = diag.at_with_label(span,
-            fmt::format("the loop would drive `%s`, the iterator `iterate` returns, and a generic body does not drive an iterator it reaches through `Iterable`",
-                this.ctx.type_resolver.message_display(iteration)));
-        diag = diag.help("bound the parameter by `Iterator` and pass it the iterator, `iterate()` of the collection, or loop where the collection's type is known, outside the generic body");
-        this.ctx.emit_diagnostic(diag);
+        const shown: string = this.ctx.type_resolver.message_display(looped);
+        const driven: string = this.ctx.type_resolver.message_display(iteration);
+        this.ctx.emit_diagnostic(Diagnostic::error(ErrorCode::E0306_TRAIT_BOUND_NOT_SATISFIED, f"`{shown}` cannot be looped over here: no bound says what its elements are")
+            .at_with_label(span, f"the loop goes through `{driven}`, and no bound makes that an `Iterator`")
+            .help(f"say what it goes through in the `where` clause: `{driven}: Iterator<i32>` for elements of type `i32`, or `Iterator<T>` with a type parameter `T`"));
     }
 
     /// Warn (W0017) of the statement at `span`, which drops a value of type
@@ -248,6 +244,12 @@ type struct BodyRefusals {
         if (wanted == TypeKind::Enum && given == TypeKind::Int) {
             diag = diag.help(fmt::format("an integer is not a value of `%s`: name one of its variants", expected_name).into_raw());
         }
+        if (wanted == TypeKind::Object && given == TypeKind::Object) {
+            match (this.object_difference(this.ctx.type_arena.lookup(found).as_object(), this.ctx.type_arena.lookup(expected).as_object())) {
+                Option::Some(why) => { diag = diag.with_note(why); }
+                Option::None      => { }
+            }
+        }
         if (this.checker.changes_inner_const(found, expected)) {
             diag = diag.with_note("a read-only level is added only at the outermost `*`: below it, every level keeps its `const` as written");
         }
@@ -259,6 +261,27 @@ type struct BodyRefusals {
             Option::None          => { }
         }
         this.ctx.emit_diagnostic(diag);
+    }
+
+    /// Why an object `given` is not one `wanted`, both of traits, where the traits
+    /// or the form say it.
+    private object_difference(&this, given: ObjectType*, wanted: ObjectType*) -> Option<String> {
+        if (given.called_as().is_some() || wanted.called_as().is_some()) { return Option::None; }
+        const own: string = this.ctx.resolve_str(this.ctx.defs.leaf_of(given.trait_def).spelling());
+        const other: string = this.ctx.resolve_str(this.ctx.defs.leaf_of(wanted.trait_def).spelling());
+        if (!this.ctx.traits().object_reaches_trait(given, wanted.trait_def)) {
+            return Option::Some(f"an object becomes one of a trait that its own trait inherits, and `{own}` does not inherit `{other}`");
+        }
+        const known: [TypeRef] = this.ctx.type_resolver.object_trait_arguments(given, wanted.trait_def);
+        const is_known: boolean = known.iter().all((argument: TypeRef) -> boolean {
+            return argument.is_valid() && this.ctx.type_arena.kind_of(argument) != TypeKind::AssocProjection;
+        });
+        if (!is_known || known.length() < wanted.args.length()) {
+            return Option::Some(f"`{own}` does not say every associated type of `{other}`, so what this object gives for it is not known");
+        }
+        return if (wanted.form == ObjectForm::MutableBorrowed && given.form == ObjectForm::Borrowed) {
+            Option::Some("a `virtual &` object only reads its value")
+        } else { Option::None };
     }
 
     /// Refuse (E0200) `value`, of type `found`, as the condition of an `if`,

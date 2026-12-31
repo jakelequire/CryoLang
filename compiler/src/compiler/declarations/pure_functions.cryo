@@ -1,0 +1,110 @@
+/// What `![pure]` says of a function: that it changes only its own variables
+/// and what its `mut` parameters lead to, reads nothing that can change, and
+/// calls only functions that are pure too.
+
+namespace compiler::declarations::pure_functions;
+
+import compiler::hir::{ HirOwner };
+import compiler::names::{ DefId, SymbolStr };
+import compiler::typeck::{ CompilationContext };
+import compiler::types::{ FunctionType, OverloadId, Type, TypeArena, TypeKind, TypeRef };
+
+type struct PureFunctions {
+    /// Whether `definition` is marked `![pure]`, or implements a method that a
+    /// trait asks to be.
+    static is_pure(ctx: CompilationContext*, definition: DefId) -> boolean {
+        if (PureFunctions::is_marked(ctx, definition)) { return true; }
+        const required: DefId = PureFunctions::requirement_of(ctx, definition);
+        return required.is_valid() && PureFunctions::is_asked(ctx, required);
+    }
+
+    /// Whether every implementation of `method`, a trait's, is pure: the mark on
+    /// one with a default body says it of that body alone.
+    static is_asked(ctx: CompilationContext*, method: DefId) -> boolean {
+        return PureFunctions::is_marked(ctx, method) && match (PureFunctions::written(ctx, method)) {
+            Option::Some(owner) => { !owner.has_body() }
+            Option::None        => { false }
+        };
+    }
+
+    /// Whether a call of `definition` does nothing but give its result.  One with
+    /// type parameters of its own does what their methods do, and one that
+    /// panics for its caller, as `unwrap` does, is called for that too.
+    static only_gives(ctx: CompilationContext*, definition: DefId) -> boolean {
+        if (!PureFunctions::is_pure(ctx, definition) || ctx.decl_index.is_caller_located(definition)) { return false; }
+        const is_generic: boolean = match (PureFunctions::written(ctx, definition)) {
+            Option::Some(owner) => { match (owner.item.signature()) { Option::Some(written) => { !written.generics.is_empty() } Option::None => { false } } }
+            Option::None        => { false }
+        };
+        if (is_generic) { return false; }
+        const entry: OverloadId = ctx.decl_index.entry_of_def(definition);
+        const declared: Type* = ctx.type_arena.lookup(if (entry.is_valid()) { ctx.decl_index.entry_signature(entry) } else { TypeRef::invalid() });
+        if (declared == null || declared.kind != TypeKind::Function) { return false; }
+        const signature: FunctionType* = declared.as_function();
+        for (taken in signature.param_types.iter()) {
+            if (PureFunctions::writes_through(ctx.type_arena, taken) || PureFunctions::has_borrow_to_change(ctx.type_arena, taken)) { return false; }
+        }
+        return true;
+    }
+
+    /// Whether what an address of type `t` leads to may be changed through it.
+    static writes_through(arena: TypeArena*, t: TypeRef) -> boolean {
+        const held: Type* = arena.lookup(arena.concrete(t));
+        if (held == null) { return false; }
+        return match (held.kind) {
+            TypeKind::Pointer   => { !held.as_pointer().const_pointee }
+            TypeKind::Reference => { held.as_reference().is_mutable() }
+            TypeKind::Object    => { held.as_object().form.is_mutable() }
+            _                   => { false }
+        };
+    }
+
+    /// Whether a value of type `t`, which is no address, has a `virtual mut &`
+    /// or a `mut &` among its parts, whose value is another's.
+    static has_borrow_to_change(arena: TypeArena*, t: TypeRef) -> boolean {
+        const held: Type* = arena.lookup(arena.concrete(t));
+        return held != null && held.kind != TypeKind::Reference && held.kind != TypeKind::Object && PureFunctions::has_borrow_in(arena, t, 0);
+    }
+
+    private static has_borrow_in(arena: TypeArena*, t: TypeRef, depth: i64) -> boolean {
+        const held: Type* = arena.lookup(arena.concrete(t));
+        if (held == null || depth > 8) { return false; }
+        const parts: i64 = match (held.kind) {
+            TypeKind::Reference | TypeKind::Object => { return PureFunctions::writes_through(arena, t); }
+            TypeKind::Struct                       => { held.as_struct().fields.length() }
+            TypeKind::Tuple                        => { held.as_tuple().elements.length() }
+            _                                      => { return false; }
+        };
+        for (i in 0..parts) { if (PureFunctions::has_borrow_in(arena, arena.part_type(held, i), depth + 1)) { return true; } }
+        return false;
+    }
+
+    private static is_marked(ctx: CompilationContext*, definition: DefId) -> boolean {
+        return match (ctx.decl_index.function_effects(definition)) {
+            Option::Some(asked) => { asked.pure }
+            Option::None        => { false }
+        };
+    }
+
+    /// The method of a trait that `definition` implements; invalid where it
+    /// implements none.
+    static requirement_of(ctx: CompilationContext*, definition: DefId) -> DefId {
+        const trait_: DefId = ctx.decl_index.entry_trait(ctx.decl_index.entry_of_def(definition));
+        if (!trait_.is_valid()) { return DefId::invalid(); }
+        const (method, declaring): (Option<&HirOwner>, Option<&HirOwner>) = (PureFunctions::written(ctx, definition), PureFunctions::written(ctx, trait_));
+        if (method.is_none() || declaring.is_none()) { return DefId::invalid(); }
+        const name: SymbolStr = method.unwrap().item.name;
+        for (member in declaring.unwrap().item.members().iter()) {
+            const required: &HirOwner = ctx.program.owner(member);
+            if (required.item.name == name) { return required.item.definition; }
+        }
+        return DefId::invalid();
+    }
+
+    private static written(ctx: CompilationContext*, definition: DefId) -> Option<&HirOwner> {
+        return match (ctx.program.owner_of(ctx.defs.table_key(definition))) {
+            Option::Some(id) => { Option::Some(ctx.program.owner(id)) }
+            Option::None     => { Option::None }
+        };
+    }
+}

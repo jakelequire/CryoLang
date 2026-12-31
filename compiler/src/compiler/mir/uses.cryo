@@ -12,7 +12,7 @@ import compiler::diag::{ CheckAround, SourceSpan };
 import compiler::ast::{ DeclarationNode, Directive, DirectiveNode, FunctionDecl, TraitDecl };
 import compiler::hir::{ OwnerId };
 import compiler::mir::{
-    InstanceRefusals, MirAggregateKind, MirBlock, MirBody, MirCallee, MirConstantValue, MirFunction, MirInstance, MirInstances, MirOperand, MirOperands,
+    InstanceRefusals, MirAggregateKind, MirBlock, MirBody, MirCallee, MirConstantValue, MirFunction, MirInstance, MirInstances, MirOperand, MirOperands, MirPlace,
     MirRvalue, MirStatementKind, MirTerminatorKind, ObjectTable, TableMethod,
 };
 import compiler::types::{ ConstantTable, ConstantUses, FunctionType, HeadTerms, ObjectType, OverloadId, TraitImplHead, TypeArena, TypeKind, TypeRef };
@@ -151,11 +151,7 @@ implement enum UnnamedUse {
                 UnnamedUse::find_tables(instance, &body.blocks[b].statements[s].kind.operands(), found);
                 match (&body.blocks[b].statements[s].kind) {
                     MirStatementKind::Assign(place, MirRvalue::Convert(value, written)) => {
-                        mut from: TypeRef = instance.type_of_operand(&value);
-                        for (step in instance.conversions(written, from, instance.type_of_place(&place))) {
-                            if (step.conversion == Conversion::Object) { found.push(UnnamedUse::Table(instance.ctx.type_arena.pointee_of(from), step.gives)); }
-                            from = step.gives;
-                        }
+                        UnnamedUse::find_made(instance, &value, written, &place, found);
                     }
                     _ => { }
                 }
@@ -166,6 +162,15 @@ implement enum UnnamedUse {
             }
         }
         for (mut i: i64 = 0; i < instance.lambda_count(); i++) { UnnamedUse::find(instance.lambda(i), found); }
+    }
+
+    /// Add the table of the trait object that `value` is made in `place`.
+    static find_made(instance: MirInstance*, value: &MirOperand, written: Conversion, place: &MirPlace, found: mut &[UnnamedUse]) -> void {
+        mut from: TypeRef = instance.type_of_operand(value);
+        for (step in instance.conversions(written, from, instance.type_of_place(place))) {
+            if (step.conversion == Conversion::Object && instance.ctx.type_arena.kind_of(from) != TypeKind::Object) { found.push(UnnamedUse::Table(instance.ctx.type_arena.pointee_of(from), step.gives)); }
+            from = step.gives;
+        }
     }
 
     /// Add the tables the constants among `read` lead to.
@@ -296,6 +301,7 @@ implement struct MirInstances {
     /// Ask for what `instance` and the lambdas written in it use that no
     /// instruction names.
     ask_for_uses(mut &this, instance: MirInstance*) -> void {
+        this.pure_calls.note(instance);
         const uses: [UnnamedUse] = UnnamedUse::of(instance);
         for (mut i: i64 = 0; i < uses.length(); i++) {
             match (uses[i]) {
@@ -315,20 +321,20 @@ implement struct MirInstances {
             this.place_called_table(this.ctx.object_table_symbol(object, value), this.ctx.type_arena.concrete(value));
             return;
         }
-        const traits: [DefId] = this.ctx.declared.object_table_traits(held.trait_def);
         mut methods: [TableMethod] = [];
-        for (mut t: i64 = 0; t < traits.length(); t++) {
-            const arguments: [TypeRef] = this.ctx.type_resolver.recorded_arguments_to(held.trait_def, &held.args, value, traits[t]);
-            const declared: TraitDecl* = this.ctx.declared.get_trait_decl(traits[t]);
+        for (part in this.ctx.declared.object_table_parts(held.trait_def)) {
+            const declaring: DefId = part.trait_def;
+            const arguments: [TypeRef] = this.ctx.type_resolver.recorded_arguments_to(held.trait_def, &held.args, value, declaring);
+            const declared: TraitDecl* = this.ctx.declared.get_trait_decl(declaring);
             for (mut m: i64 = 0; m < declared.methods.length(); m++) {
                 const method: FunctionDecl* = DeclarationNode::fn_of(declared.methods[m].in_any());
-                const definition: DefId = this.ctx.declared.trait_item_definition(traits[t], m);
+                const definition: DefId = this.ctx.declared.trait_item_definition(declaring, m);
                 const is_located: boolean = this.ctx.decl_index.is_caller_located(definition);
-                if (this.ctx.type_resolver.recorded_trait(traits[t]).outside_tables.contains(&method.name.spelling(declared.methods[m].pass_in(this.ctx.declared.pass_of(traits[t]))))) {
+                if (this.ctx.type_resolver.recorded_trait(declaring).outside_tables.contains(&method.name.spelling(declared.methods[m].pass_in(this.ctx.declared.pass_of(declaring))))) {
                     methods.push(TableMethod { entry: OverloadId::invalid(), is_located: is_located });
                     continue;
                 }
-                if (this.functions.is_future_of(traits[t], value)) {
+                if (this.functions.is_future_of(declaring, value)) {
                     methods.push(TableMethod { entry: this.entry_of_poll(value), is_located: is_located });
                     continue;
                 }
@@ -342,12 +348,13 @@ implement struct MirInstances {
                 }
             }
         }
+        this.pure_calls.note_table(value, object, &methods);
         this.ask_for_release(value);
         const arguments: [TypeRef] = this.ctx.type_resolver.recorded_arguments_to(held.trait_def, &held.args, value, held.trait_def);
         match (this.functions.implementation(held.trait_def, value, &arguments)) {
             Option::Some(by) => {
                 const table: ObjectTable = ObjectTable {
-                    symbol: this.ctx.object_table_symbol(object, value), trait_: held.trait_def, owner: value, methods: methods, is_instance: by.is_copied,
+                    symbol: this.ctx.object_table_symbol(object, value), trait_: held.trait_def, arguments: held.args.clone(), owner: value, methods: methods, is_instance: by.is_copied,
                 };
                 this.place_table(table, &by);
             }

@@ -13,7 +13,9 @@ import compiler::diag::{ SourceSpan };
 import compiler::typeck::{ CompilationContext };
 import compiler::interpret::{ Machine, MachineArgument, MirInterpreter, ProcessEnding, Scalar, Stop, StopKind };
 import compiler::thir::{ IntegerKind };
-import compiler::types::{ TypeRef };
+import compiler::modules::{ ModuleGraph };
+import compiler::names::{ DefId };
+import compiler::types::{ DeclarationIndex, TypeRef };
 import std::collections::str::{ Str };
 import std::collections::string::{ String };
 import std::core::{ Pair };
@@ -168,6 +170,34 @@ implement struct MirInterpreter {
     abort(mut &this, span: SourceSpan) -> Result<Option<Scalar>, Stop> {
         this.handled(libc::SIGABRT)?;
         return Result::Err(Stop::process(ProcessEnding::Abort, span));
+    }
+
+    /// Call each function marked `![constructor]`, module after module, and have each
+    /// marked `![destructor]` called at the program's end from when its module's
+    /// turn comes: one that panics leaves out those of the modules after it.
+    call_before_main(mut &this, span: SourceSpan) -> Result<(), Stop> {
+        const index: DeclarationIndex* = this.machine.ctx.decl_index;
+        mut kept: i64 = 0;
+        for (called in index.constructors.iter()) {
+            for (; kept < index.destructors.length() && this.place_of(index.destructors[kept]) <= this.place_of(called); kept++) { this.keep_destructor(index.destructors[kept]); }
+            this.call_value(this.pointer_to(called), &[], this.machine.ctx.type_arena.get_void(), span)?;
+        }
+        for (; kept < index.destructors.length(); kept++) { this.keep_destructor(index.destructors[kept]); }
+        return Result::Ok(());
+    }
+
+    private keep_destructor(mut &this, called: DefId) -> void {
+        this.machine.process.at_exit.push(AtExit { function: this.pointer_to(called), argument: Option::None });
+    }
+
+    private pointer_to(mut &this, called: DefId) -> Scalar {
+        return Scalar::Pointer(this.machine.function_address(this.machine.ctx.decl_index.entry_of_def(called)));
+    }
+
+    /// Where the module of `definition` is among the program's: after those it uses.
+    private place_of(&this, definition: DefId) -> i64 {
+        const graph: ModuleGraph* = this.machine.ctx.module_graph;
+        return graph.order_position(graph.find_module_index(this.machine.ctx.names.declaring_module(definition)));
     }
 
     /// Call what the program gave `atexit`, the last first, each once: the

@@ -11,7 +11,7 @@ namespace compiler::typeck::calls;
 import compiler::ast::{ LiteralKind, Visibility };
 import compiler::diag::{ Diagnostic, DiagnosticSnapshot, ErrorCode, SourceSpan };
 import compiler::hir::{
-    HirExpression, HirExpressionId, HirExpressionKind, HirItemKind, HirOrigin, HirOwner, HirPath, HirPatternKind, HirSignature, HirStatementKind,
+    HirExpression, HirExpressionId, HirExpressionKind, HirItemKind, HirLocal, HirOrigin, HirOwner, HirPath, HirPatternKind, HirSignature, HirStatementKind,
 };
 import compiler::types::{ AssociatedType, DeclarationIndex, FunctionType, OverloadId, RefMutability, Type, TypeArena, TypeKind, TypeRef };
 import compiler::names::{ DefId, LangItem, ResBase };
@@ -46,10 +46,15 @@ implement struct BodyChecker {
         if (!path.relative.is_empty() || !declared.func_type_of_def(definition).is_valid()) { return Option::None; }
         // One that `$` inserts is that one, whatever others have its name.
         const only: Option<OverloadId> = match (path.inserted) { Option::Some(run) => { this.function_given(run) } Option::None => { Option::None } };
-        mut named: NamedFunction = NamedFunction {
-            definition: definition, entries: match (only) { Option::Some(entry) => { [entry] } Option::None => { declared.family_entries_of_def(definition) } }, signatures: [],
-            is_generic: !path.arguments.is_empty(),
-        };
+        const entries: [OverloadId] = match (only) { Option::Some(entry) => { [entry] } Option::None => { declared.family_entries_of_def(definition) } };
+        return Option::Some(this.function_of(definition, entries, !path.arguments.is_empty()));
+    }
+
+    /// The function `definition`, of which `entries` are meant; `is_generic`
+    /// says that type arguments are written for it.
+    private function_of(&this, definition: DefId, entries: [OverloadId], is_generic: boolean) -> NamedFunction {
+        const declared: DeclarationIndex* = this.ctx.decl_index;
+        mut named: NamedFunction = NamedFunction { definition: definition, entries: entries, signatures: [], is_generic: is_generic };
         for (mut i: i64 = 0; i < named.entries.length(); i++) {
             const signature: TypeRef = declared.entry_signature(named.entries[i]);
             named.signatures.push(signature);
@@ -57,7 +62,7 @@ implement struct BodyChecker {
             if (this.ctx.type_arena.contains_generic_param(signature)
                     || this.has_type_parameters(named.entries[i])) { named.is_generic = true; }
         }
-        return Option::Some(named);
+        return named;
     }
 
     /// Whether the function `entry` declares type parameters.
@@ -269,6 +274,19 @@ implement struct BodyChecker {
     /// Check the call `id` of `callee` with `arguments`, where a value of
     /// type `expected` is expected.
     call(mut &this, id: HirExpressionId, callee: HirExpressionId, arguments: &[HirExpressionId], expected: TypeRef) -> TypeRef {
+        const given: TypeRef = this.call_as_written(id, callee, arguments, expected);
+        if (given.is_valid() && this.gives_names(arguments)) {
+            const called: string = match (&this.owner.expression(callee).kind) {
+                HirExpressionKind::Path(path)   => { this.path_text(&path) }
+                HirExpressionKind::Local(local) => { this.ctx.resolve_str(this.owner.local(local).name) }
+                _                               => { "" }
+            };
+            if (this.refuse_unplaced_names(id, arguments, called)) { return TypeRef::invalid(); }
+        }
+        return given;
+    }
+
+    private call_as_written(mut &this, id: HirExpressionId, callee: HirExpressionId, arguments: &[HirExpressionId], expected: TypeRef) -> TypeRef {
         mut called: string = "the called function value";
         mut is_computed: boolean = false;
         match (&this.owner.expression(callee).kind) {
@@ -287,13 +305,14 @@ implement struct BodyChecker {
                 const meant: Option<NamedFunction> = if (this.pieces.contains(&id)) { this.pieces_builder(&path) } else { this.named_function(&path) };
                 match (meant) {
                     Option::Some(named) => {
-                        if (named.is_generic) {
-                            match (this.call_of_family(id, callee, &path, &named, arguments, expected)) {
-                                Option::Some(given) => { return given; }
-                                Option::None        => { }
+                        if (!this.gives_names(arguments)) { return this.call_of_named(id, callee, &path, &named, arguments, expected); }
+                        return match (this.in_order_of_function(id, arguments, &named, this.path_text(&path))) {
+                            Option::Some(in_order) => {
+                                const taking: NamedFunction = this.function_of(named.definition, this.taking_names(id, named.entries.clone()), !path.arguments.is_empty());
+                                this.call_of_named(id, callee, &path, &taking, &in_order, expected)
                             }
-                        }
-                        return this.call_of_function(id, callee, &path, &named, arguments);
+                            Option::None           => { TypeRef::invalid() }
+                        };
                     }
                     Option::None        => { }
                 }
@@ -319,6 +338,19 @@ implement struct BodyChecker {
             _ => { is_computed = true; }
         }
         return this.call_of_value(id, callee, called, is_computed, arguments, expected);
+    }
+
+    /// Check the call `id` by `callee` of the function `named`, whose arguments
+    /// are in the order of its parameters.
+    private call_of_named(mut &this, id: HirExpressionId, callee: HirExpressionId, path: &HirPath, named: &NamedFunction, arguments: &[HirExpressionId],
+                          expected: TypeRef) -> TypeRef {
+        if (named.is_generic) {
+            match (this.call_of_family(id, callee, path, named, arguments, expected)) {
+                Option::Some(given) => { return given; }
+                Option::None        => { }
+            }
+        }
+        return this.call_of_function(id, callee, path, named, arguments);
     }
 
     /// Check the call `id` of the value `callee`, shown as `called`, with
@@ -712,10 +744,22 @@ implement struct BodyChecker {
         };
     }
 
+    /// The parameter at `position`, which `argument` is given for, as a refusal
+    /// says it.
+    place_of_argument(&this, argument: HirExpressionId, position: i64) -> ArgumentPlace {
+        return match (this.results.named_parameters.get(&argument.index)) {
+            Option::Some(parameter) => {
+                const declared: &HirLocal = this.program.owner(parameter.owner).local(parameter.local);
+                ArgumentPlace::Named(this.ctx.resolve_str(declared.name), declared.span)
+            }
+            Option::None            => { ArgumentPlace::InOrder(position) }
+        };
+    }
+
     /// Hold each argument, of the type `given`, to the parameter it is
     /// passed for.
     give_arguments(mut &this, arguments: &[HirExpressionId], given: &[TypeRef], wanted: &[TypeRef]) -> void {
-        for (mut i: i64 = 0; i < wanted.length(); i++) { this.give_argument(&ArgumentPlace::InOrder(i), arguments[i], given[i], wanted[i]); }
+        for (mut i: i64 = 0; i < wanted.length(); i++) { this.give_argument(&this.place_of_argument(arguments[i], i), arguments[i], given[i], wanted[i]); }
     }
 
     /// Make each argument, of the type `given`, what the parameter that is
@@ -724,7 +768,7 @@ implement struct BodyChecker {
         for (mut i: i64 = 0; i < wanted.length(); i++) {
             if (!given[i].is_valid()) { continue; }
             const passed: TypeRef = this.borrowed_as(arguments[i], given[i], wanted[i]);
-            if (passed.is_valid() && passed != wanted[i]) { this.settle(arguments[i], &this.taken_as(&ArgumentPlace::InOrder(i), arguments[i], passed, wanted[i])); }
+            if (passed.is_valid() && passed != wanted[i]) { this.settle(arguments[i], &this.taken_as(&this.place_of_argument(arguments[i], i), arguments[i], passed, wanted[i])); }
         }
     }
 

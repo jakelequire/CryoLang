@@ -169,7 +169,23 @@ implement struct NameResolver {
         }
         this.ctx.resolutions.defer(outside);
         const taken: CodeAnnotation* = this.code_pasted(node.callee);
-        if (taken != null && taken.kind.takes_values()) { this.refuse_values_given(node.callee, taken, arguments.length(), e.span); }
+        if (taken == null || !taken.kind.takes_values()) { return; }
+        this.refuse_values_given(node.callee, taken, arguments.length(), e.span);
+        this.refuse_values_named(node.callee, arguments);
+    }
+
+    /// Refuse the values among `arguments`, given to the block `inserted`, that
+    /// are given by name: whoever writes the block names them.
+    private refuse_values_named(&this, inserted: ExpressionNode*, arguments: &[ExpressionNode*]) -> void {
+        for (argument in arguments.iterate_references()) {
+            match (argument.kind) {
+                ExprKind::NamedArgument(named) => {
+                    this.ctx.diagnostics.emit(Diagnostic::arguments_without_names(ExpressionNode::spell(inserted, this.resolver.intern_table), named.name_span));
+                    this.ctx.resolutions.refuse(this.pass.of(inserted.id));
+                }
+                _                              => { }
+            }
+        }
     }
 
     /// Whether the call of `member` may be a question about a type, which is
@@ -312,11 +328,6 @@ implement struct NameResolver {
         }
         for (mut i: i64 = 0; i < arguments.length(); i++) {
             match (arguments[i].kind) {
-                ExprKind::NamedArgument(named) => {
-                    mut d: Diagnostic = Diagnostic::error(ErrorCode::E0111_INVALID_SYNTAX, "only a macro is given an argument by name");
-                    d = d.at_with_label(named.name_span, "the callee is no macro");
-                    this.ctx.diagnostics.emit(d.help("write the value alone, in the place of its parameter"));
-                }
                 ExprKind::Code(code) if (NameResolver::is_only_a_macros(code, may_ask)) => {
                     const what: string = if (code.lists_parameters) { "a block that names its values" } else { code.what() };
                     mut d: Diagnostic = Diagnostic::error(ErrorCode::E0111_INVALID_SYNTAX, f"only a macro is given {what}");
@@ -342,9 +353,8 @@ implement struct NameResolver {
     private is_given_as_a_macro(&this, arguments: &[ExpressionNode*], may_ask: boolean) -> boolean {
         for (mut i: i64 = 0; i < arguments.length(); i++) {
             const is_only_a_macros: boolean = match (arguments[i].kind) {
-                ExprKind::NamedArgument(_) => { true }
-                ExprKind::Code(code)       => { NameResolver::is_only_a_macros(code, may_ask) }
-                _                          => { false }
+                ExprKind::Code(code) => { NameResolver::is_only_a_macros(code, may_ask) }
+                _                    => { false }
             };
             if (is_only_a_macros) { return true; }
         }
@@ -381,6 +391,15 @@ implement struct NameResolver {
     /// Resolve the names in the call `e` of a function that asks `question` of
     /// the one type, or the text, it is given.
     private walk_code_question(mut &this, e: ExpressionNode*, node: CallExpr*, question: CodeQuestion, arguments: &[ExpressionNode*]) -> void {
+        for (argument in arguments.iterate_references()) {
+            match (argument.kind) {
+                ExprKind::NamedArgument(named) => {
+                    this.refuse_code_question(e, node, arguments, &Diagnostic::arguments_without_names(question.name(), named.name_span));
+                    return;
+                }
+                _                              => { }
+            }
+        }
         match (question) {
             // The parser has counted what it is given.
             CodeQuestion::Parse(_) => {
@@ -1553,8 +1572,9 @@ implement struct NameResolver {
     walk_function_argument(mut &this, argument: ExpressionNode*, reported: boolean) -> void {
         match (argument.kind) {
             ExprKind::NamedArgument(named) => {
-                this.ctx.resolutions.refuse(this.pass.of(argument.id));
-                this.walk_function_argument(named.value, true);
+                if (reported) { this.ctx.resolutions.refuse(this.pass.of(argument.id)); }
+                this.walk_inserted_name(named.name.inserted(this.pass), NameOwner::BeforeIt);
+                this.walk_function_argument(named.value, reported);
             }
             ExprKind::Code(code) if (NameResolver::is_only_a_macros(code, false)) => {
                 this.ctx.resolutions.refuse(this.pass.of(argument.id));
