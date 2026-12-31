@@ -24,6 +24,8 @@ Statement          ::= VarDecl | FunctionDecl | MacroDecl
                      | Match | StaticMatch
                      | "break" ";" | "continue" ";" | Return
                      | "unsafe" Block | AsmBlock | Block | Expr ";"
+                     | "with_allocator" "(" Expr ")" Block
+                       (* the word is a name everywhere else *)
 
 Block              ::= "{" Statement* "}"
 ValueBlock         ::= "{" Statement* Expr? "}"

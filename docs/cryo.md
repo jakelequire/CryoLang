@@ -7307,6 +7307,60 @@ function main() -> i32 {
 
 The compiler's own AST nodes are allocated this way: each node struct implements `Allocate` over the arena it reclaims at each target boundary. A generic type's implementation (`implement<T> trait Allocate for struct Cell<T>`) serves each instance's `new` and `delete`. `new Cell<i32> { .. }` allocates the instance `Cell<i32>`, and `new Cell { .. }` written without arguments allocates the instance the literal `Cell { .. }` would be: the one the expected pointer's pointee names, or else the one its field values bind. An implementation for any other type, an enum or a primitive, is refused (`E0312`), since `new` of such a type never calls one. An implementation is checked against the trait as any is ([section 10.2](#102-implementing-a-trait)): an `allocate` written with other parameters, another return type or a receiver is refused (`E0312`), and `release` may be left out, since its default does nothing.
 
+**Taking it from an allocator for a while (`with_allocator`).** Every `new` written in a `with_allocator` block takes its storage from the block's allocator, any value whose type implements `Allocator`. An `Arena` is the usual one: a graph of nodes is built with plain `new`, used, and released whole when the arena is.
+
+```cryo
+import std::alloc::arena::{ Arena };
+import std::fmt::{ println };
+
+type struct Node {
+    value: i64;
+    next:  Node*;
+}
+
+function sum_of_squares(count: i64) -> i64 {
+    mut arena: Arena = Arena::new();
+    mut total: i64 = 0;
+    with_allocator(arena) {
+        mut head: Node* = null;
+        for (i in 0..count) { head = new Node { value: i * i, next: head }; }
+        while (head != null) {
+            total += head.value;
+            head = head.next;
+        }
+    }
+    return total;                  // the arena releases every node here
+}
+
+function main() -> i32 {
+    println(f"{sum_of_squares(4)}");   // 14
+    return 0;
+}
+```
+
+- **What it reaches.** The `new` and the `delete` written between the braces, those of closures and macros declared there, and those of a block given there to a macro. A function called from the block, and the code of a macro declared elsewhere, allocate as they always do. In a block within a block the inner allocator serves. Collections and `Box` take their allocator as a type argument, and are not changed by it.
+- **`delete`.** In the block, `delete p` runs the value's `Drop` as anywhere, and gives the storage back to the block's allocator. So a value made outside the block is deleted outside it. What the block makes and does not delete is not dropped: its storage goes when the allocator lets it go.
+- **A type with its own storage.** `new` of a type that implements `Allocate` asks that implementation, in the block too.
+- **What is made in the block stays there** (`E0455`). Its storage may be gone once the block ends, so the pointer may not be assigned to a place that outlives the block, returned, or given to a call beside a `mut` reference to such a place that could keep it. The same holds for a pointer into it, for what holds it, and for what a closure of the block makes. What it holds may be copied out, as `total` is above, and a pointer to something made elsewhere may be handed on. What a function called from the block does with a pointer it is given is that function's own affair, as for any raw pointer.
+- **The allocator** is lent to the block, so it is a place that can be written: `with_allocator(arena)` of a `const` is refused (`E0250`), a value that nothing names is (`E0460`), and so is one whose type is no `Allocator` (`E0306`). As for any borrow, no `await` may be written in the block (`E0455`). A `new` whose allocator returns an error panics.
+
+`with_allocator` is a name everywhere else: only where `(...) {` follows it at the start of a statement does it open a block.
+
+```cryo
+import std::alloc::arena::{ Arena };
+
+type struct Node { value: i64; }
+
+function kept() -> Node* {
+    mut arena: Arena = Arena::new();
+    mut last: Node* = null;
+    with_allocator(arena) {
+        last = new Node { value: 1 };   // error[E0455]: what `new` makes in a `with_allocator` block cannot leave the block
+    }
+    return last;
+}
+```
+
 **Higher level (`Box<T>` and the collections).** Prefer `Box<T>` over raw `malloc` for owning a single heap value, and prefer `Array<T>` / `String` / `HashMap<K, V>` over manual allocation for collections. They handle reservation, growth, and cleanup, and they implement `Drop`.
 
 ### 14.3 Null

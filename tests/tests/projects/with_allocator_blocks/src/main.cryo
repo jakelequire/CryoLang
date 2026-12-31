@@ -1,0 +1,208 @@
+namespace Main;
+
+import std::alloc::allocator::{ Allocator };
+import std::alloc::arena::{ Arena };
+import std::alloc::layout::{ Layout };
+import std::collections::hashmap::{ HashMap };
+import std::collections::string::{ String };
+import std::core::allocator::{ AllocationError };
+import std::core::ops::{ Allocate };
+import std::core::pointer::{ NonNull };
+import std::core::result::{ Result };
+import std::fmt::{ println };
+
+type struct Node {
+    value: i64;
+    next:  Node*;
+}
+
+type struct Loud {
+    id: i32;
+}
+
+implement trait Drop for struct Loud {
+    drop(mut &this) -> void { println(f"dropped {this.id}"); }
+}
+
+type enum Shape {
+    Dot;
+    Line(i64);
+}
+
+type struct Word {
+    text:  String;
+    count: i64;
+}
+
+type struct Cell {
+    word: Word*;
+    next: Cell*;
+}
+
+type struct Tree<T> {
+    value: T;
+    left:  Tree<T>*;
+}
+
+/// Counts what it is asked for, and the bytes it is given back.
+type struct Counting {
+    given: i64;
+    taken: i64;
+    arena: Arena;
+}
+
+implement trait Allocator for struct Counting {
+    allocate(mut &this, layout: Layout) -> Result<NonNull<u8>, AllocationError> {
+        this.given += 1;
+        return this.arena.allocate(layout);
+    }
+
+    deallocate(mut &this, pointer: NonNull<u8>, layout: Layout) -> void { this.taken += layout.size() as i64; }
+}
+
+mut g_storage: [u64; 8] = [0; 8];
+
+/// Has storage of its own, wherever it is made.
+type struct Own {
+    value: i32;
+}
+
+implement trait Allocate for struct Own {
+    static allocate(size: u64, align: u64) -> mut void* {
+        println("own storage");
+        return &g_storage[0] as mut void*;
+    }
+}
+
+macro loud(id: i32) { new Loud { id: id } }
+macro run(body: #block) { $body; }
+
+function chain<A>(allocator: mut &A, count: i64) -> i64
+where A: Allocator {
+    mut total: i64 = 0;
+    with_allocator(allocator) {
+        mut head: Node* = null;
+        for (i in 0..count) { head = new Node { value: i, next: head }; }
+        while (head != null) {
+            total += head.value;
+            head = head.next;
+        }
+    }
+    return total;
+}
+
+/// What it gives was made outside the block, and only held by what is made in it.
+function longest(words: &[Word*]) -> Word* {
+    mut arena: Arena = Arena::new();
+    mut best: Word* = null;
+    with_allocator(arena) {
+        mut cells: Cell* = null;
+        for (word in words.iter()) { cells = new Cell { word: word, next: cells }; }
+        while (cells != null) {
+            if (best == null || cells.word.count > best.count) { best = cells.word; }
+            cells = cells.next;
+        }
+    }
+    return best;
+}
+
+/// What is copied out of the block stays.
+function counted(count: i64) -> String {
+    mut arena: Arena = Arena::new();
+    mut out: String = String::new();
+    with_allocator(arena) {
+        for (i in 0..count) {
+            const word: mut Word* = new Word { text: String::from("w"), count: i };
+            word.count += 1;
+            out.append(&word.text);
+            out.append(f"{word.count}");
+            delete word;
+        }
+    }
+    return out;
+}
+
+function deep<T, A>(mut allocator: A, value: T) -> T
+where T: Copy, A: Allocator {
+    mut result: Option<T> = Option::None;
+    with_allocator(allocator) {
+        const below: Tree<T>* = new Tree<T> { value: value, left: null };
+        const above: Tree<T>* = new Tree<T> { value: value, left: below };
+        result = Option::Some(above.left.value);
+    }
+    return result.unwrap();
+}
+
+function left_early(stop: i64) -> i64 {
+    mut arena: Arena = Arena::new();
+    for (i in 0..10) {
+        with_allocator(arena) {
+            const node: Node* = new Node { value: i, next: null };
+            if (node.value < stop) { continue; }
+            return node.value * 100;
+        }
+    }
+    return 0;
+}
+
+/// The code of a macro declared in the block is written in it; that of one declared
+/// before the block is not.
+function of_local_macros() -> void {
+    mut counting: Counting = Counting { given: 0, taken: 0, arena: Arena::new() };
+    macro before(id: i32) { new Loud { id: id } }
+    with_allocator(counting) {
+        macro within(id: i32) { new Loud { id: id } }
+        const made: Loud* = within!(5);
+        const make = (id: i32) -> Loud* { return within!(id); };
+        const more: Loud* = make(6);
+        println(f"{made.id} {more.id} {counting.given}");
+        delete made;
+    }
+    const plain: Loud* = before!(7);
+    delete plain;
+    println(f"asked {counting.given}, given back {counting.taken}");
+}
+
+function main() -> i32 {
+    of_local_macros();
+    mut counting: Counting = Counting { given: 0, taken: 0, arena: Arena::new() };
+    println(f"{chain(&counting, 5)} {counting.given}");
+    with_allocator(counting) {
+        const plain: Loud* = new Loud { id: 1 };
+        const line: Shape* = new Shape::Line(4);
+        const numbers: mut i64* = new i64[4];
+        numbers[3] = 40;
+        match (*line) {
+            Shape::Line(length) => { println(f"{length} {numbers[3]}"); }
+            Shape::Dot          => { }
+        }
+        delete plain;
+        run!({ const pasted: Loud* = new Loud { id: 2 }; delete pasted; });
+        const make = (id: i32) -> Loud* { return new Loud { id: id }; };
+        const made: Loud* = make(3);
+        delete made;
+        const own: Own* = new Own { value: 7 };
+        println(f"{own.value}");
+        mut seen: HashMap<i64, Shape*> = HashMap::new();
+        seen.insert(1, line);
+        println(f"{seen.length()}");
+        mut inner: Arena = Arena::new();
+        with_allocator(inner) {
+            const within: Node* = new Node { value: 9, next: null };
+            println(f"{within.value}");
+        }
+    }
+    println(f"asked {counting.given}, given back {counting.taken}");
+
+    const outside: Loud* = loud!(4);
+    delete outside;
+    const with_allocator: i32 = 3;
+    println(f"{with_allocator} {counting.given}");
+
+    const first: Word* = new Word { text: String::from("a"), count: 3 };
+    const second: Word* = new Word { text: String::from("b"), count: 7 };
+    println(f"{longest(&[first, second]).text} {counted(3)} {deep(Arena::new(), 5)} {left_early(3)}");
+    delete first;
+    delete second;
+    return 0;
+}
