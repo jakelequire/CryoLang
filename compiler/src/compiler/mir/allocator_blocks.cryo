@@ -1,0 +1,325 @@
+/// What `new` makes in a `with_allocator` block stays in the block: its storage
+/// is the allocator's, which is only lent until the block ends.  Followed
+/// through the names, the places and the calls it is given to; what a function
+/// that is called does with it is not looked at.
+
+namespace compiler::mir::allocator_blocks;
+
+import compiler::diag::{ Diagnostic, ErrorCode, SourceSpan };
+import compiler::thir::{ BodyOwner, ExpressionId, LocalId, LocalKind, PatternId, ScopeId, ThirBody, ThirBlock, ThirExpressionKind, ThirPatternKind, ThirStatementKind };
+import compiler::typeck::{ CompilationContext };
+import compiler::types::{ OwnershipQuery, TypeKind, TypeRef };
+
+/// A `new` that a block's allocator gives the storage of.
+type struct MadeInBlock {
+    /// The `new`, or the closure written in the block that has it.
+    made:      ExpressionId;
+    span:      SourceSpan;
+    allocated: TypeRef;
+    /// The type of that closure; invalid for a `new`.
+    closure:   TypeRef;
+    /// The scope that ends with the block.
+    ends:      ScopeId;
+}
+
+type struct AllocatorBlocks {
+    private ctx:     mut CompilationContext*;
+    private source:  ThirBody*;
+    private refused: mut &[Diagnostic];
+    private news:    [MadeInBlock];
+    /// By local, the positions in `news` of what it may hold.
+    private held:    [[i64]];
+    /// By local, the value it was declared with.
+    private given:   [Option<ExpressionId>];
+    /// Whether another local was found to hold one in this pass.
+    private grew:    boolean;
+    /// Whether what leaves its block is refused in this pass.
+    private refuses: boolean;
+    private told:    [i64];
+
+    /// Add to `refused` what leaves its block in `source`.
+    static check(ctx: mut CompilationContext*, source: ThirBody*, refused: mut &[Diagnostic]) -> void {
+        mut blocks: AllocatorBlocks = AllocatorBlocks {
+            ctx: ctx, source: source, refused: refused, news: [], held: [], given: [], grew: true, refuses: false, told: [],
+        };
+        blocks.find_news();
+        if (blocks.news.is_empty()) { return; }
+        for (_ in 0..source.locals.length()) {
+            blocks.held.push([]);
+            blocks.given.push(Option::None);
+        }
+        blocks.name_values();
+        while (blocks.grew) {
+            blocks.grew = false;
+            blocks.follow();
+        }
+        blocks.refuses = true;
+        blocks.follow();
+    }
+
+    private find_news(mut &this) -> void {
+        for (mut i: i64 = 0; i < this.source.expressions.length(); i++) {
+            match (&this.source.expressions[i].kind) {
+                ThirExpressionKind::New(made) => {
+                    match (this.lending_scope(made.allocator)) {
+                        Option::Some(ends) => { this.news.push(MadeInBlock { made: ExpressionId { index: i as u32 }, span: this.source.expressions[i].span, allocated: made.allocated, closure: TypeRef::invalid(), ends: ends }); }
+                        Option::None       => { }
+                    }
+                }
+                ThirExpressionKind::Closure(captures) => {
+                    for (capture in captures.iterate_references()) {
+                        match (this.lending_scope(Option::Some(*capture))) {
+                            Option::Some(ends) => { this.closure_news(ExpressionId { index: i as u32 }, this.source.expressions[i].value_type, this.source, ends); }
+                            Option::None       => { }
+                        }
+                    }
+                }
+                _                             => { }
+            }
+        }
+    }
+
+    /// Add each `new` of the closure `made`, whose type is `closure`, and of
+    /// those in it, that asks an allocator it captures: what a call of it gives
+    /// may be one.
+    private closure_news(mut &this, made: ExpressionId, closure: TypeRef, around: ThirBody*, ends: ScopeId) -> void {
+        for (body in around.closures.iterate_references()) {
+            match (body.owner) {
+                BodyOwner::Closure(ty) if (ty == closure) => { this.captured_news(made, closure, body, ends); }
+                _                                         => { }
+            }
+        }
+    }
+
+    private captured_news(mut &this, made: ExpressionId, closure: TypeRef, body: ThirBody*, ends: ScopeId) -> void {
+        for (expression in body.expressions.iterate_references()) {
+            match (&expression.kind) {
+                ThirExpressionKind::New(inside) if (inside.allocator.is_some() && AllocatorBlocks::lent_in(body, inside.allocator.unwrap()).is_none()) => {
+                    this.news.push(MadeInBlock { made: made, span: expression.span, allocated: inside.allocated, closure: closure, ends: ends });
+                }
+                _ => { }
+            }
+        }
+        for (inner in body.closures.iterate_references()) { this.captured_news(made, closure, inner, ends); }
+    }
+
+    /// The scope of the local that `lent` reads; none in a closure, which
+    /// captures it and so stays in the block itself.
+    private lending_scope(&this, lent: Option<ExpressionId>) -> Option<ScopeId> {
+        return Option::Some(this.source.local(AllocatorBlocks::lent_in(this.source, lent?)?).scope);
+    }
+
+    /// The local of `body` that lends an allocator to a block, where `lent` reads one.
+    private static lent_in(body: ThirBody*, lent: ExpressionId) -> Option<LocalId> {
+        return match (&body.expression(lent).kind) {
+            ThirExpressionKind::Local(name) if (body.local(name).kind == LocalKind::Allocator) => { Option::Some(name) }
+            ThirExpressionKind::Copy(place) | ThirExpressionKind::Move(place)
+            | ThirExpressionKind::Borrow(place, _) | ThirExpressionKind::Dereference(place, _) => { AllocatorBlocks::lent_in(body, place) }
+            _                                                                                  => { Option::None }
+        };
+    }
+
+    /// Find what each name is declared with.
+    private name_values(mut &this) -> void {
+        for (mut i: i64 = 0; i < this.source.expressions.length(); i++) {
+            match (&this.source.expressions[i].kind) {
+                ThirExpressionKind::Block(block)  => {
+                    for (statement in block.statements.iterate_references()) {
+                        match (&statement.kind) {
+                            ThirStatementKind::Let(pattern, Option::Some(value)) => { this.name_parts(pattern, value, &[]); }
+                            _                                                    => { }
+                        }
+                    }
+                }
+                ThirExpressionKind::Match(chosen) => {
+                    for (arm in chosen.arms.iterate_references()) {
+                        for (pattern in arm.patterns.iterate_references()) { this.name_parts(*pattern, chosen.subject, &[]); }
+                    }
+                }
+                _                                 => { }
+            }
+        }
+    }
+
+    /// Follow what each expression of the body gives to a place.
+    private follow(mut &this) -> void {
+        for (mut i: i64 = 0; i < this.source.expressions.length(); i++) {
+            match (&this.source.expressions[i].kind) {
+                ThirExpressionKind::Block(block)         => { this.declared(&block); }
+                ThirExpressionKind::Match(chosen)        => {
+                    const subject: [i64] = this.made_in(chosen.subject);
+                    for (arm in chosen.arms.iterate_references()) {
+                        for (pattern in arm.patterns.iterate_references()) { this.name_parts(*pattern, chosen.subject, &subject); }
+                    }
+                }
+                ThirExpressionKind::Assign(place, value) => { this.put(place, &this.made_in(value), "kept here, after the block"); }
+                ThirExpressionKind::Return(leaving)      => {
+                    match (leaving.value) {
+                        Option::Some(value) => { for (made in this.made_in(value)) { this.refuse(made, this.source.expressions[i].span, "returned here"); } }
+                        Option::None        => { }
+                    }
+                }
+                ThirExpressionKind::Call(call)           => { this.lent_to(&call.arguments); }
+                _                                        => { }
+            }
+        }
+    }
+
+    private declared(mut &this, block: &ThirBlock) -> void {
+        for (statement in block.statements.iterate_references()) {
+            match (&statement.kind) {
+                ThirStatementKind::Let(pattern, Option::Some(value)) => { this.name_parts(pattern, value, &this.made_in(value)); }
+                _                                                    => { }
+            }
+        }
+    }
+
+    /// The names of `pattern` stand for `value`, which holds `made`, or for
+    /// parts of it.
+    private name_parts(mut &this, pattern: PatternId, value: ExpressionId, made: &[i64]) -> void {
+        match (&this.source.pattern(pattern).kind) {
+            ThirPatternKind::Binding(name, _) => {
+                this.given[name.index as i64] = Option::Some(value);
+                for (each in made.iterate_references()) { if (this.may_lead_to(this.source.local(name).local_type, *each)) { this.hold(name, *each); } }
+            }
+            ThirPatternKind::Variant(_, held) => { for (part in held.iterate_references()) { this.name_parts(*part, value, made); } }
+            ThirPatternKind::Fields(fields)   => { for (part in fields.iterate_references()) { this.name_parts(part.pattern, value, made); } }
+            ThirPatternKind::Behind(led_to)   => { this.name_parts(led_to, value, made); }
+            _                                 => { }
+        }
+    }
+
+    private hold(mut &this, name: LocalId, made: i64) -> void {
+        if (this.held[name.index as i64].contains(&made)) { return; }
+        this.held[name.index as i64].push(made);
+        this.grew = true;
+    }
+
+    /// `made` is put in `place`.
+    private put(mut &this, place: ExpressionId, made: &[i64], label: string) -> void {
+        if (made.is_empty()) { return; }
+        const root: Option<LocalId> = this.root_of(place, false, 0);
+        for (each in made.iterate_references()) {
+            match (root) {
+                Option::Some(name) if (this.is_in_block(name, *each)) => { this.hold(name, *each); }
+                _                                                     => { this.refuse(*each, this.source.expression(place).span, label); }
+            }
+        }
+    }
+
+    /// A call that is given a value made in a block may put it in what another
+    /// of `arguments` lets it write.
+    private lent_to(mut &this, arguments: &[ExpressionId]) -> void {
+        for (mut given: i64 = 0; given < arguments.length(); given++) {
+            const made: [i64] = this.made_in(arguments[given]);
+            for (mut into: i64 = 0; into < arguments.length(); into++) {
+                const written: TypeRef = this.type_of(arguments[into]);
+                if (into == given || !this.is_writable_reference(written)) { continue; }
+                const target: TypeRef = this.ctx.type_arena.pointee_of(written);
+                this.put(arguments[into], &made.filter((each: &i64) -> boolean { return this.may_lead_to(target, *each); }), "given here to be kept after the block");
+            }
+        }
+    }
+
+    private is_writable_reference(&this, t: TypeRef) -> boolean {
+        return this.ctx.type_arena.kind_of(t) == TypeKind::Reference && this.ctx.type_arena.lookup(t).as_reference().is_mutable();
+    }
+
+    /// The local that `place` lies in, or that lies at the end of the addresses
+    /// on the way to it; none where no local is.  `is_behind` where an address
+    /// is followed from it.
+    private root_of(&this, place: ExpressionId, is_behind: boolean, steps: i64) -> Option<LocalId> {
+        match (&this.source.expression(place).kind) {
+            ThirExpressionKind::Local(name)                                           => {
+                if (!is_behind || steps > this.source.locals.length() || !this.held[name.index as i64].is_empty()) { return Option::Some(name); }
+                return match (this.given[name.index as i64]) {
+                    Option::Some(value) => {
+                        match (this.root_of(value, true, steps + 1)) {
+                            Option::Some(found) => { Option::Some(found) }
+                            Option::None        => { Option::Some(name) }
+                        }
+                    }
+                    Option::None        => { Option::Some(name) }
+                };
+            }
+            ThirExpressionKind::Field(owner, _) | ThirExpressionKind::Index(owner, _) => { return this.root_of(owner, is_behind, steps); }
+            ThirExpressionKind::Dereference(address, _)                               => { return this.root_of(address, true, steps); }
+            ThirExpressionKind::Borrow(owner, _)                                      => { return this.root_of(owner, false, steps); }
+            ThirExpressionKind::Copy(part) | ThirExpressionKind::Move(part) | ThirExpressionKind::Convert(part, _) => { return this.root_of(part, true, steps); }
+            ThirExpressionKind::Call(call) if (!call.arguments.is_empty())            => { return this.root_of(call.arguments[0], true, steps); }
+            _                                                                         => { return Option::None; }
+        }
+    }
+
+    /// Whether `name` is released when the block of `made` ends, or before.
+    private is_in_block(&this, name: LocalId, made: i64) -> boolean {
+        mut at: Option<ScopeId> = Option::Some(this.source.local(name).scope);
+        while (true) {
+            match (at) {
+                Option::Some(scope) if (scope == this.news[made].ends) => { return true; }
+                Option::Some(scope)                                    => { at = this.source.scope(scope).parent; }
+                Option::None                                           => { return false; }
+            }
+        }
+        return false;
+    }
+
+    /// The positions in `news` of what `value` may lead to.
+    private made_in(&this, value: ExpressionId) -> [i64] {
+        mut found: [i64] = [];
+        this.add_made(value, &found);
+        return found;
+    }
+
+    private add_made(&this, value: ExpressionId, found: mut &[i64]) -> void {
+        mut within: [i64] = [];
+        const kind: &ThirExpressionKind = &this.source.expression(value).kind;
+        match (kind) {
+            ThirExpressionKind::Local(name)         => { within.append(&this.held[name.index as i64]); }
+            ThirExpressionKind::Block(block)        => {
+                match (block.value) {
+                    Option::Some(last) => { this.add_made(last, &within); }
+                    Option::None       => { }
+                }
+            }
+            ThirExpressionKind::If(choice)          => {
+                this.add_made(choice.then, &within);
+                match (choice.otherwise) {
+                    Option::Some(other) => { this.add_made(other, &within); }
+                    Option::None        => { }
+                }
+            }
+            ThirExpressionKind::Match(chosen)       => { for (arm in chosen.arms.iterate_references()) { this.add_made(arm.body, &within); } }
+            ThirExpressionKind::StaticMatch(chosen) => { for (arm in chosen.arms.iterate_references()) { this.add_made(arm.body, &within); } }
+            ThirExpressionKind::New(_) | ThirExpressionKind::Closure(_) => {
+                for (mut i: i64 = 0; i < this.news.length(); i++) { if (this.news[i].made == value) { within.push(i); } }
+                for (part in kind.children()) { this.add_made(part, &within); }
+            }
+            _                                       => { for (part in kind.children()) { this.add_made(part, &within); } }
+        }
+        // What is read is judged by its type; what a name or a place on the way
+        // to it is, by theirs.
+        const given: TypeRef = this.type_of(value);
+        for (made in within) { if (!found.contains(&made) && (kind.is_place() || this.may_lead_to(given, made))) { found.push(made); } }
+    }
+
+    private may_lead_to(&this, held: TypeRef, made: i64) -> boolean {
+        const closure: TypeRef = this.news[made].closure;
+        // A call takes the address of the closure it calls.
+        const called: TypeRef = if (this.ctx.type_arena.kind_of(held) == TypeKind::Reference) { this.ctx.type_arena.pointee_of(held) } else { held };
+        if (closure.is_valid() && this.ctx.type_arena.concrete(called) == this.ctx.type_arena.concrete(closure)) { return true; }
+        return OwnershipQuery::can_lead_to(this.ctx.type_arena, this.ctx.generic_registry, held, this.news[made].allocated);
+    }
+
+    private type_of(&this, id: ExpressionId) -> TypeRef { return this.ctx.type_arena.concrete(this.source.expression(id).value_type); }
+
+    /// E0455: the value `made` leaves its block at `at`.
+    private refuse(mut &this, made: i64, at: SourceSpan, label: string) -> void {
+        if (!this.refuses || this.told.contains(&made)) { return; }
+        this.told.push(made);
+        this.refused.push(Diagnostic::error(ErrorCode::E0455_DANGLING_POINTER, "what `new` makes in a `with_allocator` block cannot leave the block")
+            .at_with_label(this.news[made].span, "its storage is the block's allocator's")
+            .also_at(at, label)
+            .help("copy out the values it holds, or make it outside the block, with the program's allocator"));
+    }
+}

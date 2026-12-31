@@ -233,6 +233,16 @@ type struct CheckedReceiver {
     steps:      [Adjustment];
 }
 
+/// What writes to a value a method is called on.
+private type enum ReceiverWrite {
+    /// The method itself.
+    Method;
+    /// What changes a piece of code, which is no method, by its name.
+    Code(string);
+    /// A `with_allocator` block, which allocates from it.
+    Allocator;
+}
+
 implement struct BodyChecker {
     method_refusals(&this) -> MethodRefusals { return MethodRefusals { ctx: this.ctx, checker: this.checker }; }
 
@@ -1262,7 +1272,7 @@ implement struct BodyChecker {
                             const writes: boolean = written.local(signature.parameters[0].local).mutable;
                             if (writes && receiver.steps.is_empty() && this.is_volatile(id)) {
                                 this.places().volatile_lent("the method", span);
-                            } else if (writes) { this.write_receiver(id, Option::None, span); }
+                            } else if (writes) { this.write_receiver(id, if (this.lends_an_allocator(called)) { ReceiverWrite::Allocator } else { ReceiverWrite::Method }, span); }
                             // An object holds the address the method takes.
                             if (!is_object) {
                                 steps.push(Adjustment {
@@ -1283,15 +1293,25 @@ implement struct BodyChecker {
         this.record_steps(id, &whole);
     }
 
+    /// Whether `called` is what lends an allocator to a `with_allocator` block.
+    private lends_an_allocator(&this, called: &CalledFunction) -> boolean {
+        const lends: DefId = this.ctx.declared.wellknown(LangItem::AllocatorLent);
+        return lends.is_valid() && match (called) {
+            CalledFunction::Declared(entry)     => { this.ctx.decl_index.entry_definition(entry) == lends }
+            CalledFunction::Required(method, _) => { method == lends }
+            _                                   => { false }
+        };
+    }
+
     /// Say that the method called at `span` writes to `id`, or to what it leads
-    /// to; refused where that may only be read.  `changes_code` is its name where
-    /// it is no method, but what changes a piece of code.
-    private write_receiver(mut &this, id: HirExpressionId, changes_code: Option<string>, span: SourceSpan) -> void {
+    /// to; refused where that may only be read.
+    private write_receiver(mut &this, id: HirExpressionId, write: ReceiverWrite, span: SourceSpan) -> void {
         match (this.access_within(id)) {
             PlaceAccess::ReadOnly(cause, by) => {
-                match (changes_code) {
-                    Option::Some(name) => { this.places().change_code(cause, &this.deciding_expression(by), name, span); }
-                    Option::None       => { this.places().call(cause, &this.deciding_expression(by), span); }
+                match (write) {
+                    ReceiverWrite::Code(name) => { this.places().change_code(cause, &this.deciding_expression(by), name, span); }
+                    ReceiverWrite::Allocator  => { this.places().allocate_from(cause, &this.deciding_expression(by), span); }
+                    ReceiverWrite::Method     => { this.places().call(cause, &this.deciding_expression(by), span); }
                 }
             }
             PlaceAccess::Writable            => { }
@@ -1307,7 +1327,7 @@ implement struct BodyChecker {
             this.places().changed_and_lost(name, this.what_it_is(this.standing(id)), this.owner.expression(id).span);
             return;
         }
-        this.write_receiver(id, Option::Some(name), span);
+        this.write_receiver(id, ReceiverWrite::Code(name), span);
         mut steps: [Adjustment] = this.steps_of(id);
         steps.push(Adjustment {
             step: AdjustmentStep::Borrow(BorrowOrigin::Receiver), gives: this.ctx.type_arena.get_reference_to(receiver.value, RefMutability::Mutable),
@@ -1345,8 +1365,12 @@ implement struct BodyChecker {
     no_method(mut &this, id: HirExpressionId, call: &HirMethodCall, receiver: &CheckedReceiver, owner: TypeRef, named: &NamedMethods) -> TypeRef {
         const name: SymbolStr = call.method.name;
         if (call.required_trait.is_valid()) {
-            if (this.owner.expression(id).origin != HirOrigin::ThreeWayComparison || this.may_be_given(receiver.value, name)) {
-                return this.wait(id, "method call");
+            const origin: HirOrigin = this.owner.expression(id).origin;
+            const is_explained: boolean = origin == HirOrigin::ThreeWayComparison || origin == HirOrigin::AllocatorBlock;
+            if (!is_explained || this.may_be_given(receiver.value, name)) { return this.wait(id, "method call"); }
+            if (origin == HirOrigin::AllocatorBlock) {
+                this.operators().no_allocator(receiver.value, this.owner.expression(call.receiver).span);
+                return TypeRef::invalid();
             }
             this.arguments_for(&call.arguments, &[]);
             this.operators().not_ordered(receiver.value, call.required_trait, this.owner.expression(call.receiver).span);

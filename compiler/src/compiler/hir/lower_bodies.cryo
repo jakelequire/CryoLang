@@ -15,7 +15,7 @@
 namespace compiler::hir::lower_bodies;
 
 import compiler::ast::{
-    AsmBlockStmt, AsmOperand, BlockStmt, CompileTimeFor, CompileTimeForm, DecidesCode, DeclarationNode, DeclKind, DestructureBinding, DestructureDecl,
+    AllocatorBlockStmt, AsmBlockStmt, AsmOperand, BlockStmt, CompileTimeFor, CompileTimeForm, DecidesCode, DeclarationNode, DeclKind, DestructureBinding, DestructureDecl,
     ExpressionNode, ForInStmt, FormEntries, ListKind, LiteralKind, PatternTestExpr, Stmt, StmtKind, VarDecl,
 };
 import compiler::diag::{ Diagnostic, ErrorCode, SourceSpan };
@@ -80,12 +80,37 @@ implement struct HirLowering {
                     }
                 }
             }
+            StmtKind::AllocatorBlock(n) => { this.lower_allocator_block(n, s.span, origin) }
             _ => {
                 mut statements: [HirStatementId] = [];
                 this.lower_statement(s, &statements);
                 this.block_of(statements, s.span, origin)
             }
         };
+    }
+
+    /// `with_allocator(allocator) { ... }`: a block in which a local lends the
+    /// allocator, which each `new` and `delete` written in it asks for storage.
+    private lower_allocator_block(mut &this, n: AllocatorBlockStmt*, span: SourceSpan, origin: HirOrigin) -> HirExpressionId {
+        const allocator: HirExpressionId = this.lower_expression(n.allocator);
+        const required: DefId = this.declared.wellknown(LangItem::Allocator);
+        if (!required.is_valid()) {
+            this.fail("`with_allocator` where nothing declares `Allocator`", n.allocator.span);
+            return this.error_of([allocator, this.lower_block_statement(n.block, origin)], span, origin);
+        }
+        const lending: HirExpressionId = this.add_expression(HirExpressionKind::MethodCall(HirMethodCall {
+            receiver: allocator, method: HirSegment::written(this.declared.lang_item_leaf(LangItem::AllocatorLent), [], this.here(n.allocator.span)),
+            arguments: [], required_trait: required,
+        }), n.allocator.span, HirOrigin::AllocatorBlock);
+        const lent: HirLocalId = this.declare(this.ctx.resolver.alloc_synthetic_binding(), this.intern.intern("allocator"), HirLocalKind::Generated, false,
+            n.allocator.span, SourceSpan::none());
+        const bound: HirPatternId = this.add_pattern(HirPatternKind::Binding(lent), n.allocator.span, HirOrigin::AllocatorBlock);
+        const held: HirStatementId = this.add_statement(HirStatementKind::Let(bound, Option::None, Option::Some(lending)), n.allocator.span, HirOrigin::AllocatorBlock);
+        const around: Option<HirLocalId> = this.place.allocator;
+        this.place.allocator = Option::Some(lent);
+        const body: HirExpressionId = this.lower_block_statement(n.block, origin);
+        this.place.allocator = around;
+        return this.block_of([held, this.statement_of(body, n.block.span, origin)], span, origin);
     }
 
     lower_block(mut &this, b: BlockStmt*, form: BlockForm, span: SourceSpan, origin: HirOrigin) -> HirExpressionId {
@@ -233,7 +258,7 @@ implement struct HirLowering {
         const origin: HirOrigin = HirLowering::origin_of_statement(s);
         match (s.kind) {
             StmtKind::Block(b)       => { into.push(this.statement_of(this.lower_block(b, BlockForm::Inner, s.span, origin), s.span, origin)); }
-            StmtKind::UnsafeBlock(_) => {
+            StmtKind::UnsafeBlock(_) | StmtKind::AllocatorBlock(_) => {
                 into.push(this.statement_of(this.lower_block_statement(s, origin), s.span, origin));
             }
             StmtKind::Expr(e) => { into.push(this.statement_of(this.lower_expression(e.expression), s.span, origin)); }

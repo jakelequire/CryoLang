@@ -788,6 +788,63 @@ type struct OwnershipQuery {
         return !OwnershipQuery::has_no_text(arena, registry, into, &asked);
     }
 
+    /// Whether a value of type `held`, or something it leads to, could be the
+    /// address of a value of type `target`, or of a part that lies in one where
+    /// `held` is such an address itself.  A type parameter is not judged.
+    static can_lead_to(arena: mut TypeArena*, registry: GenericRegistry*, held: TypeRef, target: TypeRef) -> boolean {
+        const t: Type* = arena.lookup(held);
+        if (t == null) { return false; }
+        mut asked: AskedTypes = AskedTypes::new();
+        if (t.kind == TypeKind::Pointer || t.kind == TypeKind::Reference) {
+            mut within: AskedTypes = AskedTypes::new();
+            if (OwnershipQuery::reaches(arena, registry, target, arena.pointee_of(held), false, &within)) { return true; }
+        }
+        return OwnershipQuery::reaches(arena, registry, held, target, true, &asked);
+    }
+
+    /// Whether a value of type `ty` has a value of type `target` in it; or,
+    /// where it is `addressed`, an address that leads to one.
+    private static reaches(arena: mut TypeArena*, registry: GenericRegistry*, ty: TypeRef, target: TypeRef, addressed: boolean, asked: mut &AskedTypes) -> boolean {
+        if (!addressed && arena.concrete(ty) == arena.concrete(target)) { return true; }
+        const t: Type* = arena.lookup(ty);
+        if (t == null || !asked.insert(ty.table_key())) { return false; }
+        mut parts: [TypeRef] = [];
+        match (t.kind) {
+            TypeKind::Pointer | TypeKind::Reference => {
+                if (!addressed) { return false; }
+                const led_to: TypeRef = arena.pointee_of(ty);
+                if (arena.kind_of(led_to) == TypeKind::Void || arena.concrete(led_to) == arena.concrete(target)) { return true; }
+                parts.push(led_to);
+            }
+            TypeKind::Object           => { return addressed; }
+            TypeKind::Volatile         => { parts.push(t.as_volatile().held); }
+            TypeKind::Array            => { parts.push(t.as_array().element); }
+            TypeKind::Optional         => { parts.push(t.as_optional().wrapped); }
+            TypeKind::Tuple            => { parts.append(&t.as_tuple().elements); }
+            TypeKind::Struct           => { for (field in t.as_struct().fields.iterate_references()) { parts.push(field.field_type); } }
+            TypeKind::Enum             => { for (variant in t.as_enum().variants.iterate_references()) { parts.append(&variant.payload_types); } }
+            TypeKind::InstantiatedType => {
+                const instance: InstantiatedType* = t.as_instantiated();
+                if (instance.has_resolved_type()) { return OwnershipQuery::reaches(arena, registry, instance.resolved_type, target, addressed, asked); }
+                match (asked.parts_of(arena, registry, ty)) {
+                    Option::Some(components) => {
+                        const found: boolean = OwnershipQuery::part_reaches(arena, registry, &components, target, addressed, asked);
+                        asked.leave();
+                        return found;
+                    }
+                    Option::None             => { return false; }
+                }
+            }
+            _                          => { return false; }
+        }
+        return OwnershipQuery::part_reaches(arena, registry, &parts, target, addressed, asked);
+    }
+
+    private static part_reaches(arena: mut TypeArena*, registry: GenericRegistry*, parts: &[TypeRef], target: TypeRef, addressed: boolean, asked: mut &AskedTypes) -> boolean {
+        for (part in parts.iterate_references()) { if (OwnershipQuery::reaches(arena, registry, *part, target, addressed, asked)) { return true; } }
+        return false;
+    }
+
     /// Whether neither a value of type `ty` nor anything it leads to can be
     /// characters.  What an untyped pointer, a function value or a type
     /// parameter leads to is not known.  A type in `asked` was asked about on
