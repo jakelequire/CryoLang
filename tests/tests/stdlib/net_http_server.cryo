@@ -25,6 +25,7 @@ import std::core::result::{ Result };
 import std::collections::str::{ Str };
 import std::collections::string::{ String };
 import std::collections::array;
+import std::collections::array::{ Array };
 import std::future;
 import std::time;
 import std::time::clock::{ Instant };
@@ -43,6 +44,7 @@ import std::net::http::server::{ HttpServer };
 import std::test::error::{ TestError };
 import std::test::assert::{ bail, expect_equal, expect_true };
 import std::future::combinator::{ Futures, Selected };
+import std::future::timer::{ Sleep };
 import std::future::executor::{ Executor };
 
 /// Echoes the request path back as the body, so every exchange on a
@@ -367,4 +369,70 @@ function server_read_timeout_closes_an_idle_connection() -> Result<(), TestError
     if (ms < 0) { return bail(Str::new("idle client failed before the cap")); }
     // The cap is one second. A server that hangs up straight away cannot pass.
     return expect_true(ms >= 900, Str::new("read cap closed the connection early"));
+}
+
+/// More than a connection's buffers hold at both ends, so that the server waits
+/// for the client to read.
+const HS_LARGE: i64 = 32 * 1024 * 1024;
+
+function hs_large(request: Request) -> Response {
+    mut response: Response = Response::new(StatusCode::ok());
+    response.body.resize(HS_LARGE, 0x61);
+    return response;
+}
+
+/// Ask for the large answer, wait for `before`, then read it in parts with
+/// `between` after each of the first ten: how many bytes came until the
+/// connection ended or the whole body had come.
+async function hs_slow_reader(port: u16, before: Duration, between: Duration) -> i64 {
+    mut client: TcpStream = match (await TcpStream::connect(SocketAddress::localhost_v4(port))) {
+        Result::Ok(connected) => { connected }
+        Result::Err(_)        => { return -10; }
+    };
+    mut request: Array<u8> = Array::<u8>::new();
+    request.append(Str::new("GET / HTTP/1.1\r\nHost: 127.0.0.1\r\nConnection: close\r\n\r\n").as_bytes());
+    if ((await client.write_all(request)).is_err()) { return -11; }
+    await Sleep::new(before);
+    mut taken: i64 = 0;
+    mut parts: i64 = 0;
+    loop {
+        match (await client.read_some(1024 * 1024)) {
+            Result::Ok(bytes) => {
+                if (bytes.is_empty()) { return taken; }
+                taken += bytes.length();
+            }
+            // A connection closed with bytes unsent may end in a reset.
+            Result::Err(_)    => { return taken; }
+        }
+        parts++;
+        if (parts <= 10) { await Sleep::new(between); }
+    }
+}
+
+/// A server that gives up on a peer after 400 ms, and the reader's answer.
+async function hs_large_answer(listener: TcpListener, port: u16, before: Duration, between: Duration) -> i64 {
+    mut server: HttpServer = HttpServer::new(SocketAddress::localhost_v4(port), hs_large);
+    server.with_write_timeout(Duration::from_milliseconds(400));
+    return match (await Futures::select(server.run_on(listener), hs_slow_reader(port, before, between))) {
+        Selected::First(_)      => { -1 }
+        Selected::Second(taken) => { taken }
+    };
+}
+
+![test]
+function server_write_timeout_gives_up_on_a_peer_that_stops_reading() -> Result<(), TestError> {
+    const listener: TcpListener = hs_bind()?;
+    const port: u16 = hs_port(&listener);
+    const taken: i64 = Executor::new().block_on(hs_large_answer(listener, port, Duration::from_milliseconds(1500), Duration::zero()));
+    expect_true(taken > 0, Str::new("the answer was begun"))?;
+    return expect_true(taken < HS_LARGE, Str::new("and given up before its end"));
+}
+
+// Ten waits of 100 ms are longer than the timeout together, and none is.
+![test]
+function server_write_timeout_starts_again_with_each_part_taken() -> Result<(), TestError> {
+    const listener: TcpListener = hs_bind()?;
+    const port: u16 = hs_port(&listener);
+    const taken: i64 = Executor::new().block_on(hs_large_answer(listener, port, Duration::zero(), Duration::from_milliseconds(100)));
+    return expect_true(taken > HS_LARGE, Str::new("a slow reader is sent the whole answer"));
 }

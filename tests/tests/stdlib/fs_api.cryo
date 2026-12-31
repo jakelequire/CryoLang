@@ -552,3 +552,101 @@ function a_hard_link_to_another_volume_crosses_devices() -> Result<(), TestError
     }
     return Result::Ok(());
 }
+
+/// Whether `made` failed for a right this user does not have: Windows gives the
+/// making of symbolic links to a user in developer mode, or one it is given to.
+function lacks_the_right(made: &Result<(), IoError>) -> boolean {
+    return match (made) {
+        Result::Ok(_)      => { false }
+        Result::Err(error) => { error.kind == IoErrorKind::PermissionDenied && shown(error).as_str().contains("could not make the symbolic link") }
+    };
+}
+
+![test]
+function a_symbolic_link_leads_from_where_it_is() -> Result<(), TestError> {
+    const scratch: TemporaryDirectory = TemporaryDirectory::create()?;
+    const inner: PathBuf = scratch.path().join("inner");
+    Directory::create(inner.as_path())?;
+    File::write_text(inner.join("notes.txt").as_path(), "first")?;
+    const link: PathBuf = inner.join("latest");
+    const made: Result<(), IoError> = File::symbolic_link("notes.txt", link.as_path());
+    if (lacks_the_right(&made)) { return Result::Ok(()); }
+    made?;
+    expect(File::read_text(link.as_path())?.as_str() == Str::new("first"), "the link reads what it leads to")?;
+    expect(link.as_path().symlink_metadata()?.is_symlink(), "it is a link itself")?;
+    expect(link.as_path().metadata()?.is_file(), "and leads to a file")?;
+    // Through a directory's link, and with a `/` in the target.
+    const outer: PathBuf = scratch.path().join("outer");
+    File::symbolic_link("inner", outer.as_path())?;
+    expect(outer.as_path().is_directory(), "a link may lead to a directory")?;
+    expect(File::read_text(outer.join("notes.txt").as_path())?.as_str() == Str::new("first"), "whose files are reached through it")?;
+    const deep: PathBuf = scratch.path().join("deep");
+    File::symbolic_link("inner/notes.txt", deep.as_path())?;
+    expect(File::read_text(deep.as_path())?.as_str() == Str::new("first"), "a target may be a path")?;
+    File::remove(outer.as_path())?;
+    File::remove(link.as_path())?;
+    expect(!outer.as_path().exists() && !link.as_path().exists(), "the links are gone")?;
+    return expect(File::read_text(inner.join("notes.txt").as_path())?.as_str() == Str::new("first"), "and what they led to is not");
+}
+
+![test]
+function a_symbolic_link_may_lead_to_nothing_yet() -> Result<(), TestError> {
+    const scratch: TemporaryDirectory = TemporaryDirectory::create()?;
+    const link: PathBuf = scratch.path().join("link");
+    const made: Result<(), IoError> = File::symbolic_link("later.txt", link.as_path());
+    if (lacks_the_right(&made)) { return Result::Ok(()); }
+    made?;
+    expect(!link.as_path().exists(), "there is nothing at its end")?;
+    expect(link.as_path().symlink_metadata()?.is_symlink(), "the link itself is there")?;
+    File::write_text(scratch.path().join("later.txt").as_path(), "now")?;
+    return expect(File::read_text(link.as_path())?.as_str() == Str::new("now"), "and leads to the file once that is made");
+}
+
+![test]
+function a_symbolic_link_replaces_nothing() -> Result<(), TestError> {
+    const scratch: TemporaryDirectory = TemporaryDirectory::create()?;
+    const taken: PathBuf = scratch.path().join("taken.txt");
+    File::write_text(taken.as_path(), "kept")?;
+    const made: Result<(), IoError> = File::symbolic_link("other.txt", taken.as_path());
+    if (lacks_the_right(&made)) { return Result::Ok(()); }
+    match (made) {
+        Result::Ok(_)      => { return bail("a link replaced a file"); }
+        Result::Err(error) => {
+            expect(error.kind == IoErrorKind::AlreadyExists, "the refusal is AlreadyExists")?;
+            const expected: String = f"could not make the symbolic link {taken.as_path().as_str()}: already exists";
+            expect(shown(&error).as_str() == expected.as_str(), "the error names the link")?;
+        }
+    }
+    return expect(File::read_text(taken.as_path())?.as_str() == Str::new("kept"), "the file is left as it was");
+}
+
+![test]
+![target(unix)]
+function permissions_are_set_as_they_are_given() -> Result<(), TestError> {
+    const scratch: TemporaryDirectory = TemporaryDirectory::create()?;
+    const script: PathBuf = scratch.path().join("run.sh");
+    File::write_text(script.as_path(), "exit 0")?;
+    for (permissions in [0o755u32, 0o600u32, 0o444u32, 0o666u32]) {
+        File::set_permissions(script.as_path(), permissions)?;
+        expect_equal(script.as_path().metadata()?.permissions(), permissions)?;
+    }
+    return Result::Ok(());
+}
+
+![test]
+function a_file_nobody_may_write_is_read_only() -> Result<(), TestError> {
+    const scratch: TemporaryDirectory = TemporaryDirectory::create()?;
+    const file: PathBuf = scratch.path().join("file.txt");
+    File::write_text(file.as_path(), "text")?;
+    File::set_permissions(file.as_path(), 0o444)?;
+    expect((file.as_path().metadata()?.permissions() & 0o222) == 0, "nobody may write it")?;
+    File::set_permissions(file.as_path(), 0o644)?;
+    expect((file.as_path().metadata()?.permissions() & 0o200) != 0, "its owner may again")?;
+    File::write_text(file.as_path(), "more")?;
+    const missing: PathBuf = scratch.path().join("absent.txt");
+    match (File::set_permissions(missing.as_path(), 0o644)) {
+        Result::Ok(_)      => { return bail("changed a file that does not exist"); }
+        Result::Err(error) => { expect(error.kind == IoErrorKind::NotFound, "the failure is NotFound")?; }
+    }
+    return expect(File::read_text(file.as_path())?.as_str() == Str::new("more"), "and it is written");
+}

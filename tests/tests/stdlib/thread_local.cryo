@@ -1,17 +1,20 @@
-///! ThreadLocal<T> - single-threaded coverage.  Multi-threaded behavior
-///! (each thread sees its own slot) requires std::thread::spawn, which
-///! is still in flight.  These tests verify the init-on-first-access
-///! semantics, get-returns-stable-pointer, and clear-then-reinit cycle.
+///! `ThreadLocal<T>`: a value is made on a thread's first `get`, stays where it
+///! is, is made anew after `clear`, and is released when its thread ends.
 
 ![config(testing)]
 namespace CryoTests::Tests::Stdlib::ThreadLocalT;
 
+import std::core::intrinsics;
 import std::core::result::{ Result };
 import std::core::drop::{ Drop };
 import std::core::mem;
 import std::thread::local::{ ThreadLocal };
 import std::test::error::{ TestError };
-import std::test::assert::{ expect_equal };
+import std::test::assert::{ expect, expect_equal };
+import std::core::atomic::{ Atomic, MemoryOrder };
+import std::collections::array::{ Array };
+import std::collections::string::{ String };
+import std::thread;
 import std::collections::str::{ Str };
 
 mut init_calls: i32 = 0;
@@ -153,4 +156,98 @@ function tls_clear_runs_value_drop() -> Result<(), TestError> {
         Result::Err(e) => { return Result::Err(e); }
     }
     return Result::Ok(());
+}
+
+// ---- values of threads that end ----
+
+const ENDED:   Atomic<i32> = Atomic::<i32>::new(0);
+const STARTED: Atomic<i32> = Atomic::<i32>::new(0);
+
+/// Counts what is made and released, on any thread.
+type struct Counted {
+    text: String;
+
+    static make() -> Counted {
+        STARTED.fetch_add(1, MemoryOrder::SeqCst);
+        return Counted { text: String::from("a value of one thread's own") };
+    }
+}
+
+implement trait Drop for struct Counted {
+    drop(mut &this) -> void { ENDED.fetch_add(1, MemoryOrder::SeqCst); }
+}
+
+const OF_EACH:  ThreadLocal<Counted> = ThreadLocal::<Counted>::new(Counted::make);
+const COUNTER:  ThreadLocal<i64>     = ThreadLocal::<i64>::new(() -> i64 { return 0; });
+
+![test]
+function a_threads_values_are_released_when_it_ends() -> Result<(), TestError> {
+    STARTED.store(0, MemoryOrder::SeqCst);
+    ENDED.store(0, MemoryOrder::SeqCst);
+    for (round in 1..=5) {
+        const worker: thread::JoinHandle<i64> = thread::spawn(() -> i64 {
+            for (_ in 0..10) { *COUNTER.get() += 1; }
+            return OF_EACH.get().text.length() + *COUNTER.get();
+        });
+        expect_equal(worker.join().unwrap(), 37)?;
+        expect_equal(STARTED.load(MemoryOrder::SeqCst), round)?;
+        expect_equal(ENDED.load(MemoryOrder::SeqCst), round)?;
+    }
+    return expect_equal(*COUNTER.get(), 0);
+}
+
+![test]
+function a_threads_value_is_released_when_a_panic_ends_it() -> Result<(), TestError> {
+    ENDED.store(0, MemoryOrder::SeqCst);
+    const worker: thread::JoinHandle<i64> = thread::spawn(() -> i64 {
+        const length: i64 = OF_EACH.get().text.length();
+        if (length > 0) { panic("this thread ends early", intrinsics::location()); }
+        return length;
+    });
+    expect(worker.join().is_err(), "the thread panicked")?;
+    return expect_equal(ENDED.load(MemoryOrder::SeqCst), 1);
+}
+
+/// Asks for another value of its thread's own as it is released.
+type struct AsksAsItGoes { number: i64; }
+
+implement trait Drop for struct AsksAsItGoes {
+    drop(mut &this) -> void { this.number = OF_EACH.get().text.length(); }
+}
+
+const ASKING: ThreadLocal<AsksAsItGoes> = ThreadLocal::<AsksAsItGoes>::new(() -> AsksAsItGoes { return AsksAsItGoes { number: 0 }; });
+
+![test]
+function a_value_asked_for_as_another_is_released_is_released_too() -> Result<(), TestError> {
+    STARTED.store(0, MemoryOrder::SeqCst);
+    ENDED.store(0, MemoryOrder::SeqCst);
+    const worker: thread::JoinHandle<i64> = thread::spawn(() -> i64 { return ASKING.get().number; });
+    expect_equal(worker.join().unwrap(), 0)?;
+    expect_equal(STARTED.load(MemoryOrder::SeqCst), 1)?;
+    return expect_equal(ENDED.load(MemoryOrder::SeqCst), 1);
+}
+
+![test]
+function a_dropped_thread_local_leaves_nothing_to_the_next() -> Result<(), TestError> {
+    STARTED.store(0, MemoryOrder::SeqCst);
+    ENDED.store(0, MemoryOrder::SeqCst);
+    for (round in 1..=3) {
+        const own: ThreadLocal<Counted> = ThreadLocal::<Counted>::new(Counted::make);
+        expect_equal(own.get().text.length(), 27)?;
+        expect_equal(STARTED.load(MemoryOrder::SeqCst), round)?;
+        expect_equal(ENDED.load(MemoryOrder::SeqCst), round - 1)?;
+    }
+    expect_equal(ENDED.load(MemoryOrder::SeqCst), 3)?;
+    const number: ThreadLocal<i64> = ThreadLocal::<i64>::new(() -> i64 { return 6; });
+    return expect_equal(*number.get(), 6);
+}
+
+// More than either system has keys for.
+![test]
+function there_may_be_thousands_of_thread_locals() -> Result<(), TestError> {
+    mut many: Array<ThreadLocal<i64>> = Array::<ThreadLocal<i64>>::new();
+    for (_ in 0..5000) { many.push(ThreadLocal::<i64>::new(() -> i64 { return 1; })); }
+    mut sum: i64 = 0;
+    for (one in many.iterate_references()) { sum += *one.get(); }
+    return expect_equal(sum, 5000);
 }

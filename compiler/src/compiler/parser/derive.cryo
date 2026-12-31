@@ -27,7 +27,7 @@ import std::collections::string::{ String };
 import std::collections::str::{ Str };
 import compiler::ast::{
     annotation_span, ArrayAnnotation, AwaitedImplementation, CodePass, DeclarationNode, DeclKind, DerivedTrait, Directive, DirectiveNode, EnumPattern, EnumVariant, Expansion, ExpressionNode, FieldDecl,
-    FunctionDecl, ImplBlock, InsertionExpr, JsonFieldOptions, MemberAccessExpr, MethodDecl, Pattern, RunExpr, ScopeResolutionExpr, TraitBound, TraitRef, TypeAnnotation, Walk,
+    FunctionDecl, GenericParamDecl, ImplBlock, InsertionExpr, JsonFieldOptions, MemberAccessExpr, MethodDecl, Pattern, RunExpr, ScopeResolutionExpr, TraitBound, TraitRef, TypeAnnotation, Walk,
     WrittenName, WrittenPath,
 };
 import compiler::modules::{ SourceContext };
@@ -211,6 +211,9 @@ type struct DerivedVariant {
 type struct DerivedShape {
     type_name:  string;
     parameters: [string];
+    /// Of each parameter, the type of the constant it stands for; empty where it stands
+    /// for a type.
+    constants:  [string];
     /// A struct's fields; empty on an enum.
     fields:     [DerivedField];
     /// An enum's variants; empty on a struct.
@@ -224,7 +227,7 @@ type struct DerivedShape {
     /// `source_pass`.
     static of(declared: DeclarationNode*, pass: CodePass, source: DeclarationNode*, source_pass: CodePass, intern: InternTable*) -> DerivedShape {
         mut shape: DerivedShape = DerivedShape {
-            type_name: "", parameters: [], fields: [], variants: [], is_enum: false, is_replaced: source != declared,
+            type_name: "", parameters: [], constants: [], fields: [], variants: [], is_enum: false, is_replaced: source != declared,
         };
         shape.type_name = DeclarationNode::name_of(declared).unwrap().text(intern, pass);
         match (&source.kind) {
@@ -249,7 +252,9 @@ type struct DerivedShape {
             _ => { }
         }
         for (parameter in DeclarationNode::type_parameters_of(declared).iter()) {
-            shape.parameters.push(DeclarationNode::generic_param_of(parameter).name.text(intern, pass));
+            const written: GenericParamDecl* = DeclarationNode::generic_param_of(parameter);
+            shape.parameters.push(written.name.text(intern, pass));
+            shape.constants.push(if (written.constant_annotation == null) { "" } else { TypeAnnotation::spell(written.constant_annotation, intern) });
         }
         return shape;
     }
@@ -265,9 +270,11 @@ type struct DerivedShape {
         };
     }
 
-    static is_tuple(written: TypeAnnotation*) -> boolean {
+    /// Whether `written` is a tuple or a fixed array, which no path names.
+    static is_unnamed(written: TypeAnnotation*) -> boolean {
         return match (*written) {
             TypeAnnotation::Tuple(types) => { !types.elements.is_empty() }
+            TypeAnnotation::Array(array) => { array.size != ArrayAnnotation::heap_dynamic_size() }
             _                            => { false }
         };
     }
@@ -279,6 +286,17 @@ type struct DerivedShape {
         for (mut i: i64 = 0; i < this.parameters.length(); i++) {
             if (i > 0) { text = text + ", "; }
             text = text + this.parameters[i];
+        }
+        return text + ">";
+    }
+
+    /// The parameters as an implementation of its own declares them, `<T, const N: i64>`.
+    declared_parameters(&this) -> string {
+        if (this.parameters.length() == 0) { return ""; }
+        mut text: string = "<";
+        for (mut i: i64 = 0; i < this.parameters.length(); i++) {
+            if (i > 0) { text = text + ", "; }
+            text = text + if (this.constants[i] == "") { this.parameters[i] } else { "const " + this.parameters[i] + ": " + this.constants[i] };
         }
         return text + ">";
     }
@@ -602,7 +620,7 @@ implement struct Parser {
         if (item != LangItem::Default && item != LangItem::FromValue) { return refusals; }
         for (field in shape.fields.iterate_references()) {
             const field_type: TypeAnnotation* = field.declared.type_annotation;
-            if (field_type == null || !field.is_named || DerivedShape::can_name(field_type) || (item == LangItem::Default && DerivedShape::is_tuple(field_type))) { continue; }
+            if (field_type == null || !field.is_named || DerivedShape::can_name(field_type) || (item == LangItem::Default && DerivedShape::is_unnamed(field_type))) { continue; }
             const written: String = this.ctx.diag_renderer.written_text(annotation_span(field_type));
             // The entry's removal is offered once.
             refusals.push(Parser::derive_refusal(annotation_span(field_type),
@@ -661,16 +679,17 @@ implement struct Parser {
         const item: LangItem = asked.derived_through();
         const through: boolean = item != asked;
         const head_trait: string = if (through) { PLACEHOLDER_PREFIX + item.derived_spelling() } else { entry.text };
-        mut head: string = "implement" + shape.parameter_list() + " trait " + head_trait
+        mut head: string = "implement" + shape.declared_parameters() + " trait " + head_trait
             + " for " + shape.self_type();
         // `Described` asks nothing of a type's parameters: a part whose type
         // it has no text for is described all the same.  Nor does `FromNumber`,
         // whose enum holds no value.
-        if (shape.parameters.length() > 0 && item != LangItem::Described && item != LangItem::FromNumber) {
-            head = head + " where ";
+        if (item != LangItem::Described && item != LangItem::FromNumber) {
+            mut before: string = " where ";
             for (mut i: i64 = 0; i < shape.parameters.length(); i++) {
-                if (i > 0) { head = head + ", "; }
-                head = head + shape.parameters[i] + ": " + head_trait;
+                if (shape.constants[i] != "") { continue; }
+                head = head + before + shape.parameters[i] + ": " + head_trait;
+                before = ", ";
             }
         }
         const method: string = match (item) {
@@ -1118,7 +1137,7 @@ implement struct Parser {
     defaulted_type_text(&this, shape: &DerivedShape, field: &DerivedField) -> string {
         const annotation: TypeAnnotation* = field.declared.type_annotation;
         if (annotation == null) { return ""; }
-        if (!field.is_named || DerivedShape::is_tuple(annotation)) { return "typeof((null as " + shape.self_type() + "*)." + field.name + ")"; }
+        if (!field.is_named || DerivedShape::is_unnamed(annotation)) { return "typeof((null as " + shape.self_type() + "*)." + field.name + ")"; }
         match (*annotation) {
             TypeAnnotation::Array(a) => {
                 if (a.size == ArrayAnnotation::heap_dynamic_size()) {

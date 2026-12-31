@@ -510,7 +510,7 @@ Reading the value a reference refers to is explicit in arithmetic and comparison
 
 **A container's reference converts to a slice reference.** A container that hands out its elements as a slice implements the standard library's `AsSlice<T>`, whose `as_slice(&this)` gives a `&Slice<T>`, and, when they may be written through it, `AsMutableSlice<T>`, whose `as_mutable_slice(mut &this)` gives a `mut &Slice<T>`. Where a `&Slice<T>` is wanted - an argument to a function or a method, a `return`, a declared binding's initializer, an assigned place, a field of a struct literal - a `&A` or `mut &A` of such a container is given as its `as_slice()`, and where a `mut &Slice<T>` is wanted a `mut &A` as its `as_mutable_slice()`; in a generic body a type parameter converts by a bound naming the trait. Read access never becomes write access: a `&A` where a `mut &Slice<T>` is wanted is refused (`E0251`), and `&x` there is the writable borrow of a writable `x`, as for any `mut &T`. A container's value, rather than a reference to it, does not convert, and neither does a container whose slice holds another element type (`E0214` at an argument). `Array<T>` implements both traits; `String.as_bytes()` gives a `&Slice<u8>` and no writable view, since writing its bytes could break its UTF-8.
 
-**A fixed array's reference converts the same way.** No implementation can name a fixed array's length, so the compiler answers for `[T; N]` where a container answers through its traits: where a `&Slice<T>` is wanted a `&[T; N]` or `mut &[T; N]` is given as the slice over its `N` elements, and where a `mut &Slice<T>` is wanted a `mut &[T; N]` as the slice that writes them, at the same places and with the same refusals - a `&[T; N]` for a `mut &Slice<T>` is `E0251`, and a fixed array's value, or one of another element type, does not convert (`E0214` at an argument). The slice holds the array's address and `N`, so a `[T; 0]` gives the empty slice and no element is read to make it; `for` over a fixed array iterates the same slice ([section 6.3](#63-for-loops)). In a generic body a `&[T; N]` converts to `&Slice<T>` for the body's own `T`. The slice methods are written on a fixed array as on a container and give the same slice: `values.as_slice()` on a `[T; N]`, a `&[T; N]` or a `mut &[T; N]` is the `&Slice<T>` over its elements, and `values.as_mutable_slice()` on a writable `[T; N]` or a `mut &[T; N]` the `mut &Slice<T>` that writes them (`E0251` on a `const` array or through a `&[T; N]`). The compiler answers both, so neither needs its trait in scope.
+**A fixed array's reference converts the same way.** The compiler answers for `[T; N]` where a container answers through its traits: where a `&Slice<T>` is wanted a `&[T; N]` or `mut &[T; N]` is given as the slice over its `N` elements, and where a `mut &Slice<T>` is wanted a `mut &[T; N]` as the slice that writes them, at the same places and with the same refusals - a `&[T; N]` for a `mut &Slice<T>` is `E0251`, and a fixed array's value, or one of another element type, does not convert (`E0214` at an argument). The slice holds the array's address and `N`, so a `[T; 0]` gives the empty slice and no element is read to make it; `for` over a fixed array iterates the same slice ([section 6.3](#63-for-loops)). In a generic body a `&[T; N]` converts to `&Slice<T>` for the body's own `T`. The slice methods are written on a fixed array as on a container and give the same slice: `values.as_slice()` on a `[T; N]`, a `&[T; N]` or a `mut &[T; N]` is the `&Slice<T>` over its elements, and `values.as_mutable_slice()` on a writable `[T; N]` or a `mut &[T; N]` the `mut &Slice<T>` that writes them (`E0251` on a `const` array or through a `&[T; N]`). The compiler answers both, so neither needs its trait in scope.
 
 **How far `.` reads.** A field access or method call steps through every reference in front of the value and through one raw pointer: `r.x` reads the field with `r: &(&Foo)`, `r: &(Foo*)` or `p: (&Foo)*`. A second raw pointer anywhere in the chain is refused (`E0222`), since reading through it is a dereference the program should write: `p.x` with `p: Foo**` is written `(*p).x`. The rule counts the raw pointers before the value, so `xs.first().unwrap().x` on a `[Foo*]`, whose `first()` gives a `Foo**`, is refused the same way.
 
@@ -552,7 +552,9 @@ The elements are moved into memory the array allocates, or copied where they are
 
 A dynamic array has `Array`'s methods, iterates with `for` as `Array` does, and is indexed through `Array`'s `Index` and `IndexMutable` implementations: a read `xs[i]` is `*(xs.index(i))` and a written one `*(xs.index_mutable(i))` ([section 10.6](#106-operator-overloading)), for an index of any integer type, in a generic body as anywhere else.  An index out of range panics, and the report names the `xs[i]` that wrote it (`![caller_location]`, [section 4.5](#45-intrinsic-functions)).
 
-A fixed array `[T; N]` has `Eq`, `Ord` and `Hash` exactly when `T` does. No implementation can name the array's length, so the compiler answers for it: a call of the trait's method on the array - `a.equals(&b)`, `a.compare(&b)`, `a.hash(&hasher)` - is the call on the `&Slice<T>` over its elements, and each argument the method takes as `&This` is that argument's slice. The same holds in a generic body whose type argument is the array: `same<T: Eq>(a: &T, b: &T)` called with two `&[u8; 4]` compares their elements, and a struct holding a `[u8; 4]` field can name these traits in its `with` clause. Slices compare element by element, so two arrays are equal when every element is; they order lexicographically - the first unequal pair decides, and a slice that is a prefix of the other orders first; and they hash their length, then each element in order.
+A fixed array `[T; N]` has `Eq`, `Ord` and `Hash` exactly when `T` does. The compiler answers for it: a call of the trait's method on the array - `a.equals(&b)`, `a.compare(&b)`, `a.hash(&hasher)` - is the call on the `&Slice<T>` over its elements, and each argument the method takes as `&This` is that argument's slice. A bound on the array is one on its elements, so in a generic body `where T: Eq` and `where [T; N]: Eq` say the same. The same holds in a generic body whose type argument is the array: `same<T: Eq>(a: &T, b: &T)` called with two `&[u8; 4]` compares their elements, and a struct holding a `[u8; 4]` field can name these traits in its `with` clause. Slices compare element by element, so two arrays are equal when every element is; they order lexicographically - the first unequal pair decides, and a slice that is a prefix of the other orders first; and they hash their length, then each element in order.
+
+`Clone`, `Default`, `Display` and `Debug` are implemented for `[T; N]` by the library, each where `T` has it. A clone holds the clone of each element, a default the default of `T` in every place, and `f"{[1, 2, 3]}"` prints `[1, 2, 3]`, as a `[T]` or a slice does.
 
 Diagnostics and the editor spell an array the way the annotation that declared it wrote it: one written `[i32]` shows as `[i32]`, one written `Array<i32>` as `Array<i32>`.  The spelling is for display only.  A type no annotation wrote, an inferred one, shows as `[T]` when its allocator is the default and as `Array<T, A>` otherwise.
 
@@ -569,7 +571,7 @@ Every length, capacity, position and size in the standard library is an `i64`, w
 - `reserve`, `reserve_exact` and `with_capacity` treat zero or less as nothing to do;
 - `take(n)` with `n` negative yields nothing, and `skip(n)` skips nothing; `nth(n)` answers `None` and takes nothing.
 
-The `N` in `[T; N]` is a **compile-time integer**: an integer literal, a named `const` (declared in this module or another, written bare or qualified, or a local `const` whose initializer is a compile-time integer, so `[0; n]` with `const n: i64 = 4;` is a `[T; 4]`), an enum variant, a cast between integer types, what a function gives while compiling (`#size()`, [section 3.1](#31-running-code-while-compiling)), a macro's call whose value is one ([section 4.7](#47-macros)), or arithmetic, comparison, logical, and bitwise operators over those. The call of a function without the `#` runs only when the program does, so it is not one. The repeat expression `[value; N]` accepts exactly the same set and yields `[T; N]`, so a field and the initializer that fills it can share one name for their length; a count that is *not* a compile-time integer is legal there and yields a dynamic `[T]` sized at run time. A size that is neither is E0239. `value` is evaluated once and the same bits are stored in every slot, so its type must be a plain-copy type (one that satisfies `Copy`); an element that releases what it owns would be released once per slot, and is refused (E0453).
+The `N` in `[T; N]` is a **compile-time integer**: an integer literal, a named `const` (declared in this module or another, written bare or qualified, or a local `const` whose initializer is a compile-time integer, so `[0; n]` with `const n: i64 = 4;` is a `[T; 4]`), an enum variant, a cast between integer types, what a function gives while compiling (`#size()`, [section 3.1](#31-running-code-while-compiling)), a constant parameter standing alone (`const N: i64`, [section 11.9](#119-constant-parameters)), a macro's call whose value is one ([section 4.7](#47-macros)), or arithmetic, comparison, logical, and bitwise operators over those. The call of a function without the `#` runs only when the program does, so it is not one. The repeat expression `[value; N]` accepts exactly the same set and yields `[T; N]`, so a field and the initializer that fills it can share one name for their length; a count that is *not* a compile-time integer is legal there and yields a dynamic `[T]` sized at run time. A size that is neither is E0239. `value` is evaluated once and the same bits are stored in every slot, so its type must be a plain-copy type (one that satisfies `Copy`); an element that releases what it owns would be released once per slot, and is refused (E0453).
 
 A compile-time integer is the value the running program computes: each operation is computed in its operands' types, wherever the value lands - an array size, a constant of a wider type, a static assertion. An operand has the type it has in the program: a constant its declared type (an unannotated one its initializer's, and one made only of literals `i32`, or `i64` or `u64` where `i32` does not hold its value), a cast its target type, a suffixed literal its suffix, `sizeof` and `alignof` `u64`. An operation is computed in the wider of its operands' types, a shift in its left operand's, so a complement flips the bits of its operand's width and a left shift drops the bits shifted past it: with `const N: u8 = 0xF0;`, `const W: u16 = ~N;` is `15`, `N << 4` is `0`, and `[T; ~N]` is a `[T; 15]`. An expression made only of unsuffixed literals has no type of its own: it is computed exactly, as a number from `i128::MIN` to `u128::MAX`, so `0xFFFF_FFFF_FFFF_FFFF >> 60` is `15` and `u128::MAX / 2 + 1` is `i128::MAX as u128 + 1`; beside a typed operand, or as a constant's initializer, it takes that type, a complement as its bit pattern ([section 1.4](#14-literals)). A step whose result leaves that range, and a division by zero, are not compile-time integers. An operation whose value its type does not hold overflows and is refused (E0465), an array size's included. A cast to an integer type wraps the value to that type as the running program does, so `-1 as u64` is `0xFFFF_FFFF_FFFF_FFFF`. An array's length is at most `i64::MAX`; a larger size is refused (E0010).
 
@@ -758,7 +760,8 @@ the expected function type picks the overload; with no expected type the use is
 ambiguous (E0154), and the error's help shows the annotation that picks one.
 An argument for a type parameter that a bound says is called, as
 `f: F` is under `where F: (i32) -> i32`, is expected to be a function of that
-signature:
+signature. Where the bound leaves the result open, `where F: (i32) -> R`, what
+`F` takes picks the overload, and what that one gives is `R`:
 
 ```cryo
 function twice(x: i32) -> i32 { return x * 2; }
@@ -2503,7 +2506,7 @@ function main() -> i32 {
 
 `_` stands for a whole type argument wherever a call or a path writes type arguments - a free function, a method (`some.map::<int, _>(f)`), a static method, an owner's arguments on a path (`Cell::<_>::wrap(11)`), a struct literal (`Two::<u8, _> { ... }`), a variant (`Result::Ok::<_, i64>(16)`) and a generic function or method taken as a value (`second::<i64, _>`, bound by the expected function type). A list writing fewer arguments than the callee has type parameters without a default is refused for the count (`E0307`, "`pick` has 2 type parameters, and 1 type argument is written"), with the fix that writes `, _` for each one missing. A list writing more arguments than there are type parameters is refused for the count too, and so is any list written on a function or method that has none (`plain::<i64>()`, `ns::plain::<i64>()`, `s.area::<i32>()`: "`plain` has 0 type parameters, and 1 type argument is written"). A written argument binds its parameter, so an argument of another type conflicts with it (`E0214`). A `_` that nothing infers - in a call with no arguments whose parameter its result's expected type does not name either - is refused at the `_` (`E0307`, "cannot infer the type argument `T` for `make_default`"), and so is the same call written with no type arguments at all. `_` names no type of its own: written in a declared type, a parameter's type, an impl head, a bound, or inside a type argument (`Array<_>`), it is refused where it is written (`E0307`, "the type placeholder `_` is not allowed here").
 
-Without the turbofish the type arguments are inferred from the arguments: each argument's type is matched against its parameter's, part by part, through references, pointers, instantiations, function types, fixed arrays of the same length and tuples of the same arity. With `third<T>(values: &[T; 3])` and `values: [u64; 3]`, `third(&values)` calls `third::<u64>`; with `second_of<T>(pair: (i32, T))` and `pair: (i32, u64)`, `second_of(pair)` calls `second_of::<u64>`. A tuple's positions are read in a generic body whatever its elements are: `pair.1` there is a `T`. An argument that converts to its parameter is matched as what it converts to: a fixed array or a container given for a `&Slice<T>` is the slice it becomes, so with `last_of<T>(items: &Slice<T>)`, `last_of(&values)` calls `last_of::<u64>` for `values` a `[u64; 4]` or an `Array<u64>`, as written bare, through a module, or as a static or instance method. A call whose arguments leave a type parameter unbound is refused: at the first argument whose type does not have its parameter's shape (`E0214`; `third(&four)` with `four: [u64; 4]` is not a `&[T; 3]`), and otherwise at the call, which must write the type argument (`E0307`). A type parameter a where-bound reads off another's implementation is bound by it: with `block_on<F, R>(future: F) -> R where F: Future<R>`, the `Future<R>` implementation of the argument's type gives `R`, and an argument whose type implements `Future` at no arguments at all leaves the bound unmet at the call (`E0306`, "the trait bound `i32: Future<R>` is not satisfied").
+Without the turbofish the type arguments are inferred from the arguments: each argument's type is matched against its parameter's, part by part, through references, pointers, instantiations, function types, fixed arrays of the same length, or of one that a constant parameter stands for, and tuples of the same arity. With `third<T>(values: &[T; 3])` and `values: [u64; 3]`, `third(&values)` calls `third::<u64>`; with `second_of<T>(pair: (i32, T))` and `pair: (i32, u64)`, `second_of(pair)` calls `second_of::<u64>`. A tuple's positions are read in a generic body whatever its elements are: `pair.1` there is a `T`. An argument that converts to its parameter is matched as what it converts to: a fixed array or a container given for a `&Slice<T>` is the slice it becomes, so with `last_of<T>(items: &Slice<T>)`, `last_of(&values)` calls `last_of::<u64>` for `values` a `[u64; 4]` or an `Array<u64>`, as written bare, through a module, or as a static or instance method. A type parameter the arguments leave open is bound by the type expected of the call, and where a `?` or a method call takes the result apart, by the one expected of what that gives: with `get<T>(name: Str) -> Result<T, Missing>`, `const port: i64 = get("port")?;` calls `get::<i64>`, as does `const port: i64 = get("port").unwrap();`. A call that still leaves one unbound is refused: at the first argument whose type neither has its parameter's shape nor converts to it (`E0214`; `third(&four)` with `four: [u64; 4]` is not a `&[T; 3]`), and otherwise at the call, which must write the type argument (`E0307`). A type parameter a where-bound reads off another's implementation is bound by it: with `block_on<F, R>(future: F) -> R where F: Future<R>`, the `Future<R>` implementation of the argument's type gives `R`, and an argument whose type implements `Future` at no arguments at all leaves the bound unmet at the call (`E0306`, "the trait bound `i32: Future<R>` is not satisfied"). A bound that says how a parameter is called is read the same way, also where the argument is of a type parameter that has such a bound itself: with `apply<F, R>(f: F) -> R where F: (i32) -> R`, a generic function `twice<F, R>(f: F) -> R where F: (i32) -> R` calls `apply(f)`, and `R` there is its own `R`.
 
 Each call produces a fully specialised version of the function. See [section 11.6 Monomorphisation](#116-monomorphisation).
 
@@ -2520,7 +2523,44 @@ function smaller<T>(a: T, b: T) -> T
 
 ### 4.3 Variadic Functions
 
-A trailing `...` marks a function as variadic. The signature mirrors C's variadic calling convention, so variadic functions stay ABI-compatible with the `printf`-family at the FFI boundary.
+The last parameter of a function may take any number of arguments of one type, written with `...` after the type:
+
+```cryo
+import std::fmt;
+
+function total(numbers: i32...) -> i32 {
+    mut sum: i32 = 0;
+    for (number in numbers) { sum += number; }
+    return sum;
+}
+
+function longest(first: Str, others: Str...) -> Str {
+    mut found: Str = first;
+    for (other in others) { if (other.length() > found.length()) { found = other; } }
+    return found;
+}
+
+function main() -> i32 {
+    fmt::println(f"{total(1, 2, 3)} {total()} {longest("sun", "moonlight", "star")}");   // 6 0 moonlight
+
+    const scores: [i32] = [10, 20, 30];
+    fmt::println(f"{total(...scores)}");                                                 // 60
+    return 0;
+}
+```
+
+In the function, `numbers` is a `&Slice<i32>`: it has a length, is looped over and is read by an index. A call puts its arguments side by side in memory of its own and lends them, so it allocates nothing, and what they own is released after the call. The function may read the values and not take them; one that keeps them takes a `[T]`.
+
+**A list as the arguments.** `...` before the last argument gives the elements of a list where they are, without copying them: an array of either kind, a slice, and any type that implements `AsSlice`. It gives the whole list, so nothing else is given to that parameter beside it (`E0214`), and the list is still there after the call. What an iterator gives is collected into an array first.
+
+- Methods, static functions, methods of a trait and functions with type parameters may have such a parameter, and an implementation has it where its trait does (`E0312`). It comes last, and takes no name in a call (`E0111`); the parameters before it may be given by theirs.
+- `...` before an argument is refused where no parameter takes any number of them (`E0214`). It is not a way to give a list to parameters that take one argument each.
+- A function that has a parameter for each argument of a call goes before one that takes any number of them. Of several that take any number, the types of the arguments choose, and among those that fit, the one with the most parameters before it.
+- As a value, `total` is a `(&Slice<i32>) -> i32`. The type of a function, a closure and a function of another library have no such parameter (`E0111`).
+
+A macro's last parameter is written in the same way, and holds an array of its own ([section 4.7](#47-macros)).
+
+**As C has it.** A trailing `...` marks a function as variadic. The signature mirrors C's variadic calling convention, so variadic functions stay ABI-compatible with the `printf`-family at the FFI boundary.
 
 ```cryo
 // An FFI declaration: a bare `...` bucket, no body.
@@ -4297,7 +4337,7 @@ const strs: Pair<string> = Pair::<string>::new("hello", "world");
 
 `Pair<int>` and `Pair<string>` are independent types. See [section 11.6](#116-monomorphisation).
 
-A static call through a generic type's path calls the method of one instance, and something must say which: the owner's type arguments written on the path (`Pair::<int>::new(1, 2)`), the call's arguments (`Pair::new(a, b)` for `a, b: i64`), the expected type (`const p: Pair<int> = Pair::new(1, 2);`, a parameter, a return type) or the parameters' defaults (`String::new()`). A call none of them decides - `const v = Array::new();`, or `Array::new()` passed for a generic function's `[T]` - is refused where it is written (`E0307`), with the fix that writes the owner's arguments.
+A static call through a generic type's path calls the method of one instance, and something must say which: the owner's type arguments written on the path (`Pair::<int>::new(1, 2)`), the call's arguments (`Pair::new(a, b)` for `a, b: i64`), the expected type (`const p: Pair<int> = Pair::new(1, 2);`, a parameter, a return type, or what a `?` or a method call after it is to give) or the parameters' defaults (`String::new()`). A call none of them decides - `const v = Array::new();`, or `Array::new()` passed for a generic function's `[T]` - is refused where it is written (`E0307`), with the fix that writes the owner's arguments.
 
 A generic struct's literal written without type arguments is one instance of it: the one its expected type names, or else the one its field values bind. Inside a generic body that instance may be over the body's own parameters, so `return Pair { first: a, second: b };` in `new` above is a `Pair<T>`, and `Holder { f: f }` returned from `function hold<F>(f: F) -> Holder<F>` is a `Holder<F>`. The owner's own literal follows the same rule: in a method of `type struct Two<A, B>` declared `-> Two<B, A>`, `return Two { a: this.b, b: this.a };` builds a `Two<B, A>`, not the `Two<A, B>` the method belongs to. With nothing expected, its fields decide it there as anywhere: in a method of `type struct Box<T> { f0: T; }`, `Box { f0: x }` with `x: u16` is a `Box<u16>`, and in `Box::make(Box { f0: p })`, the owner's arguments left to the call, the literal is a `Box<Pixel>` for `p: Pixel` and the call's owner `Box<Box<Pixel>>`; `Box { f0: this.f0 }` is the body's own `Box<T>`.
 
@@ -5071,6 +5111,58 @@ in bounds of `T`"):
 function both<T>(t: &T) -> T::Out where T: Get<i64>, T: Get<boolean> { ... }   // error[E0203]
 ```
 
+**A type with parameters.** An associated type may have type parameters of its
+own, and is then one type for each argument. Each use writes the arguments,
+`This::Row<i64>` or `S::Row<string>`, and an implementation writes the type
+over them:
+
+```cryo
+type trait Shelf {
+    type Row<T>;
+    static row<T>(first: T) -> This::Row<T>;
+    static count<T>(row: &This::Row<T>) -> i64;
+}
+
+type struct Lists {}
+type struct Pairs {}
+
+implement trait Shelf for struct Lists {
+    type Row<T> = [T];
+    static row<T>(first: T) -> [T] { return [first]; }
+    static count<T>(row: &[T]) -> i64 { return row.length(); }
+}
+
+implement trait Shelf for struct Pairs {
+    type Row<Item> = (Item, i32);          // the parameter's name is the implementation's own
+    static row<T>(first: T) -> (T, i32) { return (first, 7); }
+    static count<T>(row: &(T, i32)) -> i64 { return row.1 as i64; }
+}
+
+type struct Holder<S, T> where S: Shelf { held: S::Row<T>; }
+
+function counted<S>(shelf: &S) -> i64 where S: Shelf {
+    const texts: S::Row<string> = S::row("one");
+    const numbers: S::Row<i64> = S::row(1);
+    return S::count(&texts) + S::count(&numbers);     // 2 for `Lists`, 14 for `Pairs`
+}
+```
+
+A parameter may stand for a constant, `type Grid<const N: i64>;`
+([section 11.9](#119-constant-parameters)). It has no bound and no default, as
+a type alias's parameter has none (`E0101`): what an implementation needs of
+it is a bound on the methods that use the type, `static row<T>(first: T) ->
+This::Row<T> where T: Hash`. A use with another number of arguments is refused
+where it is written (`E0307`, "`S::Row` has 1 type parameter, and no type
+arguments are written"), and so is an implementation that gives the type other
+parameters than the trait does (`E0312`, "`Row` has 1 type parameter in trait
+`Shelf`, but 0 here").
+
+A call finds a type argument through such a type once it knows what the base
+is: with `function put<S, T>(shelf: &S, row: S::Row<T>)`, `put(&Lists {}, [1,
+2])` has `T` as `i32`. Neither a bound nor an object can say by position what
+such a type is, so a bound leaves it out, and no object is made of a trait that
+declares or inherits one (`E0316`).
+
 **Binding the associated type.** An implementation binds each associated type
 in one of two ways:
 
@@ -5093,6 +5185,11 @@ implement trait Iterator for struct Steps {
     next(mut &this) -> Option<i32> { this.n = this.n + 2; return Option::Some(this.n); }
 }
 ```
+
+What an implementation writes may name another of the trait's types,
+`type First<T> = [This::Second];`, in any order. One that leads back to itself,
+`type Row<T> = This::Row<[T]>;`, is no type and is refused (`E0236`, "`Row`
+names no type: what it is here comes back to `Row`").
 
 The positional form scales to where-clause adapters, whose element flows from
 the source: `implement<I, A> trait Iterator<A> for struct TakeIterator<I> where I:
@@ -5147,7 +5244,8 @@ it is refused the same way.
 
 **Declaration-site bounds.** An associated type may carry a bound
 (`type Item: Copy;`). Every impl's concrete binding is checked against it - an
-impl whose `Item` does not satisfy the bound is rejected with `E0306`:
+impl whose `Item` does not satisfy the bound is rejected with `E0306`. A
+generic body still names the bound it needs, `where S: Seq, S::Item: Copy`:
 
 ```cryo
 import std::collections::string::{ String };
@@ -5392,8 +5490,7 @@ binding or the read-only reference `a` is reached through).  A type that
 implements only `IndexView` is read-only through the view (E0229).  A view
 is not checked for lifetime: like any reference, it must not outlive `a`.
 
-No implementation can name a fixed array's length, so a `[T; N]`, or a
-reference to one, is viewed through the slice over its elements that its
+A `[T; N]`, or a reference to one, is viewed through the slice over its elements that its
 reference converts to: `fixed[r]` is `fixed.as_slice().view(r)`, written
 `fixed.as_mutable_slice().view_mutable(r)`.  In a generic body a container
 written in the body's parameters (`&Array<T>`, `&[T; N]`, `&Slice<T>`) is
@@ -5578,7 +5675,7 @@ function main() -> i32 {
 - A field, a local, a parameter, a result, an array element, an argument of any other generic type and `sizeof` all need the size, so `virtual Shape` is refused there (`E0316`: "`virtual Shape` can be a value of any size, so only a `Box` can hold it"). So is a function or a method that would be compiled for `virtual Shape` and needs its size, as `Box::new` and a function over `&Box<T>` do; a method of `Box` that only reads or gives its address, `get_reference` or `into_raw`, is not.
 - The box is `Send` where the trait requires `Send`, whatever the value in it is.
 - A `Box<Square>` becomes a `Box<virtual Shape>` wherever one is expected and `Square` implements `Shape`, as `&square` becomes a `virtual &Shape`. Nothing is allocated or copied for it: it is the same block, with the table put beside its address, and a box with an allocator of its own keeps that allocator, so a `Box<Square, Pool>` becomes a `Box<virtual Shape, Pool>`. The first box is moved. In `const shape: Box<virtual Shape> = Box::new(square)` the box is made for `Square`, then converted.
-- What goes in must borrow nothing: a value that holds a reference, a borrowed trait object or a closure that borrows is refused (`E0315`: "`Box<View>` cannot become `Box<virtual Shape>`: `View` holds a `&i32`, and a box that hides what it owns takes no value that borrows"). In a generic function this is asked of each copy. A raw pointer and a `Str` do not count: how long what they lead to lasts is the program's own to know.
+- What goes in must borrow nothing: a value that holds a reference, a borrowed trait object or a closure that borrows is refused (`E0315`: "`Box<View>` cannot become `Box<virtual Shape>`: `View` holds a `&i32`, and a box that hides what it owns takes no value that borrows"). In a generic function this is asked of each copy. The future of an `async` function borrows what its function was given borrowed, its receiver among that: `store.read()` with `async read(&this)` borrows `store`. What the function borrows of its own locals across an `await` is in the future itself and does not count, so an `async function` that takes its `Arc<Store>` by value can await a method of it and still be boxed. A raw pointer and a `Str` do not count: how long what they lead to lasts is the program's own to know.
 - A `Box<virtual Shape>` does not become a `Box<Square>` again, nor a box of a supertrait (`E0200`).
 - The two sides of a conditional and the arms of a `match` have one type before it is converted, as for the borrowed forms: make each a `Box<virtual Shape>` by itself, in a function that returns one or in a variable.
 
@@ -5790,7 +5887,7 @@ A generic type gets one implementation of each trait, which requires the trait o
 
 The entry chooses what is generated by its spelling, `Eq` or `cmp::Eq`, which must name the standard library's trait where the type is declared: a module's own trait spelled `Eq` is refused, and so is a trait imported under another name (`import std::core::hash::{ Hash as H };` then `with [H]`). Everything the generated code calls - the traits' methods, `Ordering`, `Formatter` - is the standard library's own, whatever the module declares under those names.
 
-Each refusal is `E0318`, at the entry or the field it is about: an empty list, a trait listed twice, a trait that cannot be derived, a union, `Default` on an enum, `ToValue`, `FromValue` or `FromNumber` on an enum whose variants carry values, `FromNumber` on a struct, a type declared in a function body (the implementations are module items), a field or payload whose type lacks the trait ("`Wrapper` cannot derive `Hash`: field `inner` has type `Opaque`, which does not implement `Hash`"), and a `skip` or `default` field whose type lacks `Default`. A derived `Default` or `FromValue` (and so `FromJson`, `FromYaml`, `FromToml`) reaches each field's implementation through the impl-qualified path `(Trait for Type)::member`, which names a type as an implementation head does, so a field whose type is a fixed array, a pointer, a reference or a function type is refused too, and for `FromValue` one whose type is a tuple ("`Sized` cannot derive `Default`: field `a` has type `[i32; 4]`, which the derived code cannot name"); `[T]` is the array type and is named. An option `![json]` does not know is `E0152`, and the directive anywhere but on a field is `E0151`. `with` written after `where` is refused as out of order (`E0101`), and a trait both derived and implemented by hand is a conflicting implementation (`E0308`). A type whose declaration has a syntax error derives nothing: its own errors are the only ones reported. A `rename` key is the text its string literal stands for, quotes and backslashes included.
+Each refusal is `E0318`, at the entry or the field it is about: an empty list, a trait listed twice, a trait that cannot be derived, a union, `Default` on an enum, `ToValue`, `FromValue` or `FromNumber` on an enum whose variants carry values, `FromNumber` on a struct, a type declared in a function body (the implementations are module items), a field or payload whose type lacks the trait ("`Wrapper` cannot derive `Hash`: field `inner` has type `Opaque`, which does not implement `Hash`"), and a `skip` or `default` field whose type lacks `Default`. A derived `Default` or `FromValue` (and so `FromJson`, `FromYaml`, `FromToml`) reaches each field's implementation through the impl-qualified path `(Trait for Type)::member`, which names a type as an implementation head does, so a field whose type is a pointer, a reference or a function type is refused too, and for `FromValue` one whose type is a tuple or a fixed array ("`Sized` cannot derive `Default`: field `a` has type `i32*`, which the derived code cannot name"); `[T]` is the array type and is named. An option `![json]` does not know is `E0152`, and the directive anywhere but on a field is `E0151`. `with` written after `where` is refused as out of order (`E0101`), and a trait both derived and implemented by hand is a conflicting implementation (`E0308`). A type whose declaration has a syntax error derives nothing: its own errors are the only ones reported. A `rename` key is the text its string literal stands for, quotes and backslashes included.
 
 ### 10.9 Described Types
 
@@ -5844,7 +5941,7 @@ Generics let you write code once and have the compiler specialise it for each co
 
 ### 11.1 Type Parameters
 
-Type parameters are declared in angle brackets after the name. By convention they use single uppercase letters: `T` for a general type, `E` for an error type, `K` and `V` for key / value, `A` for an allocator.
+Type parameters are declared in angle brackets after the name. By convention they use single uppercase letters: `T` for a general type, `E` for an error type, `K` and `V` for key / value, `A` for an allocator. A parameter may stand for a constant instead, `const N: i64` ([section 11.9](#119-constant-parameters)).
 
 ### 11.2 Generic Structs
 
@@ -6207,6 +6304,61 @@ A `_` arm takes every allowed type no arm names. An arm naming a type outside th
 They have no methods. The compiler decides each from the type, as it decides `Copy`, so no implementation of one is written, and an `implement` of one is refused (E0312) - for another type, which a `static match` over the trait's types would have no arm for, and for a built-in type, which has it already. A trait may name one as a supertrait (`type trait Halve : UnsignedInteger { ... }`); it can then be implemented only for a type the primitive trait admits.
 
 A bound of one says, in the signature, which types a generic accepts - a call with any other is refused where it is written (E0306 for a function, E0358 for a method) - and closes the set a `static match` over the parameter must cover ([section 11.7](#117-static-match--compile-time-type-dispatch)). The standard library writes them where its generics switch on the built-in types: `Hasher::fold` takes a `Primitive`, `RandomSource::next_range` a `Numeric`, and `Atomic<T>`'s `fetch_add` and `fetch_subtract` need `T: Integer`, so on an `Atomic<boolean>` they are refused (E0358) rather than adding to its 0/1 byte. Its `fetch_and`, `fetch_or` and `fetch_xor` need `T: Bitwise`, a marker trait in `std::core::marker` that the integers and `boolean` implement, so on an `Atomic<char>` or `Atomic<f64>` they are refused (E0358): the AND of two characters is no character.
+
+### 11.9 Constant Parameters
+
+A parameter written `const N: i64` stands for a constant instead of a type. An array's length may be such a parameter, so a type or a function is written once for arrays of every length:
+
+```cryo
+type struct Grid<const N: i64> { cells: [i32; N]; }
+
+implement struct Grid<const N: i64> {
+    static filled(value: i32) -> Grid<N> { return Grid { cells: [value; N] }; }
+
+    sum(&this) -> i32 {
+        mut total: i32 = 0;
+        for (cell in this.cells) { total += cell; }
+        return total;
+    }
+}
+
+function total<const N: i64>(numbers: [i32; N]) -> i32 {
+    mut sum: i32 = 0;
+    for (mut i: i64 = 0; i < N; i++) { sum += numbers[i]; }
+    return sum;
+}
+```
+
+`Grid::<4>::filled(3)` is a `Grid<4>`, and `total([1, 2, 3])` reads that `N` is 3 from the array it is given. Each constant makes a copy of its own, as each type does, and `Grid<3>` and `Grid<4>` are two types (`E0214`).
+
+**Declaring one.** Its type is an integer type, `boolean` or `char`; any other is refused (`E0325`, "a type parameter cannot stand for a constant of type `f64`"). It stands in the list among the parameters that stand for types, may have a default (`type struct Ring<T, const N: i64 = 4>`), and takes no bound. An inherent block declares it as the type does, `implement struct Grid<const N: i64>`, and a trait's implementation in its leading list, `implement<const N: i64> trait Total for Grid<N>`. An implementation may also be for one constant: `implement<> struct Grid<2> { ... }`.
+
+**Giving one.** An argument is a literal, `-` and a number, or the name of a constant or of another constant parameter of the same type: `Grid<4>`, `Offset<-1>`, `Grid<SIZE>` with a module's `const SIZE: i64 = 4;`, `Letter<'x', true>`. What is worked out from a constant is given a name first: `const DOUBLE: i64 = SIZE * 2;`. A type where a constant goes, a constant where a type goes, a constant of another type and one past the range of the type are refused (`E0325`), and so is a local, whose value the types of a function cannot depend on. A constant that nothing in the call says is refused as a type is (`E0307`), and is written: `made::<8>()`.
+
+**Using it.** In the body the parameter is a constant of its type: a value that is read, compared and calculated with, though not a pattern (`E0113`), and never assigned. As a type it is no name (`E0325`).
+
+**As a length.** An array's length is an `i64`, so the parameter that stands for one is too. It stands alone there: `[T; N + 1]` is refused (`E0239`), since what a call gives could not say what `N` is; a length worked out from another is a parameter of its own. An array as long as `N` is no array of a length written out, whatever the copies are given (`E0200`). A constant below zero is refused where a copy would have an array of that length (`E0239`).
+
+**A trait for every fixed array.** The target of an implementation may be a fixed array:
+
+```cryo
+type trait Total { total(&this) -> i64; }
+
+implement<const N: i64> trait Total for [i64; N] {
+    total(&this) -> i64 {
+        mut sum: i64 = 0;
+        for (number in *this) { sum += number; }
+        return sum;
+    }
+}
+
+implement<T, const N: i64> trait Total for [[T; N]; 2]
+where [T; N]: Total {
+    total(&this) -> i64 { return this[0].total() + this[1].total(); }
+}
+```
+
+`[1, 2, 3].total()` calls the first, and an array meets the bound `T: Total` through it. A static method is called through an alias or a type parameter, `type Four = [i64; 4];` and `Four::zero()`. An array has no methods but those of traits, so `implement [i64; 3] { ... }` is refused (`E0104`), and so are an array after `&` or after `struct`; `[T]` is the `Array<T>` of the library and is named so. `Drop`, `Copy`, `Send` and `Sync` are a fixed array's and a tuple's by what their elements are, and `Eq`, `Ord` and `Hash` a fixed array's ([section 2.4](#24-array-types)): an implementation of one of these for one of them is refused (`E0308`). So is one of a trait that the library implements for every fixed array: `Clone`, `Default`, `Display` and `Debug`.
 
 ---
 
@@ -7509,6 +7661,61 @@ global or other value holding it is refused, as is returning it and capturing
 it in a `move` closure (**E0455**). `Scope` has no public constructor; the
 handle comes only from `thread::scope`.
 
+#### A value set once, permits, and values of each thread's own
+
+A `OnceValue<T>` is empty until its value is set, and then never changes, so
+threads read it without a lock. `get_or_set` gives the value, and the first one
+to ask makes it: however many ask at once, one of them runs the function and
+the others wait for it. `set` sets it by hand and gives the value back as the
+`Err` where there is one already, and `get` never waits. In a global, `#` makes
+an empty one while the program is compiled:
+
+```cryo
+import std::fmt::{ println };
+import std::sync::once_value::{ OnceValue };
+
+const GREETING: OnceValue<String> = #OnceValue::<String>::new();
+
+function greeting() -> &String {
+    return GREETING.get_or_set(() -> String { return String::from("hello"); });
+}
+
+function main() -> i32 {
+    println(f"{greeting()}");       // makes the value
+    println(f"{greeting()}");       // reads it
+    return 0;
+}
+```
+
+A function that panics leaves the value unset, and the next one to ask makes
+it. One that asks for the value it is making panics, as it would wait for
+itself.
+
+A `Semaphore` has a number of permits. `acquire` takes one, waiting while there
+is none, `try_acquire` answers `None` instead of waiting, and a permit is given
+back when it is dropped: so no more threads than that are past the `acquire` at
+once. A `ThreadLocal<T>` has a value for each thread, made by its function when
+that thread first asks, and released when the thread ends. The value of the
+thread that ends the program is not released, as a global's is not.
+
+```cryo
+import std::sync::semaphore::{ Semaphore, SemaphorePermit };
+import std::thread::local::{ ThreadLocal };
+
+const DOWNLOADS: Semaphore        = Semaphore::new(4);
+const COUNT:     ThreadLocal<i64> = ThreadLocal::new(() -> i64 { return 0; });
+
+/// Fetches one more, and answers how many this thread has.
+function download() -> i64 {
+    const _permit: SemaphorePermit = DOWNLOADS.acquire();     // at most four at once
+    // ...
+    *COUNT.get() += 1;
+    return *COUNT.get();
+}
+
+function main() -> i32 { return (download() - 1) as i32; }
+```
+
 #### `Send` is advisory at the edges
 
 Bounds are genuinely enforced: `Send`/`Sync` are checked at every explicit
@@ -7929,7 +8136,9 @@ The same goes for a value that the function releases: its type's `drop`, and tho
 
 **Traits.** A trait's method without a body that is marked `![pure]` asks it of every implementation, and may then be called through any trait object in a pure function. On a method with a default body the mark is that body's alone: an implementation that writes its own is free to do more. An implementation may mark its own method where the trait does not ask.
 
-**Trait objects.** Through a `virtual mut &Trait` that a parameter leads to, a pure function may call every method: what those do is what the caller gave the object for. Where a pure function makes such an object itself, the methods of the value's type must be pure.
+**Trait objects.** Through a `virtual mut &Trait` that a parameter leads to, a pure function may call every method: what those do is what the caller gave the object for. Where a pure function makes such an object itself, the methods of the value's type must be pure. That is how text is formatted in a pure function: an f-string is pure where the `fmt` of each value in it is.
+
+**The standard library.** Its functions are marked where they are pure. Those that are not, though they look it: making a `HashMap` or a `HashSet` with the hasher they have by themselves, whose seed is another in each program, and cloning an `Rc` or an `Arc`, which counts in what is shared. A `BTreeMap` and a `BTreeSet` are pure where their keys' `compare` is.
 
 **C functions.** The compiler does not see what a function of an `extern "C"` block does. One marked `![pure]` there is taken at its word.
 
@@ -8992,6 +9201,34 @@ static_assert(fields_of(Message).length() == 3, "the other end reads three field
 static_assert(room_for(4) == 64, "four messages fill one block");
 ```
 
+### 17.6 Loading a library while the program runs
+
+A library named with `![link]` is one the program needs: the system loads it
+before `main`. `std::ffi::library` loads one when the program asks, for a
+library that may not be there or whose name is known only then:
+
+```cryo
+import std::ffi::library::{ Library, LibraryError };
+
+function sum(a: i32, b: i32) -> Result<i32, LibraryError> {
+    const library: Library = Library::open("plugin.dll")?;
+    const add: (i32, i32) -> i32 = library.symbol("add")?;
+    return Result::Ok(add(a, b));
+}
+```
+
+`Library::open` takes a path, or a name alone, which is looked for where the
+system keeps its libraries. `symbol<T>` finds what the library offers by a
+name: `T` is a function type for a function and a pointer (`i32*`) for a
+variable, and it is what the binding expects or is written,
+`library.symbol::<() -> void>("start")`. A library says nothing of the types
+behind its names, so `T` is believed. The error of either names the library or
+the symbol and gives the system's reason:
+``could not find the symbol `add`: the library offers no such name``.
+
+The library is unloaded when its `Library` is dropped. What was found in it
+must not be used after that.
+
 ---
 
 ## 18. Asynchronous Programming
@@ -9310,7 +9547,7 @@ function main() -> i32 {
 
 **`Executor`** is the real runtime: a worker pool with a ready queue, a reactor for I/O and timer readiness, a blocking pool for work no reactor can drive, and `catch_unwind` isolation at the poll boundary so one panicking task cannot take down a worker. Under `--panic=unwind` a task that panics writes the same `panicked at <file>:<line>:<column> in <function>: <message>` report a thread's caught panic writes, and its handle is awaited or joined as `Err(JoinError::Panicked(info))`.
 
-The blocking pool exists because readiness is not universal. `getaddrinfo` has no non-blocking form on either platform, and a regular file is always "ready" as far as `epoll` is concerned, so neither can be parked on the reactor. Calling one directly inside a `poll` stalls a worker for its whole duration — on a single-threaded executor, the whole runtime. `std::future::blocking` runs such calls on threads nobody polls on and fires a `Waker` when they finish; `dns::Resolve` is the one that ships using it, so an `async` name lookup costs a worker nothing while it waits.
+The blocking pool exists because readiness is not universal. `getaddrinfo` has no non-blocking form on either platform, and a regular file is always "ready" as far as `epoll` is concerned, so neither can be parked on the reactor. Calling one directly inside a `poll` stalls a worker for its whole duration — on a single-threaded executor, the whole runtime. `std::future::blocking` runs such calls on threads nobody polls on and fires a `Waker` when they finish; `dns::Resolve` and `AsyncFile` use it, so an `async` name lookup or file read costs a worker nothing while it waits.
 
 A task hands its own blocking work - a closure - to the pool with `Task::spawn_blocking(work)`, and awaits the `JoinHandle` it returns for the closure's result.
 
@@ -9461,6 +9698,38 @@ where S: AsyncWrite {
 }
 ```
 
+**Files.** `std::fs::AsyncFile` is a file whose operations a task awaits. Each runs on the blocking pool (or at once, where no executor runs), so a slow disk holds up no other task. It has what `File` has - `open`, `create`, `open_with`, `seek`, `metadata`, `set_length`, `synchronize_all`, and `read_text`, `read_bytes`, `write_text`, `write_bytes` and `append_text` for a whole file - with `read_some`, `read_to_end` and `write_all` as a socket's, and it is an `AsyncTransport`, so a `BufferedStream` takes it. `AsyncFile::from(file)` takes over an open `File`, and `into_file()` gives it back.
+
+```cryo
+import std::fs::{ AsyncFile };
+import std::io::error::{ IoError };
+
+async function first_bytes(path: string) -> Result<i64, IoError> {
+    mut file: AsyncFile = (await AsyncFile::open(path))?;
+    return Result::Ok((await file.read_some(4096))?.length());
+}
+```
+
+**A child's pipes.** `std::process` has `AsyncChildStdin`, `AsyncChildStdout` and `AsyncChildStderr`, each made from the pipe that a running child gives up, so a task talks with the child while it runs:
+
+```cryo
+import std::collections::array::{ Array };
+import std::io::error::{ IoError };
+import std::process::{ AsyncChildStdout, Child, Command, Stdio };
+
+async function first_output(program: Str) -> Result<Array<u8>, IoError> {
+    mut command: Command = Command::new(program);
+    command.stdout(Stdio::Piped);
+    mut child: Child = command.spawn()?;
+    mut printed: AsyncChildStdout = AsyncChildStdout::from(child.stdout.take().unwrap());
+    const bytes: Array<u8> = (await printed.read_some(4096))?;
+    (await child.join())?;
+    return Result::Ok(bytes);
+}
+```
+
+A read of a file or a pipe that is given up, by a timeout say, loses nothing: what it was reading is given to the next read.
+
 `TlsConnector::connect` and `TlsAcceptor::accept` are `async` and drive a TLS handshake without blocking: each `WANT_READ` / `WANT_WRITE` becomes a reactor registration rather than a spin, and the direction to wait on is taken from the TLS error code. The future either returns can be passed to `Futures::select` or `Futures::timeout`.
 
 ---
@@ -9515,19 +9784,19 @@ Several standard library types implement the operator traits (§10.6):
 | **`hash`**        | Message digests, apart from the encodings since a digest cannot be decoded. `Sha256` (FIPS 180-4) hashes a message arriving in pieces (`update`, then `finish`) or held whole (`Sha256::digest`), giving a `Sha256Digest` that prints as 64 lowercase hexadecimal digits; `Sha1` (RFC 3174) has the same shape and gives a `Sha1Digest` of 40 digits, for protocols that name it, such as the WebSocket handshake, and is not a security primitive. `HmacSha256` and `HmacSha1` (RFC 2104) key either into a message authentication code with the same shape - `new(key)`, `update`, `finish`, or `mac(key, data)` for a message held whole - giving the code as the function's digest; a key longer than a block is hashed first, and `verify(key, data, tag)` compares a received code in time that does not depend on where it differs, as checking one must. The `Hash` trait and a hash table's hashers are `core::hash`. |
 | **`encoding::value`** | The data model every text format reads into and writes from, a directory module inside `encoding`: `Value` (`Null`, `Bool`, `Number`, `String`, `Array`, `Object`), `Number` (`Int`, `UInt`, `Float`, as the source wrote it), `Object` (insertion-ordered), and `Extract` (`value.as::<T>()`). `ToValue` writes a value as a `Value` (`ports.to_value()`) and `FromValue` reads one back (`Array::<u16>::from_value(&value)`), for `boolean`, every integer width, `f32`, `f64`, `String`, `Array<T>`, and `HashMap<String, V>` / `BTreeMap<String, V>` (an object), and `Option<T>` (`None` as `Null`); `Str` is written only. Reading refuses a value of the wrong shape, an integer out of range or with a fraction, with a `ValueDecodeError` that says where (`at .servers[2].port: expected a u16, found a string`). Each format names the two steps together, for every type with `FromValue` or `ToValue` through an implementation for every such type, beside its own type: `json::FromJson` / `json::ToJson` (`Server::from_json(text)`, `server.to_json()`, `server.to_pretty_json()`), `yaml::FromYaml` / `yaml::ToYaml` (`from_yaml`, `to_yaml` in flow style, `to_pretty_yaml` in block style) and `toml::FromToml` / `toml::ToToml` (`from_toml`, and `to_toml`, which returns a `Result` since TOML cannot spell every value). A refused read is a `FromTextError<E>`: `Parse(E)`, the format's own error, when the text is not the format, or `Decode(ValueDecodeError)` when its value is not the type; it prints as the error it holds and is an `Error` when that error is, so `?` passes it on as a `BoxedError`. A type gets them all from `with [FromValue, ToValue]`, or from one format's pair, `with [FromJson, ToJson]` and so on, which derives the same two. |
 | **`encoding::json`** | RFC 8259 JSON text, a directory module inside `encoding`, read into and written from a `Value` through the `Json` type: `Json::parse(text) -> Result<Value, JsonError>`, `Json::to_text(&value)`, `Json::to_pretty_text(&value)`, and `Json::write_text` / `Json::write_pretty_text` appending to a caller's `String`. `Json::parse` is strict; `Json::parse_with(text, &JsonParseOptions::with_comments())` also reads `//` and `/* */` comments wherever whitespace may stand, and a refusal's position counts them. The writers never write a comment. A `Value` displays as its compact JSON text.                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                 |
-| **`fs`**          | Each operation on the type it is about, all re-exported from `std::fs`. `File`: `open` / `create` / `open_with(path, &OpenOptions)` (`Read + Write + Seek`, closed on drop, `metadata`, `set_length`, `synchronize_all`) and whole-file statics `read_text` (UTF-8 checked) / `read_bytes` / `write_text` / `write_bytes` / `append_text` / `copy` / `hard_link` / `remove` (`hard_link(from, to)` gives the file a second name, one file under both; it never replaces an existing `to`, and a link to another volume fails with `IoErrorKind::CrossesDevices`, where `copy` puts the file there instead). `Directory`: `create` / `create_all` / `remove` / `remove_all` / `entries` (a `DirectoryEntries` iterator of `DirectoryEntry`: `name`, `path`, `file_type`, `metadata`). `Path` (borrowed; a `string` or `Str` converts to one implicitly) and `PathBuf` (owned, `push` and `pop` changing it; it holds a `Path` view of its text and dereferences to it, so every `Path` method reads a `PathBuf`): lexical `parent` / `file_name` / `stem` / `extension` / `with_extension` / `join`, and what is at the path: `exists`, `is_file`, `is_directory`, `metadata` / `symlink_metadata` (typed `Metadata`), `rename_to`, `canonicalize`. `TemporaryFile` / `TemporaryDirectory`: created exclusively under `env::temporary_directory()`, removed when dropped unless `keep` is called. Every failure is an `IoError` naming its path. Windows goes through the wide-character (`*W`) calls, so any filename works. |
-| **`ffi`**         | The C ABI boundary. `libc` is the single home for every `extern "C"` the stdlib needs (POSIX I/O, sockets, math) and the named POSIX constants. A C string is a `string`; `Str::new` reads one, and `String::with_null` / `as_c_string` make one.                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                       |
+| **`fs`**          | Each operation on the type it is about, all re-exported from `std::fs`. `File`: `open` / `create` / `open_with(path, &OpenOptions)` (`Read + Write + Seek`, closed on drop, `metadata`, `set_length`, `synchronize_all`) and whole-file statics `read_text` (UTF-8 checked) / `read_bytes` / `write_text` / `write_bytes` / `append_text` / `copy` / `hard_link` / `symbolic_link` / `set_permissions` / `set_read_only` / `remove` (`hard_link(from, to)` gives the file a second name, one file under both; it never replaces an existing `to`, and a link to another volume fails with `IoErrorKind::CrossesDevices`, where `copy` puts the file there instead; `symbolic_link(target, link)` makes `link` lead to `target`, looked up from the directory `link` is in, which on Windows takes developer mode or the right to make links; `set_permissions(path, 0o644)` says who may read, write and run a file, of which Windows keeps only whether anybody may write it). `Directory`: `create` / `create_all` / `remove` / `remove_all` / `entries` (a `DirectoryEntries` iterator of `DirectoryEntry`: `name`, `path`, `file_type`, `metadata`). `Path` (borrowed; a `string` or `Str` converts to one implicitly) and `PathBuf` (owned, `push` and `pop` changing it; it holds a `Path` view of its text and dereferences to it, so every `Path` method reads a `PathBuf`): lexical `parent` / `file_name` / `stem` / `extension` / `with_extension` / `join`, and what is at the path: `exists`, `is_file`, `is_directory`, `metadata` / `symlink_metadata` (typed `Metadata`), `rename_to`, `canonicalize`. `AsyncFile`: a file whose operations a task awaits ([section 18.12](#1812-async-io)). `TemporaryFile` / `TemporaryDirectory`: created exclusively under `env::temporary_directory()`, removed when dropped unless `keep` is called. Every failure is an `IoError` naming its path. Windows goes through the wide-character (`*W`) calls, so any filename works. |
+| **`ffi`**         | The C ABI boundary. `libc` is the single home for every `extern "C"` the stdlib needs (POSIX I/O, sockets, math) and the named POSIX constants. A C string is a `string`; `Str::new` reads one, and `String::with_null` / `as_c_string` make one. `library::Library` loads a library while the program runs ([section 17.6](#176-loading-a-library-while-the-program-runs)).                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                       |
 | **`env`**         | `args() -> Array<String>`, `var(name) -> Option<String>`, `vars()`, every variable as it is now, `set_var`, `remove_var`, `temporary_directory() -> PathBuf`. On Windows `args()` reads the vector the runtime's entry split from the wide command line before `main` (the current C runtime's quoting rules: `""` inside quotes is a literal quote), and these others, `vars`, `current_directory`, `set_current_directory` and `current_executable` go through the wide-character calls (the UTF-16 environment block for `vars`, which leaves out the `=C:` drive records), so non-ASCII arguments, variables and directories round-trip; a lone surrogate in an argument or variable reads as U+FFFD. `env::arguments` reads a command line against a declaration: `ArgumentParser::new(program)` with chained `flag(long, short, help)`, `option(long, short, value_name, help)`, `positional(name, help)` and `optional_positional(name, help)`; `parse(arguments.as_slice())` gives `ParsedArguments` - `flag(name)`, `occurrences(name)` (`-vvv` is 3), `value(name)` (the last given) and `values(name)` - or an `ArgumentError` naming the argument and its `ArgumentErrorKind`, printed as `unknown option '--colour'`. An option's value is written `--name=v`, `--name v`, `-nv` or `-n v`, short flags group (`-cv`), and `--` ends the options. `help_text()` is a usage line and an aligned list of every declaration.                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                           |
 | **`math`**        | `f64` functions: `cbrt`, `power`, `power_integer`, `hypot`, `mul_add`, `exp` / `exp2` / `expm1`, `ln`, `log` / `log2` / `log10` / `log1p`, `sin` / `cos` / `tan` (plus the `a*` inverses, `atan2`, and the `*h` hyperbolics), `floor`, `ceil`, `round`, `trunc`, `fract`, `copysign`, `fmod`, `signum`, classification (`is_nan`, `is_finite`, `classify`, ...), integer `gcd` / `lcm` / `is_power_of_two`, `align_up` / `align_down`, and the mathematical constants (`PI`, `TAU`, `E`, `SQRT_2`, ...); the float types' limits are constants of the types (`f64::EPSILON`, `f64::INFINITY`, [section 12.3](#123-implement-blocks-on-primitives)). `sqrt`, `abs`, `checked_abs` and `clamp` are **methods of each numeric primitive** in `core::primitives`, not `math` functions: `(16.0).sqrt()`, `(-5 as i32).abs()`, `x.clamp(lo, hi)`. A float's `abs` clears the sign bit; there is no `fabs`.                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                           |
-| **`time`**        | `Duration` (normalized seconds + sub-second nanoseconds; `from_seconds`/`from_milliseconds`/`from_microseconds`/`from_nanoseconds`, `as_seconds`/`as_milliseconds`/`as_microseconds`/`as_nanoseconds`/`subsec_*`, which panic when the total overflows `u64`; `checked_add`/`checked_subtract`/`checked_multiply`/`checked_divide` answer `None` where `+`, `-`, `* n` and `/ n` panic, and the `saturating_*` forms clamp; `try_from_seconds_f64` refuses NaN, a negative and infinity, which `from_seconds_f64` panics on; `is_zero`, `Eq` + `Ord`). `Instant` (monotonic `CLOCK_MONOTONIC`; `now`, `elapsed`, `saturating_duration_since`, zero when the other reading is the later). `SystemTime` (wall `CLOCK_REALTIME`; `now`, `unix_epoch`, `duration_since_epoch`; `duration_since` is `None` when the clock was stepped back between the readings, `saturating_duration_since` zero). `sleep(Duration)` (EINTR-restarting). `DateTime`, a civil reading at a fixed `UtcOffset` (`utc`, `from_seconds` in whole minutes, and the system's local offset: `local_at(unix_seconds)`, daylight saving included, rounded to a whole minute, UTC where the system cannot place the instant, and `local()` for now; `DateTime::now_local` reads the current instant at it; named zones are not in the library): `parse_rfc3339` / `format_rfc3339` (`Display` writes the same text, `1996-12-19T16:39:57-08:00`; a parse error is a `DateTimeError` naming the byte; a leap second is refused), `from_parts` checking every field, `unix_seconds`, `weekday`, `to_offset`, and `add` / `subtract` / `duration_since` with a `Duration`. Every timeout the library takes is a `Duration` (`HttpServer.with_read_timeout`, `Futures::timeout`, `Child.wait_timeout`). `timed!("load", { read() })`, a macro, gives the value of the block and prints how long it took to standard error, `load: 1.39ms`, however the block is left.                                                                                                                                                                                                                 |
+| **`time`**        | `Duration` (normalized seconds + sub-second nanoseconds; `from_seconds`/`from_milliseconds`/`from_microseconds`/`from_nanoseconds`, `as_seconds`/`as_milliseconds`/`as_microseconds`/`as_nanoseconds`/`subsec_*`, which panic when the total overflows `u64`; `checked_add`/`checked_subtract`/`checked_multiply`/`checked_divide` answer `None` where `+`, `-`, `* n` and `/ n` panic, and the `saturating_*` forms clamp; `try_from_seconds_f64` refuses NaN, a negative and infinity, which `from_seconds_f64` panics on; `is_zero`, `Eq` + `Ord`). `Instant` (monotonic `CLOCK_MONOTONIC`; `now`, `elapsed`, `saturating_duration_since`, zero when the other reading is the later). `SystemTime` (wall `CLOCK_REALTIME`; `now`, `unix_epoch`, `duration_since_epoch`; `duration_since` is `None` when the clock was stepped back between the readings, `saturating_duration_since` zero). `sleep(Duration)` (EINTR-restarting). `DateTime`, a civil reading at a fixed `UtcOffset` (`utc`, `from_seconds` in whole minutes, and the system's local offset: `local_at(unix_seconds)`, daylight saving included, rounded to a whole minute, UTC where the system cannot place the instant, and `local()` for now; `DateTime::now_local` reads the current instant at it; named zones are not in the library): `parse_rfc3339` / `format_rfc3339` (`Display` writes the same text, `1996-12-19T16:39:57-08:00`; a parse error is a `DateTimeError` naming the byte; a leap second is refused), `from_parts` checking every field, `unix_seconds`, `weekday`, `to_offset`, and `add` / `subtract` / `duration_since` with a `Duration`. Every timeout the library takes is a `Duration` (`HttpServer.with_read_timeout` and `with_write_timeout`, `Futures::timeout`, `Child.wait_timeout`). `timed!("load", { read() })`, a macro, gives the value of the block and prints how long it took to standard error, `load: 1.39ms`, however the block is left.                                                                                                                                                                                                                 |
 | **`described`**   | What a program knows of a type while it runs. A type that lists `with [Described]` has `description()`, a `&TypeDescription` of its name, its size and its `fields` (`FieldDescription`) or `variants` (`VariantDescription`), and reads a field by its name: `text_of(name)` as text, `read::<V>(name)` as a reference; `variant()` says which variant an enum's value is ([section 10.9](#109-described-types)).                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                 |
 | **`target`**      | The machine the program is built for: `target::OS`, an `Os` (`Windows`, `Linux`, `Macos`; `is_unix()`), which an `#if` can ask ([section 3.2](#32-choosing-code)). |
 | **`log`**         | `Logger::new(area)` names an area and logs at a `LogLevel` (`Error`, `Warning`, `Information`, `Debug`, `Trace`): `log.warning(f"no route for {path}")`, `error` / `information` / `debug` / `trace`, or `log(level, message)`. The message is an f-string formatted only when a sink writes it, so a refused record costs one atomic load; the record carries the logging call's location. `Logging` holds the process-wide settings: `set_level`, `set_area_level` (an area's level covers the areas below it, `http` for `http::server`; the longest named area wins), `configure("information,http=debug")` and `configure_from_environment(variable)`, which apply nothing when an entry cannot be read (`LogSpecificationError`), and `set_sink(&sink)` for a `LogSink` of the program's own, which receives one `LogRecord` (level, area, message, location, time) at a time. Until then records at `Warning` and above go to `StandardErrorSink`: `2026-11-09T14:03:07Z warning http: ...`, the level coloured when standard error takes colour. |
 | **`random`**      | Free functions over the thread's own OS-seeded generator: `random::range(low, high)`, `float()`, `boolean()`, `value::<T>()`, `choose(&items)`, `shuffle(&items)` - see [section 19.4](#194-random-numbers). The `RandomSource` trait: `next<T>` (any integer width, `boolean`, `f32`/`f64`, `char`), unbiased `next_below(bound)` / `next_range(lo, hi)` (rejection-sampled; integers, `f32` and `f64`), `fill`, `choose`, `shuffle`. `Rng`, a fast non-cryptographic xoshiro256** source seeded via `from_seed(u64)` (reproducible: a seed's stream is the same on every version), `from_operating_system()`, or the thread's own `for_current_thread()`. `SecureRng` draws from the kernel CSPRNG (`try_fill(&view)` reports `EntropyUnavailable` where `fill` panics); use it for keys/tokens/nonces - `Rng` is not cryptographic. Distributions (`UniformI64`, `Normal`, `Bernoulli`, `WeightedIndex`, ...) sample from any source.                                                                                                                                                                                                                                                                                                                                                                                                                                                                                      |
-| **`net`**         | `IpV4Address`, `IpV6Address`, `IpAddress`, `SocketAddress` (`SocketAddress::parse` reads the text it displays, `127.0.0.1:8080` or `[::1]:8080`, refusing an IPv6 address out of brackets, a bad address or a port past 65535 with a `ConversionError` saying which), `TcpStream` (`AsyncTransport`; `peer_address()` and `local_address()` are the two ends of the connection), `TcpListener`. **Every operation that can wait is a future** driven by an `Executor` — there is no blocking socket surface. **HTTP/1.1 layer (`net::http`):** `Method`, `StatusCode`, `Headers` (an ordered list of fields: `append` keeps a repeated name such as `Set-Cookie`, `insert` replaces every value, `get` is the first, `get_all` each in order), bodies framed by `Content-Length` or the chunked transfer coding (read by the connection; both framings at once, or two different lengths, are refused with 400, another transfer coding with 501, and a response with neither runs to the end of the connection), `Request`, `Response`, `Router` and `HttpServer`, whose handlers are functions or closures that own what they use (`Send` and `Sync`, since requests may be handled on several threads at once), with keep-alive + `Connection: close` opt-out + per-connection read timeouts + a request body limit (`with_body_limit`, 16 MiB by default; a larger body is answered 413), serving one connection at a time with `run` or each in a task of its own with `run_concurrent` (`run_on` and `run_concurrent_on` serve a listener the caller bound, such as one on port 0), and one `Client` (`net::http::client`) whose `get`/`post`/`send` take a `Url`: the scheme picks TCP or TLS, every address the host resolves to (IPv6 included) is tried in turn, HTTP/2 is offered by ALPN when it is built `with_http2()`, `with_timeout(Duration)` bounds the whole request with its redirects (`TimedOut`), and 301/302/303/307/308 are followed up to `with_redirect_limit` (20 by default), a 303 - or a 301/302 after a `POST` - as a body-less `GET`, without `Authorization`/`Cookie` when the redirect leaves the origin. `Url.join` resolves a reference such as a `Location` against a URL. **TLS** (`net::tls`, OpenSSL-backed `TlsStream`; a `TlsConnector` trusts the system's roots - OpenSSL's default verify paths on Unix; on Windows a server's chain is built and checked by Windows itself, which fetches a root the machine does not hold yet - and any root added with `add_root_certificate(pem)`, which `Client` passes through), **UDP** (`UdpSocket`, `async` `send_to`/`receive_from`, and `send`/`receive` once connected), **DNS** (`net::dns`; `Resolve` runs `getaddrinfo` on the executor's blocking pool rather than stalling a worker), **HTTP/2** (`net::http2`, HPACK + single-stream framing), and **WebSocket** (`net::ws`, RFC 6455) all ship in 1.0. A `TcpStream` connects to an IPv4 or IPv6 address. |
-| **`process`**     | Subprocess spawning: `fork + execve` on POSIX, `CreateProcessW` on Windows, with the command line, the environment block and the working directory in UTF-16, so non-ASCII arguments, variables and paths reach the child intact. `Command` builder (`argument`, `arguments` from an iterator of `Str`, `env`, `env_remove`, `env_clear`, `stdin`/`stdout`/`stderr`, `current_directory`; every setter returns the command, so `cmd.argument(a).argument(b).stdout(Stdio::Piped)` chains), `Command::shell(Str)` for a whole command line, `Stdio` (`Inherit`, `Null`, `Piped`, `Fd`), `Child`, `ExitStatus`, `ChildStdin`/`ChildStdout`/`ChildStderr`, `Signal` (and its `SignalNumber`, both `Eq`: `Signal::from_i32(2).unwrap() == Signal::interrupt()`). A program that cannot be started is `spawn`'s `IoError`, naming the program (`could not start tool: not found`; `NotExecutable` for a file that is no program) or the working directory it could not enter. A piped stream is taken out of a running child with `child.stdout.take()`. `cmd.collect()` awaits the child with both streams captured; `cmd.collect_at_most(limit)` keeps only the first `limit` bytes of each, reading the rest and throwing it away so a child that prints without end neither grows the program nor blocks on a full pipe, and `Output.stdout_truncated()` and `stderr_truncated()` say whether a stream wrote more. `cmd.group_descendants()` starts the child as the root of its own process tree (a process group on POSIX; a job object and a console process group of its own on Windows), and `child.kill_tree()` then ends it together with everything it started. `ExitStatus.peak_memory_bytes()` is the most physical memory the child held at once; `ExitStatus.shell_status()` is the status a POSIX shell gives the child - its exit code, or 128 plus the signal for a child a signal ended (137 for `SIGKILL`) - and on Windows its exit code, a crash's own status included. `Command::shell` returns that status (-1 when the shell cannot be started), and `cryo run` exits with its program's, as `cryo test` does with its unit-test program's, so a signal death reads the same as from a shell; `process::memory::SystemMemory::query()` reads the machine's installed and available memory. On Windows, `send_signal` supports `Signal::kill()`, and `Signal::interrupt()` to a grouped child, delivered as Ctrl-Break; on every platform it refuses (`InvalidInput`) a child already waited for. `process::signal_handling::Signals::listen()` receives the interrupt and terminate signals for a clean shutdown (SIGINT/SIGTERM on POSIX; on Windows Ctrl-C and Ctrl-Break as interrupt, a console close, logoff or shutdown as terminate, after which Windows still ends the process at its own time limit, 5 seconds by default): while a `Signals` lives they no longer end the process, and `wait()`, `wait_timeout(d)` and `try_wait()` hand each one over once.                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                          |
-| **`sync`**        | A generic `Atomic<T>` (`T` = an integer of 8 to 64 bits, `usize`, `isize`, `boolean`, `char`, `f32` or `f64`, dispatched at compile time via `static match`; `load` / `store` / `swap` / `compare_exchange` on every cell, a float cell's comparing bit patterns, `fetch_add` / `fetch_subtract` on an integer one and `fetch_and` / `fetch_or` / `fetch_xor` on a `Bitwise` one - an integer or `boolean`; every one taking `&this`, so a cell is updated through any shared reference to it), `MemoryOrder`, `fence`, `compiler_fence`, `Mutex<T, A>`, `ReadWriteLock<T, A>`, `ConditionVariable`, `Once`, `Barrier`. A lock is never poisoned: a thread that panics holding a guard releases it as it unwinds, and the next holder sees the value as that thread left it. `channel::Channel::unbounded` / `bounded` open a channel: its `Sender<T>` sends (`send` waits for room in a full bounded channel, `try_send` hands the value back instead) and its `Receiver<T>` receives (`receive`, `receive_timeout`, `try_receive`) and is an `Iterator<T>` that ends once every sender has dropped. RAII guards (`MutexGuard`, `ReadWriteLockReadGuard`, `ReadWriteLockWriteGuard`) are `!Send`; each reads the guarded value through `as_pointer()` (a read-only `T*`), and the two exclusive guards, held writably, write it through `as_mutable_pointer()` (a `mut T*`). `Send` / `Sync` are computed structurally with call-site enforcement - see [section 15.4](#154-the-send-and-sync-traits).                                                                                                                                                                                                                                                                                                    |
-| **`thread`**      | `ThreadLocal<T>` lazy per-thread storage via `pthread_key`. `thread::spawn` / `try_spawn` / `JoinHandle<T>` (returning the body's value on `join`), `spawn_with_attributes`, scoped threads (`thread::Scope`, whose `spawn` returns a `ScopedJoinHandle<T>`), `thread::current` / `yield_now` (a thread sleeps with `time::clock::sleep`), plus `sync::channel` channels (`Channel::unbounded` / `Channel::bounded`, each giving a `Pair` of its `Sender` and `Receiver`) all ship in 1.0, built on `pthread`. The `sync` primitives and `Arc<T>` ship alongside. `Builder` (`Builder::new().stack_size(bytes).name(str).spawn`/`try_spawn`) configures the stack size and OS thread name for a spawn.                                                                                                                                                                                                                                                                                                             |
+| **`net`**         | `IpV4Address`, `IpV6Address`, `IpAddress`, `SocketAddress` (`SocketAddress::parse` reads the text it displays, `127.0.0.1:8080` or `[::1]:8080`, refusing an IPv6 address out of brackets, a bad address or a port past 65535 with a `ConversionError` saying which), `TcpStream` (`AsyncTransport`; `peer_address()` and `local_address()` are the two ends of the connection; `set_no_delay(true)` sends each write at once, where the system otherwise holds a small one back for more to join it), `TcpListener`. **Every operation that can wait is a future** driven by an `Executor` — there is no blocking socket surface. **HTTP/1.1 layer (`net::http`):** `Method`, `StatusCode`, `Headers` (an ordered list of fields: `append` keeps a repeated name such as `Set-Cookie`, `insert` replaces every value, `get` is the first, `get_all` each in order), bodies framed by `Content-Length` or the chunked transfer coding (read by the connection; both framings at once, or two different lengths, are refused with 400, another transfer coding with 501, and a response with neither runs to the end of the connection), `Request`, `Response`, `Router` and `HttpServer`, whose handlers are functions or closures that own what they use (`Send` and `Sync`, since requests may be handled on several threads at once) and give a `Response`, a future of one, as an `async function` does, or a type of the program's own that implements `IntoAnswer` (`router.get("/", show)` takes each; `await router.dispatch(request)` answers a request with no server), with keep-alive + `Connection: close` opt-out + a cap on how long a request may take to arrive (`with_read_timeout`) and on how long a peer may take none of its answer (`with_write_timeout`), 30 seconds each by default + a request body limit (`with_body_limit`, 16 MiB by default; a larger body is answered 413), serving one connection at a time with `run` or each in a task of its own with `run_concurrent` (`run_on` and `run_concurrent_on` serve a listener the caller bound, such as one on port 0), and one `Client` (`net::http::client`) whose `get`/`post`/`send` take a `Url`: the scheme picks TCP or TLS, every address the host resolves to (IPv6 included) is tried in turn, HTTP/2 is offered by ALPN when it is built `with_http2()`, a connection is kept after its response for the next request to the same server (`with_idle_connections(count)` says how many are, 8 by default and none with 0), `with_timeout(Duration)` bounds the whole request with its redirects (`TimedOut`), and 301/302/303/307/308 are followed up to `with_redirect_limit` (20 by default), a 303 - or a 301/302 after a `POST` - as a body-less `GET`, without `Authorization`/`Cookie` when the redirect leaves the origin. `Url.join` resolves a reference such as a `Location` against a URL. **TLS** (`net::tls`, OpenSSL-backed `TlsStream`; a `TlsConnector` trusts the system's roots - OpenSSL's default verify paths on Unix; on Windows a server's chain is built and checked by Windows itself, which fetches a root the machine does not hold yet - and any root added with `add_root_certificate(pem)`, which `Client` passes through), **UDP** (`UdpSocket`, `async` `send_to`/`receive_from`, and `send`/`receive` once connected), **DNS** (`net::dns`; `Resolve` runs `getaddrinfo` on the executor's blocking pool rather than stalling a worker), **HTTP/2** (`net::http2`, HPACK + single-stream framing), and **WebSocket** (`net::ws`, RFC 6455) all ship in 1.0. A `TcpStream` connects to an IPv4 or IPv6 address. |
+| **`process`**     | Subprocess spawning: `fork + execve` on POSIX, `CreateProcessW` on Windows, with the command line, the environment block and the working directory in UTF-16, so non-ASCII arguments, variables and paths reach the child intact. `Command` builder (`argument`, `arguments` from an iterator of `Str`, `env`, `env_remove`, `env_clear`, `stdin`/`stdout`/`stderr`, `current_directory`; every setter returns the command, so `cmd.argument(a).argument(b).stdout(Stdio::Piped)` chains), `Command::shell(Str)` for a whole command line, `Stdio` (`Inherit`, `Null`, `Piped`, `Fd`), `Child`, `ExitStatus`, `ChildStdin`/`ChildStdout`/`ChildStderr`, `Signal` (and its `SignalNumber`, both `Eq`: `Signal::from_i32(2).unwrap() == Signal::interrupt()`). A program that cannot be started is `spawn`'s `IoError`, naming the program (`could not start tool: not found`; `NotExecutable` for a file that is no program) or the working directory it could not enter. A piped stream is taken out of a running child with `child.stdout.take()`, and `AsyncChildStdin`, `AsyncChildStdout` and `AsyncChildStderr` are made from one for a task to await ([section 18.12](#1812-async-io)). `cmd.collect()` awaits the child with both streams captured; `cmd.collect_at_most(limit)` keeps only the first `limit` bytes of each, reading the rest and throwing it away so a child that prints without end neither grows the program nor blocks on a full pipe, and `Output.stdout_truncated()` and `stderr_truncated()` say whether a stream wrote more. `cmd.group_descendants()` starts the child as the root of its own process tree (a process group on POSIX; a job object and a console process group of its own on Windows), and `child.kill_tree()` then ends it together with everything it started. `ExitStatus.peak_memory_bytes()` is the most physical memory the child held at once; `ExitStatus.shell_status()` is the status a POSIX shell gives the child - its exit code, or 128 plus the signal for a child a signal ended (137 for `SIGKILL`) - and on Windows its exit code, a crash's own status included. `Command::shell` returns that status (-1 when the shell cannot be started), and `cryo run` exits with its program's, as `cryo test` does with its unit-test program's, so a signal death reads the same as from a shell; `process::memory::SystemMemory::query()` reads the machine's installed and available memory. On Windows, `send_signal` supports `Signal::kill()`, and `Signal::interrupt()` to a grouped child, delivered as Ctrl-Break; on every platform it refuses (`InvalidInput`) a child already waited for. `process::signal_handling::Signals::listen()` receives the interrupt and terminate signals for a clean shutdown (SIGINT/SIGTERM on POSIX; on Windows Ctrl-C and Ctrl-Break as interrupt, a console close, logoff or shutdown as terminate, after which Windows still ends the process at its own time limit, 5 seconds by default): while a `Signals` lives they no longer end the process, and `wait()`, `wait_timeout(d)` and `try_wait()` hand each one over once.                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                          |
+| **`sync`**        | A generic `Atomic<T>` (`T` = an integer of 8 to 64 bits, `usize`, `isize`, `boolean`, `char`, `f32` or `f64`, dispatched at compile time via `static match`; `load` / `store` / `swap` / `compare_exchange` on every cell, a float cell's comparing bit patterns, `fetch_add` / `fetch_subtract` on an integer one and `fetch_and` / `fetch_or` / `fetch_xor` on a `Bitwise` one - an integer or `boolean`; every one taking `&this`, so a cell is updated through any shared reference to it), `MemoryOrder`, `fence`, `compiler_fence`, `Mutex<T, A>`, `ReadWriteLock<T, A>`, `ConditionVariable`, `Once`, `OnceValue<T>` (a value set once, or made by the first who asks), `Semaphore`, `Barrier` ([section 15.4](#154-the-send-and-sync-traits)). A lock is never poisoned: a thread that panics holding a guard releases it as it unwinds, and the next holder sees the value as that thread left it. `channel::Channel::unbounded` / `bounded` open a channel: its `Sender<T>` sends (`send` waits for room in a full bounded channel, `try_send` hands the value back instead) and its `Receiver<T>` receives (`receive`, `receive_timeout`, `try_receive`) and is an `Iterator<T>` that ends once every sender has dropped. RAII guards (`MutexGuard`, `ReadWriteLockReadGuard`, `ReadWriteLockWriteGuard`) are `!Send`; each reads the guarded value through `as_pointer()` (a read-only `T*`), and the two exclusive guards, held writably, write it through `as_mutable_pointer()` (a `mut T*`). `Send` / `Sync` are computed structurally with call-site enforcement - see [section 15.4](#154-the-send-and-sync-traits).                                                                                                                                                                                                                                                                                                    |
+| **`thread`**      | `ThreadLocal<T>`: a value each thread has its own of, made on its first `get` and released when the thread ends or calls `clear`. `thread::spawn` / `try_spawn` / `JoinHandle<T>` (returning the body's value on `join`), `spawn_with_attributes`, scoped threads (`thread::Scope`, whose `spawn` returns a `ScopedJoinHandle<T>`), `thread::current` / `yield_now` (a thread sleeps with `time::clock::sleep`), plus `sync::channel` channels (`Channel::unbounded` / `Channel::bounded`, each giving a `Pair` of its `Sender` and `Receiver`) all ship in 1.0, built on `pthread`. The `sync` primitives and `Arc<T>` ship alongside. `Builder` (`Builder::new().stack_size(bytes).name(str).spawn`/`try_spawn`) configures the stack size and OS thread name for a spawn.                                                                                                                                                                                                                                                                                                             |
 | **`test`**        | Built-in unit-test framework. Tests live in `<project>/tests/`, are marked `![test]`, and are discovered and run fork-per-test by `cryo test`. `expect`, `expect_equal`, `expect_not_equal`, `bail`, `bail_other`, and `check!`, a macro that takes any condition. `test::pending::PendingThenReady` is a future pending a set number of times and then ready, to drive async code's suspensions without I/O. See [section 20](#20-testing).                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                |
 
 ### 19.3 Naming Conventions in the Standard Library
@@ -9589,7 +9858,7 @@ What 1.0 promises about the standard library, by tier (the promises about the
 language and the tools are in [section 25](#25-stability)):
 
 - **Stable**: every module not named below. A stable declaration keeps its name, its signature, the names of its parameters and its behaviour through every 1.x release; additions are made beside it. Networking's foundations are stable: the address types (`net::address`: IP and socket addresses, `Url`), DNS resolution and the TCP and UDP sockets.
-- **Preview**: `net::http`, `net::http2`, `net::ws` and `net::tls`. They work and are tested, and they may change shape in a 1.x release: a handler gives its answer without waiting, a body is read and written whole, and every failure is an `IoError`, each of which is expected to change.
+- **Preview**: `net::http`, `net::http2`, `net::ws` and `net::tls`. They work and are tested, and they may change shape in a 1.x release: a body is read and written whole, and every failure is an `IoError`, each of which is expected to change.
 - **Unstable**: `ffi` (the libc and OpenSSL bindings), `sys` (raw system calls) and `core::intrinsics` (C's allocation functions and the operations the compiler lowers directly). They bind the platform's or the compiler's own interface as it is and follow it; their signatures may change in any release.
 
 Two rules hold across every tier:
@@ -9728,7 +9997,7 @@ The lexer and grammar reserve the following forms because the language plans to 
 | Reserved                                      | Status                                                                                                                                                                                                                                                                                           |
 | --------------------------------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------ |
 | `yield`                                       | The parser reads a `yield` expression, and it is refused (`E0209`); no generator semantics exist. `async` / `await` are fully implemented - see [section 18](#18-asynchronous-programming).                                                                                                                                     |
-| Spread `...` in calls / literals              | The token exists for variadic parameter declarations only.                                                                                                                                                                                                                                       |
+| `...` among the elements of an array          | `[1, ...rest]` is refused (`E0102`). `...` gives a list as the arguments of a call ([section 4.3](#43-variadic-functions)).                                                                                                                                                                      |
 | Macros                                        | `macro` is a reserved word, so no program names anything `macro` (a member may, as it may with every keyword - [section 1.2](#12-keywords)). Macros and code that runs while compiling are described in [section 4.7](#47-macros) and [section 3.1](#31-running-code-while-compiling), and the attributes a program declares in [section 16.4](#164-attributes-a-program-declares) to [16.8](#168-finding-everything-with-an-attribute). An attribute or a macro whose name `$` inserts, the other forms `#` begins, and a `$` that names a declaration of a body or stands alone as a pattern are read and refused where they are written (`E0120`). The syntax is in [`grammar.md`](grammar.md). |
 | `![const]`                                    | Reserved. No function needs it to run while compiling: `#` before a call does that ([section 3.1](#31-running-code-while-compiling)).                                                                                                                                                            |
 | `![noreturn]`                                 | Reserved. Will declare a function that never returns normally.                                                                                                                                                                                                                                   |

@@ -103,19 +103,20 @@ private type struct Chunk {
     /// Return a buffer obtained from `os_alloc` to the OS.  `size` is the
     /// chunk's stored `capacity`, so the unmap always has its length.
     ![target(unix)]
-    private static os_free(ptr: mut u8*, size: u64) -> void {
-        libc::munmap(ptr, size);
+    private static os_free(pointer: mut u8*, size: u64) -> void {
+        libc::munmap(pointer, size);
     }
 
     ![target(windows)]
-    private static os_free(ptr: mut u8*, size: u64) -> void {
+    private static os_free(pointer: mut u8*, size: u64) -> void {
         // MEM_RELEASE requires dwSize == 0 and frees the entire reservation.
-        syscall::VirtualFree(ptr, 0, syscall::MEM_RELEASE);
+        syscall::VirtualFree(pointer, 0, syscall::MEM_RELEASE);
     }
 
     /// Bump this chunk's high-water mark forward enough to fit `block` at the
     /// right alignment.  Returns the aligned pointer on success, null when the
     /// chunk can't fit the request.
+    ![pure]
     private try_bump(mut &this, block: Layout) -> mut u8* {
         const base_addr: u64 = this.data as u64;
         const current_addr: u64 = base_addr + this.offset;
@@ -160,6 +161,7 @@ public type struct Arena {
     private chunk_size: u64;
 
     /// Create an arena whose chunks are `DEFAULT_CHUNK_SIZE` bytes each.
+    ![pure]
     public static new() -> Arena {
         return Arena { chunks: null, count: 0, room: 0, current: null, chunk_size: DEFAULT_CHUNK_SIZE };
     }
@@ -168,6 +170,7 @@ public type struct Arena {
     /// `chunk_size` get their own chunk sized to fit, so the choice is a
     /// hint about *typical* allocation size, not a hard cap.
     ![caller_location]
+    ![pure]
     public static with_chunk_size(chunk_size: u64) -> Arena {
         if (chunk_size == 0) {
             panic("Arena::with_chunk_size: chunk_size must be non-zero", intrinsics::location());
@@ -184,6 +187,7 @@ public type struct Arena {
     /// Previously allocated pointers are invalidated; callers must
     /// ensure no references survive this call. To actually release the
     /// chunks back to the platform allocator, drop the arena.
+    ![pure]
     public reset(mut &this) -> void {
         for (mut i: u64 = 0; i < this.count; i++) { this.chunks[i].offset = 0; }
         // Rewind the allocation frontier so the next `bump` reuses the
@@ -192,6 +196,7 @@ public type struct Arena {
     }
 
     /// Total bytes currently held in chunks (including unused tail).
+    ![pure]
     public capacity(&this) -> u64 {
         mut total: u64 = 0;
         for (mut i: u64 = 0; i < this.count; i++) { total += this.chunks[i].capacity; }
@@ -199,6 +204,7 @@ public type struct Arena {
     }
 
     /// Bytes handed out so far; this is the high-water mark for the arena.
+    ![pure]
     public used(&this) -> u64 {
         mut total: u64 = 0;
         for (mut i: u64 = 0; i < this.count; i++) { total += this.chunks[i].offset; }
@@ -212,13 +218,13 @@ public type struct Arena {
     // `alloc::allocator`.  `Arena`'s `Allocator` impl, in
     // `alloc::allocator`, is a thin Layout/Result wrapper over them.
 
-    /// Hand out `size` bytes aligned to `align` from the arena.  Returns
+    /// Hand out `size` bytes aligned to `alignment` from the arena.  Returns
     /// `null` on out-of-memory or a zero-sized request.  Marches through
     /// the chunks (reusing those emptied by `reset`) before growing.
     ![caller_location]
-    public bump(mut &this, size: u64, align: u64) -> mut void* {
+    public bump(mut &this, size: u64, alignment: u64) -> mut void* {
         if (size == 0) { return null; }
-        const block: Layout = Layout::new(size, align);
+        const block: Layout = Layout::new(size, alignment);
 
         // Fast path: bump into the current frontier chunk.
         if (this.current != null) {
@@ -269,6 +275,7 @@ public type struct Arena {
     }
 
     /// How many chunks start at or below `address`.
+    ![pure]
     private starting_by(&this, address: u64) -> u64 {
         mut low: u64 = 0;
         mut high: u64 = this.count;
@@ -296,13 +303,14 @@ public type struct Arena {
         return true;
     }
 
-    /// True when `ptr` lies inside any chunk this arena owns.  Used by
+    /// True when `pointer` lies inside any chunk this arena owns.  Used by
     /// `GlobalAllocator`'s free/realloc routing to recognise arena-backed
     /// pointers so they are never handed to libc `free`.  No two chunks
-    /// overlap, so only the last to start by `ptr` can hold it; a pointer
+    /// overlap, so only the last to start by `pointer` can hold it; a pointer
     /// one-past-the-end of a chunk is intentionally excluded.
-    public owns(&this, ptr: void*) -> boolean {
-        const address: u64 = ptr as u64;
+    ![pure]
+    public owns(&this, pointer: void*) -> boolean {
+        const address: u64 = pointer as u64;
         const before: u64 = this.starting_by(address);
         if (before == 0) { return false; }
         const chunk: Chunk* = this.chunks[before - 1];
@@ -310,7 +318,7 @@ public type struct Arena {
     }
 
     /// Grow (or shrink) a block previously handed out by `bump`.  If
-    /// `ptr` is the most-recent allocation in the frontier chunk and that
+    /// `pointer` is the most-recent allocation in the frontier chunk and that
     /// chunk has room for the delta, the block is extended in place and
     /// the same pointer returned - this kills realloc-stranding for
     /// monotonic single-growers (e.g. a `TypeArena.types` vector that
@@ -318,35 +326,35 @@ public type struct Arena {
     /// old contents copied; the old block is stranded until `reset`.
     /// Returns `null` on out-of-memory.
     ![caller_location]
-    public grow(mut &this, ptr: mut void*, old_size: u64, new_size: u64, align: u64) -> mut void* {
+    public grow(mut &this, pointer: mut void*, old_size: u64, new_size: u64, alignment: u64) -> mut void* {
         if (this.current != null) {
             const cur: mut Chunk* = this.current;
             const base: u64 = cur.data as u64;
-            const pstart: u64 = ptr as u64;
+            const pstart: u64 = pointer as u64;
             const pend: u64 = pstart + old_size;     // end of the old block
             const hwm: u64 = base + cur.offset;       // chunk high-water mark
-            // `ptr` is the last live allocation in this chunk if its end
+            // `pointer` is the last live allocation in this chunk if its end
             // coincides with the chunk's high-water mark.
             if (pstart >= base && pend == hwm) {
                 if (new_size >= old_size) {
                     const delta: u64 = new_size - old_size;
                     if (cur.offset + delta <= cur.capacity) {
                         cur.offset = cur.offset + delta;
-                        return ptr;
+                        return pointer;
                     }
                 } else {
                     cur.offset = cur.offset - (old_size - new_size);
-                    return ptr;
+                    return pointer;
                 }
             }
         }
 
         // Fallback: fresh allocation + copy. Old block is stranded until reset.
-        const np: mut void* = this.bump(new_size, align);
+        const np: mut void* = this.bump(new_size, alignment);
         if (np == null) { return null; }
         mut copy: u64 = old_size;
         if (new_size < copy) { copy = new_size; }
-        libc::memcpy(np, ptr, copy);
+        libc::memcpy(np, pointer, copy);
         return np;
     }
 
@@ -406,20 +414,20 @@ public type struct GlobalArena {
 
     /// Serve a fresh allocation from the global arena.  Caller must have
     /// checked `routing()`.
-    internal static take(size: u64, align: u64) -> mut void* {
-        return g_alloc_arena.bump(size, align);
+    internal static take(size: u64, alignment: u64) -> mut void* {
+        return g_alloc_arena.bump(size, alignment);
     }
 
-    /// True when `ptr` lives in the global arena.  Consulted by free/realloc
+    /// True when `pointer` lives in the global arena.  Consulted by free/realloc
     /// **regardless of the active flag** - the central correctness rule that
     /// keeps an arena buffer from ever reaching libc `free` (heap corruption).
-    internal static holds(ptr: void*) -> boolean {
+    internal static holds(pointer: void*) -> boolean {
         if (g_alloc_arena == null) { return false; }
-        return g_alloc_arena.owns(ptr);
+        return g_alloc_arena.owns(pointer);
     }
 
     /// Grow an arena-owned block.  Caller must have checked `holds`.
-    internal static grow(ptr: mut void*, old_size: u64, new_size: u64, align: u64) -> mut void* {
-        return g_alloc_arena.grow(ptr, old_size, new_size, align);
+    internal static grow(pointer: mut void*, old_size: u64, new_size: u64, alignment: u64) -> mut void* {
+        return g_alloc_arena.grow(pointer, old_size, new_size, alignment);
     }
 }

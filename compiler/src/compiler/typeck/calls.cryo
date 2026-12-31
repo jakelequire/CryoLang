@@ -138,13 +138,14 @@ implement struct BodyChecker {
     /// parameters, as a value where one of type `expected` is.
     private plain_value(mut &this, id: HirExpressionId, path: &HirPath, named: &NamedFunction, expected: TypeRef) -> TypeRef {
         const span: SourceSpan = this.owner.expression(id).span;
+        const wanted: TypeRef = if (expected.is_valid()) { expected } else { this.taken_by_callee(id, &named.signatures) };
         mut chosen: OverloadId = this.ctx.decl_index.entry_of_def(named.definition);
         mut differ: boolean = false;
         for (mut i: i64 = 0; i < named.entries.length(); i++) {
             if (named.signatures[i] != named.signatures[0]) { differ = true; }
-            if (named.signatures[i] == expected) { chosen = named.entries[i]; }
+            if (named.signatures[i] == wanted) { chosen = named.entries[i]; }
         }
-        if (differ && !expected.is_valid()) {
+        if (differ && !wanted.is_valid()) {
             return this.refuse_undecided(id, path, &named.entries, named.signatures[0]);
         }
         this.refuse_hidden_overload(id, named, this.ctx.decl_index.entry_definition(chosen), this.ctx.decl_index.entry_span(chosen), span);
@@ -159,8 +160,9 @@ implement struct BodyChecker {
     /// type, at the type arguments `path` writes where it does, is that.
     private value_of_family(mut &this, id: HirExpressionId, path: &HirPath, named: &NamedFunction, expected: TypeRef) -> TypeRef {
         const span: SourceSpan = this.owner.expression(id).span;
-        const wanted: TypeRef = this.expected_function(expected);
+        mut wanted: TypeRef = this.expected_function(expected);
         mut generic: [Option<GenericFunction>] = [];
+        mut plain: [TypeRef] = [];
         mut has_generic: boolean = false;
         for (mut i: i64 = 0; i < named.entries.length(); i++) {
             generic.push(this.generic_function(named.entries[i]));
@@ -169,9 +171,10 @@ implement struct BodyChecker {
                     has_generic = true;
                     if (function_.waits) { return this.wait(id, "path"); }
                 }
-                Option::None => { if (this.ctx.type_arena.contains_generic_param(named.signatures[i])) { return this.wait(id, "path"); } }
+                Option::None => { if (this.ctx.type_arena.contains_generic_param(named.signatures[i])) { return this.wait(id, "path"); } plain.push(named.signatures[i]); }
             }
         }
+        if (!wanted.is_valid() && path.arguments.is_empty()) { wanted = this.taken_by_callee(id, &plain); }
         if (!has_generic) { return this.wait(id, "path"); }
         this.refuse_hidden(id, named, span);
         if (path.arguments.is_empty() && !wanted.is_valid()) { return this.refuse_undecided(id, path, &named.entries, named.signatures[0]); }
@@ -240,8 +243,9 @@ implement struct BodyChecker {
     path_text(&this, path: &HirPath) -> string {
         if (path.relative.length() == 1) { return f"{this.head_text(path)}::{this.ctx.resolve_str(path.relative[0].name)}".into_raw(); }
         return match (path.base) {
-            ResBase::Def(named) => { this.ctx.intern_table.shown(this.ctx.defs.leaf_of(named)) }
-            _                   => { "" }
+            ResBase::Def(named)           => { this.ctx.intern_table.shown(this.ctx.defs.leaf_of(named)) }
+            ResBase::GenericParam(symbol) => { this.ctx.resolve_str(this.ctx.names.resolver.get_symbol(symbol).name) }
+            _                             => { "" }
         };
     }
 
@@ -275,7 +279,7 @@ implement struct BodyChecker {
     /// type `expected` is expected.
     call(mut &this, id: HirExpressionId, callee: HirExpressionId, arguments: &[HirExpressionId], expected: TypeRef) -> TypeRef {
         const given: TypeRef = this.call_as_written(id, callee, arguments, expected);
-        if (given.is_valid() && this.gives_names(arguments)) {
+        if (given.is_valid() && this.is_marked(arguments)) {
             const called: string = match (&this.owner.expression(callee).kind) {
                 HirExpressionKind::Path(path)   => { this.path_text(&path) }
                 HirExpressionKind::Local(local) => { this.ctx.resolve_str(this.owner.local(local).name) }
@@ -305,7 +309,7 @@ implement struct BodyChecker {
                 const meant: Option<NamedFunction> = if (this.pieces.contains(&id)) { this.pieces_builder(&path) } else { this.named_function(&path) };
                 match (meant) {
                     Option::Some(named) => {
-                        if (!this.gives_names(arguments)) { return this.call_of_named(id, callee, &path, &named, arguments, expected); }
+                        if (!this.are_placed(arguments, this.ctx.defs.leaf_of(named.definition).spelling())) { return this.call_of_named(id, callee, &path, &named, arguments, expected); }
                         return match (this.in_order_of_function(id, arguments, &named, this.path_text(&path))) {
                             Option::Some(in_order) => {
                                 const taking: NamedFunction = this.function_of(named.definition, this.taking_names(id, named.entries.clone()), !path.arguments.is_empty());
@@ -317,7 +321,10 @@ implement struct BodyChecker {
                     Option::None        => { }
                 }
                 match (this.named_variant(&path, expected)) {
-                    Option::Some(named) => { return this.variant_call(id, callee, &path, &named, arguments); }
+                    Option::Some(named) => {
+                        if (this.refuse_marked(id, arguments, this.path_text(&path))) { return TypeRef::invalid(); }
+                        return this.variant_call(id, callee, &path, &named, arguments);
+                    }
                     Option::None        => { }
                 }
                 const through: DefId = this.trait_of_path(&path);
@@ -326,6 +333,7 @@ implement struct BodyChecker {
                 called = fmt::format("`%s`", this.path_text(&path)).into_raw();
             }
             HirExpressionKind::Local(local) => {
+                if (this.refuse_marked(id, arguments, this.ctx.resolve_str(this.owner.local(local).name))) { return TypeRef::invalid(); }
                 called = fmt::format("`%s`", this.ctx.resolve_str(this.owner.local(local).name)).into_raw();
             }
             HirExpressionKind::Member(_, _) => {
@@ -476,7 +484,11 @@ implement struct BodyChecker {
         const rules: SignatureRules = this.signature_rules();
         const declared: DeclarationIndex* = this.ctx.decl_index;
         mut hints: [TypeRef] = rules.agreed_parameters(&named.signatures, arguments.length());
-        if (hints.is_empty()) { hints.append(&rules.function(declared.func_type_of_def(named.definition)).param_types); }
+        if (hints.is_empty()) {
+            // Of several, a name or the count of the arguments may have left one.
+            const only: TypeRef = if (named.signatures.length() == 1) { named.signatures[0] } else { declared.func_type_of_def(named.definition) };
+            hints.append(&rules.function(only).param_types);
+        }
         const waiting: i64 = this.results.waiting.length();
         const given: [TypeRef] = this.arguments_for(arguments, &hints);
         this.refuse_hidden(callee, named, this.owner.expression(id).span);
@@ -808,9 +820,27 @@ implement struct BodyChecker {
                 this.unlike_reason(place, id, own, declared)
             }
         };
+        if (this.is_spread(id) && this.element_of(own) != this.element_of(declared)) {
+            this.refusals.mismatch(ErrorCode::E0214_ARGUMENT_MISMATCH, this.owner.expression(id).span, this.element_of(declared),
+                this.ctx.type_resolver.message_display(this.element_of(declared)), this.element_of(own),
+                "`...` gives the elements of this list as they are, and the parameter takes each of this type", place.declared(), &Option::None);
+            return Coercion::Left;
+        }
         this.refusals.mismatch(ErrorCode::E0214_ARGUMENT_MISMATCH, this.owner.expression(id).span, declared,
             this.ctx.type_resolver.message_display(declared), own, reason, place.declared(), &Option::Some(this.written_value(id)));
         return Coercion::Left;
+    }
+
+    /// Whether the argument `id`, of type `given`, becomes one of the type
+    /// `wanted` in one of the ways of `taken_as`.
+    becomes(&this, id: HirExpressionId, given: TypeRef, wanted: TypeRef) -> boolean {
+        // A borrow for writing is one of the same place, which is judged there.
+        if (this.checker.gives_write_access(wanted) && this.ctx.type_arena.pointee_of(given) == this.ctx.type_arena.pointee_of(wanted)) { return true; }
+        return match (this.calls().argument_fit(&this.place_of_argument(id, 0), given, wanted, this.is_held(id, wanted))) {
+            ArgumentFit::Taken      => { true }
+            ArgumentFit::Refused(_) => { false }
+            ArgumentFit::Unlike     => { this.conversion_through_trait(given, wanted).is_some() || this.checker.indirection_compatible(given, wanted) || this.converter(given, wanted).is_some() }
+        };
     }
 
     /// How the argument `id` for `place`, of type `given`, becomes one of

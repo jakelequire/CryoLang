@@ -11,7 +11,7 @@ import std::collections::string::{ String };
 import std::collections::str::{ Str };
 import compiler::diag::{ Applicability, Diagnostic, ErrorCode, SourceSpan, Suggestion, SuggestionPart };
 import compiler::ast::{
-    annotation_span, ArrayAnnotation, ArrayExpr, BinaryExpr, CallExpr, CodePass, CompileTimeForm, DeclarationNode, DeclKind, DirectiveNode, EnumPattern,
+    annotation_span, ArrayAnnotation, ArrayExpr, BinaryExpr, CallExpr, CodePass, CompileTimeForm, ConstantAnnotation, DeclarationNode, DeclKind, DirectiveNode, EnumPattern,
     Expansion, ExpressionNode, ExprKind, FieldInit, FormatPiece, FunctionAnnotation, GenericAnnotation, IdentifierExpr, ImplTraitAnnotation,
     InferredAnnotation, InsertedPart, InsertionExpr, LambdaExpr, ListKind, LiteralKind, LiteralPattern, MatchArmNode, MatchExpr, MatchStmt, MemberAccessExpr,
     NamedAnnotation, NameInPass, NewExpr, Node, NodeId, NodeNumbering, ObjectAnnotation, ObjectForm, OptionalAnnotation, Parentheses, PathSegment, Pattern,
@@ -445,9 +445,7 @@ implement struct Parser {
                     fmt::format("expected expression after unary `%s`", op.lexeme));
                 return null;
             }
-            const span: SourceSpan = Parser::merge_spans(
-                this.span_from_token(op), operand.span);
-            return ExpressionNode::unary_expr(op, operand, span);
+            return ExpressionNode::unary_expr(op, operand, this.span_from(op));
         }
 
         return this.parse_primary_with_postfix();
@@ -1652,6 +1650,7 @@ implement struct Parser {
             if (this.match_tok(TokenType::Colon)) {
                 const ptype: TypeAnnotation* = this.parse_type_annotation();
                 param.set_type_annotation(ptype);
+                if (ptype != null) { this.refuse_several_in_type(ptype, "a closure takes one argument for each parameter"); }
             } else if (!reported_untyped) {
                 // Lambda parameters must be typed: there is no parameter-type
                 // inference, so an unannotated param would fail obscurely
@@ -3064,19 +3063,14 @@ implement struct Parser {
         while (!this.check(TokenType::RAngle) &&
                !this.check(TokenType::GreaterGreater) &&
                !this.is_at_end()) {
-            // A literal can never begin a type.  Diagnosed here rather than in
-            // `parse_type_annotation`, which would first report a bare
+            // A text can never be a type argument.  Diagnosed here rather than
+            // in `parse_type_annotation`, which would first report a bare
             // "expected type" from a position where the reader has no reason
             // to expect one, leaving two errors for one mistake.
             const lead: TokenType = this.current().kind;
-            if (lead == TokenType::NumericConstant ||
-                lead == TokenType::StringLiteral ||
-                lead == TokenType::FStringLiteral ||
-                lead == TokenType::CharConstant ||
-                lead == TokenType::KwTrue ||
-                lead == TokenType::KwFalse) {
+            if (lead == TokenType::StringLiteral || lead == TokenType::FStringLiteral) {
                 this.report_error(ErrorCode::E0104_EXPECTED_TYPE,
-                    fmt::format("expected a type in generic arguments, found the value `%s`",
+                    fmt::format("expected a type or a constant in generic arguments, found the text `%s`",
                            this.current().lexeme));
                 // Resync past the matching `>` and return rather than break.
                 // Leaving the cursor on the offending token makes the enclosing
@@ -3087,7 +3081,7 @@ implement struct Parser {
                 this.skip_past_generic_args();
                 return args;
             }
-            const ann: TypeAnnotation* = this.parse_type_annotation();
+            const ann: TypeAnnotation* = this.parse_type_argument();
             if (ann != null) {
                 args.push(ann);
             } else {
@@ -3122,6 +3116,20 @@ implement struct Parser {
     }
 
     // Type Annotation Parsing
+
+    /// Parse one type argument: a type, or a constant written as a literal,
+    /// `4`, `-1`, `'a'` or `true`.
+    parse_type_argument(mut &this) -> TypeAnnotation* {
+        const start: Token = this.current();
+        const is_literal: boolean = match (start.kind) {
+            TokenType::NumericConstant | TokenType::CharConstant | TokenType::KwTrue | TokenType::KwFalse => { true }
+            TokenType::Minus                                                                              => { this.peek_at(1).kind == TokenType::NumericConstant }
+            _                                                                                             => { false }
+        };
+        if (!is_literal) { return this.parse_type_annotation(); }
+        const value: ExpressionNode* = this.parse_unary();
+        return new TypeAnnotation::Constant(new ConstantAnnotation { value: value, span: this.span_from(start) });
+    }
 
     /// Parse a full type annotation.
     parse_type_annotation(mut &this) -> TypeAnnotation* {
@@ -3444,10 +3452,12 @@ implement struct Parser {
         while (this.check(TokenType::ColonColon)) {
             this.advance(); // consume '::'
             const member: ReadName = this.read_name("associated type name after `::`");
+            const arguments: [TypeAnnotation*] = if (this.check(TokenType::LAngle)) { this.parse_generic_args() } else { [] };
             const pj: mut ProjectionAnnotation* = new ProjectionAnnotation {
                 id: NodeNumbering::take(),
                 base:         base_ann,
                 member:       member.name,
+                arguments:    arguments,
                 span:         this.span_from(head.token),
             };
             base_ann = new TypeAnnotation::Projection(pj);
@@ -3491,10 +3501,12 @@ implement struct Parser {
             while (this.check(TokenType::ColonColon)) {
                 this.advance(); // consume '::'
                 const member: ReadName = this.read_name("associated type name after `::`");
+                const arguments: [TypeAnnotation*] = if (this.check(TokenType::LAngle)) { this.parse_generic_args() } else { [] };
                 const pj: mut ProjectionAnnotation* = new ProjectionAnnotation {
                     id: NodeNumbering::take(),
                     base:         base_ann,
                     member:       member.name,
+                    arguments:    arguments,
                     span:         this.span_from(tok),
                 };
                 base_ann = new TypeAnnotation::Projection(pj);
@@ -3920,6 +3932,7 @@ implement struct Parser {
                 const param: TypeAnnotation* = this.parse_type_annotation();
                 if (param != null) {
                     params.push(param);
+                    this.refuse_several_in_type(param, "the type of a function has one type for each parameter");
                 }
                 if (!this.match_tok(TokenType::Comma)) {
                     break;

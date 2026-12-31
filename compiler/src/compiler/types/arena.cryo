@@ -15,7 +15,7 @@ namespace compiler::types::arena;
 
 import compiler::names::{ DeclName, DefId, DefTable, InternTable, SymbolID, SymbolKey, SymbolStr };
 import compiler::types::{
-    ArrayType, AssocProjectionType, EnumType, EnumVariantInfo, FieldInfo, FloatKind, FunctionTemplateType, FunctionType, GenericParamType, InstantiatedType,
+    ArrayType, AssocProjectionType, ConstantType, EnumType, EnumVariantInfo, FieldInfo, FloatKind, FoldedInteger, FunctionTemplateType, FunctionType, GenericParamType, InstantiatedType,
     IntegerKind, ObjectType, OptionalType, PointerType, ReferenceType, RefMutability, StructType, ThreadMarks, TraitType, TupleType, Type, TypeAliasType, TypeData, TypeKind,
     TypeRef, TypeRefs, VolatileType,
 };
@@ -639,6 +639,54 @@ public:
         return ref;
     }
 
+    /// The array of `element` as long as `length` says, which is a constant or a
+    /// type parameter that stands for one.
+    get_array_as_long(mut &this, element: TypeRef, length: TypeRef) -> TypeRef {
+        const known: Type* = this.lookup(length);
+        if (known.kind == TypeKind::Constant) { return this.get_array_of(element, known.as_constant().value.bits as i64); }
+        const ops: [TypeRef] = [element, length];
+        const hit: TypeRef = this.intern_find(TypeKind::Array, 0, 0, &ops);
+        if (hit.is_valid()) { return hit; }
+        const ref: TypeRef = this.alloc_type(TypeData::Array(ArrayType::of_length(element, length)));
+        this.intern_record(TypeKind::Array, 0, 0, &ops, ref);
+        return ref;
+    }
+
+    /// The array `array` with elements of type `element`.
+    array_with(mut &this, array: ArrayType*, element: TypeRef) -> TypeRef {
+        return if (array.is_open()) { this.get_array_as_long(element, array.length) } else { this.get_array_of(element, array.size) };
+    }
+
+    /// The constant `value` of type `held`, as a type argument.
+    get_constant(mut &this, value: FoldedInteger, held: TypeRef) -> TypeRef {
+        const ops: [TypeRef] = [held];
+        const low: u64 = value.bits as u64;
+        const high: u64 = (value.bits >> 64) as u64;
+        const hit: TypeRef = this.intern_find(TypeKind::Constant, low, high, &ops);
+        if (hit.is_valid()) { return hit; }
+        const ref: TypeRef = this.alloc_type(TypeData::Constant(new ConstantType { value: value, held: held }));
+        this.intern_record(TypeKind::Constant, low, high, &ops, ref);
+        return ref;
+    }
+
+    /// The length of `array` as a type argument: the type parameter that stands for
+    /// it, or the constant of type `held` that it is.
+    length_of(mut &this, array: ArrayType*, held: TypeRef) -> TypeRef {
+        return if (array.is_open()) { array.length } else { this.get_constant(FoldedInteger::of(array.size as i128), held) };
+    }
+
+    /// The type of the constant that `argument`, a type argument or a type
+    /// parameter, is or stands for; invalid for a type.
+    constant_held(&this, argument: TypeRef) -> TypeRef {
+        const t: Type* = this.lookup(argument);
+        if (t == null) { return TypeRef::invalid(); }
+        return match (t.kind) {
+            TypeKind::Constant     => { t.as_constant().held }
+            TypeKind::GenericParam => { t.as_generic_param().held }
+            _                      => { TypeRef::invalid() }
+        };
+    }
+
     /// Get or create the type of a volatile place holding a `held`; `held`
     /// itself where it is one already.
     get_volatile_of(mut &this, held: TypeRef) -> TypeRef {
@@ -802,24 +850,27 @@ public:
     /// whatever position each assigns; `param_index` is the first creation's
     /// and feeds only `display_name`.  A parameter with no symbol names no
     /// declaration and is given no type.
-    create_generic_param(mut &this, sym: SymbolID, name: SymbolStr, index: u64) -> TypeRef {
-        return this.generic_param(sym, name, index, TypeRef::invalid());
+    ///
+    /// One that stands for a constant is told apart by the type `held` it is
+    /// declared with, which is invalid for one that stands for a type.
+    create_generic_param(mut &this, sym: SymbolID, name: SymbolStr, index: u64, held: TypeRef) -> TypeRef {
+        return this.generic_param(sym, name, index, TypeRef::invalid(), held);
     }
 
     /// The type parameter `symbol`, named `name`, that stands for the closure
     /// given to a parameter declared a `called_by`.
     closure_parameter(mut &this, symbol: SymbolID, name: SymbolStr, called_by: TypeRef) -> TypeRef {
-        return this.generic_param(symbol, name, 0, called_by);
+        return this.generic_param(symbol, name, 0, called_by, TypeRef::invalid());
     }
 
-    private generic_param(mut &this, sym: SymbolID, name: SymbolStr, index: u64, called_by: TypeRef) -> TypeRef {
+    private generic_param(mut &this, sym: SymbolID, name: SymbolStr, index: u64, called_by: TypeRef, held: TypeRef) -> TypeRef {
         if (!sym.is_valid()) { return TypeRef::invalid(); }
         const key: SymbolKey = sym.table_key();
 
         const cached: Option<TypeRef> = this.generic_param_cache.get(&key);
         if (cached.is_some()) { return cached.unwrap(); }
 
-        mut ref: TypeRef = this.alloc_type(TypeData::GenericParam(GenericParamType::new(sym, name, index, called_by)));
+        mut ref: TypeRef = this.alloc_type(TypeData::GenericParam(GenericParamType::new(sym, name, index, called_by, held)));
         this.generic_param_cache.insert(key, ref);
         return ref;
     }
@@ -831,7 +882,7 @@ public:
     this_placeholder(mut &this, name: SymbolStr) -> TypeRef {
         if (this.this_param.is_valid()) { return this.this_param; }
         this.this_param = this.alloc_type(
-            TypeData::GenericParam(GenericParamType::new(SymbolID::invalid(), name, 0xFFFFFFFF as u64, TypeRef::invalid())));
+            TypeData::GenericParam(GenericParamType::new(SymbolID::invalid(), name, 0xFFFFFFFF as u64, TypeRef::invalid(), TypeRef::invalid())));
         return this.this_param;
     }
 
@@ -876,6 +927,23 @@ public:
             TypeData::AssocProjection(AssocProjectionType::new(base, member, owning_trait, trait_args, slot, method_args)));
         this.intern_record(TypeKind::AssocProjection, aux0, aux1, &ops, ref);
         return ref;
+    }
+
+    /// Whether the member `projection` names has parameters of its own, `T` in
+    /// `type Row<T>;`, so that it is written with type arguments.
+    has_own_parameters(&this, projection: AssocProjectionType*) -> boolean {
+        if (projection.method_args.is_empty() || this.kind_of(projection.owning_trait) != TypeKind::Trait) { return false; }
+        const declared: TraitType* = this.lookup(projection.owning_trait).as_trait();
+        return projection.slot >= 0 && projection.slot < declared.assoc_parameters.length() && !declared.assoc_parameters[projection.slot].is_empty();
+    }
+
+    /// Whether `ty` holds an associated type written with type arguments,
+    /// `S::Row<T>`.
+    contains_generic_member(&this, ty: TypeRef) -> boolean {
+        mut held: [TypeRef] = [];
+        this.projections_in(ty, &held);
+        for (projection in held.iter()) { if (this.has_own_parameters(this.lookup(projection).as_assoc_projection())) { return true; } }
+        return false;
     }
 
     /// Replace every projection of the `slot`-th associated type of the trait
@@ -936,7 +1004,7 @@ public:
                 const a: ArrayType* = t.as_array();
                 const inner: TypeRef = this.substitute_assoc_slot(a.element, trait_ty, trait_args, slot, repl);
                 if (inner == a.element) { return ty; }
-                return this.get_array_of(inner, a.size);
+                return this.array_with(a, inner);
             }
             TypeKind::Optional => {
                 const o: OptionalType* = t.as_optional();
@@ -1421,7 +1489,8 @@ public:
         const t: Type* = this.lookup(ty);
         if (t == null) { return 0; }
         return match (t.kind) {
-            TypeKind::Pointer | TypeKind::Reference | TypeKind::Volatile | TypeKind::Array | TypeKind::Optional => { 1 }
+            TypeKind::Pointer | TypeKind::Reference | TypeKind::Volatile | TypeKind::Optional => { 1 }
+            TypeKind::Array    => { if (t.as_array().is_open()) { 2 } else { 1 } }
             TypeKind::Tuple    => { t.as_tuple().elements.length() }
             TypeKind::Function => { 1 + t.as_function().param_types.length() }
             TypeKind::Object | TypeKind::VirtualValue => { t.as_object().args.length() }
@@ -1437,7 +1506,7 @@ public:
             TypeKind::Pointer   => { t.as_pointer().pointee }
             TypeKind::Reference => { t.as_reference().referent }
             TypeKind::Volatile  => { t.as_volatile().held }
-            TypeKind::Array     => { t.as_array().element }
+            TypeKind::Array     => { if (part == 0) { t.as_array().element } else { t.as_array().length } }
             TypeKind::Optional  => { t.as_optional().wrapped }
             TypeKind::Tuple     => { t.as_tuple().elements[part] }
             TypeKind::Function  => { t.as_function().param_types[part - 1] }
@@ -1529,7 +1598,9 @@ public:
         if (t.kind == TypeKind::AssocProjection) {
             const proj: AssocProjectionType* = t.as_assoc_projection();
             if (proj.resolved_type.is_valid()) { return this.term_size(proj.resolved_type); }
-            return 1 + this.term_size(proj.base);
+            mut projected: i64 = 1 + this.term_size(proj.base);
+            for (argument in proj.method_args.iter()) { projected += this.term_size(argument); }
+            return projected;
         }
         mut size: i64 = 1;
         const parts: i64 = this.part_count(ty);
@@ -1581,7 +1652,7 @@ public:
         if (lt.kind == TypeKind::Array) {
             const la: ArrayType* = lt.as_array();
             const ra: ArrayType* = rt.as_array();
-            return la.size == ra.size && this.same_at_the_c_boundary(la.element, ra.element);
+            return la.size == ra.size && la.length == ra.length && this.same_at_the_c_boundary(la.element, ra.element);
         }
         if (lt.kind == TypeKind::Struct) {
             const ls: StructType* = lt.as_struct();
@@ -1926,6 +1997,7 @@ public:
             TypeKind::GenericParam => {
                 return this.format_generic_param(t.as_generic_param());
             }
+            TypeKind::Constant => { return this.constant_spelled(t.as_constant()); }
             TypeKind::AssocProjection => {
                 // `Base::Member` (e.g. `This::Item`).  The type's own
                 // `display_name` can only reach raw ids (`488::489`) - it
@@ -1936,8 +2008,11 @@ public:
                 if (proj.resolved_type.is_valid()) {
                     return this.resolve_display_name(proj.resolved_type);
                 }
-                return this.resolve_display_name(proj.base) + "::"
-                    + this.intern_table.resolve(proj.member);
+                const named: string = this.resolve_display_name(proj.base) + "::" + this.intern_table.resolve(proj.member);
+                if (!this.has_own_parameters(proj)) { return named; }
+                mut arguments: [string] = [];
+                for (argument in proj.method_args.iter()) { arguments.push(this.resolve_display_name(argument)); }
+                return named + "<" + arguments.join(", ").into_raw() + ">";
             }
             TypeKind::Struct | TypeKind::Enum | TypeKind::Trait
             | TypeKind::TypeAlias | TypeKind::FunctionTemplate => {
@@ -1952,6 +2027,15 @@ public:
 
         // Primitives
         return t.display_name();
+    }
+
+    /// The constant `constant` as a program writes it.
+    constant_spelled(&this, constant: ConstantType*) -> string {
+        return match (this.kind_of(constant.held)) {
+            TypeKind::Bool => { if (constant.value.is_zero()) { "false" } else { "true" } }
+            TypeKind::Char => { f"{constant.value.bits as u32 as char:?}".into_raw() }
+            _              => { constant.value.to_decimal_string() }
+        };
     }
 
     /// A generic parameter as a message names it: its written name.
@@ -2026,7 +2110,7 @@ public:
             // volatile place is grouped.
             TypeKind::Volatile if (this.kind_of(ty.as_volatile().held) == TypeKind::Pointer) => { "volatile (" + parts[0] + ")" }
             TypeKind::Volatile  => { "volatile " + this.grouped(ty.as_volatile().held, parts[0]) }
-            TypeKind::Array     => { ty.as_array().spelled(parts[0]) }
+            TypeKind::Array     => { ty.as_array().spelled(parts) }
             TypeKind::Optional  => { this.grouped(ty.as_optional().wrapped, parts[0]) + "?" }
             TypeKind::Tuple     => { "(" + parts.join(", ").into_raw() + (if (parts.length() == 1) { ",)" } else { ")" }) }
             _                   => { TypeArena::function_spelled(ty.as_function(), parts) }
@@ -2328,10 +2412,10 @@ public:
     }
 
     /// Whether a trait can be implemented for `ty`: a primitive or unit, a
-    /// tuple, a declared struct, enum, trait or alias, or an instantiation of
+    /// tuple, a fixed array, a declared struct, enum, trait or alias, or an instantiation of
     /// one (asked through its template).
     carries_impl_key(&this, ty: TypeRef, intern: mut InternTable*) -> boolean {
-        if (this.primitive_key_of(ty, intern).is_valid() || this.kind_of(ty) == TypeKind::Tuple) { return true; }
+        if (this.primitive_key_of(ty, intern).is_valid() || this.kind_of(ty) == TypeKind::Tuple || this.kind_of(ty) == TypeKind::Array) { return true; }
         const inst_base: TypeRef = this.inst_generic_base(ty);
         if (inst_base.is_valid()) { return this.carries_impl_key(inst_base, intern); }
         return this.get_qualified_name(ty).is_valid();

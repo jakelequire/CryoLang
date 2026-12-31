@@ -12,13 +12,13 @@ namespace compiler::typeck::composites;
 
 import compiler::diag::{ DiagnosticSnapshot, SourceSpan };
 import compiler::hir::{
-    HirArray, HirExpression, HirExpressionId, HirExpressionKind, HirField, HirFieldValue, HirItemKind, HirNew, HirNewContent, HirOwner, HirPath, HirTypeId, HirTypeKind,
+    HirArray, HirExpression, HirExpressionId, HirExpressionKind, HirField, HirFieldValue, HirItemKind, HirNew, HirNewContent, HirOrigin, HirOwner, HirPath, HirTypeId, HirTypeKind,
 };
 import compiler::modules::{ ModulePath };
 import compiler::names::{ DefId, DefKind, ResBase, SymbolStr };
 import compiler::typeck::{ AggregateRefusals, AliasUse, BodyChecker, DeclaredType, GivenTo, InstanceParts, MemberAnswer, NamedField, StructShape };
 import compiler::types::{
-    EnumType, FieldInfo, HeadUnifier, InferCtx, OwnershipQuery, ResolutionContext, TemplateEntry, Type, TypeArena, TypeKind, TypeRef, WrittenArguments,
+    EnumType, FieldInfo, HeadUnifier, InferCtx, OwnershipQuery, ReferenceType, ResolutionContext, TemplateEntry, Type, TypeArena, TypeKind, TypeRef, WrittenArguments,
 };
 
 /// The type the parts of an array literal have together.
@@ -134,6 +134,8 @@ implement struct BodyChecker {
         const declared: TypeRef = arena.value_held(place);
         mut element: ElementType = ElementType::Unknown;
         mut length: Option<i64> = Option::None;
+        // How long it is, where a type parameter says so.
+        mut by_parameter: TypeRef = TypeRef::invalid();
         match (held) {
             HirArray::Elements(values) => {
                 if (values.is_empty()) {
@@ -142,14 +144,22 @@ implement struct BodyChecker {
                     this.undecided.push(id);
                     return TypeRef::invalid();
                 }
-                element = this.elements(&values, declared);
+                element = this.elements(&values, declared, this.owner.expression(id).origin == HirOrigin::Gathered);
                 length = Option::Some(values.length());
             }
             HirArray::Repeat(value, count) => {
-                element = this.elements(&[value], declared);
+                element = this.elements(&[value], declared, false);
                 this.expression(count, TypeRef::invalid());
                 // How long it is, is not known: nor is its type.
                 if (this.constants().without_constant(this.owner, count).is_some()) { return TypeRef::invalid(); }
+                match (this.ctx.type_resolver.length_by_parameter(this.program, this.owner, count, &this.scope)) {
+                    // A `[T]` is as long as any number says.
+                    Option::Some(argument) if (!growable.is_valid()) => {
+                        by_parameter = argument;
+                        if (!this.ctx.type_resolver.array_by_parameter(arena.get_i64(), argument, this.owner.expression(count).span).is_valid()) { return TypeRef::invalid(); }
+                    }
+                    _                                                => { }
+                }
                 length = this.repeat_length(count);
                 this.refuse_repeated_owner(id, &element);
             }
@@ -157,6 +167,7 @@ implement struct BodyChecker {
         return match (element) {
             ElementType::Known(ty) => {
                 if (growable.is_valid() && this.checker.can_assign(ty, growable)) { return expected; }
+                if (by_parameter.is_valid()) { return arena.get_array_as_long(if (declared != place && ty == declared) { place } else { ty }, by_parameter); }
                 match (length) {
                     // The elements of a `[volatile T; N]` are given their values as it is made.
                     Option::Some(count) if (declared != place && ty == declared) => { arena.get_array_of(place, count) }
@@ -198,7 +209,8 @@ implement struct BodyChecker {
     /// Check the elements `values` of an array whose elements are declared
     /// to be `declared`, or, where nothing is, are of the first one's type.
     /// An element that waits where a type is declared is one of that type.
-    private elements(mut &this, values: &[HirExpressionId], declared: TypeRef) -> ElementType {
+    /// `is_gathered` says that they are the arguments a call gives one by one.
+    private elements(mut &this, values: &[HirExpressionId], declared: TypeRef, is_gathered: boolean) -> ElementType {
         const is_declared: boolean = declared.is_valid();
         mut element: TypeRef = TypeRef::invalid();
         mut is_known: boolean = true;
@@ -209,7 +221,7 @@ implement struct BodyChecker {
                 given = this.given_as(values[i], given, &DeclaredType {
                     named: if (is_declared) { declared } else { element },
                     written: Option::None, due_to: SourceSpan::none(),
-                    given_to: if (is_declared) { GivenTo::Element } else { GivenTo::FirstElement },
+                    given_to: if (is_gathered) { GivenTo::Gathered(!is_declared) } else if (is_declared) { GivenTo::Element } else { GivenTo::FirstElement },
                 });
             }
             if (!given.is_valid() && is_declared && this.ctx.diagnostics.errors_since(before) == 0) { given = declared; }
@@ -248,10 +260,11 @@ implement struct BodyChecker {
             _ if (generic.is_valid()) => { generic }
             _                        => { this.ctx.type_resolver.resolve_written_base(this.program, this.owner, path, &this.scope) }
         };
+        const template: const TemplateEntry* = this.ctx.generic_registry.template_of_type(named);
         mut written: WrittenArguments = WrittenArguments::none();
         match (&through) {
             Option::Some(alias) => { written = alias.written.clone(); }
-            Option::None        => { for (argument in path.arguments.iter()) { written.values.push(this.written_argument(argument)); } }
+            Option::None        => { for (mut i: i64 = 0; i < path.arguments.length(); i++) { written.values.push(this.written_argument(path.arguments[i], template, i)); } }
         }
         const said: TypeRef = match (&through) {
             Option::Some(alias) if (alias.whole.is_valid()) => { alias.whole }
@@ -300,9 +313,11 @@ implement struct BodyChecker {
         };
     }
 
-    /// The type argument written at `argument`; invalid for a `_`.
-    written_argument(&this, argument: HirTypeId) -> TypeRef {
-        return if (this.is_inferred(argument)) { TypeRef::invalid() } else { this.written_type(argument) };
+    /// The type argument written at `argument`, for the parameter of `generic` at
+    /// `position`; invalid for a `_`.
+    written_argument(&this, argument: HirTypeId, generic: const TemplateEntry*, position: i64) -> TypeRef {
+        if (this.is_inferred(argument)) { return TypeRef::invalid(); }
+        return this.ctx.type_resolver.resolve_argument(this.program, this.owner, argument, generic, position, &this.scope);
     }
 
     field_names(&this, shape: &StructShape) -> [string] {
@@ -537,9 +552,22 @@ implement struct BodyChecker {
 
     /// The type of `value`, of type `given` by itself, where something of
     /// type `wanted` takes it: an array literal is a `[T]` where `wanted` is
-    /// one.
+    /// one, and what is lent of it a `&[T]` where that is wanted.
     as_growable(mut &this, value: HirExpressionId, given: TypeRef, wanted: TypeRef) -> TypeRef {
-        const arena: TypeArena* = this.ctx.type_arena;
+        const arena: mut TypeArena* = this.ctx.type_arena;
+        if (arena.kind_of(given) == TypeKind::Reference && arena.kind_of(wanted) == TypeKind::Reference) {
+            match (&this.owner.expression(value).kind) {
+                HirExpressionKind::Borrow(lent) => {
+                    const borrowed: ReferenceType* = arena.lookup(given).as_reference();
+                    const held: TypeRef = this.as_growable(lent, borrowed.referent, arena.lookup(wanted).as_reference().referent);
+                    if (held == borrowed.referent) { return given; }
+                    const growable: TypeRef = arena.get_reference_to(held, borrowed.mutability);
+                    this.results.expressions[value.index as i64] = growable;
+                    return growable;
+                }
+                _                               => { return given; }
+            }
+        }
         if (arena.kind_of(given) != TypeKind::Array || !arena.default_array_element(wanted).is_valid() || !this.is_array_literal(value)) {
             return given;
         }

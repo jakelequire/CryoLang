@@ -6,7 +6,7 @@
 namespace compiler::interpret::system;
 
 import compiler::diag::{ SourceSpan };
-import compiler::interpret::{ Address, AllocationKind, Awaited, HostEvent, HostQueue, Machine, MachineArgument, ProgramThread, Scalar, Stop, Threads };
+import compiler::interpret::{ Address, AllocationKind, Awaited, HostEvent, HostQueue, Machine, MachineArgument, ProgramThread, Scalar, Stop, StorageEnd, Threads };
 import compiler::thir::{ IntegerKind };
 import compiler::types::{ TypeRef };
 import std::collections::string::{ String };
@@ -369,6 +369,20 @@ implement struct Machine {
         this.storage_keys += 1;
         return this.storage_keys - 1;
     }
+
+    /// The new key whose `end` a thread that ends calls on what it keeps under
+    /// it, unless `end` is null.
+    private key_with_end(mut &this, end: Scalar) -> u32 {
+        const key: u32 = this.next_key();
+        match (end) {
+            Scalar::Pointer(address) if (address.is_null()) => { }
+            _                                               => { this.storage_ends.push(StorageEnd { key: key, end: end }); }
+        }
+        return key;
+    }
+
+    /// No thread that ends calls the function of `key` any more.
+    private drop_key(mut &this, key: u32) -> void { this.storage_ends.retain((kept: &StorageEnd) -> boolean { return kept.key != key; }); }
 
     /// What the running thread keeps under `key`.
     private kept_under(&this, key: i64) -> Address {
@@ -834,9 +848,15 @@ implement struct Machine {
             "DeleteSynchronizationBarrier" => { this.integer_result(1, result, span) }
             // Windows' storage of each thread's own.
             "TlsAlloc" => { this.integer_result(this.next_key(), result, span) }
-            "TlsFree"  => { this.integer_result(1, result, span) }
-            "TlsGetValue" => { Result::Ok(Option::Some(Scalar::Pointer(this.kept_under(this.count_argument(values, 0, span)?)))) }
-            "TlsSetValue" => {
+            "FlsAlloc" => { this.integer_result(this.key_with_end(values[0].value), result, span) }
+            "TlsFree" | "FlsFree" => {
+                this.drop_key(this.count_argument(values, 0, span)? as u32);
+                this.integer_result(1, result, span)
+            }
+            // A program that is interpreted has no loader to call back.
+            "RtlDllShutdownInProgress" => { this.integer_result(0, result, span) }
+            "TlsGetValue" | "FlsGetValue" => { Result::Ok(Option::Some(Scalar::Pointer(this.kept_under(this.count_argument(values, 0, span)?)))) }
+            "TlsSetValue" | "FlsSetValue" => {
                 this.threads.current.kept.insert(this.count_argument(values, 0, span)? as u32, this.address_argument(values, 1, span)?);
                 this.integer_result(1, result, span)
             }
@@ -992,13 +1012,13 @@ implement struct Machine {
             "pthread_barrier_wait" => { this.integer_result(if (this.wait_at_barrier(this.address_argument(values, 0, span)?, span)?) { u64::MAX } else { 0 }, result, span) }
             // POSIX storage of each thread's own.
             "pthread_key_create" => {
-                if (!this.address_argument(values, 1, span)?.is_null()) {
-                    return Result::Err(Machine::not_covered("a function run on what a thread keeps when it ends", span));
-                }
-                this.store_number(this.address_argument(values, 0, span)?, this.next_key(), 32, span)?;
+                this.store_number(this.address_argument(values, 0, span)?, this.key_with_end(values[1].value), 32, span)?;
                 this.integer_result(0, result, span)
             }
-            "pthread_key_delete"  => { this.integer_result(0, result, span) }
+            "pthread_key_delete"  => {
+                this.drop_key(this.count_argument(values, 0, span)? as u32);
+                this.integer_result(0, result, span)
+            }
             "pthread_getspecific" => { Result::Ok(Option::Some(Scalar::Pointer(this.kept_under(this.count_argument(values, 0, span)?)))) }
             "pthread_setspecific" => {
                 this.threads.current.kept.insert(this.count_argument(values, 0, span)? as u32, this.address_argument(values, 1, span)?);

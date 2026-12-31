@@ -1,0 +1,89 @@
+///! Semaphore: a number of permits that threads take and give back.
+
+namespace std::sync::semaphore;
+
+import std::core::intrinsics;
+import std::core::drop::{ Drop };
+import std::core::option::{ Option };
+import std::core::pointer::{ NonNull };
+import std::alloc::allocator::{ GlobalAllocator };
+import std::alloc::box::{ Box };
+import std::sync::condition_variable::{ ConditionVariable };
+import std::sync::mutex::{ Mutex, MutexGuard };
+
+
+/// What a semaphore and its permits share, which stays where it is when the
+/// semaphore is moved.
+private type struct SemaphoreInner {
+    /// How many permits nobody has.
+    free:     Mutex<i64>;
+    returned: ConditionVariable;
+}
+
+
+/// A number of permits. `acquire` takes one, waiting while there is none, and
+/// a permit is given back when it is dropped: so no more than that many
+/// threads are past the `acquire` at once. A `Mutex` is for a value one thread
+/// may use at a time; this is for work of which only so much may go on.
+///
+/// Share one between threads by borrowing it into scoped threads, in a global,
+/// or through an `Arc`.
+///
+/// ```cryo
+/// import std::sync::semaphore::{ Semaphore, SemaphorePermit };
+///
+/// const DOWNLOADS: Semaphore = Semaphore::new(4);
+///
+/// function download(address: Str) -> void {
+///     const _permit: SemaphorePermit = DOWNLOADS.acquire();   // at most four at once
+///     // ...
+/// }   // the permit is given back here
+/// ```
+public type struct Semaphore {
+    private inner: Box<SemaphoreInner>;
+
+    /// A semaphore with `permits` to give out. With 0 every `acquire` waits
+    /// for good. Panics where the number is negative.
+    ![caller_location]
+    public static new(permits: i64) -> Semaphore {
+        if (permits < 0) { panic("a semaphore cannot have fewer than 0 permits", intrinsics::location()); }
+        return Semaphore { inner: Box::new(SemaphoreInner { free: Mutex::new(permits), returned: ConditionVariable::new() }) };
+    }
+
+    /// Take a permit, waiting until there is one.
+    public acquire(&this) -> SemaphorePermit {
+        const inner: SemaphoreInner* = this.inner.as_pointer();
+        mut free: MutexGuard<i64, GlobalAllocator> = inner.free.lock();
+        while (*free.as_pointer() == 0) { inner.returned.wait(&inner.free, &free); }
+        *free.as_mutable_pointer() -= 1;
+        return SemaphorePermit { inner: inner };
+    }
+
+    /// Take a permit, or answer `None` at once where there is none.
+    public try_acquire(&this) -> Option<SemaphorePermit> {
+        const inner: SemaphoreInner* = this.inner.as_pointer();
+        mut free: MutexGuard<i64, GlobalAllocator> = inner.free.lock();
+        if (*free.as_pointer() == 0) { return Option::None; }
+        *free.as_mutable_pointer() -= 1;
+        return Option::Some(SemaphorePermit { inner: inner });
+    }
+}
+
+/// A permit of a `Semaphore`, given back when this is dropped. It may be
+/// moved to another thread and given back there. Drop every permit before
+/// its semaphore.
+public type struct SemaphorePermit {
+    private inner: SemaphoreInner*;
+}
+
+implement trait Drop for struct SemaphorePermit {
+    drop(mut &this) -> void {
+        {
+            mut free: MutexGuard<i64, GlobalAllocator> = this.inner.free.lock();
+            *free.as_mutable_pointer() += 1;
+            // Told while the lock is held: once it is not, the semaphore may
+            // be gone.
+            this.inner.returned.notify_one();
+        }
+    }
+}

@@ -42,9 +42,8 @@ import std::env;
 import std::sys::syscall::{ SECURITY_ATTRIBUTES, STARTUPINFOW, PROCESS_INFORMATION };
 import std::encoding::utf16::{ Utf16 };
 import std::alloc::layout;
-import std::process::child::{
-    Child, ChildStderr, ChildStdin, ChildStdout, ExitStatus, PipeDrain
-};
+import std::process::async_pipe::{ AsyncPipe };
+import std::process::child::{ Child, ChildStderr, ChildStdin, ChildStdout, ExitStatus };
 import std::future::poll;
 import std::future::waker;
 import std::future::traits;
@@ -270,8 +269,8 @@ public type struct Command {
     /// The exit is awaited only after both pipes report EOF, which they do once
     /// the child has closed them. Ordering it that way keeps the blocking cost
     /// to the drains: on Windows a captured child occupies two pool threads
-    /// while draining (one per pipe — its reactor cannot watch a pipe, see
-    /// `PipeDrain`) and one while joining, never all three at once. On Linux
+    /// while draining (one per pipe, since its reactor cannot watch a pipe)
+    /// and one while joining, never all three at once. On Linux
     /// the drains and the exit all sit on the reactor and occupy no pool thread
     /// at all. A program running N children concurrently should still size the
     /// pool for 2N on Windows.
@@ -328,7 +327,7 @@ public type struct Command {
         }
 
         mut drained: Pair<Result<Array<u8>, IoError>, Result<Array<u8>, IoError>> =
-            await Futures::join(PipeDrain::start_keeping(so_fd, keep), PipeDrain::start_keeping(se_fd, keep));
+            await Futures::join(Command::drained(AsyncPipe::over(so_fd), keep), Command::drained(AsyncPipe::over(se_fd), keep));
 
         // Swap each half out rather than reading `drained.first` /
         // `drained.second` directly: a pair still drops both fields at scope
@@ -377,6 +376,13 @@ public type struct Command {
                 return Result::Err(e);
             }
         }
+    }
+
+    /// Everything `pipe` has until its end, at most `keep` bytes of it kept; the
+    /// pipe is closed then.
+    private static async drained(pipe: AsyncPipe, keep: i64) -> Result<Array<u8>, IoError> {
+        mut drained: AsyncPipe = pipe;
+        return await drained.read_to_end(keep);
     }
 
     /// Spawn and await the exit without capturing anything: the async spelling
@@ -1034,25 +1040,25 @@ private function clone_command(cmd: &Command) -> Command {
 /// write, child never exits, parent never finishes reading stdout,
 /// parent never reaches the stderr read).
 ![target(unix)]
-private function collect_output(c: mut &Child) -> Result<Output, IoError> {
+private function collect_output(character: mut &Child) -> Result<Output, IoError> {
     mut stdout_buffer: Array<u8> = Array::new();
     mut stderr_buffer: Array<u8> = Array::new();
 
     // The drain owns both descriptors and closes them before the wait, so
-    // the handles left in `c` are empty.  Non-blocking is best-effort: if
+    // the handles left in `character` are empty.  Non-blocking is best-effort: if
     // the kernel won't take the flag, a drain blocks in `read` instead,
     // after poll(2) reported data.
     mut so_fd:   i32 = -1;
     mut so_open: boolean = false;
-    if (c.stdout.is_some()) {
-        so_fd   = c.stdout.unwrap_pointer().into_descriptor();
+    if (character.stdout.is_some()) {
+        so_fd   = character.stdout.unwrap_pointer().into_descriptor();
         so_open = true;
         mem::drop(file_descriptor::set_nonblocking(so_fd, true));
     }
     mut se_fd:   i32 = -1;
     mut se_open: boolean = false;
-    if (c.stderr.is_some()) {
-        se_fd   = c.stderr.unwrap_pointer().into_descriptor();
+    if (character.stderr.is_some()) {
+        se_fd   = character.stderr.unwrap_pointer().into_descriptor();
         se_open = true;
         mem::drop(file_descriptor::set_nonblocking(se_fd, true));
     }
@@ -1131,7 +1137,7 @@ private function collect_output(c: mut &Child) -> Result<Output, IoError> {
         Option::None    => { }
     }
 
-    match (c.wait()) {
+    match (character.wait()) {
         Result::Ok(status) => {
             return Result::Ok(Output {
                 status: status,
@@ -1187,7 +1193,7 @@ implement trait Drop for struct WinStdio {
 // backslashes that precede a quote (or the closing quote) and escaping
 // embedded quotes.
 ![target(windows)]
-private function win_append_quoted(out: mut &String, arg: &String) -> void {
+private function win_append_quoted(output: mut &String, arg: &String) -> void {
     const p: u8* = arg.as_pointer();
     const n: i64 = arg.length();
     mut need: boolean = (n == 0);
@@ -1199,30 +1205,30 @@ private function win_append_quoted(out: mut &String, arg: &String) -> void {
     }
     if (!need) {
         mut k: i64 = 0;
-        while (k < n) { out.push_byte(p[k]); k = k + 1; }
+        while (k < n) { output.push_byte(p[k]); k = k + 1; }
         return;
     }
-    out.push_byte(34);   // opening quote
+    output.push_byte(34);   // opening quote
     mut j: i64 = 0;
     while (j < n) {
         mut bs: i64 = 0;
         while (j < n && p[j] == 92) { bs = bs + 1; j = j + 1; }
         if (j == n) {
             mut d: i64 = 0;
-            while (d < bs * 2) { out.push_byte(92); d = d + 1; }
+            while (d < bs * 2) { output.push_byte(92); d = d + 1; }
         } else if (p[j] == 34) {
             mut d: i64 = 0;
-            while (d < bs * 2 + 1) { out.push_byte(92); d = d + 1; }
-            out.push_byte(34);
+            while (d < bs * 2 + 1) { output.push_byte(92); d = d + 1; }
+            output.push_byte(34);
             j = j + 1;
         } else {
             mut d: i64 = 0;
-            while (d < bs) { out.push_byte(92); d = d + 1; }
-            out.push_byte(p[j]);
+            while (d < bs) { output.push_byte(92); d = d + 1; }
+            output.push_byte(p[j]);
             j = j + 1;
         }
     }
-    out.push_byte(34);   // closing quote
+    output.push_byte(34);   // closing quote
 }
 
 // Build the NUL-terminated UTF-16 command line "program arg1 arg2 ..." for
@@ -1613,17 +1619,17 @@ private function win_drain_interleaved(so_fd0: i32, se_fd0: i32,
 }
 
 ![target(windows)]
-private function collect_output(c: mut &Child) -> Result<Output, IoError> {
+private function collect_output(character: mut &Child) -> Result<Output, IoError> {
     mut stdout_buffer: Array<u8> = Array::new();
     mut stderr_buffer: Array<u8> = Array::new();
     mut chunk: [u8; 4096] = [0; 4096];
 
     // The drain owns both descriptors and closes them before the wait, so
-    // the handles left in `c` are empty.
+    // the handles left in `character` are empty.
     mut so_fd: i32 = -1;
-    if (c.stdout.is_some()) { so_fd = c.stdout.unwrap_pointer().into_descriptor(); }
+    if (character.stdout.is_some()) { so_fd = character.stdout.unwrap_pointer().into_descriptor(); }
     mut se_fd: i32 = -1;
-    if (c.stderr.is_some()) { se_fd = c.stderr.unwrap_pointer().into_descriptor(); }
+    if (character.stderr.is_some()) { se_fd = character.stderr.unwrap_pointer().into_descriptor(); }
 
     mut failure: Option<IoError> = Option::None;
     if (so_fd >= 0 && se_fd >= 0) {
@@ -1657,7 +1663,7 @@ private function collect_output(c: mut &Child) -> Result<Output, IoError> {
         Option::None    => { }
     }
 
-    match (c.wait()) {
+    match (character.wait()) {
         Result::Ok(status) => {
             return Result::Ok(Output { status: status, stdout: stdout_buffer, stderr: stderr_buffer });
         }

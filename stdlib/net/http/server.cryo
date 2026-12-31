@@ -39,6 +39,12 @@
 ///! close, not a recoverable error, so nothing after it can reply on that
 ///! socket.
 ///!
+///! `.with_write_timeout(timeout)` caps how long a peer may take none of its
+///! answer, so that one which stops reading holds no connection either. It
+///! starts again with each part the peer takes: a large answer to a slow
+///! peer that goes on reading is sent to its end. Reaching it closes the
+///! connection, and `Duration::zero()` disables it.
+///!
 ///! `.with_body_limit(bytes)` caps the body of one request; a request whose
 ///! body is larger is answered 413 and its connection closed, without the
 ///! body being read when the request declares its length.
@@ -70,6 +76,7 @@ import std::collections::str::{ Str };
 import std::collections::string::{ String };
 import std::net::address::socket_address::{ SocketAddress };
 import std::net::socket::tcp::{ TcpAccept, TcpAccepted, TcpListener, TcpStream };
+import std::net::http::answer::{ Answer, IntoAnswer };
 import std::net::http::request;
 import std::net::http::request::{ Request };
 import std::net::http::response::{ Response };
@@ -91,6 +98,9 @@ public const MAX_REQUESTS_PER_CONNECTION: u64 = 100;
 /// Default per-connection read cap.  Long enough for slow consumer networks
 /// but short enough that a single slow-loris peer can't pin the accept loop.
 public const DEFAULT_READ_TIMEOUT_SECONDS: u64 = 30;
+
+/// Default cap on how long a peer may take none of its answer.
+public const DEFAULT_WRITE_TIMEOUT_SECONDS: u64 = 30;
 
 /// A configured HTTP server ready to bind and run.
 ///
@@ -116,22 +126,23 @@ public type struct HttpServer {
     private service:  ConnectionService;
 
     /// Build a server with one handler, a function or a closure that owns
-    /// what it uses. The handler receives every request and must produce a
-    /// `Response`; all routing logic lives inside the handler.
-    public static new<F>(addr: SocketAddress, handler: F) -> HttpServer
-    where F: (Request) -> Response + Send + Sync {
+    /// what it uses. The handler receives every request and gives a `Response`,
+    /// or waits for something first, as an `async function` does; all routing
+    /// logic lives inside the handler.
+    public static new<F, R>(address: SocketAddress, handler: F) -> HttpServer
+    where F: (Request) -> R + Send + Sync, R: IntoAnswer {
         return HttpServer {
-            addr:     addr,
+            addr:     address,
             on_ready: Option::None,
-            service:  ConnectionService::new(Option::Some(Arc::new(Box::new(handler))), null)
+            service:  ConnectionService::new(Option::Some(Arc::new(Router::answering(handler))), null)
         };
     }
 
     /// Build a server backed by a `Router`. Pass `&router`; the
     /// router must outlive the server (declare both in the same scope).
-    public static with_router(addr: SocketAddress, router: mut &Router) -> HttpServer {
+    public static with_router(address: SocketAddress, router: mut &Router) -> HttpServer {
         return HttpServer {
-            addr:     addr,
+            addr:     address,
             on_ready: Option::None,
             service:  ConnectionService::new(Option::None, router)
         };
@@ -139,13 +150,13 @@ public type struct HttpServer {
 
     // configuration
 
-    /// Attach a ready callback and return `this` for chaining. `cb` is
+    /// Attach a ready callback and return `this` for chaining. `callback` is
     /// called once after the socket binds successfully, before the first
     /// `accept`. Use it to log the listening address, write a pid-file,
     /// or signal an external health-check.
-    public with_ready<F>(mut &this, cb: F) -> mut &HttpServer
+    public with_ready<F>(mut &this, callback: F) -> mut &HttpServer
     where F: () -> void + Send + Sync {
-        this.on_ready = Option::Some(Box::new(cb));
+        this.on_ready = Option::Some(Box::new(callback));
         return &this;
     }
 
@@ -156,6 +167,14 @@ public type struct HttpServer {
     /// with a 408 -- see the module doc for why a timed-out read cannot reply.
     public with_read_timeout(mut &this, timeout: Duration) -> mut &HttpServer {
         this.service.read_timeout = timeout;
+        return &this;
+    }
+
+    /// Close a connection whose peer has taken none of its answer for `timeout`,
+    /// counted anew from each part it takes.  `Duration::zero()` disables
+    /// it; the default is `DEFAULT_WRITE_TIMEOUT_SECONDS` seconds.
+    public with_write_timeout(mut &this, timeout: Duration) -> mut &HttpServer {
+        this.service.write_timeout = timeout;
         return &this;
     }
 
@@ -229,6 +248,10 @@ public type struct HttpServer {
             l = accepted.take_listener();
             match (accepted.take_result()) {
                 Result::Ok(stream) => {
+                    mut connected: TcpStream = stream;
+                    // An answer is written at once: nothing is worth waiting for.
+                    // Where the system refuses, it is only later.
+                    const _: Result<(), IoError> = connected.set_no_delay(true);
                     // The connection is MOVED into the exchange rather than
                     // lent to it: a future may not hold the address of a
                     // local in the frame that spawned it, and moving it in
@@ -237,9 +260,9 @@ public type struct HttpServer {
                     if (concurrent) {
                         // The task runs on after its handle is dropped.
                         mem::drop(Task::spawn(
-                            ConnectionService::serve(this.service.clone(), BufferedStream::<TcpStream>::of(stream))));
+                            ConnectionService::serve(this.service.clone(), BufferedStream::<TcpStream>::of(connected))));
                     } else {
-                        await ConnectionService::serve(this.service.clone(), BufferedStream::<TcpStream>::of(stream));
+                        await ConnectionService::serve(this.service.clone(), BufferedStream::<TcpStream>::of(connected));
                     }
                 }
                 Result::Err(err) => { return Result::Err(err); }
@@ -253,42 +276,48 @@ public type struct HttpServer {
 /// exchange, so the exchange owns everything it reads.
 private type struct ConnectionService {
     /// Set when built with `new`. `None` when using a Router.
-    handler:      Option<Arc<Box<virtual (Request) -> Response where Send + Sync>>>;
+    handler:      Option<Arc<Box<virtual (Request) -> Answer where Send + Sync>>>;
     /// Non-null when built with `with_router`. Takes priority over `handler`.
     /// Owned by the caller; the Router must outlive the server.
     router:       Router*;
     /// Deadline applied to each request read.  Zero disables; defaults to
     /// `DEFAULT_READ_TIMEOUT_SECONDS` seconds.
     read_timeout: Duration;
+    /// How long the peer may take none of an answer.  Zero disables; defaults
+    /// to `DEFAULT_WRITE_TIMEOUT_SECONDS` seconds.
+    write_timeout: Duration;
     /// The most bytes a request's body may hold.
     body_limit:   i64;
 
     /// A service calling `handler`, or `router` when it is not null, with
-    /// the default read timeout and body limit.
-    static new(handler: Option<Arc<Box<virtual (Request) -> Response where Send + Sync>>>, router: Router*) -> ConnectionService {
+    /// the default timeouts and body limit.
+    static new(handler: Option<Arc<Box<virtual (Request) -> Answer where Send + Sync>>>, router: Router*) -> ConnectionService {
         return ConnectionService {
             handler:      handler,
             router:       router,
             read_timeout: Duration::from_seconds(DEFAULT_READ_TIMEOUT_SECONDS),
+            write_timeout: Duration::from_seconds(DEFAULT_WRITE_TIMEOUT_SECONDS),
             body_limit:   request::MAX_BODY
         };
     }
 
     /// The same service, its handler shared.
     clone(&this) -> ConnectionService {
-        return ConnectionService { handler: this.handler.clone(), router: this.router, read_timeout: this.read_timeout, body_limit: this.body_limit };
+        return ConnectionService {
+            handler: this.handler.clone(), router: this.router, read_timeout: this.read_timeout, write_timeout: this.write_timeout, body_limit: this.body_limit
+        };
     }
 
-    /// Route `req` to the router (if set) or the raw handler.
+    /// Route `request` to the router (if set) or the raw handler.
     /// Consumes the request regardless of which path is taken.
-    dispatch(&this, req: Request) -> Response {
+    async dispatch(&this, request: Request) -> Response {
         if (this.router != null) {
-            return this.router.dispatch(req);
+            return await this.router.dispatch(request);
         }
         match (&this.handler) {
-            Option::Some(h) => { return h(req); }
+            Option::Some(h) => { return await h(request); }
             Option::None    => {
-                mut _unhandled_request: Request = req;
+                mut _unhandled_request: Request = request;
                 return Response::text(
                     StatusCode::internal_server_error(),
                     Str::new("no handler configured")
@@ -297,8 +326,8 @@ private type struct ConnectionService {
         }
     }
 
-    /// Serve requests on `conn` until the client (or this server) signals
-    /// close, a read exceeds the cap, or `MAX_REQUESTS_PER_CONNECTION` is
+    /// Serve requests on `connection` until the client (or this server) signals
+    /// close, a read or a write exceeds its cap, or `MAX_REQUESTS_PER_CONNECTION` is
     /// reached.  A FIRST request that cannot be read is answered 400, or 501
     /// when it is one the server does not implement (`Unsupported`, a
     /// transfer coding other than chunked); failures on follow-up requests are taken as "peer gave up" and close
@@ -315,8 +344,8 @@ private type struct ConnectionService {
     /// One buffer serves the WHOLE connection, and it persists across
     /// keep-alive iterations: bytes of the NEXT request that arrived in the
     /// same fill as the previous body are still there to be parsed, not lost.
-    static async serve(service: ConnectionService, conn: BufferedStream<TcpStream>) -> void {
-        mut c: BufferedStream<TcpStream> = conn;
+    static async serve(service: ConnectionService, connection: BufferedStream<TcpStream>) -> void {
+        mut c: BufferedStream<TcpStream> = connection;
         mut served: u64 = 0;
         loop {
             served = served + 1;
@@ -347,7 +376,7 @@ private type struct ConnectionService {
                 Result::Ok(Option::Some(req)) => {
                     mut request_local: Request = req;
                     const keep_alive: boolean = should_keep_alive(&request_local, served);
-                    mut response: Response = service.dispatch(request_local);
+                    mut response: Response = await service.dispatch(request_local);
                     if (!keep_alive) {
                         response.headers.insert(
                             Str::new("Connection"),
@@ -361,7 +390,7 @@ private type struct ConnectionService {
                         Result::Ok(_)  => { }
                         Result::Err(_) => { return; }
                     }
-                    match (await c.flush()) {
+                    match (await c.flush_within(service.write_timeout)) {
                         Result::Ok(_)  => { }
                         Result::Err(_) => { return; }
                     }
@@ -377,7 +406,7 @@ private type struct ConnectionService {
                         Result::Ok(_)  => { }
                         Result::Err(_) => { return; }
                     }
-                    match (await c.flush()) {
+                    match (await c.flush_within(service.write_timeout)) {
                         Result::Ok(_)  => { }
                         Result::Err(_) => { }
                     }
@@ -399,7 +428,7 @@ private type struct ConnectionService {
                             Result::Ok(_)  => { }
                             Result::Err(_) => { return; }
                         }
-                        match (await c.flush()) {
+                        match (await c.flush_within(service.write_timeout)) {
                             Result::Ok(_)  => { }
                             Result::Err(_) => { }
                         }
@@ -419,11 +448,11 @@ private type struct ConnectionService {
 /// reaches us is treated as 1.1; downgrades go through the keep-alive
 /// default and rely on the client to send `Connection: close` if it
 /// can't reuse the socket.
-private function should_keep_alive(req: &Request, served: u64) -> boolean {
+private function should_keep_alive(request: &Request, served: u64) -> boolean {
     if (served >= MAX_REQUESTS_PER_CONNECTION) {
         return false;
     }
-    match (req.headers.get(Str::new("connection"))) {
+    match (request.headers.get(Str::new("connection"))) {
         Option::Some(conn) => {
             return !conn.equals_case_insensitive("close");
         }

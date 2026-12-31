@@ -7,10 +7,10 @@ namespace compiler::declarations::implementations;
 
 import compiler::ast::{ ReceiverForm };
 import compiler::declarations::{ DeclarationRefusals, DeclaredMethod, ImplementationConformance, ImplementationHead };
-import compiler::diag::{ SourceSpan };
+import compiler::diag::{ Diagnostic, ErrorCode, SourceSpan };
 import compiler::typeck::{ CompilationContext };
 import compiler::hir::{
-    HirImplementation, HirItemKind, HirLocal, HirLocalKind, HirOwner, HirParameter, HirProgram, HirSignature, HirTrait, HirTraitReference, HirTypeId,
+    HirAssociatedBinding, HirImplementation, HirItemKind, HirLocal, HirLocalKind, HirOwner, HirParameter, HirProgram, HirSignature, HirTrait, HirTraitReference, HirTypeId,
 };
 import compiler::names::{ LangItem };
 import compiler::types::{ ResolutionContext, TemplateEntry, TraitType, TypeRef, TypeSubstitution };
@@ -55,12 +55,60 @@ type struct ImplementationChecks {
             this.refusals.associated_type_by_position(trait_name, recorded.assoc_type_names[0], at);
             return;
         }
-        const bindings: [Option<HirTypeId>] = ImplementationHead::bindings(this.ctx, declared, implemented);
+        const bindings: [Option<HirTypeId>] = ImplementationHead::bindings(this.ctx, owner, declared, implemented);
+        for (mut j: i64 = 0; j < declared.associated_types.length(); j++) {
+            const written: &HirAssociatedBinding = &declared.associated_types[j];
+            if (ImplementationHead::is_by_itself(owner, declared, j)) { this.refuse_by_itself(owner, written); }
+            for (mut i: i64 = 0; i < recorded.assoc_type_names.length(); i++) {
+                if (recorded.assoc_type_names[i] == written.name && recorded.method_of_future(i).is_none()) {
+                    this.own_parameters(owner, written, &recorded.assoc_parameters[i], trait_name);
+                }
+            }
+        }
         for (mut i: i64 = 0; i < bindings.length(); i++) {
-            if (bindings[i].is_none() && recorded.method_of_future(i).is_none()) {
+            const is_written: boolean = declared.associated_types.iterate_references().any((written: &HirAssociatedBinding) -> boolean { return written.name == recorded.assoc_type_names[i]; });
+            if (bindings[i].is_none() && !is_written && recorded.method_of_future(i).is_none()) {
                 this.refusals.associated_type_unbound(trait_name, recorded.assoc_type_names[i], at);
             }
         }
+    }
+
+    /// Refuse `written`, a type of its trait that the implementation `owner` gives
+    /// by itself.
+    private refuse_by_itself(&this, owner: &HirOwner, written: &HirAssociatedBinding) -> void {
+        const name: string = this.ctx.resolve_str(written.name);
+        this.ctx.emit_diagnostic(Diagnostic::error(ErrorCode::E0236_RECURSIVE_TYPE, f"`{name}` names no type: what it is here comes back to `{name}`")
+            .at_with_label(owner.type_at(written.bound_type).span, f"this leads to `This::{name}` again")
+            .help("write a type that does not need this one to be known"));
+    }
+
+    /// Refuse `written`, the type the implementation `owner` gives an associated
+    /// type of its trait, where its parameters are not of the number and kinds of
+    /// `parameters`, those the trait `trait_name` declares.
+    private own_parameters(&this, owner: &HirOwner, written: &HirAssociatedBinding, parameters: &[TypeRef], trait_name: string) -> void {
+        const name: string = this.ctx.resolve_str(written.name);
+        const at: SourceSpan = if (written.generics.is_empty()) { owner.type_at(written.bound_type).span } else { written.generics[0].span };
+        const count: i64 = parameters.length();
+        if (written.generics.length() != count) {
+            this.ctx.emit_error_at(ErrorCode::E0312_TRAIT_IMPL_MISMATCH,
+                f"`{name}` has {count} type parameter{if (count == 1) { "" } else { "s" }} in trait `{trait_name}`, but {written.generics.length()} here", at);
+            return;
+        }
+        for (mut i: i64 = 0; i < count; i++) {
+            const declared: TypeRef = this.ctx.type_resolver.declared_parameter(&written.generics[i], i);
+            const wanted: TypeRef = this.ctx.type_arena.constant_held(parameters[i]);
+            const held: TypeRef = this.ctx.type_arena.constant_held(declared);
+            if (wanted == held) { continue; }
+            const parameter: string = this.ctx.type_resolver.message_display(declared);
+            this.ctx.emit_error_at(ErrorCode::E0312_TRAIT_IMPL_MISMATCH,
+                f"`{parameter}` of `{name}` stands for {this.stands_for(wanted)} in trait `{trait_name}`, but for {this.stands_for(held)} here", written.generics[i].span);
+        }
+    }
+
+    /// What a parameter is for that stands for a constant of the type `held`, or
+    /// for a type where that is invalid.
+    private stands_for(&this, held: TypeRef) -> string {
+        return if (held.is_valid()) { f"a constant of type `{this.ctx.type_resolver.message_display(held)}`".into_raw() } else { "a type" };
     }
 
     private methods(&this, owner: &HirOwner, declared: &HirImplementation, implemented: &HirTraitReference,
@@ -109,12 +157,15 @@ type struct ImplementationChecks {
     /// The method `owner` declares, read in `scope`.
     private declared_method(&this, owner: &HirOwner, scope: &ResolutionContext) -> DeclaredMethod {
         mut method: DeclaredMethod = DeclaredMethod {
-            name: this.ctx.resolve_str(owner.item.name), is_constant: false, is_static: false, is_async: false, generics: [],
+            name: this.ctx.resolve_str(owner.item.name), is_constant: false, is_static: false, is_async: false, takes_several: false, generics: [],
             receiver: "", receiver_span: owner.item.span, parameters: [], parameter_spans: [],
             result: this.ctx.type_arena.get_void(), span: owner.item.span,
         };
         match (&owner.item.kind) {
-            HirItemKind::Function(signature) => { this.read_signature(owner, &signature, scope, &method); }
+            HirItemKind::Function(signature) => {
+                method.takes_several = signature.takes_several();
+                this.read_signature(owner, &signature, scope, &method);
+            }
             _                                => { }
         }
         return method;

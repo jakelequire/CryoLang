@@ -32,10 +32,7 @@ namespace std::net::dns;
 import std::core::option::{ Option };
 import std::core::result::{ Result };
 import std::core::mem;
-import std::core::pointer::{ NonNull };
 import std::core::drop::{ Drop };
-import std::core::layout::{ Layout };
-import std::alloc::allocator::{ GlobalAllocator };
 import std::collections::str::{ Str };
 import std::collections::string::{ String };
 import std::collections::array::{ Array };
@@ -49,7 +46,7 @@ import std::net::sys;
 import std::future::poll::{ Poll };
 import std::future::waker::{ Context };
 import std::future::traits::{ Future };
-import std::future::blocking::{ BlockingJob, BlockingPool, JOB_PENDING };
+import std::future::blocking::{ BlockingWork, Offloaded, OffloadedEnd };
 
 // AF_INET is 2 on every platform; AF_INET6 differs (Linux/BSD = 10,
 // Windows = 23). `getaddrinfo` reports the OS family value in `ai_family`,
@@ -199,56 +196,14 @@ public function resolve_one(host: Str) -> Result<IpAddress, IoError> {
     }
 }
 
-/// The block a `Resolve` hands to the blocking pool: the pool's job header, the
-/// request, and the slot the answer lands in.
-///
-/// `job` must be the first field — the pool is given its address and casts it
-/// back to this type, which is only sound at offset 0. The block is owned by
-/// whichever of {the pool, the future} lets go of it last, so `host` is an owned
-/// copy rather than a borrowed `Str`: the future that asked for the lookup may
-/// be long gone, along with whatever the `Str` pointed into, by the time a pool
-/// thread reads it.
-/// The answer is stored as its two halves rather than as a `Result`: only the
-/// halves have a `drop` the teardown below can call, and a `Result` in a raw
-/// block would need drop glue synthesized on a value the compiler cannot see is
-/// initialized. `produced` says whether either half was written at all — the
-/// pool can cancel a job before it ever runs — and `ok` says which one.
-private type struct ResolveJob {
-    private job:      BlockingJob;
-    private host:     String;
-    private addrs:    ResolvedAddresses;   // valid when `produced && ok`
-    private err:      IoError;         // valid when `produced && !ok`
-    private produced: boolean;
-    private ok:       boolean;
+/// A lookup, as work for the pool: the name, and what it leads to.
+private type struct ResolveWork {
+    host:  String;
+    found: Result<ResolvedAddresses, IoError>;
 }
 
-/// `run_fn` for a `ResolveJob`: the blocking lookup, on a pool thread. A bare
-/// fn-ptr in the job's vtable, so it must be a free function.
-///
-/// `produced` is set last. Everything the collecting side reads is written
-/// before it, and the pool publishes the job's terminal status under its lock
-/// after this returns, which is what orders the two.
-private function resolve_job_run(raw: mut u8*) -> void {
-    mut j: mut ResolveJob* = raw as mut ResolveJob*;
-    match (resolve(j.host.as_str())) {
-        Result::Ok(a)  => { j.addrs = a; j.ok = true;  }
-        Result::Err(e) => { j.err   = e; j.ok = false; }
-    }
-    j.produced = true;
-}
-
-/// `drop_fn` for a `ResolveJob`: release the request, release an answer nobody
-/// collected, and free the block. Runs on whichever side let go of the block
-/// last. A collected answer leaves an empty `ResolvedAddresses` behind, so this
-/// stays correct whether or not anyone was still waiting.
-private function resolve_job_free(raw: mut u8*) -> void {
-    mut j: ResolveJob* = raw as ResolveJob*;
-    pointer::drop_in_place::<String>(&j.host);
-    if (j.produced && j.ok) {
-        pointer::drop_in_place::<ResolvedAddresses>(&j.addrs);
-    }
-    mut alloc: GlobalAllocator = GlobalAllocator::new();
-    alloc.deallocate(NonNull::new(raw), Layout::of::<ResolveJob>());
+implement trait BlockingWork for struct ResolveWork {
+    run(mut &this) -> void { this.found = resolve(this.host.as_str()); }
 }
 
 /// Resolve `host` without stalling the executor: the lookup runs on the
@@ -258,7 +213,7 @@ private function resolve_job_free(raw: mut u8*) -> void {
 ///
 /// Dropping a `Resolve` in flight abandons the answer; it does NOT stop the
 /// query, because `getaddrinfo` cannot be interrupted. The pool thread finishes
-/// the lookup and releases the block itself, so nothing leaks — but a
+/// the lookup and releases what it holds itself, so nothing leaks, but a
 /// `Futures::timeout` around one bounds how long the *task* waits, not how long
 /// the thread is busy.
 ///
@@ -271,95 +226,37 @@ private function resolve_job_free(raw: mut u8*) -> void {
 /// blocking call on the polling thread, which is exactly what that driver
 /// already is. Run it on an `Executor` to get the offload.
 public type struct Resolve {
-    private host: Str;           // the request, until the job takes an owned copy
-    private job:  mut ResolveJob*;   // null before the first poll and once the result is taken
+    private host: Str;           // the request, until the lookup takes an owned copy
+    private work: Option<Offloaded<ResolveWork>>;   // none before the first poll and once the result is taken
+    private end:  Option<OffloadedEnd>;             // the wait for that
 
     /// Begin resolving `host`. Nothing is submitted until the first poll, so a
     /// `Resolve` that is never awaited costs nothing.
     public static start(host: Str) -> Resolve {
-        return Resolve { host: host, job: null };
-    }
-
-    /// Hand the block back to the pool's ownership rules and forget it. Shared
-    /// by the completion path and `Drop`: `release` frees the block only if this
-    /// was its last reference, so a lookup still running keeps it alive.
-    private let_go(mut &this) -> void {
-        if (this.job == null) { return; }
-        const j: mut ResolveJob* = this.job;
-        this.job = null;
-        j.job.release();
+        return Resolve { host: host, work: Option::None, end: Option::None };
     }
 }
 
 implement trait Future for struct Resolve {
     type Output = Result<ResolvedAddresses, IoError>;
 
-    poll(mut &this, cx: Context*) -> Poll<Result<ResolvedAddresses, IoError>> {
-        if (this.job == null) {
-            mut pool: mut BlockingPool* = BlockingPool::current();
-            if (pool == null) {
-                return Poll::Ready(resolve(this.host));
-            }
-            mut alloc: GlobalAllocator = GlobalAllocator::new();
-            mut j: mut ResolveJob* = null;
-            match (alloc.allocate(Layout::of::<ResolveJob>())) {
-                Result::Ok(raw) => { j = raw.cast::<ResolveJob>().as_pointer(); }
-                Result::Err(_)  => {
-                    return Poll::Ready(Result::Err(IoError::new(IoErrorKind::OutOfMemory, 0)));
-                }
-            }
-            BlockingJob::initialize(&j.job, resolve_job_run, resolve_job_free);
-            j.host     = String::from_str(this.host);
-            j.produced = false;
-            j.ok       = false;
-            if (!pool.submit(&j.job)) {
-                // The pool is shutting down or could not create a thread, so
-                // nothing would ever run this job. Release the block (which
-                // drops the request copy) and do the lookup here instead —
-                // slow, but an answer rather than a hang.
-                j.job.release();
-                return Poll::Ready(resolve(this.host));
-            }
-            this.job = j;
+    poll(mut &this, context: Context*) -> Poll<Result<ResolvedAddresses, IoError>> {
+        if (this.work.is_none()) {
+            // `Interrupted` stands for "the pool shut down before a thread
+            // reached this".
+            const work: Offloaded<ResolveWork> = Offloaded::start(ResolveWork {
+                host: String::from_str(this.host), found: Result::Err(IoError::new(IoErrorKind::Interrupted, 0)),
+            });
+            this.end = Option::Some(work.finished());
+            this.work = Option::Some(work);
         }
-        // Arming re-reads the job's status under the pool's lock, so a lookup
-        // that finished between polls is collected here rather than parked on
-        // again — and a waker stored a moment before the answer landed cannot be
-        // the one nobody fires.
-        mut j: mut ResolveJob* = this.job;
-        if (j.job.arm(cx.waker()) == JOB_PENDING) {
-            return Poll::Pending;
+        match (this.end.unwrap_pointer().poll(context)) {
+            Poll::Pending  => { return Poll::Pending; }
+            Poll::Ready(_) => { }
         }
-        // Finished. `Interrupted` stands for "the pool shut down before reaching
-        // this job", the one terminal state that produces no answer at all.
-        mut out: Result<ResolvedAddresses, IoError> =
-            Result::Err(IoError::new(IoErrorKind::Interrupted, 0));
-        if (j.produced) {
-            if (j.ok) {
-                // Swap rather than read: the block may outlive this future (a
-                // pool thread could still be releasing it), and leaving an empty
-                // `ResolvedAddresses` behind is what stops its teardown from
-                // freeing the array twice.
-                mut taken: ResolvedAddresses = ResolvedAddresses { addrs: Array::<IpAddress>::new() };
-                mem::swap::<ResolvedAddresses>(&taken, &j.addrs);
-                out = Result::Ok(taken);
-            } else {
-                mut err: IoError = IoError::new(IoErrorKind::Other, 0);
-                mem::swap::<IoError>(&err, &j.err);
-                out = Result::Err(err);
-            }
-        }
-        this.let_go();
-        return Poll::Ready(out);
-    }
-}
-
-/// Abandoning a lookup releases this side's claim on the block. The query may
-/// still be running on a pool thread, which is why this is a reference release
-/// and not a free.
-implement trait Drop for struct Resolve {
-    drop(mut &this) -> void {
-        this.let_go();
+        this.end = Option::None;
+        const done: ResolveWork = this.work.take().unwrap().take();
+        return Poll::Ready(done.found);
     }
 }
 

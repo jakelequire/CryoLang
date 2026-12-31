@@ -18,6 +18,13 @@ type struct AssociatedType {
     slot:        i64;
 }
 
+/// An associated type that is written somewhere, and the type it is there.
+/// One with parameters is still over those its trait declares.
+type struct ProjectedMember {
+    named: AssociatedType;
+    over:  TypeRef;
+}
+
 /// What an implementation gives its trait for one type: its head's terms
 /// with the head's parameters bound.  One that still names a parameter
 /// nothing binds is invalid.
@@ -90,6 +97,8 @@ implement struct TypeResolver {
         if (!declared_in.is_valid()) { return TypeRef::invalid(); }
         // The future of an `async` method has no name a bound could write.
         if (this.recorded_trait(declared_in).method_of_future(named.slot).is_some()) { return TypeRef::invalid(); }
+        // Nor does a bound write what a type with parameters is.
+        if (!this.recorded_trait(declared_in).assoc_parameters[named.slot].is_empty()) { return TypeRef::invalid(); }
         const position: i64 = this.trait_parameter_count(declared_in) + named.slot;
         for (mut i: i64 = 0; i < bounds.length(); i++) {
             const bound: &HeadBound = &bounds[i];
@@ -175,27 +184,39 @@ implement struct TypeResolver {
     /// parameter or no recorded implementation answers, the projection that
     /// stands for it.
     project_recorded(&this, base: TypeRef, named: AssociatedType, trait_arguments: &[TypeRef]) -> TypeRef {
-        return this.project_future(base, named, trait_arguments, &[]);
+        const declared: TraitType* = this.recorded_trait(named.declared_in);
+        return this.project_at(base, named, trait_arguments, if (declared == null) { &[] } else { &declared.assoc_parameters[named.slot] });
     }
 
-    /// `project_recorded` of the future of an `async` method called at the
-    /// type arguments `method_arguments` of its own.
-    project_future(&this, base: TypeRef, named: AssociatedType, trait_arguments: &[TypeRef], method_arguments: &[TypeRef]) -> TypeRef {
+    /// `project_recorded` at the type arguments `method_arguments`: those written
+    /// on the member, or those that the `async` method whose future it is is
+    /// called with.
+    project_at(&this, base: TypeRef, named: AssociatedType, trait_arguments: &[TypeRef], method_arguments: &[TypeRef]) -> TypeRef {
         const base_type: Type* = this.arena.lookup(base);
         const declared: TraitType* = this.recorded_trait(named.declared_in);
         if (base_type == null || declared == null) { return TypeRef::invalid(); }
         if (base_type.kind != TypeKind::GenericParam && base_type.kind != TypeKind::AssocProjection) {
             const bound: TypeRef = this.recorded_member(base, named, trait_arguments);
-            if (bound.is_valid()) { return this.future_at(bound, method_arguments); }
+            if (bound.is_valid()) { return this.member_at(named, bound, method_arguments); }
         }
         return this.arena.create_assoc_projection(base, declared.assoc_type_names[named.slot],
             this.decl_index.type_of_def(named.declared_in), trait_arguments, named.slot, method_arguments);
     }
 
+    /// `found`, which an implementation or a bound gives for `named`, at the type
+    /// arguments `arguments`.
+    member_at(&this, named: AssociatedType, found: TypeRef, arguments: &[TypeRef]) -> TypeRef {
+        const declared: TraitType* = this.recorded_trait(named.declared_in);
+        if (declared == null || declared.assoc_parameters[named.slot].is_empty()) { return this.future_at(found, arguments); }
+        const at_arguments: TypeRef = TypeSubstitution::from_params(&declared.assoc_parameters[named.slot], arguments).apply(found, this.arena);
+        // The member of a type parameter stands for itself.
+        return if (this.arena.kind_of(found) == TypeKind::AssocProjection) { at_arguments } else { this.reduce_projections(at_arguments, false) };
+    }
+
     /// `future`, which an implementation or a bound gives for an `async`
     /// method, where the method's own type parameters, the last of the
     /// future's, are `method_arguments`.
-    future_at(&this, future: TypeRef, method_arguments: &[TypeRef]) -> TypeRef {
+    private future_at(&this, future: TypeRef, method_arguments: &[TypeRef]) -> TypeRef {
         if (!method_arguments.is_empty() && this.arena.kind_of(future) == TypeKind::AssocProjection) {
             const named: AssocProjectionType* = this.arena.lookup(future).as_assoc_projection();
             return this.arena.create_assoc_projection(named.base, named.member, named.owning_trait, &named.trait_args, named.slot, method_arguments);

@@ -32,7 +32,7 @@ export compiler::ast::compile_time::{
 };
 export compiler::ast::declaration::{
     AssocTypeDeclNode, BindingAccessor, DeclarationNode, DeclKind, DestructureBinding, DestructureDecl, DestructureTuple, EnumDecl, EnumVariant, ExternBlock,
-    FieldDecl, FunctionDecl, GenericParamDecl, HeldMember, ImplBlock, ImportDecl, InsertedInLine, ItemInPass, IntrinsicDecl, KindKeyword, MethodDecl, ModuleDecl, NameInLine, ReceiverForm, StructDecl, TraitDecl,
+    FieldDecl, FunctionDecl, GenericParamDecl, HeldMember, ImplBlock, ImportDecl, InsertedInLine, ItemInPass, IntrinsicDecl, KindKeyword, MethodDecl, ModuleDecl, NameInLine, ReceiverForm, StructDecl, TargetShape, TraitDecl,
     TypeAliasDecl, UnionDecl, VarDecl,
 };
 export compiler::ast::directive::{ Directive, DirectiveArgument, DirectiveArgumentKind, DirectiveValue, JsonFieldOptions };
@@ -163,9 +163,12 @@ type enum TypeAnnotation {
     /// position is inferred, as an unwritten list's arguments are.  See
     /// InferredAnnotation.
     Inferred(InferredAnnotation*);
+    /// `4` as a type argument: what a type parameter that stands for a
+    /// constant is given.  See ConstantAnnotation.
+    Constant(ConstantAnnotation*);
     /// `#block`, `#expression`: a piece of code.  See CodeAnnotation.
     Code(CodeAnnotation*);
-    /// `T...` on a macro's parameter.  See SeveralAnnotation.
+    /// `T...` on a parameter.  See SeveralAnnotation.
     Several(SeveralAnnotation*);
     /// `#name(...)`: the type the expression gives.  See PastedAnnotation.
     Pasted(PastedAnnotation*);
@@ -219,10 +222,11 @@ implement enum TypeAnnotation {
             TypeAnnotation::Optional(o)   => { v.walk_annotation(o.inner); }
             TypeAnnotation::Typeof(t)     => { v.walk_expr(t.operand); }
             TypeAnnotation::ImplTrait(it) => { v.walk_annotations(&it.bounds); }
-            TypeAnnotation::Projection(p) => { v.walk_annotation(p.base); }
+            TypeAnnotation::Projection(p) => { v.walk_annotation(p.base); v.walk_annotations(&p.arguments); }
             TypeAnnotation::Code(c)       => { v.walk_annotations(&c.parameters); }
             TypeAnnotation::Several(s)    => { v.walk_annotation(s.each); }
             TypeAnnotation::Pasted(p)     => { v.walk_expr(p.inserted); }
+            TypeAnnotation::Constant(c)   => { v.walk_expr(c.value); }
             TypeAnnotation::Named(n)      => { WrittenPath::walk_children(&n.path, v); }
             TypeAnnotation::Primitive(_) | TypeAnnotation::ThisType(_) | TypeAnnotation::Inferred(_) => { }
         }
@@ -317,6 +321,7 @@ implement enum TypeAnnotation {
             }
             TypeAnnotation::Several(s)    => { TypeAnnotation::spell(s.each, intern) + "..." }
             TypeAnnotation::Pasted(p)     => { ExpressionNode::spell(p.inserted, intern) }
+            TypeAnnotation::Constant(c)   => { ExpressionNode::spell(c.value, intern) }
             TypeAnnotation::ImplTrait(i)  => { "implement " + TypeAnnotation::spell_traits(&i.bounds, intern) }
             _ => { ".." }
         };
@@ -484,6 +489,7 @@ implement enum TypeAnnotation {
                     id: NodeNumbering::take(),
                     base:         TypeAnnotation::clone_ptr(proj.base),
                     member:       proj.member,
+                    arguments:    TypeAnnotation::clone_list(&proj.arguments),
                     span:         proj.span,
                 };
                 new TypeAnnotation::Projection(pj)
@@ -497,11 +503,15 @@ implement enum TypeAnnotation {
                 })
             }
             TypeAnnotation::Several(several) => {
-                new TypeAnnotation::Several(new SeveralAnnotation { each: TypeAnnotation::clone_ptr(several.each), span: several.span })
+                new TypeAnnotation::Several(new SeveralAnnotation { each: TypeAnnotation::clone_ptr(several.each), span: several.span, is_of_macro: several.is_of_macro })
             }
             TypeAnnotation::Pasted(pasted) => {
                 // What it inserts is shared, not cloned: it is only read.
                 new TypeAnnotation::Pasted(new PastedAnnotation { inserted: pasted.inserted, span: pasted.span })
+            }
+            TypeAnnotation::Constant(given) => {
+                // The value is shared, not cloned: it is only read.
+                new TypeAnnotation::Constant(new ConstantAnnotation { value: given.value, span: given.span })
             }
         };
     }
@@ -569,7 +579,7 @@ implement enum TypeAnnotation {
             ExprKind::ScopeResolution(path) if (path.scope_is_this_type && path.generic_args.is_empty()) => {
                 new TypeAnnotation::Projection(new ProjectionAnnotation {
                     id: value.id, base: new TypeAnnotation::ThisType(new ThisTypeAnnotation { id: NodeNumbering::take(), span: path.scope.span() }),
-                    member: path.member_name, span: value.span,
+                    member: path.member_name, arguments: [], span: value.span,
                 })
             }
             ExprKind::ScopeResolution(path) if (path.generic_args.is_empty() && path.impl_trait == null) => {
@@ -628,6 +638,13 @@ type struct InferredAnnotation {
     span: SourceSpan;
 }
 
+
+/// A constant written as a type argument, `4` in `Grid<4>`.  One that is named
+/// there reads as the name of a type, and is a constant by what it names.
+type struct ConstantAnnotation {
+    value: ExpressionNode*;
+    span:  SourceSpan;
+}
 
 type struct PrimitiveAnnotation {
     name: SymbolStr;
@@ -875,6 +892,8 @@ type struct ProjectionAnnotation {
     id: NodeId;
     base:         TypeAnnotation*;
     member:       WrittenName;
+    /// The type arguments written on the member, `This::Row<i64>`.
+    arguments:    [TypeAnnotation*];
     span:         SourceSpan;
 }
 

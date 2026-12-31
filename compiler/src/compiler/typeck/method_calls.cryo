@@ -27,7 +27,7 @@ import compiler::names::{ DefId, LangItem, SymbolStr };
 import compiler::resolver::{ NameContext };
 import compiler::typeck::{
     Adjustment, AdjustmentStep, ArgumentFit, ArgumentPlace, BodyChecker, BorrowOrigin, BoundsAnswer, CalledFunction, CallInference, GenericFunction,
-    MacroReceiver, MemberAnswer, MethodHeads, MethodRefusals, MethodRules, MissingMethod, OfferedImplementation, OfferedMethod, PlaceAccess, ReceiverUse, ShadowedTypes,
+    MacroReceiver, MemberAnswer, MethodHeads, MethodRefusals, MethodRules, MissingMethod, OfferedImplementation, OfferedMethod, PlaceAccess, ReceiverUse, UsedBy, ShadowedTypes,
     SignatureRules, StructShape, TypeArguments, UnmetBound, WrittenMethodCall,
 };
 import std::collections::string::{ String };
@@ -110,6 +110,16 @@ type struct NamedMethods {
             }
             Option::None        => { }
         }
+    }
+
+    /// Leave out each method of a trait that the bounds of the body do not give the
+    /// type, beside one they do: of several with none given, the first is left to be
+    /// refused.
+    keep_delivered(mut &this) -> void {
+        mut delivered: [MethodCandidate] = [];
+        for (mut i: i64 = 0; i < this.given.length(); i++) { if (this.given[i].not_given.is_none()) { delivered.push(this.given[i]); } }
+        if (delivered.is_empty() && this.own.is_empty() && !this.given.is_empty()) { delivered.push(this.given[0]); }
+        this.given = delivered;
     }
 
     private static being(offered: &[MethodCandidate], entry: OverloadId) -> [MethodCandidate] {
@@ -257,7 +267,7 @@ implement struct BodyChecker {
     private method_call_as_written(mut &this, id: HirExpressionId, call: &HirMethodCall, expected: TypeRef) -> TypeRef {
         const waiting: i64 = this.results.waiting.length();
         if (expected.is_valid()) {
-            this.receivers_used.push(ReceiverUse { receiver: call.receiver, method: call.method.name, expected: expected });
+            this.receivers_used.push(ReceiverUse { receiver: call.receiver, by: UsedBy::Method(call.method.name), expected: expected });
         }
         mut given: TypeRef = this.expression(call.receiver, TypeRef::invalid());
         if (!given.is_valid()) {
@@ -328,7 +338,8 @@ implement struct BodyChecker {
         const owner: TypeRef = this.method_owner(receiver.value);
         const required: DefId = this.trait_called(call);
         this.note_named_alone(&call.method, receiver.value);
-        const everywhere: NamedMethods = this.named_for_every_type(receiver.value, name, required);
+        mut everywhere: NamedMethods = this.named_for_every_type(receiver.value, name, required);
+        everywhere.keep_delivered();
         if (!owner.is_valid()) {
             match (this.unmet_in_body(&everywhere)) {
                 Option::Some(unmet) => { return this.refuse_undelivered(id, call, receiver, everywhere.given[0].given_by, &unmet); }
@@ -342,6 +353,7 @@ implement struct BodyChecker {
         const before: DiagnosticSnapshot = this.ctx.diagnostics.snapshot();
         mut named: NamedMethods = this.methods_named(receiver.value, owner, name, required, &[], false);
         named.only(this.method_named(&call.method));
+        named.keep_delivered();
         this.keep_taking_names(id, &named);
         // A where-clause that asks for itself without end is refused where it
         // is asked, and says nothing of the method.
@@ -388,7 +400,7 @@ implement struct BodyChecker {
     has_declared_methods(&this, value: TypeRef) -> boolean {
         const arena: TypeArena* = this.ctx.type_arena;
         match (arena.kind_of(value)) {
-            TypeKind::GenericParam | TypeKind::AssocProjection | TypeKind::Object | TypeKind::Array | TypeKind::Error => { return false; }
+            TypeKind::GenericParam | TypeKind::AssocProjection | TypeKind::Object | TypeKind::Error => { return false; }
             _              => { }
         }
         // A value no arguments are known of yet has its template's type.
@@ -823,7 +835,7 @@ implement struct BodyChecker {
         }
         const before: DiagnosticSnapshot = this.ctx.diagnostics.snapshot();
         mut bound: [TypeRef] = [];
-        match (this.arguments_bound(method, written, &call.method.arguments, &call.arguments, given, expected, span, this.callee_span(id, call))) {
+        match (this.arguments_bound(method, written, &call.method.arguments, &call.arguments, given, this.expected_of_call(id, method, expected), span, this.callee_span(id, call))) {
             TypeArguments::Bound(found) => { bound = found; }
             TypeArguments::Waits        => { return Option::None; }
             TypeArguments::Refused      => { return Option::Some(TypeRef::invalid()); }

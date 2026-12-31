@@ -33,10 +33,11 @@ import std::io::traits::{ Read, Seek, SeekFrom, Write };
 import std::collections::string::{ String };
 import std::collections::str::{ Str };
 import std::collections::array::{ Array };
+import std::encoding::utf16::{ Utf16 };
 import std::ffi::libc;
 import std::sys::syscall;
 import std::sys::syscall::{ LARGE_INTEGER };
-import std::fs::path::{ Path };
+import std::fs::path::{ Path, PathBuf };
 import std::fs::metadata::{ Metadata };
 import std::core::mem;
 
@@ -407,8 +408,50 @@ public type struct File {
         return Result::Err(IoError::from_windows_error(code));
     }
 
+    /// Make `link` a symbolic link that leads to `target`: a use of `link` is one
+    /// of what `target` names then, where it exists. `target` is kept as it is
+    /// written and is looked up from the directory `link` is in, so
+    /// `File::symbolic_link("notes.txt", "backup/latest")` leads to
+    /// `backup/notes.txt`. It may be a directory, or nothing yet. `link` must
+    /// not exist, or this fails with `AlreadyExists`. `Path.symlink_metadata`
+    /// tells a link from what it leads to, and `File::remove` removes the
+    /// link alone.
+    ///
+    /// On Windows a user needs developer mode, or the right to make symbolic
+    /// links, and it fails with `PermissionDenied` without; a link is to a file
+    /// or to a directory there, which is what `target` is when it is made: a
+    /// file where there is nothing yet.
+    ![target(unix)]
+    public static symbolic_link(target: Path, link: Path) -> Result<(), IoError> {
+        const c_target: String = String::with_null(target.as_str());
+        const c_link: String = String::with_null(link.as_str());
+        if (libc::symlink(c_target.as_pointer(), c_link.as_pointer()) == 0) { return Result::Ok(()); }
+        const code: i32 = libc::errno();
+        const error: IoError = if (code == libc::EPERM || code == libc::EOPNOTSUPP) { IoError::new(IoErrorKind::Unsupported, code) } else { IoError::from_errno(code) };
+        return Result::Err(error.with_context(IoOperation::SymbolicLink, link));
+    }
+    /// Make `link` a symbolic link that leads to `target` (`CreateSymbolicLinkW`);
+    /// as the copy above.
+    ![target(windows)]
+    public static symbolic_link(target: Path, link: Path) -> Result<(), IoError> {
+        const beside: PathBuf = match (link.parent()) {
+            Option::Some(directory) => { directory.join(target.as_str()) }
+            Option::None            => { PathBuf::from(target.as_str()) }
+        };
+        const flags: u32 = syscall::SYMBOLIC_LINK_FLAG_ALLOW_UNPRIVILEGED_CREATE
+            | if (beside.is_directory()) { syscall::SYMBOLIC_LINK_FLAG_DIRECTORY } else { 0 };
+        // A link is read by the system itself, which knows no `/`.
+        const written: Array<u16> = Utf16::encode(target.as_str().replace("/", "\\").as_str());
+        const wide_link: Array<u16> = link.system_text();
+        if (syscall::CreateSymbolicLinkW(wide_link.as_pointer(), written.as_pointer(), flags) != 0) { return Result::Ok(()); }
+        const code: u32 = syscall::GetLastError();
+        const error: IoError = if (code == syscall::ERROR_INVALID_FUNCTION) { IoError::new(IoErrorKind::Unsupported, code as i32) } else { IoError::from_windows_error(code) };
+        return Result::Err(error.with_context(IoOperation::SymbolicLink, link));
+    }
+
     /// Delete the file at `path`. A directory is refused; see
-    /// `Directory::remove`. A read-only file is deleted too: whether a
+    /// `Directory::remove`. A symbolic link is removed itself, whatever it
+    /// leads to. A read-only file is deleted too: whether a
     /// file may be removed is its directory's to say, not the file's own
     /// permissions.
     ![target(unix)]
@@ -433,6 +476,12 @@ public type struct File {
         if (syscall::DeleteFileW(wide.as_pointer()) != 0) { return Result::Ok(()); }
         const refusal: IoError = IoError::last_os_error();
         const attributes: u32 = syscall::GetFileAttributesW(wide.as_pointer());
+        // A link to a directory is removed as a directory is; what it leads to stays.
+        const link_to_directory: u32 = syscall::FILE_ATTRIBUTE_DIRECTORY | syscall::FILE_ATTRIBUTE_REPARSE_POINT;
+        if (attributes != syscall::INVALID_FILE_ATTRIBUTES && (attributes & link_to_directory) == link_to_directory) {
+            if (syscall::RemoveDirectoryW(wide.as_pointer()) != 0) { return Result::Ok(()); }
+            return Result::Err(IoError::last_os_error().with_context(IoOperation::Remove, path));
+        }
         const read_only: boolean = attributes != syscall::INVALID_FILE_ATTRIBUTES
             && (attributes & syscall::FILE_ATTRIBUTE_READONLY) != 0;
         if (!read_only
@@ -447,6 +496,28 @@ public type struct File {
         return Result::Ok(());
     }
 
+    /// Say who may read, write and run the file at `path`: `permissions` are the
+    /// bits `Metadata.permissions` reads, `0o644` for a file its owner writes
+    /// and everyone reads. A symbolic link is followed. `create` and the
+    /// other ways to make a file let the process's mask take bits away; this
+    /// sets them as they are given.
+    ///
+    /// Windows keeps no such bits: a file is read-only there where nobody is
+    /// given a write bit, as by `File::set_read_only`, and writable
+    /// otherwise.
+    ![target(unix)]
+    public static set_permissions(path: Path, permissions: u32) -> Result<(), IoError> {
+        const c_path: String = String::with_null(path.as_str());
+        if (libc::chmod(c_path.as_pointer(), permissions & 0o7777) == 0) { return Result::Ok(()); }
+        return Result::Err(IoError::from_errno(libc::errno()).with_context(IoOperation::SetPermissions, path));
+    }
+    /// Say whether the file at `path` is read-only, which is where `permissions`
+    /// give nobody a write bit; as the copy above.
+    ![target(windows)]
+    public static set_permissions(path: Path, permissions: u32) -> Result<(), IoError> {
+        return File::set_read_only(path, (permissions & 0o222) == 0);
+    }
+
     /// Make the file at `path` read-only, so a write to it is refused, or
     /// writable again. Making it read-only clears every write permission
     /// bit; making it writable gives its owner write permission and leaves
@@ -458,16 +529,8 @@ public type struct File {
             Result::Ok(info)   => { info }
             Result::Err(error) => { return Result::Err(error.with_context(IoOperation::SetPermissions, path)); }
         };
-        // 0222 is the write bit of owner, group and others; 0200 the owner's.
-        const permissions: u32 = if (read_only) { info.permissions() & ~146 } else { info.permissions() | 128 };
-        mut c_path: String = String::with_null(path.as_str());
-        const rc: i32 = libc::chmod(c_path.as_pointer(), permissions);
-        const err: i32 = libc::errno();
-        mem::drop(c_path);
-        if (rc != 0) {
-            return Result::Err(IoError::from_errno(err).with_context(IoOperation::SetPermissions, path));
-        }
-        return Result::Ok(());
+        // The write bit of owner, group and others, or the owner's alone.
+        return File::set_permissions(path, if (read_only) { info.permissions() & ~0o222 } else { info.permissions() | 0o200 });
     }
     /// Set or clear the file's read-only attribute
     /// (`SetFileAttributesW`), keeping its other attributes; as the copy
@@ -551,6 +614,13 @@ public type struct File {
         this.fd = -1;
         return descriptor;
     }
+
+    /// Take over the open descriptor `file_descriptor`, which is closed when the
+    /// `File` is dropped.
+    internal static from_file_descriptor(file_descriptor: i32) -> File { return File { fd: file_descriptor }; }
+
+    /// The descriptor, which stays this file's to close.
+    internal raw_file_descriptor(&this) -> i32 { return this.fd; }
 
     /// The HANDLE the C runtime keeps for this descriptor.
     ![target(windows)]

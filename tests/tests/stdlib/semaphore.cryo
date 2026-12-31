@@ -1,0 +1,92 @@
+///! `Semaphore`: how many are past the `acquire` at once.
+
+![config(testing)]
+namespace CryoTests::Tests::Stdlib::SemaphoreTests;
+
+import std::core::option::{ Option };
+import std::core::result::{ Result };
+import std::core::atomic::{ Atomic, MemoryOrder };
+import std::core::mem;
+import std::alloc::arc::{ Arc };
+import std::sync::semaphore::{ Semaphore, SemaphorePermit };
+import std::thread;
+import std::time::clock;
+import std::core::panic_unwind::{ catch_unwind, PanicInfo };
+import std::collections::str::{ Str };
+import std::time::duration::{ Duration };
+import std::test::error::{ TestError };
+import std::test::assert::{ bail, expect, expect_equal };
+
+![test]
+function permits_run_out_and_come_back() -> Result<(), TestError> {
+    const slots: Semaphore = Semaphore::new(2);
+    const first: SemaphorePermit = slots.acquire();
+    {
+        const _second: SemaphorePermit = slots.acquire();
+        expect(slots.try_acquire().is_none(), "both are given out")?;
+    }
+    match (slots.try_acquire()) {
+        Option::Some(_) => { expect(slots.try_acquire().is_none(), "one came back, and is out again")?; }
+        Option::None    => { return bail("a permit that was dropped did not come back"); }
+    }
+    mem::drop(first);
+    const _one: SemaphorePermit = slots.acquire();
+    const _other: SemaphorePermit = slots.acquire();
+    return expect(slots.try_acquire().is_none(), "there are two again, and no more");
+}
+
+![test]
+function no_more_threads_than_permits_go_on_at_once() -> Result<(), TestError> {
+    const slots: Semaphore = Semaphore::new(3);
+    const inside: Atomic<i32> = Atomic::new(0);
+    const most: Atomic<i32> = Atomic::new(0);
+    const finished: Atomic<i32> = Atomic::new(0);
+    thread::scope((scope: mut &thread::Scope) -> void {
+        for (_ in 0..12) {
+            scope.spawn(() -> void {
+                for (_ in 0..5) {
+                    const _permit: SemaphorePermit = slots.acquire();
+                    const now: i32 = inside.fetch_add(1, MemoryOrder::SeqCst) + 1;
+                    mut seen: i32 = most.load(MemoryOrder::SeqCst);
+                    while (now > seen) {
+                        match (most.compare_exchange(seen, now, MemoryOrder::SeqCst, MemoryOrder::SeqCst)) {
+                            Result::Ok(_)      => { break; }
+                            Result::Err(other) => { seen = other; }
+                        }
+                    }
+                    clock::sleep(Duration::from_milliseconds(1));
+                    inside.fetch_subtract(1, MemoryOrder::SeqCst);
+                    finished.fetch_add(1, MemoryOrder::SeqCst);
+                }
+            });
+        }
+    });
+    expect_equal(finished.load(MemoryOrder::SeqCst), 60)?;
+    return expect(most.load(MemoryOrder::SeqCst) <= 3, "never more than three");
+}
+
+![test]
+function a_permit_is_given_back_by_another_thread() -> Result<(), TestError> {
+    const slots: Arc<Semaphore> = Arc::new(Semaphore::new(1));
+    const permit: SemaphorePermit = slots.acquire();
+    const shared: Arc<Semaphore> = slots.clone();
+    const waiter: thread::JoinHandle<boolean> = thread::spawn(move () -> boolean {
+        const _permit: SemaphorePermit = shared.acquire();
+        return true;
+    });
+    const giver: thread::JoinHandle<()> = thread::spawn(move () -> () {
+        const _held: &SemaphorePermit = &permit;
+        clock::sleep(Duration::from_milliseconds(5));
+    });
+    expect(giver.join().is_ok(), "the permit was moved and dropped")?;
+    return expect(waiter.join().unwrap(), "and the one who waited had it");
+}
+
+![test]
+function a_semaphore_of_fewer_than_no_permits_panics() -> Result<(), TestError> {
+    match (catch_unwind(() -> boolean { return Semaphore::new(-1).try_acquire().is_none(); })) {
+        Result::Ok(_)      => { return bail("it was made"); }
+        Result::Err(panic) => { expect(Str::new(panic.msg).contains("fewer than 0 permits"), "the panic says why")?; }
+    }
+    return expect(Semaphore::new(0).try_acquire().is_none(), "none at all is a number of permits");
+}

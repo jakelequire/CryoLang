@@ -5,7 +5,7 @@ namespace compiler::hir::written_types;
 
 import compiler::resolver::{ NameContext };
 import compiler::diag::{ SourceSpan };
-import compiler::hir::{ HirBound, HirExpressionId, HirExpressionKind, HirItemKind, HirOrigin, HirOwner, HirPath, HirTraitReference, HirType, HirTypeId, HirTypeKind };
+import compiler::hir::{ HirArrayLength, HirBound, HirExpressionId, HirExpressionKind, HirItemKind, HirOrigin, HirOwner, HirPath, HirTraitReference, HirType, HirTypeId, HirTypeKind, UnaryOperator };
 import compiler::names::{ ResBase, SymbolID };
 
 implement struct HirOwner {
@@ -40,7 +40,7 @@ implement struct HirOwner {
                 parts.append(&parameters);
                 parts.push(result);
             }
-            HirTypeKind::TypeOf(_) | HirTypeKind::Given(_) | HirTypeKind::ThisType | HirTypeKind::Code(_) | HirTypeKind::Inferred => { }
+            HirTypeKind::TypeOf(_) | HirTypeKind::Given(_) | HirTypeKind::ThisType | HirTypeKind::Code(_) | HirTypeKind::Constant(_) | HirTypeKind::Inferred => { }
         }
         return parts;
     }
@@ -240,8 +240,22 @@ implement struct HirOwner {
                 }
             }
             HirTypeKind::Projection(_) | HirTypeKind::Object(_, _, _) | HirTypeKind::ImplementationOf(_) => { return false; }
+            HirTypeKind::Array(element, length) => { return this.is_length(&length, parameter) || this.names_parameter(element, parameter); }
             _ => { return this.any_names_parameter(&this.parts_of(id), parameter); }
         }
+    }
+
+    /// Whether an array is as long as `parameter` says.
+    private is_length(&this, length: &HirArrayLength, parameter: SymbolID) -> boolean {
+        return match (length) {
+            HirArrayLength::Computed(size) => {
+                match (&this.expression(size).kind) {
+                    HirExpressionKind::Path(path) => { match (path.base) { ResBase::GenericParam(symbol) => { symbol == parameter } _ => { false } } }
+                    _                             => { false }
+                }
+            }
+            _ => { false }
+        };
     }
 
     /// Whether any of `written` names the type parameter `parameter`.
@@ -253,7 +267,7 @@ implement struct HirOwner {
     }
 
     /// The type `id` as its writer spells it, a name by its last part;
-    /// `..` for a form that is not a name, a pointer or a reference.
+    /// `..` for a form that none of these are.
     spelled_type(&this, id: HirTypeId, ctx: NameContext*) -> string {
         const written: &HirType = this.type_at(id);
         match (&written.kind) {
@@ -272,6 +286,20 @@ implement struct HirOwner {
                 }
                 return spelled + (if (elements.length() == 1) { ",)" } else { ")" });
             }
+            HirTypeKind::Array(element, length) => {
+                const held: string = this.spelled_type(element, ctx);
+                return match (length) {
+                    HirArrayLength::Growable       => { f"[{held}]".into_raw() }
+                    HirArrayLength::Fixed(size)    => { f"[{held}; {size}]".into_raw() }
+                    HirArrayLength::Computed(size) => {
+                        const spelled: string = match (&this.expression(size).kind) {
+                            HirExpressionKind::Path(path) => { this.spelled_path(&path, ctx) }
+                            _                             => { ".." }
+                        };
+                        f"[{held}; {spelled}]".into_raw()
+                    }
+                };
+            }
             HirTypeKind::Volatile(inner)        => { return f"volatile {this.spelled_type(inner, ctx)}".into_raw(); }
             HirTypeKind::Object(implemented, form, bounds) => {
                 const named: string = this.spelled_type(implemented, ctx);
@@ -282,10 +310,20 @@ implement struct HirOwner {
                 for (mut i: i64 = 0; i < bounds.length(); i++) { spelled = spelled + (if (i == 0) { " where " } else { " + " }) + this.spelled_type(bounds[i], ctx); }
                 return spelled;
             }
+            HirTypeKind::Constant(value) => { return this.spelled_constant(value); }
             HirTypeKind::Code(kind) => { return f"#{kind.word()}".into_raw(); }
             HirTypeKind::Inferred => { return "_"; }
             _                     => { return ".."; }
         }
+    }
+
+    /// The literal at `id`, a type argument, as it is written.
+    private spelled_constant(&this, id: HirExpressionId) -> string {
+        return match (&this.expression(id).kind) {
+            HirExpressionKind::Literal(literal)                 => { literal.text }
+            HirExpressionKind::Unary(UnaryOperator::Negate, of) => { "-" + this.spelled_constant(of) }
+            _                                                   => { ".." }
+        };
     }
 
     /// The trait `reference` names, with its arguments, as its writer

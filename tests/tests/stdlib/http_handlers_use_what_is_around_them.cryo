@@ -25,11 +25,16 @@ import std::net::http::router::{ RouteKind, Router };
 import std::net::http::server::{ HttpServer };
 import std::net::http::status::{ StatusCode };
 import std::net::http2::server::{ Http2Server };
+import std::net::http::answer::{ Answer, IntoAnswer };
+import std::core::option::{ Option };
 import std::core::pair::{ Pair };
 import std::net::address::url::{ Url };
 import std::sync::atomic::{ Atomic, MemoryOrder };
 import std::test::error::{ TestError };
 import std::test::assert::{ bail, expect_equal };
+import std::future;
+import std::time::duration::{ Duration };
+import std::future::timer::{ Sleep };
 import std::future::combinator::{ Futures, Selected };
 import std::future::executor::{ Executor };
 
@@ -41,7 +46,7 @@ function add(count: &Count, amount: i64) -> void { count.fetch_add(amount, Memor
 
 /// The body `router` answers a request with, as text.
 function answer(router: &Router, method: Method, path: string) -> String {
-    const response: Response = router.dispatch(Request::new(method, path));
+    const response: Response = future::block_on(router.dispatch(Request::new(method, path)));
     return f"{response.status.as_u16()} {response.body.length()}";
 }
 
@@ -185,4 +190,109 @@ function an_http2_server_calls_its_closure() -> Result<(), TestError> {
     expect_equal(executor.block_on(served_by_http2(server, port, count.clone())), 106)?;
     expect_equal(seen(&count), 1)?;
     return expect_equal(count.strong_count(), 1);
+}
+
+async function shown_later(request: Request) -> Response {
+    await Sleep::new(Duration::from_milliseconds(1));
+    return Response::text(StatusCode::ok(), f"later {request.path}".as_str());
+}
+async function counted(request: Request, count: Count) -> Response {
+    await Sleep::new(Duration::from_milliseconds(1));
+    add(&count, 1);
+    return Response::text(StatusCode::created(), request.parameter("id").unwrap().as_str());
+}
+
+/// An `async function` and a closure that gives its future are handlers beside
+/// those that answer at once.
+![test]
+function a_router_waits_for_a_handler() -> Result<(), TestError> {
+    const count: Count = count_from(0);
+    {
+        mut router: Router = Router::new();
+        const own: Count = count.clone();
+        router.get("/later", shown_later)
+              .get("/now", Pages::about)
+              .post("/items/:id", move (request: Request) => counted(request, own.clone()))
+              .on_not_found(shown_later);
+        expect_equal(answer(&router, Method::Get, "/later"), f"200 12")?;
+        expect_equal(answer(&router, Method::Get, "/now"), f"200 8")?;
+        expect_equal(answer(&router, Method::Post, "/items/four"), f"201 4")?;
+        expect_equal(answer(&router, Method::Get, "/none"), f"200 11")?;
+        // One that is made and never waited for runs nothing and is released.
+        mem::drop(router.dispatch(Request::new(Method::Post, "/items/four")));
+        expect_equal(seen(&count), 1)?;
+    }
+    return expect_equal(count.strong_count(), 1);
+}
+
+/// Two requests are under way at once on one worker, each waiting for the other.
+async function met(count: Count) -> Response {
+    add(&count, 1);
+    while (seen(&count) < 2) { await Sleep::new(Duration::from_milliseconds(1)); }
+    return Response::text(StatusCode::ok(), "met");
+}
+
+async function both_from(port: u16) -> i64 {
+    const pair: Pair<i64, i64> = await Futures::join(length_from(port, Client::new().unwrap()), length_from(port, Client::new().unwrap()));
+    return pair.first * 100 + pair.second;
+}
+
+async function served_to_both(server: HttpServer, listener: TcpListener, port: u16) -> i64 {
+    mut own: HttpServer = server;
+    return match (await Futures::select(own.run_concurrent_on(listener), both_from(port))) {
+        Selected::First(_)       => { -1 }
+        Selected::Second(answer) => { answer }
+    };
+}
+
+![test]
+function a_handler_that_waits_holds_up_no_other() -> Result<(), TestError> {
+    mut listener: TcpListener = TcpListener::bind(SocketAddress::localhost_v4(0)).unwrap();
+    listener.set_nonblocking(true).unwrap();
+    const port: u16 = listener.local_address().unwrap().port;
+    const count: Count = count_from(0);
+    const server: HttpServer = HttpServer::new(SocketAddress::localhost_v4(port), move (request: Request) => met(count.clone()));
+    mut executor: Executor = Executor::with_threads(1);
+    return expect_equal(executor.block_on(served_to_both(server, listener, port)), 303);
+}
+
+/// A router answers for an HTTP/2 server, by a closure that gives what
+/// `dispatch` waits for.
+async function routed_by_http2(server: Http2Server, port: u16) -> i64 {
+    mut own: Http2Server = server;
+    mut router: Router = Router::new();
+    router.get("/", shown_later);
+    const shared: Arc<Router> = Arc::new(router);
+    const pair: Pair<Result<(), IoError>, i64> = await Futures::join(
+        own.serve_one(move (request: Request) => routed(shared.clone(), request)), length_from(port, Client::new().unwrap().with_http2()));
+    return if (pair.first.is_ok()) { pair.second } else { -1 };
+}
+async function routed(router: Arc<Router>, request: Request) -> Response { return await router.dispatch(request); }
+
+![test]
+function an_http2_server_waits_for_a_router() -> Result<(), TestError> {
+    const server: Http2Server = Http2Server::bind(SocketAddress::localhost_v4(0)).unwrap();
+    const port: u16 = server.local_address().unwrap().port;
+    mut executor: Executor = Executor::new();
+    return expect_equal(executor.block_on(routed_by_http2(server, port)), 7);
+}
+
+/// What a program gives of its own is answered as it says.
+type struct Page { title: Option<String>; }
+implement trait IntoAnswer for struct Page {
+    into_answer(this) -> Answer {
+        return match (&this.title) {
+            Option::Some(title) => { Answer::of(Response::text(StatusCode::ok(), title.as_str())) }
+            Option::None        => { Answer::of(Response::text(StatusCode::not_found(), "no page")) }
+        };
+    }
+}
+
+![test]
+function a_handler_gives_a_type_of_its_own() -> Result<(), TestError> {
+    mut router: Router = Router::new();
+    router.get("/page", (_: Request) => Page { title: Option::Some(f"title") })
+          .get("/none", (_: Request) => Page { title: Option::None });
+    expect_equal(answer(&router, Method::Get, "/page"), f"200 5")?;
+    return expect_equal(answer(&router, Method::Get, "/none"), f"404 7");
 }

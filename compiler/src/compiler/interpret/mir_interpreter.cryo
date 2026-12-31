@@ -12,10 +12,7 @@ import compiler::ast::{ CodeQuestion };
 import compiler::diag::{ SourceSpan };
 import compiler::typeck::{ CompilationContext };
 import compiler::thir::{ IntegerKind };
-import compiler::interpret::{ AllocationKind, DeepThread,
-    Address, Awaited, Called, CallSite, Code, Execution, HeldSignals, KeptTypes, Located, Machine, MachineArgument, MachineRule, Meaning, PassedLocation, ProgramThread, RunThread, Scalar, Stop, Threads, ThreadWork,
-    Translation, hold_signals, sends_signals,
-};
+import compiler::interpret::{ Address, AllocationKind, Awaited, CallSite, Called, Code, DeepThread, Execution, HeldSignals, KeptTypes, Located, Machine, MachineArgument, MachineRule, Meaning, PassedLocation, ProgramThread, RunThread, Scalar, Stop, StorageEnd, ThreadWork, Threads, Translation, hold_signals, sends_signals };
 import compiler::types::{ GlobalEntry, OverloadId, StaticAddress, StaticBlock, StaticBlockId, StaticData, Type, TypeKind, TypeRef };
 import compiler::names::{ DefId, IntrinsicKind, LangItem, SymbolStr };
 import std::alloc::box::{ Box };
@@ -454,7 +451,11 @@ type struct MirInterpreter {
         const interpreter: mut MirInterpreter* = &this;
         if (this.machine.threads.enter(made)) {
             this.machine.begin_share();
-            match (MirInterpreter::guarded(() -> Result<Option<Scalar>, Stop> { return interpreter.call_value(entry, &[argument], interpreter.machine.ctx.type_arena.get_void(), span); })) {
+            match (MirInterpreter::guarded(() -> Result<Option<Scalar>, Stop> {
+                const answer: Option<Scalar> = interpreter.call_value(entry, &[argument], interpreter.machine.ctx.type_arena.get_void(), span)?;
+                interpreter.end_storage(span)?;
+                return Result::Ok(answer);
+            })) {
                 Result::Ok(answer) => {
                     made.answer = answer;
                     this.machine.leave_thread(span);
@@ -463,6 +464,27 @@ type struct MirInterpreter {
             }
         }
         made.let_go();
+    }
+
+    /// Call the functions of the keys on what the running thread, which ends,
+    /// keeps under them. One may keep something again, so they are called up
+    /// to as many times over as the systems do it.
+    private end_storage(mut &this, span: SourceSpan) -> Result<(), Stop> {
+        const bytes: TypeRef = this.machine.ctx.type_arena.get_pointer_to(this.machine.ctx.type_arena.get_u8());
+        for (mut round: i32 = 0; round < MirInterpreter::STORAGE_ROUNDS; round++) {
+            mut called: boolean = false;
+            for (mut i: i64 = 0; i < this.machine.storage_ends.length(); i++) {
+                const ends: StorageEnd = this.machine.storage_ends[i];
+                const kept: Address = match (this.machine.threads.current.kept.remove(&ends.key)) {
+                    Option::Some(address) if (!address.is_null()) => { address }
+                    _                                             => { continue; }
+                };
+                called = true;
+                this.call_value(ends.end, &[MachineArgument { value: Scalar::Pointer(kept), argument_type: bytes }], this.machine.ctx.type_arena.get_void(), span)?;
+            }
+            if (!called) { break; }
+        }
+        return Result::Ok(());
     }
 
     /// `pthread_once`: call `begin` unless the four bytes at `place` say a
@@ -486,6 +508,9 @@ type struct MirInterpreter {
 
     private const ONCE_BEGUN: u128 = 1;
     private const ONCE_DONE:  u128 = 2;
+
+    /// How often a thread that ends looks for what it keeps.
+    private const STORAGE_ROUNDS: i32 = 4;
 
     /// The name of the function `entry`, as a compiled program traces it: a
     /// copy's own where it is copied as a declaration, else the one it is

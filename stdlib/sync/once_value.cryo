@@ -1,0 +1,185 @@
+///! OnceValue: a value that is set once, and read by every thread from then on.
+///!
+///! It holds its value in place, with no allocation of its own, and reading
+///! one that is set costs one atomic load.
+
+namespace std::sync::once_value;
+
+import std::core::intrinsics;
+import std::core::drop::{ Drop };
+import std::core::option::{ Option };
+import std::core::result::{ Result };
+import std::core::atomic::{ Atomic, MemoryOrder };
+import std::core::fmt::display::{ Debug, Formatter };
+import std::core::fmt::error::{ FormatError };
+import std::sync::static_lock::{ StaticCondition, StaticLock };
+import std::thread::{ os_thread_self };
+
+
+// What `OnceValue.state` says.
+private const EMPTY:   u32 = 0;
+private const MAKING:  u32 = 1;   // a thread is making the value
+private const AWAITED: u32 = 2;   // and another waits for it
+private const SET:     u32 = 3;
+
+// Every `OnceValue` waits here: a wait is rare, and is over once the value is
+// made, so one place for all of them is enough.
+private mut g_waiting_lock: StaticLock      = #StaticLock::new();
+private mut g_waiting:      StaticCondition = #StaticCondition::new();
+
+
+/// A value that is set once, at any time, and never changed after: settings
+/// read when they are first asked for, a table built on first use. Threads
+/// share one by reference, so it is what a global holds that is not known
+/// before the program runs.
+///
+/// ```cryo
+/// import std::sync::once_value::{ OnceValue };
+///
+/// const GREETING: OnceValue<String> = #OnceValue::<String>::new();
+///
+/// function greeting() -> &String {
+///     return GREETING.get_or_set(() -> String { return String::from("hello"); });
+/// }
+///
+/// function main() -> i32 {
+///     println(f"{greeting()}");           // makes it, and prints hello
+///     println(f"{greeting()}");           // reads it
+///     return 0;
+/// }
+/// ```
+public type struct OnceValue<T> {
+    private state: Atomic<u32>;
+    /// The thread that makes the value, 0 for none.
+    private maker: Atomic<u64>;
+    private value: Option<T>;
+
+    /// One that is not set yet.
+    public static new() -> OnceValue<T> {
+        return OnceValue::<T> { state: Atomic::new(EMPTY), maker: Atomic::new(0u64), value: Option::None };
+    }
+
+    /// The value, or `None` where it is not set yet. It never waits: a value
+    /// another thread is making right now is not set.
+    public get(&this) -> Option<&T> {
+        if (this.state.load(MemoryOrder::Acquire) != SET) { return Option::None; }
+        return Option::Some(this.made());
+    }
+
+    /// Set the value. One that is set already stays, and `value` comes back
+    /// as the `Err`; where another thread is making the value, this waits for
+    /// it first.
+    public set(&this, value: T) -> Result<(), T> {
+        if (!this.begins()) { return Result::Err(value); }
+        this.keep(value);
+        this.finish(SET);
+        return Result::Ok(());
+    }
+
+    /// The value, made by `make` where it is not set yet. However many threads
+    /// ask at once, one of them runs `make` and the others wait for what it
+    /// answers. Where `make` panics the value stays unset, and the next one to
+    /// ask makes it.
+    ///
+    /// Panics where `make` asks for the value it is making.
+    ![caller_location]
+    public get_or_set<F>(&this, make: F) -> &T
+    where F: () -> T {
+        if (this.state.load(MemoryOrder::Acquire) != SET && this.begins()) {
+            mut making: Making<T> = Making::<T> { made: &*this };
+            const value: T = make();
+            this.keep(value);
+            making.made = null;
+            this.finish(SET);
+        }
+        return this.made();
+    }
+
+    /// The value, taken out of what held it; `None` where it was never set.
+    public into_value(this) -> Option<T> { return this.value; }
+
+    /// The value of one whose state says it is set.
+    private made(&this) -> &T {
+        return match (&this.value) {
+            Option::Some(value) => { &value }
+            Option::None        => { panic("a `OnceValue` that is set holds no value", intrinsics::location()) }
+        };
+    }
+
+    /// Whether this thread is the one that makes the value: false once it is
+    /// set. `finish` has to follow a true.
+    ![caller_location]
+    private begins(&this) -> boolean {
+        loop {
+            match (this.state.compare_exchange(EMPTY, MAKING, MemoryOrder::Acquire, MemoryOrder::Acquire)) {
+                Result::Ok(_)      => {
+                    this.maker.store(os_thread_self(), MemoryOrder::Relaxed);
+                    return true;
+                }
+                Result::Err(state) if (state == SET) => { return false; }
+                Result::Err(_)     => {
+                    if (this.maker.load(MemoryOrder::Relaxed) == os_thread_self()) {
+                        panic("a `OnceValue` was asked for its value by the function that makes it", intrinsics::location());
+                    }
+                    this.wait();
+                }
+            }
+        }
+    }
+
+    /// Wait until the thread that makes the value has finished.
+    private wait(&this) -> void {
+        g_waiting_lock.lock();
+        loop {
+            const state: u32 = match (this.state.compare_exchange(MAKING, AWAITED, MemoryOrder::Relaxed, MemoryOrder::Relaxed)) {
+                Result::Ok(_)      => { AWAITED }
+                Result::Err(found) => { found }
+            };
+            if (state != AWAITED) { break; }
+            g_waiting.wait(&g_waiting_lock);
+        }
+        g_waiting_lock.unlock();
+    }
+
+    /// Put `value` where the readers find it once the state says so.
+    private keep(&this, value: T) -> void {
+        // This thread alone reaches the place until then.
+        unsafe { *(&this.value as mut Option<T>*) = Option::Some(value); }
+    }
+
+    /// This thread makes the value no more, and left it in `state`.
+    private finish(&this, state: u32) -> void {
+        this.maker.store(0, MemoryOrder::Relaxed);
+        if (this.state.swap(state, MemoryOrder::AcqRel) == AWAITED) {
+            g_waiting_lock.lock();
+            g_waiting.notify_all();
+            g_waiting_lock.unlock();
+        }
+    }
+}
+
+implement<T> trait Debug for struct OnceValue<T>
+where T: Debug {
+    fmt(&this, formatter: mut &Formatter) -> Result<(), FormatError> {
+        return match (this.get()) {
+            Option::Some(value) => {
+                formatter.write_str("OnceValue(")?;
+                Debug::fmt(value, formatter)?;
+                formatter.write_str(")")
+            }
+            Option::None        => { formatter.write_str("OnceValue(<not set>)") }
+        };
+    }
+}
+
+/// While a value is made: a panic that leaves the function that makes it
+/// drops this, and the value is one nobody makes again.
+private type struct Making<T> {
+    made: OnceValue<T>*;
+}
+
+implement<T> trait Drop for struct Making<T> {
+    drop(mut &this) -> void {
+        if (this.made != null) { this.made.finish(EMPTY); }
+    }
+}

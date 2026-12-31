@@ -30,8 +30,8 @@
 ///! `join` is the async spelling of the same wait, and it takes whichever of
 ///! two routes the platform supports (`ChildWait` documents the choice).
 ///!
-///! A captured pipe is read without blocking by `PipeDrain`, which takes
-///! ownership of the descriptor it drains. `Command::collect` is that pattern
+///! A captured pipe is read without blocking by `AsyncChildStdout`, made from the
+///! child's own, and written by `AsyncChildStdin`. `Command::collect` is that pattern
 ///! in one call: it drains `stdout` and `stderr` concurrently and awaits the
 ///! exit once both have reached EOF. The concurrency is required, not an
 ///! optimisation — draining one pipe to EOF before starting the other
@@ -46,18 +46,13 @@ import std::core::option::{ Option };
 import std::core::result::{ Result };
 import std::core::slice::{ Slice };
 import std::core::drop::{ Drop };
-import std::core::pointer::{ NonNull };
 import std::core::mem;
 import std::core::cmp::{ min };
-import std::collections::array::{ Array };
 import std::time::duration::{ Duration };
 import std::time::clock;
 import std::time::clock::{ Instant };
-import std::core::layout::{ Layout };
-import std::alloc::allocator::{ GlobalAllocator };
 import std::io::error::{ IoError, IoErrorKind };
 import std::io::file_descriptor;
-import std::io::file_descriptor::{ BorrowedFileDescriptor };
 import std::io::traits::{ Read, Write };
 import std::ffi::libc;
 import std::sys::syscall;
@@ -71,7 +66,7 @@ import std::future::poll::{ Poll };
 import std::future::waker::{ Context };
 import std::future::traits::{ Future };
 import std::future::reactor::{ INTEREST_READ, Parked, Reactor };
-import std::future::blocking::{ BlockingJob, BlockingPool, JOB_PENDING };
+import std::future::blocking::{ BlockingWork, Offloaded, OffloadedEnd };
 
 
 // ---------------------------------------------------------------------------
@@ -244,26 +239,26 @@ private function os_process_wait_timeout(pid: i32, handle: u64, timeout: Duratio
 }
 
 ![target(unix)]
-private function os_process_signal(pid: i32, handle: u64, tree: u64, sig: i32) -> Result<(), IoError> {
-    if (libc::kill(pid, sig) < 0) {
+private function os_process_signal(pid: i32, handle: u64, tree: u64, signal: i32) -> Result<(), IoError> {
+    if (libc::kill(pid, signal) < 0) {
         return Result::Err(IoError::last_os_error());
     }
     return Result::Ok(());
 }
 ![target(windows)]
-private function os_process_signal(pid: i32, handle: u64, tree: u64, sig: i32) -> Result<(), IoError> {
+private function os_process_signal(pid: i32, handle: u64, tree: u64, signal: i32) -> Result<(), IoError> {
     // No POSIX signals on Windows. Termination is delivered as itself, and
     // the interrupt as Ctrl-Break to a child rooting a console process group
     // of its own - the one event that reaches that child's group alone. Any
     // other signal is refused, never turned into something the caller did
     // not ask for.
-    if (sig == Signal::interrupt().as_i32() && tree != 0) {
+    if (signal == Signal::interrupt().as_i32() && tree != 0) {
         if (syscall::GenerateConsoleCtrlEvent(syscall::CTRL_BREAK_EVENT, pid as u32) == 0) {
             return Result::Err(IoError::last_os_error());
         }
         return Result::Ok(());
     }
-    if (sig != Signal::kill().as_i32()) {
+    if (signal != Signal::kill().as_i32()) {
         return Result::Err(IoError::new(IoErrorKind::Unsupported, 0));
     }
     if (syscall::TerminateProcess(handle as u8*, 1) == 0) {
@@ -344,11 +339,11 @@ private function os_process_exit_fd(pid: i32) -> i32 {
 }
 
 ![target(linux)]
-private function os_process_close_exit_fd(fd: i32) -> void {
-    libc::close(fd);
+private function os_process_close_exit_fd(file_descriptor: i32) -> void {
+    libc::close(file_descriptor);
 }
 ![not(linux)]
-private function os_process_close_exit_fd(fd: i32) -> void { }
+private function os_process_close_exit_fd(file_descriptor: i32) -> void { }
 
 /// A process reference the caller owns outright, for handing to a thread that
 /// may still be using it after the `Child` is gone. `None` means the OS refused
@@ -473,50 +468,6 @@ private const MAXRSS_UNIT: u64 = 1;
 
 // ChildStdin / Stdout / Stderr: fd wrappers with Write / Read
 
-// A write to a pipe nobody reads any more raises SIGPIPE, whose default action
-// ends the writing process.  The write is made with SIGPIPE blocked in this
-// thread, so it fails with EPIPE instead, and the SIGPIPE it left pending is
-// taken off again before the thread's own mask returns - unless one was
-// already pending before the write, which is then left for its owner.
-![target(unix)]
-private function os_pipe_write(fd: i32, bytes: &Slice<u8>) -> Result<i64, IoError> {
-    mut pipe_signal: [u8; 128] = [0; 128];
-    mut previous_mask: [u8; 128] = [0; 128];
-    mut pending: [u8; 128] = [0; 128];
-    libc::sigemptyset(&pipe_signal[0]);
-    libc::sigaddset(&pipe_signal[0], libc::SIGPIPE);
-    libc::pthread_sigmask(libc::SigprocmaskHow::SIG_BLOCK, &pipe_signal[0], &previous_mask[0]);
-    libc::sigemptyset(&pending[0]);
-    libc::sigpending(&pending[0]);
-    const already_pending: boolean = libc::sigismember(&pending[0], libc::SIGPIPE) == 1;
-    const written: Result<i64, IoError> = file_descriptor::write_file_descriptor(fd, bytes);
-    if (!already_pending) {
-        libc::sigpending(&pending[0]);
-        if (libc::sigismember(&pending[0], libc::SIGPIPE) == 1) {
-            mut taken: i32 = 0;
-            libc::sigwait(&pipe_signal[0], &taken);
-        }
-    }
-    libc::pthread_sigmask(libc::SigprocmaskHow::SIG_SETMASK, &previous_mask[0], null);
-    return written;
-}
-// Windows has no SIGPIPE: a write to a pipe whose reader has closed fails
-// with ERROR_NO_DATA.  The write goes to the pipe's own HANDLE, so that is the
-// error reported; the C runtime's `_write` folds it into a generic `errno`.
-![target(windows)]
-private function os_pipe_write(fd: i32, bytes: &Slice<u8>) -> Result<i64, IoError> {
-    const handle: i64 = libc::_get_osfhandle(fd);
-    if (handle == -1) {
-        return Result::Err(IoError::from_errno(libc::errno()));
-    }
-    const length: u32 = min(bytes.length(), 0x7FFFFFFF) as u32;
-    mut written: u32 = 0;
-    if (syscall::WriteFile(handle as u8*, bytes.as_pointer(), length, &written, null) == 0) {
-        return Result::Err(IoError::last_os_error());
-    }
-    return Result::Ok(written as i64);
-}
-
 /// Write end of a pipe whose read end is the child's stdin. A write after
 /// the child has closed its stdin, or exited, fails with `BrokenPipe`; it
 /// never ends the writing process.
@@ -541,7 +492,7 @@ public type struct ChildStdin {
 
 implement trait Write for struct ChildStdin {
     write_some(mut &this, bytes: &Slice<u8>) -> Result<i64, IoError> {
-        return os_pipe_write(this.fd, bytes);
+        return file_descriptor::write_pipe(this.fd, bytes);
     }
 
     flush(mut &this) -> Result<(), IoError> {
@@ -728,7 +679,7 @@ public:
         return this.send_signal(Signal::kill());
     }
 
-    /// Send `sig` to the child. Windows delivers `Signal::kill()`, as a
+    /// Send `signal` to the child. Windows delivers `Signal::kill()`, as a
     /// termination, and `Signal::interrupt()`, as Ctrl-Break to a child
     /// spawned after `Command.group_descendants` (which reaches the child's
     /// console process group, so its tree too); any other signal, and the
@@ -737,11 +688,11 @@ public:
     /// A child that `wait`, `try_wait`, `wait_timeout` or `join` has
     /// already seen exit is refused with `InvalidInput`: once reaped, its
     /// process id is free for the system to give to an unrelated process.
-    send_signal(&this, sig: Signal) -> Result<(), IoError> {
+    send_signal(&this, signal: Signal) -> Result<(), IoError> {
         if (this.waited) {
             return Result::Err(IoError::new(IoErrorKind::InvalidInput, 0));
         }
-        return os_process_signal(this.pid, this.handle, this.tree, sig.as_i32());
+        return os_process_signal(this.pid, this.handle, this.tree, signal.as_i32());
     }
 
     /// End the child and every process in its tree at once: SIGKILL to
@@ -781,52 +732,21 @@ public:
     }
 }
 
-/// The block a `ChildWait` hands to the blocking pool: the pool's job header,
-/// the process to wait on, and the slot the exit status lands in.
-///
-/// `job` must be the first field — the pool is given its address and casts it
-/// back to this type, which is only sound at offset 0. The block is owned by
-/// whichever of {the pool, the future} lets go of it last, so it holds its own
-/// process reference (`os_process_dup`) rather than borrowing the `Child`'s: the
-/// `Child` may be gone, and on Windows its HANDLE closed, long before a pool
-/// thread stops waiting on it.
-///
-/// The answer is stored as its two halves rather than as a `Result`, matching
-/// `ResolveJob`: `produced` says whether either half was written at all — the
-/// pool can cancel a job before it ever runs — and `ok` says which one.
-private type struct ChildWaitJob {
-    private job:      BlockingJob;
-    private pid:      i32;
-    private handle:   u64;         // this block's own reference; released by `_free`
-    private status:   ExitStatus;  // valid when `produced && ok`
-    private err:      IoError;     // valid when `produced && !ok`
-    private produced: boolean;
-    private ok:       boolean;
+/// The wait for a process, as work for the pool. It holds a process reference of
+/// its own (`os_process_dup`) rather than the `Child`'s: the `Child` may be gone,
+/// and on Windows its HANDLE closed, long before a thread stops waiting on it.
+private type struct ChildWaitWork {
+    pid:    i32;
+    handle: u64;
+    status: Result<ExitStatus, IoError>;
 }
 
-/// `run_fn` for a `ChildWaitJob`: the blocking wait, on a pool thread. A bare
-/// fn-ptr in the job's vtable, so it must be a free function.
-///
-/// `produced` is set last. Everything the collecting side reads is written
-/// before it, and the pool publishes the job's terminal status under its lock
-/// after this returns, which is what orders the two.
-private function child_wait_job_run(raw: mut u8*) -> void {
-    mut j: mut ChildWaitJob* = raw as mut ChildWaitJob*;
-    match (os_process_wait(j.pid, j.handle)) {
-        Result::Ok(s)  => { j.status = s; j.ok = true;  }
-        Result::Err(e) => { j.err    = e; j.ok = false; }
-    }
-    j.produced = true;
+implement trait BlockingWork for struct ChildWaitWork {
+    run(mut &this) -> void { this.status = os_process_wait(this.pid, this.handle); }
 }
 
-/// `drop_fn` for a `ChildWaitJob`: release this block's process reference and
-/// free it. Runs on whichever side let go of the block last. The status halves
-/// are plain scalars, so an answer nobody collected needs no teardown.
-private function child_wait_job_free(raw: mut u8*) -> void {
-    mut j: ChildWaitJob* = raw as ChildWaitJob*;
-    os_process_close_dup(j.handle);
-    mut alloc: GlobalAllocator = GlobalAllocator::new();
-    alloc.deallocate(NonNull::new(raw), Layout::of::<ChildWaitJob>());
+implement trait Drop for struct ChildWaitWork {
+    drop(mut &this) -> void { os_process_close_dup(this.handle); }
 }
 
 /// Wait for a child to exit without stalling the executor. The machinery behind
@@ -872,7 +792,7 @@ private function child_wait_job_free(raw: mut u8*) -> void {
 ///
 /// `Reactor::current()` and `BlockingPool::current()` are both null on any
 /// thread that is not an executor worker. Rather than park with nowhere to
-/// register — which would hang — a `ChildWait` polled there waits inline and
+/// register, which would hang, a `ChildWait` polled there waits inline and
 /// completes on that first poll, so the spinning `future::block_on` driver still
 /// works. That is a blocking call on the polling thread, which is exactly what
 /// that driver already is.
@@ -881,7 +801,8 @@ private type struct ChildWait {
     private handle:  u64;            // the `Child`'s reference, valid while it is polled
     private exit_fd: i32;            // >= 0 once a pidfd is open; owned by this future
     private parked:  Parked;         // the live registration, if there is one
-    private job:     mut ChildWaitJob*;  // non-null while a pool job is in flight
+    private work:    Option<Offloaded<ChildWaitWork>>;  // what a pool thread waits with
+    private end:     Option<OffloadedEnd>;              // the wait for that
     private routed:  boolean;        // true once the first poll chose a route
 
     /// Begin waiting on `pid` / `handle`. Nothing is opened or submitted until
@@ -892,7 +813,8 @@ private type struct ChildWait {
             handle: handle,
             exit_fd: -1,
             parked: Parked::nowhere(),
-            job: null,
+            work: Option::None,
+            end: Option::None,
             routed: false
         };
     }
@@ -907,23 +829,13 @@ private type struct ChildWait {
             this.exit_fd = -1;
         }
     }
-
-    /// Hand the block back to the pool's ownership rules and forget it.
-    /// `release` frees it only if this was its last reference, so a wait still
-    /// running on a pool thread keeps it alive.
-    private let_go(mut &this) -> void {
-        if (this.job == null) { return; }
-        const j: mut ChildWaitJob* = this.job;
-        this.job = null;
-        j.job.release();
-    }
 }
 
 implement trait Future for struct ChildWait {
     type Output = Result<ExitStatus, IoError>;
 
-    poll(mut &this, cx: Context*) -> Poll<Result<ExitStatus, IoError>> {
-        if (this.job == null) {
+    poll(mut &this, context: Context*) -> Poll<Result<ExitStatus, IoError>> {
+        if (this.work.is_none()) {
             // Reap first, on every poll of the pidfd route: readiness says only
             // that the child became waitable, and the status has to come from
             // `waitpid` regardless. On the first poll this also short-circuits a
@@ -962,388 +874,43 @@ implement trait Future for struct ChildWait {
                 // after the failed reap above is what makes the race safe -
                 // an exit in between is still reported, because the reactor
                 // arms level-triggered.
-                this.parked.wait_for(this.exit_fd, INTEREST_READ, cx);
+                this.parked.wait_for(this.exit_fd, INTEREST_READ, context);
                 return Poll::Pending;
             }
 
-            // Route 2: a pool thread.
-            mut pool: mut BlockingPool* = BlockingPool::current();
-            if (pool == null) {
-                return Poll::Ready(os_process_wait(this.pid, this.handle));
-            }
-            mut owned: u64 = 0;
-            const dup: Option<u64> = os_process_dup(this.handle);
-            match (dup) {
-                Option::Some(h) => { owned = h; }
-                Option::None    => {
-                    // No reference the job could safely hold, so it cannot be
-                    // handed to a thread. Wait here instead - slow, but an
-                    // answer rather than a hang.
-                    return Poll::Ready(os_process_wait(this.pid, this.handle));
-                }
-            }
-            mut alloc: GlobalAllocator = GlobalAllocator::new();
-            mut j: mut ChildWaitJob* = null;
-            match (alloc.allocate(Layout::of::<ChildWaitJob>())) {
-                Result::Ok(raw) => { j = raw.cast::<ChildWaitJob>().as_pointer(); }
-                Result::Err(_)  => {
-                    os_process_close_dup(owned);
-                    return Poll::Ready(Result::Err(IoError::new(IoErrorKind::OutOfMemory, 0)));
-                }
-            }
-            BlockingJob::initialize(&j.job, child_wait_job_run, child_wait_job_free);
-            j.pid      = this.pid;
-            j.handle   = owned;
-            j.status   = ExitStatus { code: 0, signal: 0, signaled: false, peak_memory: 0 };
-            j.err      = IoError::new(IoErrorKind::Other, 0);
-            j.produced = false;
-            j.ok       = false;
-            if (!pool.submit(&j.job)) {
-                // The pool is shutting down or could not create a thread, so
-                // nothing would ever run this job. Release the block (which
-                // closes the reference it took) and wait here instead.
-                j.job.release();
-                return Poll::Ready(os_process_wait(this.pid, this.handle));
-            }
-            this.job = j;
+            // Route 2: a pool thread, with a reference to the process that is its
+            // own. Without one the wait is made here: slow, but an answer rather
+            // than a hang.
+            const owned: u64 = match (os_process_dup(this.handle)) {
+                Option::Some(handle) => { handle }
+                Option::None         => { return Poll::Ready(os_process_wait(this.pid, this.handle)); }
+            };
+            // `Interrupted` stands for "the pool shut down before a thread
+            // reached this".
+            const work: Offloaded<ChildWaitWork> = Offloaded::start(ChildWaitWork {
+                pid: this.pid, handle: owned, status: Result::Err(IoError::new(IoErrorKind::Interrupted, 0)),
+            });
+            this.end = Option::Some(work.finished());
+            this.work = Option::Some(work);
         }
-        // Arming re-reads the job's status under the pool's lock, so a wait that
-        // finished between polls is collected here rather than parked on again -
-        // and a waker stored a moment before the child exited cannot be the one
-        // nobody fires.
-        mut j: mut ChildWaitJob* = this.job;
-        if (j.job.arm(cx.waker()) == JOB_PENDING) {
-            return Poll::Pending;
+        match (this.end.unwrap_pointer().poll(context)) {
+            Poll::Pending   => { return Poll::Pending; }
+            Poll::Ready(_) => { }
         }
-        // Finished. `Interrupted` stands for "the pool shut down before reaching
-        // this job", the one terminal state that produces no answer at all.
-        mut out: Result<ExitStatus, IoError> =
-            Result::Err(IoError::new(IoErrorKind::Interrupted, 0));
-        if (j.produced) {
-            if (j.ok) {
-                out = Result::Ok(j.status);
-            } else {
-                // Swap rather than read: the block still holds `err` until it is
-                // released, and an owning error must have one owner.
-                mut err: IoError = IoError::new(IoErrorKind::Other, 0);
-                mem::swap::<IoError>(&err, &j.err);
-                out = Result::Err(err);
-            }
-        }
-        this.let_go();
-        return Poll::Ready(out);
+        this.end = Option::None;
+        mut done: ChildWaitWork = this.work.take().unwrap().take();
+        return Poll::Ready(mem::replace(&done.status, Result::Err(IoError::new(IoErrorKind::Other, 0))));
     }
 }
 
-/// Abandoning a wait releases the pidfd route's descriptor outright and this
-/// side's claim on a pool block. The pool's wait may still be running, which is
-/// why that half is a reference release and not a free.
+/// Abandoning a wait releases the pidfd route's descriptor. What a pool thread
+/// waits with is given up by its own drop, and released once the thread is done.
 implement trait Drop for struct ChildWait {
     drop(mut &this) -> void {
         this.disarm();
-        this.let_go();
     }
 }
 
-
-// ---------------------------------------------------------------------------
-// PipeDrain: read one captured pipe to EOF without stalling the executor.
-// ---------------------------------------------------------------------------
-
-/// Whether a captured pipe can be watched by the reactor.
-///
-/// A pipe is pollable on Linux, so a drain parks on the reactor and occupies no
-/// thread at all. The Windows reactor is built on AFD, which can only arm
-/// SOCKET handles; an anonymous `CreatePipe` end bridged to a CRT descriptor is
-/// not one, so there the drain has to occupy a pool thread instead. This is a
-/// property of the descriptor, not of the executor, which is why it is answered
-/// per target rather than by asking the reactor.
-![target(unix)]
-private function pipe_fits_reactor() -> boolean { return true; }
-
-![target(windows)]
-private function pipe_fits_reactor() -> boolean { return false; }
-
-
-/// The block a `PipeDrain` hands to the blocking pool: the pool's job header,
-/// the descriptor to drain, and the bytes it collected.
-///
-/// `job` must be the first field — the pool is given its address and casts it
-/// back to this type, which is only sound at offset 0. The block OWNS the
-/// descriptor rather than borrowing the `Child`'s: a cancelled drain releases
-/// its side immediately while the pool thread is still inside `read`, so a
-/// borrowed descriptor could be closed out from under that thread and its
-/// number reused by an unrelated open.
-private type struct PipeDrainJob {
-    private job:      BlockingJob;
-    private fd:       i32;         // this block's own descriptor; closed by `_free`
-    private buf:      Array<u8>;   // valid when `produced && ok`
-    private err:      IoError;     // valid when `produced && !ok`
-    private produced: boolean;
-    private ok:       boolean;
-    private keep:     i64;         // the most bytes `buf` holds; negative for all of them
-}
-
-/// `run_fn` for a `PipeDrainJob`: the blocking drain, on a pool thread. A bare
-/// fn-ptr in the job's vtable, so it must be a free function.
-///
-/// `produced` is set last. Everything the collecting side reads is written
-/// before it, and the pool publishes the job's terminal status under its lock
-/// after this returns, which is what orders the two.
-private function pipe_drain_job_run(raw: mut u8*) -> void {
-    mut j: mut PipeDrainJob* = raw as mut PipeDrainJob*;
-    match (PipeDrain::read_to_end_keeping(j.fd, &j.buf, j.keep)) {
-        Result::Ok(_)  => { j.ok = true;  }
-        Result::Err(e) => { j.err = e; j.ok = false; }
-    }
-    j.produced = true;
-}
-
-/// `drop_fn` for a `PipeDrainJob`: close this block's descriptor and free it,
-/// including any bytes nobody collected. Runs on whichever side let go last.
-private function pipe_drain_job_free(raw: mut u8*) -> void {
-    mut j: mut PipeDrainJob* = raw as mut PipeDrainJob*;
-    if (j.fd >= 0) {
-        file_descriptor::close_file_descriptor(j.fd);
-        j.fd = -1;
-    }
-    pointer::drop_in_place::<Array<u8>>(&j.buf);
-    mut alloc: GlobalAllocator = GlobalAllocator::new();
-    alloc.deallocate(NonNull::new(raw), Layout::of::<PipeDrainJob>());
-}
-
-/// Read one captured pipe to EOF without stalling the executor. The machinery
-/// behind `Command::collect`; await that rather than driving this directly.
-///
-/// ## Routes
-///
-/// Linux parks on the reactor and costs no thread. Windows hands the descriptor
-/// to the blocking pool, because its reactor cannot arm a pipe (see
-/// `pipe_fits_reactor`). `Command::collect` runs the two pipes concurrently, so
-/// a child captured on Windows occupies two pool threads while it is draining —
-/// and that concurrency is required, not incidental: draining one pipe to EOF
-/// before starting the other deadlocks any child that fills the second pipe's
-/// buffer in the meantime.
-///
-/// ## Ownership
-///
-/// This future owns the descriptor outright — `Command::collect` moves it out
-/// of the `Child` rather than leaving a second closer behind. It is closed when
-/// the drain completes or when the future is dropped, whichever happens first,
-/// except on the pool route, where the job block owns it instead.
-///
-/// ## Driving without an executor
-///
-/// `Reactor::current()` and `BlockingPool::current()` are both null on a thread
-/// that is not an executor worker. Rather than park with nowhere to register —
-/// which would hang — a `PipeDrain` polled there drains inline and completes on
-/// that first poll. That blocks the polling thread, which is exactly what the
-/// spinning `future::block_on` driver already does.
-internal type struct PipeDrain {
-    private fd:         i32;            // owned here until the job or `finish` takes it
-    private buf:        Array<u8>;
-    private parked:     Parked;         // the live registration, if there is one
-    private job:        mut PipeDrainJob*;  // non-null while a pool job is in flight
-    private routed:     boolean;        // true once the first poll chose a route
-    private on_reactor: boolean;        // which route that was
-    private keep:       i64;            // the most bytes kept; negative for all of them
-
-    /// Begin draining `raw_file_descriptor`, which this future now owns,
-    /// keeping its first `keep` bytes, or every byte for a negative `keep`:
-    /// the rest is read to the end of the pipe and thrown away, so the
-    /// writer never blocks on a full pipe and the reader never holds more
-    /// than `keep`. Nothing is read or submitted until the first poll, so a
-    /// `PipeDrain` that is never awaited costs nothing beyond closing the
-    /// descriptor.
-    internal static start_keeping(raw_file_descriptor: i32, keep: i64) -> PipeDrain {
-        return PipeDrain {
-            fd: raw_file_descriptor,
-            buf: Array::new(),
-            parked: Parked::nowhere(),
-            job: null,
-            routed: false,
-            on_reactor: false,
-            keep: keep
-        };
-    }
-
-    /// Read `fd` to its end, appending to `out` until it holds `keep`
-    /// bytes and reading the rest without keeping it; a negative `keep`
-    /// keeps every byte. Returns the bytes appended, or the error a read
-    /// failed with - `WouldBlock` from a non-blocking pipe with nothing yet
-    /// to read, after which a later call continues where this one stopped.
-    internal static read_to_end_keeping(fd: i32, out: mut &Array<u8>, keep: i64) -> Result<i64, IoError> {
-        mut pipe: BorrowedFileDescriptor = BorrowedFileDescriptor::new(fd);
-        const start: i64 = out.length();
-        mut scratch: [u8; 4096] = [0; 4096];
-        const chunk: mut &Slice<u8> = &scratch;
-        loop {
-            match (pipe.read(chunk)) {
-                Result::Ok(n) => {
-                    if (n == 0) { return Result::Ok(out.length() - start); }
-                    const kept: i64 = if (keep < 0) { n } else { min(n, keep - out.length()) };
-                    if (kept > 0) {
-                        out.try_append(chunk.subslice(0, kept))?;
-                    }
-                }
-                Result::Err(err) => {
-                    match (err.kind) {
-                        IoErrorKind::Interrupted => { }
-                        _ => { return Result::Err(err); }
-                    }
-                }
-            }
-        }
-    }
-
-    /// Hand the block back to the pool's ownership rules and forget it.
-    /// `release` frees it only if this was its last reference, so a drain still
-    /// running on a pool thread keeps it alive.
-    private let_go(mut &this) -> void {
-        if (this.job == null) { return; }
-        const j: mut PipeDrainJob* = this.job;
-        this.job = null;
-        j.job.release();
-    }
-
-    /// Close the descriptor and move the bytes out, pairing them with the
-    /// result of the drain that ended (its count is not needed: the bytes are
-    /// all in `buf`). Clearing both is what keeps this future's `Drop` from
-    /// closing a descriptor twice and freeing a buffer it has just handed to
-    /// the caller.
-    private finish(mut &this, result: Result<i64, IoError>) -> Poll<Result<Array<u8>, IoError>> {
-        this.parked.release();
-        if (this.fd >= 0) {
-            file_descriptor::close_file_descriptor(this.fd);
-            this.fd = -1;
-        }
-        mut b: Array<u8> = Array::<u8>::new();
-        mem::swap::<Array<u8>>(&b, &this.buf);
-        match (result) {
-            Result::Ok(_)  => { return Poll::Ready(Result::Ok(b)); }
-            Result::Err(e) => {
-                mem::drop(b);
-                return Poll::Ready(Result::Err(e));
-            }
-        }
-    }
-}
-
-implement trait Future for struct PipeDrain {
-    type Output = Result<Array<u8>, IoError>;
-
-    poll(mut &this, cx: Context*) -> Poll<Result<Array<u8>, IoError>> {
-        if (this.job == null) {
-            if (!this.routed) {
-                this.routed = true;
-                this.on_reactor = pipe_fits_reactor() && (Reactor::current() != null);
-                // Best-effort: a descriptor the kernel will not take the flag
-                // on still works, it just blocks in `read` once per park.
-                if (this.on_reactor) { mem::drop(file_descriptor::set_nonblocking(this.fd, true)); }
-            }
-
-            if (this.on_reactor) {
-                match (PipeDrain::read_to_end_keeping(this.fd, &this.buf, this.keep)) {
-                    // A pipe reports EOF only once every write end has closed,
-                    // which for a captured stream means the child has exited
-                    // or closed it deliberately.
-                    Result::Ok(n)  => { return this.finish(Result::Ok(n)); }
-                    Result::Err(e) => {
-                        match (e.kind) {
-                            IoErrorKind::WouldBlock => {
-                                // Registering AFTER the failed read is what
-                                // makes the race safe: bytes that arrived in
-                                // between are still reported, because the
-                                // reactor arms level-triggered.
-                                this.parked.wait_for(this.fd, INTEREST_READ, cx);
-                                return Poll::Pending;
-                            }
-                            _ => { return this.finish(Result::Err(e)); }
-                        }
-                    }
-                }
-            }
-
-            mut pool: mut BlockingPool* = BlockingPool::current();
-            if (pool == null) {
-                mut inline_r: Result<i64, IoError> = PipeDrain::read_to_end_keeping(this.fd, &this.buf, this.keep);
-                return this.finish(inline_r);
-            }
-            mut alloc: GlobalAllocator = GlobalAllocator::new();
-            mut j: mut PipeDrainJob* = null;
-            match (alloc.allocate(Layout::of::<PipeDrainJob>())) {
-                Result::Ok(raw) => { j = raw.cast::<PipeDrainJob>().as_pointer(); }
-                Result::Err(_)  => {
-                    return this.finish(Result::Err(IoError::new(IoErrorKind::OutOfMemory, 0)));
-                }
-            }
-            BlockingJob::initialize(&j.job, pipe_drain_job_run, pipe_drain_job_free);
-            j.fd       = this.fd;
-            j.buf      = Array::<u8>::new();
-            j.err      = IoError::new(IoErrorKind::Other, 0);
-            j.produced = false;
-            j.ok       = false;
-            j.keep     = this.keep;
-            // The block owns the descriptor from here, so this side must not
-            // close it — including on the submit-failure path below, which
-            // takes it back explicitly.
-            this.fd = -1;
-            if (!pool.submit(&j.job)) {
-                // The pool is shutting down or could not create a thread, so
-                // nothing would ever run this job. Take the descriptor back and
-                // drain here instead.
-                this.fd = j.fd;
-                j.fd    = -1;
-                j.job.release();
-                mut fallback_r: Result<i64, IoError> = PipeDrain::read_to_end_keeping(this.fd, &this.buf, this.keep);
-                return this.finish(fallback_r);
-            }
-            this.job = j;
-        }
-        // Arming re-reads the job's status under the pool's lock, so a drain
-        // that finished between polls is collected here rather than parked on
-        // again — and a waker stored a moment before the pipe closed cannot be
-        // the one nobody fires.
-        mut jc: mut PipeDrainJob* = this.job;
-        if (jc.job.arm(cx.waker()) == JOB_PENDING) {
-            return Poll::Pending;
-        }
-        // Finished. `Interrupted` stands for "the pool shut down before
-        // reaching this job", the one terminal state that produces no answer.
-        mut out: Result<Array<u8>, IoError> =
-            Result::Err(IoError::new(IoErrorKind::Interrupted, 0));
-        if (jc.produced) {
-            if (jc.ok) {
-                // Move the bytes out before letting go: `release` may free the
-                // block, and the buffer must not be freed with it.
-                mut b: Array<u8> = Array::<u8>::new();
-                mem::swap::<Array<u8>>(&b, &jc.buf);
-                out = Result::Ok(b);
-            } else {
-                mut err: IoError = IoError::new(IoErrorKind::Other, 0);
-                mem::swap::<IoError>(&err, &jc.err);
-                out = Result::Err(err);
-            }
-        }
-        this.let_go();
-        return Poll::Ready(out);
-    }
-}
-
-/// Abandoning a drain closes the descriptor it still owns, frees what it had
-/// already read, and releases this side's claim on a pool block. The pool's
-/// drain may still be running, which is why that half is a reference release
-/// and not a free — and why the descriptor it took is closed by the block.
-implement trait Drop for struct PipeDrain {
-    drop(mut &this) -> void {
-        this.parked.release();
-        if (this.fd >= 0) {
-            file_descriptor::close_file_descriptor(this.fd);
-            this.fd = -1;
-        }
-        this.let_go();
-    }
-}
 
 /// Close the pipe. Ownership obligation: call drop (or let the `Child`
 /// drop do it) before the handle goes out of scope. Closing here

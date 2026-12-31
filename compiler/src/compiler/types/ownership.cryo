@@ -32,6 +32,7 @@ import compiler::ast::{ ObjectForm };
 import compiler::diag::{ SourceSpan };
 import compiler::typeck::{ InstantiationDepth };
 import compiler::types::{
+    AsyncFuture,
     ArrayType, DEEPEST_NESTING, EnumType, EnumVariantInfo, FieldInfo, GenericRegistry, InstantiatedType, ObjectType, OptionalType, StructType, TemplateEntry, TemplateKind, ThreadMarker,
     TupleType, Type,
     TypeAliasType, TypeArena, TypeKey, TypeKind, TypeRef, TypeSubstitution,
@@ -205,7 +206,7 @@ type struct OwnershipQuery {
         const k: TypeKind = t.kind;
 
         // Primitives: always bitwise duplicable.
-        if (k == TypeKind::Void   || k == TypeKind::Unit  || k == TypeKind::Code ||
+        if (k == TypeKind::Void   || k == TypeKind::Unit  || k == TypeKind::Code || k == TypeKind::Constant ||
             k == TypeKind::Bool   || k == TypeKind::Int   ||
             k == TypeKind::Float  || k == TypeKind::Char  ||
             k == TypeKind::String || k == TypeKind::Never) {
@@ -412,7 +413,7 @@ type struct OwnershipQuery {
         const k: TypeKind = t.kind;
 
         // Primitives are bitwise-portable and don't carry hidden state.
-        if (k == TypeKind::Void   || k == TypeKind::Unit  || k == TypeKind::Code ||
+        if (k == TypeKind::Void   || k == TypeKind::Unit  || k == TypeKind::Code || k == TypeKind::Constant ||
             k == TypeKind::Bool   || k == TypeKind::Int   ||
             k == TypeKind::Float  || k == TypeKind::Char  ||
             k == TypeKind::String || k == TypeKind::Never) {
@@ -844,6 +845,10 @@ type struct OwnershipQuery {
     private static borrow_among(arena: mut TypeArena*, registry: GenericRegistry*, ty: TypeRef, asked: mut &AskedTypes) -> Option<TypeRef> {
         const t: Type* = arena.lookup(ty);
         if (t == null || !asked.insert(ty.table_key())) { return Option::None; }
+        match (OwnershipQuery::given_to_future(arena, registry, ty)) {
+            Option::Some(given) => { return OwnershipQuery::borrow_in_parts(arena, registry, &given, asked); }
+            Option::None        => { }
+        }
         return match (t.kind) {
             TypeKind::Reference => { Option::Some(ty) }
             TypeKind::Object    => { if (t.as_object().form == ObjectForm::Raw) { Option::None } else { Option::Some(ty) } }
@@ -878,6 +883,22 @@ type struct OwnershipQuery {
             }
             _                   => { Option::None }
         };
+    }
+
+    /// The types of what the future `ty` of an `async` function was given, which say
+    /// all that it can borrow: a borrow of anything else in it is one of its own
+    /// locals, which are in it.  None for a type that is none, or where they are not
+    /// known yet.
+    private static given_to_future(arena: mut TypeArena*, registry: GenericRegistry*, ty: TypeRef) -> Option<[TypeRef]> {
+        if (registry == null) { return Option::None; }
+        const made: &AsyncFuture = registry.futures.declaring(arena, ty)?;
+        const takes: [TypeRef] = made.takes.clone()?;
+        mut arguments: TypeSubstitution = TypeSubstitution::empty();
+        for (mut i: i64 = 0; i < arena.inst_type_arg_count(ty); i++) { arguments.add(arena.inst_type_arg_at(made.future, i), arena.inst_type_arg_at(ty, i)); }
+        // A default that takes the value itself takes one of the type it is for.
+        mut given: [TypeRef] = if (made.taker.is_valid()) { [arena.inst_type_arg_at(ty, 0)] } else { [] };
+        for (taken in takes.iterate_references()) { given.push(registry.type_resolver.reduce_projections(arguments.apply(*taken, arena), false)); }
+        return Option::Some(given);
     }
 
     private static borrow_in_parts(arena: mut TypeArena*, registry: GenericRegistry*, parts: &[TypeRef], asked: mut &AskedTypes) -> Option<TypeRef> {
@@ -971,7 +992,7 @@ type struct OwnershipQuery {
         const k: TypeKind = t.kind;
 
         // Scalars and address-sized handles never own their referent.
-        if (k == TypeKind::Void    || k == TypeKind::Unit  || k == TypeKind::Code ||
+        if (k == TypeKind::Void    || k == TypeKind::Unit  || k == TypeKind::Code || k == TypeKind::Constant ||
             k == TypeKind::Bool    || k == TypeKind::Int   ||
             k == TypeKind::Float   || k == TypeKind::Char  ||
             k == TypeKind::String  || k == TypeKind::Never ||

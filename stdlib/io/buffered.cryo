@@ -39,6 +39,8 @@ import std::collections::array::{ Array };
 import std::future::poll;
 import std::future::waker;
 import std::future::traits;
+import std::future::combinator::{ Elapsed, Futures };
+import std::time::duration::{ Duration };
 import std::ffi::libc;
 
 /// Default buffer size. Matches stdio's block-buffered default on
@@ -459,12 +461,12 @@ where R: Read {
     /// of `BufferedReader`, so we do it the fast way: scan the filled
     /// region for `\n`, copy the prefix wholesale, consume, refill
     /// only if we didn't hit the newline.
-    read_line(mut &this, out: mut &String) -> Result<i64, IoError> {
-        const start: i64 = out.length();
+    read_line(mut &this, output: mut &String) -> Result<i64, IoError> {
+        const start: i64 = output.length();
         loop {
             const filled: &Slice<u8> = this.fill_buffer()?;
             if (filled.is_empty()) {
-                return Result::Ok(out.length() - start);
+                return Result::Ok(output.length() - start);
             }
             mut scan: i64 = 0;
             mut hit_nl: boolean = false;
@@ -481,10 +483,10 @@ where R: Read {
                 }
             }
             const prefix: &Slice<u8> = filled.subslice(0, scan);
-            out.try_append(Str::from(prefix))?;
+            output.try_append(Str::from(prefix))?;
             this.consume(scan);
             if (hit_nl) {
-                return Result::Ok(out.length() - start);
+                return Result::Ok(output.length() - start);
             }
         }
     }
@@ -540,6 +542,12 @@ implement<R> trait Drop for struct BufferedReader<R> {
 /// idle connections do not each pin a large buffer.
 private const FILL_CHUNK: i64 = 4096;
 
+/// The most bytes given to the transport at once. A system may take a write
+/// of any size where it holds nothing yet, and keep all of it in memory for a
+/// peer that reads none; and what is left of a large one is copied no more
+/// than once.
+private const SEND_CHUNK: i64 = 256 * 1024;
+
 /// A buffered connection for asynchronous code: it owns its transport `S`
 /// (a socket or a TLS session) and buffers both directions, so many small
 /// reads and writes become few large ones. It implements `AsyncRead` and
@@ -550,6 +558,7 @@ public type struct BufferedStream<S> {
     private rpos:    i64;      // start of the unconsumed region within `rbuf`
     private scratch: Array<u8>;  // reused fill buffer; empty while a fill is in flight
     private wbuf:    Array<u8>;
+    private wpos:    i64;      // start of the unsent region within `wbuf`, while it is flushed
 
     /// Wrap an already-connected transport.
     public static of(inner: S) -> BufferedStream<S> {
@@ -558,7 +567,8 @@ public type struct BufferedStream<S> {
             rbuf:    Array::<u8>::new(),
             rpos:    0,
             scratch: Array::<u8>::new(),
-            wbuf:    Array::<u8>::new()
+            wbuf:    Array::<u8>::new(),
+            wpos:    0
         };
     }
 
@@ -589,6 +599,59 @@ public type struct BufferedStream<S> {
     /// desynchronize the buffers.
     public transport(mut &this) -> mut &S {
         return &this.inner;
+    }
+
+    /// Send some of what is pending, `SEND_CHUNK` bytes at most: as much of them
+    /// as the transport takes at once.
+    private async send_some(mut &this) -> Result<(), IoError> where S: AsyncTransport {
+        const left: i64 = this.wbuf.length() - this.wpos;
+        // The transport owns what it writes from: a small message is handed over
+        // as it is, and of a large one a part at a time is copied.
+        const is_whole: boolean = this.wpos == 0 && left <= SEND_CHUNK;
+        mut out: Array<u8> = Array::<u8>::new();
+        if (is_whole) { mem::swap::<Array<u8>>(&out, &this.wbuf); }
+        else { out.append(this.wbuf.as_slice().subslice(this.wpos, this.wpos + left.clamp(0, SEND_CHUNK))); }
+
+        mut transfer: Transfer = await this.inner.write_from(out);
+        mut offered: Array<u8> = transfer.take_buffer();
+        // A sink that repeatedly refuses progress is reported rather than
+        // spun on.
+        const outcome: Result<i64, IoError> = match (transfer.outcome()) {
+            Result::Ok(moved) if (moved == 0) => { Result::Err(IoError::new(IoErrorKind::WriteZero, 0)) }
+            other                             => { other }
+        };
+        if (is_whole) { mem::swap::<Array<u8>>(&offered, &this.wbuf); }
+        this.wpos += match (&outcome) { Result::Ok(moved) => { moved } Result::Err(_) => { 0 } };
+        if (this.wpos == this.wbuf.length()) {
+            this.wbuf.clear();
+            this.wpos = 0;
+        }
+        return match (outcome) {
+            Result::Ok(_)      => { Result::Ok(()) }
+            // The unsent bytes alone are pending again, so a caller that can
+            // retry still has them.
+            Result::Err(error) => {
+                mut unsent: Array<u8> = Array::<u8>::new();
+                unsent.append(this.wbuf.as_slice().subslice(this.wpos, this.wbuf.length()));
+                this.wbuf = unsent;
+                this.wpos = 0;
+                Result::Err(error)
+            }
+        };
+    }
+
+    /// Send everything pending, as `flush` does, or fail with `TimedOut` once the
+    /// peer has taken none of it for `patience`, where that is not zero. The
+    /// connection is closed then: the write that was given up owns it.
+    internal async flush_within(mut &this, patience: Duration) -> Result<(), IoError> where S: AsyncTransport {
+        if (patience.is_zero()) { return await this.flush(); }
+        while (this.wbuf.length() > 0) {
+            match (await Futures::timeout(patience, this.send_some())) {
+                Result::Ok(sent) => { sent?; }
+                Result::Err(_)   => { return Result::Err(IoError::new(IoErrorKind::TimedOut, 0)); }
+            }
+        }
+        return Result::Ok(());
     }
 }
 
@@ -650,47 +713,7 @@ implement<S> trait AsyncWrite for struct BufferedStream<S> {
     }
 
     async flush(mut &this) -> Result<(), IoError> where S: AsyncTransport {
-        while (this.wbuf.length() > 0) {
-            mut out: Array<u8> = Array::<u8>::new();
-            mem::swap::<Array<u8>>(&out, &this.wbuf);
-
-            mut t: Transfer = await this.inner.write_from(out);
-
-            // The transport hands the buffer back UNTOUCHED, so a short write
-            // still has every byte it has not sent yet; requeue the tail.
-            mut sent_buf: Array<u8> = t.take_buffer();
-            mut moved: i64 = 0;
-            mut failed: boolean = false;
-            mut err: IoError = IoError::new(IoErrorKind::Other, 0);
-            match (t.outcome()) {
-                Result::Ok(k)  => { moved = k; }
-                Result::Err(e) => { failed = true; err = e; }
-            }
-            // A sink that repeatedly refuses progress is reported rather than
-            // spun on.
-            if (!failed && moved == 0) {
-                failed = true;
-                err = IoError::new(IoErrorKind::WriteZero, 0);
-            }
-
-            mut rest: Array<u8> = Array::<u8>::new();
-            const total: i64 = sent_buf.length();
-            const keep_from: i64 = if (failed) { 0 } else { moved };
-            if (keep_from < total) {
-                match (rest.try_append(sent_buf.as_slice().subslice(keep_from, total))) {
-                    Result::Ok(_)  => { }
-                    Result::Err(_) => {
-                        failed = true;
-                        err = IoError::new(IoErrorKind::OutOfMemory, 0);
-                    }
-                }
-            }
-            mem::swap::<Array<u8>>(&rest, &this.wbuf);
-
-            // On failure the unsent bytes are back in `wbuf`, so a caller that
-            // can retry still has them.
-            if (failed) { return Result::Err(err); }
-        }
+        while (this.wbuf.length() > 0) { (await this.send_some())?; }
         return Result::Ok(());
     }
 }

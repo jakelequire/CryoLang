@@ -84,7 +84,8 @@ import std::future::poll::{ Poll };
 import std::future::waker::{ Context, Waker };
 import std::future::traits::{ Future };
 import std::future::reactor::{ Reactor };
-import std::future::blocking::{ BLOCKING_DEFAULT_THREADS, BlockingJob, BlockingPool, JOB_PENDING };
+import std::future::blocking;
+import std::future::blocking::{ BLOCKING_DEFAULT_THREADS, BlockingPool };
 import std::core::option::{ Option };
 
 
@@ -183,17 +184,17 @@ private type struct ErasedTask {
     /// `next` is unlinked; the vtable fn-ptrs are the future's monomorphized
     /// thunks. Returned by value and moved into an `Arc<ErasedTask>`, whose raw
     /// value pointer every `ErasedTask*` then is.
-    private static new(poll_fn:    (mut u8*, mut u8*, Context*) -> u8,
-               drop_fn:    (mut u8*) -> void,
+    private static new(poll:    (mut u8*, mut u8*, Context*) -> u8,
+               drop:    (mut u8*) -> void,
                dispose_fn: (mut u8*, u8) -> void,
-               fut:        mut u8*,
+               future:        mut u8*,
                shared:     mut u8*,
                exec:       mut ExecInner*) -> ErasedTask {
         return ErasedTask {
-            poll_fn:    poll_fn,
-            drop_fn:    drop_fn,
+            poll_fn:    poll,
+            drop_fn:    drop,
             dispose_fn: dispose_fn,
-            fut:        fut,
+            fut:        future,
             shared:     shared,
             next:       null,
             exec:       exec,
@@ -427,12 +428,12 @@ private type struct ExecInner {
         }
     }
 
-    /// Box `fut` + its shared control block, wrap them in an `ErasedTask` with
+    /// Box `future` + its shared control block, wrap them in an `ErasedTask` with
     /// the monomorphized vtable, and enqueue it. The vtable's entries are this
     /// instantiation's thunks (`task_poll_thunk<F,O>` etc.), each taking the
     /// boxed future or the shared block as an untyped pointer, so the queue
     /// holds tasks of every future type alike.
-    private spawn<F, O>(mut &this, fut: F) -> JoinHandle<O>
+    private spawn<F, O>(mut &this, future: F) -> JoinHandle<O>
     where F: Future<O> {
         const inner: mut ExecInner* = &this;
         mut alloc: GlobalAllocator = GlobalAllocator::new();
@@ -456,7 +457,7 @@ private type struct ExecInner {
                 panic("Executor::spawn: future allocation failed", intrinsics::location());
             }
         }
-        *fbox = fut;
+        *fbox = future;
 
         // Box the task inside an `Arc<ErasedTask>`: the strong count is the
         // box's lifetime. `Arc::new`'s initial count of 1 IS the scheduling
@@ -580,10 +581,10 @@ private function run_poll(data: mut u8*) -> void {
 /// compile error / undefined symbols under `--panic=abort`. Must be a file-scope
 /// free function — ConfigGating strips declarations, not method bodies.
 ![config(panic_unwind)]
-private function poll_boundary(poll_fn: (mut u8*, mut u8*, Context*) -> u8, fut: mut u8*, shared: mut u8*,
-                       cx: Context*, out_panic: mut PanicInfo*) -> u8 {
-    mut pc: PollCtx = PollCtx { poll_fn: poll_fn, fut: fut, shared: shared,
-                               cx: cx, status: 0 };
+private function poll_boundary(poll: (mut u8*, mut u8*, Context*) -> u8, future: mut u8*, shared: mut u8*,
+                       context: Context*, out_panic: mut PanicInfo*) -> u8 {
+    mut pc: PollCtx = PollCtx { poll_fn: poll, fut: future, shared: shared,
+                               cx: context, status: 0 };
     const tramp: (mut u8*) -> void = run_poll;
     const caught: boolean = intrinsics::try_catch(tramp as void*, &pc as mut void*);
     if (caught) {
@@ -598,9 +599,9 @@ private function poll_boundary(poll_fn: (mut u8*, mut u8*, Context*) -> u8, fut:
 /// aborts the whole process (the accepted degradation — no per-task isolation
 /// without unwinding). `out_panic` is unused here.
 ![config(not(panic_unwind))]
-private function poll_boundary(poll_fn: (mut u8*, mut u8*, Context*) -> u8, fut: mut u8*, shared: mut u8*,
-                       cx: Context*, out_panic: PanicInfo*) -> u8 {
-    return poll_fn(fut, shared, cx);
+private function poll_boundary(poll: (mut u8*, mut u8*, Context*) -> u8, future: mut u8*, shared: mut u8*,
+                       context: Context*, out_panic: PanicInfo*) -> u8 {
+    return poll(future, shared, context);
 }
 
 
@@ -610,10 +611,10 @@ private function poll_boundary(poll_fn: (mut u8*, mut u8*, Context*) -> u8, fut:
 /// `thread_body` idiom). Reports readiness as a byte (1 Ready, 0 Pending). A
 /// vtable fn-ptr, addressed via the generic-function-reference mechanism (proven
 /// by `thread::thread_trampoline`), so it must be a free function.
-private function task_poll_thunk<F, O>(fut_raw: mut u8*, shared_raw: mut u8*, cx: Context*) -> u8
+private function task_poll_thunk<F, O>(fut_raw: mut u8*, shared_raw: mut u8*, context: Context*) -> u8
 where F: Future<O> {
     const fut: mut F* = fut_raw as mut F*;
-    match (fut.poll(cx)) {
+    match (fut.poll(context)) {
         Poll::Ready(v) => {
             const sh: mut TaskShared<O>* = shared_raw as mut TaskShared<O>*;
             const rptr: mut O* = &sh.result;
@@ -666,12 +667,12 @@ public type enum JoinError {
 /// `the task was cancelled`, or `the task panicked: ` and the panic's
 /// message.
 implement trait Display for enum JoinError {
-    fmt(&this, f: mut &Formatter) -> Result<(), FormatError> {
+    fmt(&this, formatter: mut &Formatter) -> Result<(), FormatError> {
         match (&this) {
-            JoinError::Cancelled => { return f.write_str(Str::new("the task was cancelled")); }
+            JoinError::Cancelled => { return formatter.write_str(Str::new("the task was cancelled")); }
             JoinError::Panicked(info) => {
-                f.write_str(Str::new("the task panicked: "))?;
-                return f.write_str(Str::new(info.msg));
+                formatter.write_str(Str::new("the task panicked: "))?;
+                return formatter.write_str(Str::new(info.msg));
             }
         }
     }
@@ -680,18 +681,18 @@ implement trait Display for enum JoinError {
 /// `Cancelled`, or `Panicked(` the panic's message and where it was raised
 /// `)`.
 implement trait Debug for enum JoinError {
-    fmt(&this, f: mut &Formatter) -> Result<(), FormatError> {
+    fmt(&this, formatter: mut &Formatter) -> Result<(), FormatError> {
         match (&this) {
-            JoinError::Cancelled => { return f.write_str(Str::new("Cancelled")); }
+            JoinError::Cancelled => { return formatter.write_str(Str::new("Cancelled")); }
             JoinError::Panicked(info) => {
-                f.write_str(Str::new("Panicked("))?;
-                f.write_str(Str::new(info.msg))?;
-                f.write_str(Str::new(" at "))?;
-                f.write_str(Str::new(info.file))?;
-                f.write_str(Str::new(":"))?;
+                formatter.write_str(Str::new("Panicked("))?;
+                formatter.write_str(Str::new(info.msg))?;
+                formatter.write_str(Str::new(" at "))?;
+                formatter.write_str(Str::new(info.file))?;
+                formatter.write_str(Str::new(":"))?;
                 const line: String = f"{info.line}";
-                f.write_str(line.as_str())?;
-                return f.write_str(Str::new(")"));
+                formatter.write_str(line.as_str())?;
+                return formatter.write_str(Str::new(")"));
             }
         }
     }
@@ -797,7 +798,7 @@ implement<O> trait Drop for struct JoinHandle<O> {
 /// then yields what `join` would: the task's `Output`, or why there is none.
 /// The handle is consumed by the `Ready` poll; polling it again panics.
 implement<O> trait Future<Result<O, JoinError>> for struct JoinHandle<O> {
-    poll(mut &this, cx: Context*) -> Poll<Result<O, JoinError>> {
+    poll(mut &this, context: Context*) -> Poll<Result<O, JoinError>> {
         if (this.shared == null) {
             panic("JoinHandle polled after it completed", intrinsics::location());
         }
@@ -806,7 +807,7 @@ implement<O> trait Future<Result<O, JoinError>> for struct JoinHandle<O> {
         if (ctl.hs.load(MemoryOrder::Acquire) != HS_TASK_FIN) {
             // The waker this replaces is the same task's from an earlier poll;
             // it is released after the unlock, as every waker is.
-            const replaced: Waker = Waker::replace(&ctl.joiner, cx.waker());
+            const replaced: Waker = Waker::replace(&ctl.joiner, context.waker());
             mem::drop(held);
             mem::drop(replaced);
             return Poll::Pending;
@@ -869,146 +870,18 @@ public type struct Task {
         if (inner == null) {
             panic("Task::spawn_blocking called outside a task: no executor is polling this thread; spawn from inside an async function an Executor drives", intrinsics::location());
         }
-        const offloaded: BlockingCallFuture<F, O> = BlockingCallFuture::<F, O> { work: Option::Some(work), call: null };
-        return inner.spawn::<BlockingCallFuture<F, O>, O>(offloaded);
+        return inner.spawn(blocking_result::<F, O>(work));
     }
 }
 
-/// A `Task::spawn_blocking` call's block, shared with the blocking pool: the
-/// job header first, since the pool reaches the block through it; the work,
-/// which a pool thread moves out and runs; and the work's result. `started`
-/// says the work was moved out - a job the pool cancels never starts, and its
-/// work is dropped unrun - `produced` that the result is written, and `taken`
-/// that the awaiting future moved it out.
-private type struct BlockingCall<F, O> {
-    private job:      BlockingJob;
-    private work:     F;
-    private output:   O;
-    private started:  boolean;
-    private produced: boolean;
-    private taken:    boolean;
-
-    /// Allocate a block holding `work`, its job header prepared with the
-    /// block's vtable and its one reference held by the caller. The vtable's
-    /// entries are this instantiation's `blocking_call_run::<F, O>` and
-    /// `blocking_call_free::<F, O>`, which a pool thread calls through the
-    /// job header without knowing `F` or `O`.
-    private static allocate(work: F) -> mut BlockingCall<F, O>*
-    where F: () -> O {
-        mut alloc: GlobalAllocator = GlobalAllocator::new();
-        mut call: mut BlockingCall<F, O>* = null;
-        match (alloc.allocate(Layout::of::<BlockingCall<F, O>>())) {
-            Result::Ok(raw) => { call = raw.cast::<BlockingCall<F, O>>().as_pointer(); }
-            Result::Err(_)  => { panic("Task::spawn_blocking: allocation failed", intrinsics::location()); }
-        }
-        BlockingJob::initialize(&call.job, blocking_call_run::<F, O>, blocking_call_free::<F, O>);
-        const work_slot: mut F* = &call.work;
-        *work_slot = work;
-        call.started  = false;
-        call.produced = false;
-        call.taken    = false;
-        return call;
-    }
-}
-
-/// `run_fn` for a `BlockingCall`: move the work out of the block, run it,
-/// and store its result through a raw pointer (the slot is uninitialized, so
-/// nothing may drop what it holds). `produced` is set last; the pool
-/// publishes the job's status under its lock after this returns, which
-/// orders every write here before the collecting side's read. A vtable
-/// fn-ptr, so a free function.
-private function blocking_call_run<F, O>(raw: mut u8*) -> void
+/// What `Task::spawn_blocking` spawns: the wait for `work`, which the pool is
+/// handed on the first poll. A task aborted before it ever runs hands in
+/// nothing.
+private async function blocking_result<F, O>(work: F) -> O
 where F: () -> O {
-    const call: mut BlockingCall<F, O>* = raw as mut BlockingCall<F, O>*;
-    call.started = true;
-    const work_slot: F* = &call.work;
-    mut work: F;
-    // The block never drops `work` once `started` is set, so this is the
-    // one owner.
-    unsafe { work = pointer::read(work_slot); }
-    const result: O = work();
-    // The slot holds nothing yet, so the store releases nothing.
-    pointer::write(&call.output, result);
-    call.produced = true;
-}
-
-/// `drop_fn` for a `BlockingCall`: drop the work if no thread started it,
-/// drop a result nobody took, and free the block. Runs on whichever side
-/// releases the block last. A vtable fn-ptr, so a free function.
-private function blocking_call_free<F, O>(raw: mut u8*) -> void {
-    const call: BlockingCall<F, O>* = raw as BlockingCall<F, O>*;
-    if (!call.started) {
-        pointer::drop_in_place::<F>(&call.work);
-    }
-    if (call.produced && !call.taken) {
-        pointer::drop_in_place::<O>(&call.output);
-    }
-    mut alloc: GlobalAllocator = GlobalAllocator::new();
-    alloc.deallocate(NonNull::new(raw), Layout::of::<BlockingCall<F, O>>());
-}
-
-/// The task `Task::spawn_blocking` spawns: its first poll hands the work to
-/// the blocking pool, and it completes with the work's result once a pool
-/// thread has run it. Holding the work until that first poll means a task
-/// aborted before it ever runs submits nothing.
-private type struct BlockingCallFuture<F, O> {
-    private work: Option<F>;                 // until the first poll submits it
-    private call: mut BlockingCall<F, O>*;   // null before that and once the result is taken
-
-    /// Move the result out of the finished block and release this side's
-    /// reference to it.
-    private take_result(mut &this) -> O {
-        const call: mut BlockingCall<F, O>* = this.call;
-        this.call = null;
-        const output_slot: O* = &call.output;
-        mut result: O;
-        // `taken` makes the block's teardown leave the result alone, so this
-        // is its one owner.
-        unsafe { result = pointer::read(output_slot); }
-        call.taken = true;
-        call.job.release();
-        return result;
-    }
-}
-
-implement<F, O> trait Future<O> for struct BlockingCallFuture<F, O> where F: () -> O {
-    poll(mut &this, cx: Context*) -> Poll<O> {
-        if (this.call == null) {
-            if (this.work.is_none()) {
-                panic("Task::spawn_blocking's task polled after it completed", intrinsics::location());
-            }
-            const call: mut BlockingCall<F, O>* = BlockingCall::<F, O>::allocate(this.work.take().unwrap());
-            this.call = call;
-            // Every worker publishes its executor's pool, and this future runs
-            // only on a worker. A pool that is shutting down, or could not
-            // create a thread, refuses the job: then it runs here, slowly, but
-            // to an answer rather than a wait nothing ends.
-            const pool: mut BlockingPool* = BlockingPool::current();
-            if (!pool.submit(&call.job)) {
-                blocking_call_run::<F, O>(call as mut u8*);
-                return Poll::Ready(this.take_result());
-            }
-        }
-        // Arming reads the job's status under the pool's lock, so a result
-        // published between polls is collected now rather than waited for.
-        if (this.call.job.arm(cx.waker()) == JOB_PENDING) {
-            return Poll::Pending;
-        }
-        if (!this.call.produced) {
-            panic("Task::spawn_blocking: the executor shut down before the work ran", intrinsics::location());
-        }
-        return Poll::Ready(this.take_result());
-    }
-}
-
-/// A task dropped before its work finished releases this side's reference;
-/// a pool thread still running the work keeps the block until it is done.
-implement<F, O> trait Drop for struct BlockingCallFuture<F, O> {
-    drop(mut &this) -> void {
-        if (this.call == null) { return; }
-        const call: mut BlockingCall<F, O>* = this.call;
-        this.call = null;
-        call.job.release();
+    match (await blocking::offload::<F, O>(work)) {
+        Option::Some(result) => { return result; }
+        Option::None         => { panic("Task::spawn_blocking: the executor shut down before the work ran", intrinsics::location()); }
     }
 }
 
@@ -1028,13 +901,13 @@ public type struct Executor {
         return Executor::with_threads(thread::available_parallelism());
     }
 
-    /// Create an executor with exactly `n` worker threads (clamped to >= 1 so the
+    /// Create an executor with exactly `threads` worker threads (clamped to >= 1 so the
     /// pool always makes progress) and the default blocking-pool ceiling.
-    public static with_threads(n: u32) -> Executor {
-        return Executor::with_threads_and_blocking(n, BLOCKING_DEFAULT_THREADS);
+    public static with_threads(threads: u32) -> Executor {
+        return Executor::with_threads_and_blocking(threads, BLOCKING_DEFAULT_THREADS);
     }
 
-    /// Create an executor with `n` worker threads and a blocking pool that will
+    /// Create an executor with `threads` worker threads and a blocking pool that will
     /// grow to at most `blocking` threads.
     ///
     /// The two counts size unrelated things and should not be derived from each
@@ -1043,8 +916,8 @@ public type struct Executor {
     /// tracks how many uninterruptible calls are outstanding at once. A program
     /// that offloads more concurrent blocking work than `blocking` allows does
     /// not slow down evenly — the excess queues behind the running jobs.
-    public static with_threads_and_blocking(n: u32, blocking: u32) -> Executor {
-        mut count: u32 = n;
+    public static with_threads_and_blocking(threads: u32, blocking: u32) -> Executor {
+        mut count: u32 = threads;
         if (count == 0) { count = 1; }
         mut alloc: GlobalAllocator = GlobalAllocator::new();
         mut inner: mut ExecInner* = null;
@@ -1068,18 +941,18 @@ public type struct Executor {
         return Executor { inner: inner, workers: workers };
     }
 
-    /// Spawn `fut` and return a handle to its `Output`. Workers begin driving it immediately, on threads of their own, so the future
+    /// Spawn `future` and return a handle to its `Output`. Workers begin driving it immediately, on threads of their own, so the future
     /// and its output are `Send`: a future that holds an `Rc` or a lock's guard across an `await` is refused.
-    public spawn<F, O>(mut &this, fut: F) -> JoinHandle<O>
+    public spawn<F, O>(mut &this, future: F) -> JoinHandle<O>
     where F: Future<O> + Send, O: Send {
-        return this.inner.spawn::<F, O>(fut);
+        return this.inner.spawn::<F, O>(future);
     }
 
-    /// Spawn `fut` as fire-and-forget: it runs to completion and its result is
-    /// discarded. Sugar for `spawn(fut).detach()`.
-    public spawn_detached<F, O>(mut &this, fut: F) -> void
+    /// Spawn `future` as fire-and-forget: it runs to completion and its result is
+    /// discarded. Sugar for `spawn(future).detach()`.
+    public spawn_detached<F, O>(mut &this, future: F) -> void
     where F: Future<O> + Send, O: Send {
-        mut h: JoinHandle<O> = this.inner.spawn::<F, O>(fut);
+        mut h: JoinHandle<O> = this.inner.spawn::<F, O>(future);
         h.detach();
     }
 

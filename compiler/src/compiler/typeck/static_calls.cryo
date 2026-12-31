@@ -37,7 +37,7 @@ import compiler::types::{
 import compiler::names::{ DefId, DefKind, LangItem, ResBase, SymbolStr };
 import compiler::typeck::{
     BodyChecker, BoundedArgument, CalledFunction, ConstantReading, GenericFunction, HeldSuffix, InstanceParts, MethodCandidate, MethodHeads, MethodRules, MissingMethod, NamedMethods, OfferedMethod, OwnerUse, SignatureRules,
-    AliasUse, TraitMethod, TypeArguments, WrittenCall, WrittenConstant,
+    AliasUse, TraitAnswer, TraitMethod, TypeArguments, WrittenCall, WrittenConstant,
 };
 import std::collections::string::{ String };
 import std::fmt;
@@ -100,11 +100,18 @@ type struct PathCall {
     is_by_head(&this) -> boolean { return this.required.is_valid() && this.receiver.is_none(); }
 }
 
-/// The receiver of a call of the method `method`, of which a value of type
-/// `expected` is expected.
+/// What takes a value and gives another: the call of its method of a name, or
+/// the `?` after it.
+type enum UsedBy {
+    Method(SymbolStr);
+    Attempt;
+}
+
+/// The value `receiver` that a method call or a `?` is of, from which a value of
+/// type `expected` is expected.
 type struct ReceiverUse {
     receiver: HirExpressionId;
-    method:   SymbolStr;
+    by:       UsedBy;
     expected: TypeRef;
 }
 
@@ -194,7 +201,7 @@ implement struct BodyChecker {
                         if (!template.defaults[i].is_valid()) { return Option::None; }
                     }
                     for (mut i: i64 = 0; i < path.arguments.length(); i++) {
-                        const written: TypeRef = this.written_argument(path.arguments[i]);
+                        const written: TypeRef = this.written_argument(path.arguments[i], template, i);
                         if (!written.is_valid() && !this.is_inferred(path.arguments[i])) { return Option::None; }
                         owner.written.values.push(written);
                     }
@@ -211,7 +218,7 @@ implement struct BodyChecker {
         }
         if (!owner.value.is_valid()) { return Option::None; }
         owner.declared = this.method_owner(owner.value);
-        // It has what implementations give its shape.
+        // Nothing declares such a type: it has what implementations give its shape.
         return if (owner.declared.is_valid() || this.is_undeclared(owner.value)) { Option::Some(owner) } else { Option::None };
     }
 
@@ -262,7 +269,7 @@ implement struct BodyChecker {
             }
             ResBase::Def(_)          => {
                 const named: TypeRef = this.declared_by(path);
-                named.is_valid() && this.ctx.type_arena.kind_of(named) != TypeKind::Trait && !this.is_tuple(named) && !this.method_owner(named).is_valid()
+                named.is_valid() && this.ctx.type_arena.kind_of(named) != TypeKind::Trait && !this.is_unnamed(named) && !this.method_owner(named).is_valid()
             }
             _                        => { false }
         };
@@ -978,12 +985,47 @@ implement struct BodyChecker {
         mut expected: TypeRef = call.expected;
         for (mut i: i64 = 0; i < this.receivers_used.length() && !call.expected.is_valid(); i++) {
             if (this.receivers_used[i].receiver != call.id) { continue; }
-            given = this.result_on(this.checker.behind_indirections(method.result), this.receivers_used[i].method);
+            given = this.given_by(&this.receivers_used[i].by, method.result);
             expected = this.receivers_used[i].expected;
         }
         if (!given.is_valid() || !expected.is_valid()) { return Option::None; }
         if (!this.is_open && this.ctx.type_arena.contains_generic_param(expected)) { return Option::None; }
         return Option::Some(ResultUse { given: given, expected: expected });
+    }
+
+    /// What `by` gives of a value of type `value`; invalid where that is not
+    /// known.
+    private given_by(&this, by: &UsedBy, value: TypeRef) -> TypeRef {
+        const used: TypeRef = this.checker.behind_indirections(value);
+        match (by) {
+            UsedBy::Method(name) => { return this.result_on(used, name); }
+            UsedBy::Attempt      => {
+                match (this.method_of_item(LangItem::TryBranch, used, &[], &[], &[])) {
+                    TraitAnswer::Method(branch) => { return this.goes_on_with(&branch); }
+                    _                           => { return TypeRef::invalid(); }
+                }
+            }
+        }
+    }
+
+    /// The type expected of the call `id` of `function_`: `expected`, or where
+    /// that says none and the call is the receiver of a method call or of a
+    /// `?`, the one from which that gives what is expected of it.
+    expected_of_call(&this, id: HirExpressionId, function_: &GenericFunction, expected: TypeRef) -> TypeRef {
+        if (expected.is_valid()) { return expected; }
+        const arena: mut TypeArena* = this.ctx.type_arena;
+        for (mut i: i64 = 0; i < this.receivers_used.length(); i++) {
+            const used: &ReceiverUse = &this.receivers_used[i];
+            if (used.receiver != id || (!this.is_open && arena.contains_generic_param(used.expected))) { continue; }
+            const given: TypeRef = this.given_by(&used.by, function_.result);
+            mut variables: [TypeRef] = [];
+            variables.append(&function_.variables);
+            mut bound: InferCtx = InferCtx::for_template(arena, variables);
+            if (!given.is_valid() || !bound.unify(given, used.expected)) { return TypeRef::invalid(); }
+            const meant: TypeRef = this.with_arguments(function_, &bound.bindings).resolved(function_.result);
+            return if (this.is_open || !arena.contains_generic_param(meant)) { meant } else { TypeRef::invalid() };
+        }
+        return TypeRef::invalid();
     }
 
     /// What the one method `name` of the generic type that `value` is an

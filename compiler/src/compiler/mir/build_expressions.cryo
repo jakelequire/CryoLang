@@ -13,7 +13,7 @@ import compiler::mir::{
     ScheduledKind,
 };
 import compiler::names::{ IntrinsicKind };
-import compiler::types::{ RefMutability, StaticBlockId, Type, TypeKind, TypeRef };
+import compiler::types::{ ArrayType, RefMutability, StaticBlockId, Type, TypeKind, TypeRef };
 
 implement struct MirBuilder {
     // ---- Values ----
@@ -160,6 +160,7 @@ implement struct MirBuilder {
             match (&node.kind) {
                 ThirExpressionKind::Literal(literal) => { return this.literal(&literal, this.value_type(id)); }
                 ThirExpressionKind::Function(used)   => { return this.constant(MirConstantValue::Function(this.function_of(&used)), this.value_type(id)); }
+                ThirExpressionKind::TypeConstant(held) => { return this.constant(MirConstantValue::Argument(held), this.value_type(id)); }
                 ThirExpressionKind::Lambda(nested)   => { return this.constant(MirConstantValue::Lambda(nested), this.value_type(id)); }
                 ThirExpressionKind::Copy(source) => {
                     const place: MirPlace = this.place(source, false);
@@ -241,7 +242,7 @@ implement struct MirBuilder {
             ThirExpressionKind::Grown(fixed)          => { this.grown_array(fixed, this.value_type(id)) }
             ThirExpressionKind::Repeat(repeat)        => {
                 match (repeat.count) {
-                    RepeatCount::Fixed(_) if (this.arena.kind_of(this.value_type(id)) == TypeKind::Array) => {
+                    _ if (this.arena.kind_of(this.value_type(id)) == TypeKind::Array) => {
                         MirRvalue::Repeat(this.operand(repeat.value, false))
                     }
                     RepeatCount::Fixed(count)    => {
@@ -405,7 +406,7 @@ implement struct MirBuilder {
             ThirExpressionKind::Index(array, index) => {
                 const base: MirPlace = this.place(array, stable || this.has_effect(index));
                 const position: MirOperand = this.operand(index, false);
-                this.element(base, position, index, this.arena.lookup(this.type_of(array)).as_array().size as u64)
+                this.element(base, position, index, this.type_of(array))
             }
             ThirExpressionKind::Dereference(address, _) => { this.dereference(address, stable) }
             _                                       => { MirPlace::of(this.held_until(id, this.last_scope(id))) }
@@ -471,21 +472,22 @@ implement struct MirBuilder {
         return true;
     }
 
-    /// The element of the array `base`, of `length` elements, at the value
+    /// The element of `base`, an array of type `array`, at the value
     /// `position` of the expression `index`.
-    element(mut &this, base: MirPlace, position: MirOperand, index: ExpressionId, length: u64) -> MirPlace {
+    element(mut &this, base: MirPlace, position: MirOperand, index: ExpressionId, array: TypeRef) -> MirPlace {
         const wide: TypeRef = this.arena.get_u64();
+        const written: ArrayType* = this.arena.lookup(array).as_array();
         match (&position) {
             MirOperand::Constant(constant) => {
                 match (constant.value) {
-                    MirConstantValue::Integer(number) if (number.bits() < length as u128) => { return base.then(MirProjection::ConstantIndex(number.bits() as u64)); }
+                    MirConstantValue::Integer(number) if (!written.is_open() && number.bits() < written.size as u128) => { return base.then(MirProjection::ConstantIndex(number.bits() as u64)); }
                     _ => { }
                 }
             }
             _ => { }
         }
         const at: MirOperand = this.unsigned(position, this.type_of(index));
-        const limit: MirOperand = this.integer(length as u128, wide);
+        const limit: MirOperand = this.array_length(array, wide);
         const inside: MirOperand = this.computed(this.arena.get_bool(), MirRvalue::Binary(BinaryOperation::Less, at.same(), limit.same()));
         this.check(inside, true, MirCheck::Bounds(at.same(), limit));
         const local: MirLocalId = match (at.place()) {

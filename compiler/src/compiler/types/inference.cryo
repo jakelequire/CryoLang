@@ -13,7 +13,7 @@ namespace compiler::types::inference;
 
 import compiler::ast::{ ObjectForm };
 import compiler::types::{
-    ArrayType, FunctionType, InstantiatedType, ObjectType, PointerType, ReferenceType, TupleType, Type, TypeArena, TypeKind, TypeRef, TypeSubstitution,
+    ArrayType, AssocProjectionType, FunctionType, InstantiatedType, ObjectType, PointerType, ReferenceType, TupleType, Type, TypeArena, TypeKind, TypeRef, TypeSubstitution,
 };
 
 /// The type arguments a path says for the generic type it begins with.
@@ -142,6 +142,13 @@ type struct InferCtx {
         return -1;
     }
 
+    /// What each parameter that is bound stands for.
+    known(&this) -> TypeSubstitution {
+        mut known: TypeSubstitution = TypeSubstitution::empty();
+        for (mut i: i64 = 0; i < this.params.length(); i++) { if (this.bindings[i].is_valid()) { known.add(this.params[i], this.bindings[i]); } }
+        return known;
+    }
+
     /// Bind an as-yet-unsolved slot to a concrete type discovered OUTSIDE the
     /// structural unifier - e.g. bound-directed associated-type projection,
     /// where a param appears only in a where-bound and is a functional
@@ -202,6 +209,21 @@ type struct InferCtx {
             }
             this.bindings[idx] = actual;
             return true;
+        }
+
+        // One member of one type at arguments of its own: `S::Row<T>` is
+        // `S::Row<i64>` where `T` is `i64`.
+        if (ft.kind == TypeKind::AssocProjection && at.kind == TypeKind::AssocProjection) {
+            const wanted: AssocProjectionType* = ft.as_assoc_projection();
+            const given: AssocProjectionType* = at.as_assoc_projection();
+            if (wanted.owning_trait == given.owning_trait && wanted.slot == given.slot && this.arena.has_own_parameters(wanted)
+                && wanted.method_args.length() == given.method_args.length() && (wanted.base == given.base || this.unify(wanted.base, given.base))) {
+                mut matched: boolean = true;
+                for (mut i: i64 = 0; i < wanted.method_args.length(); i++) {
+                    if (wanted.method_args[i] != given.method_args[i] && !this.unify(wanted.method_args[i], given.method_args[i])) { matched = false; }
+                }
+                return matched;
+            }
         }
 
         // Reference: tolerate mismatched ref-ness. `&T` vs `&T` peels both;
@@ -294,8 +316,11 @@ type struct InferCtx {
         if (ft.kind == TypeKind::Array && at.kind == TypeKind::Array) {
             const fa: ArrayType* = ft.as_array();
             const aa: ArrayType* = at.as_array();
-            if (fa.size != aa.size) { return false; }
-            return this.unify(fa.element, aa.element);
+            if (!fa.is_open()) { return fa.size == aa.size && fa.length == aa.length && this.unify(fa.element, aa.element); }
+            // `[T; N]` binds `N` to the length too.
+            const length: TypeRef = this.arena.length_of(aa, this.arena.constant_held(fa.length));
+            const is_matched: boolean = this.unify(fa.length, length);
+            return this.unify(fa.element, aa.element) && is_matched;
         }
         if (ft.kind == TypeKind::Tuple && at.kind == TypeKind::Tuple) {
             const ftup: TupleType* = ft.as_tuple();

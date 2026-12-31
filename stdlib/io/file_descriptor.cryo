@@ -19,13 +19,15 @@ import std::core::slice::{ Slice };
 import std::io::error::{ IoError, IoErrorKind };
 import std::io::traits::{ Read };
 import std::ffi::libc;
+import std::core::cmp::{ min };
+import std::sys::syscall;
 
 /// `read(2)` wrapper: retries on `EINTR`, maps every other failure
 /// through `IoError::from_errno`. Returns the number of bytes
 /// actually read into the front of `buffer`; zero means EOF.
-public function read_file_descriptor(fd: i32, buffer: mut &Slice<u8>) -> Result<i64, IoError> {
+public function read_file_descriptor(file_descriptor: i32, buffer: mut &Slice<u8>) -> Result<i64, IoError> {
     loop {
-        const n: i64 = libc::read(fd, buffer.as_mutable_pointer(), buffer.length() as u64);
+        const n: i64 = libc::read(file_descriptor, buffer.as_mutable_pointer(), buffer.length() as u64);
         if (n >= 0) { return Result::Ok(n); }
         const err: IoError = IoError::from_errno(libc::errno());
         match (err.kind) {
@@ -39,9 +41,9 @@ public function read_file_descriptor(fd: i32, buffer: mut &Slice<u8>) -> Result<
 /// Returns the number of bytes actually written; short writes are
 /// normal on slow sinks; callers who need all bytes written use
 /// `Write::write_all`.
-public function write_file_descriptor(fd: i32, bytes: &Slice<u8>) -> Result<i64, IoError> {
+public function write_file_descriptor(file_descriptor: i32, bytes: &Slice<u8>) -> Result<i64, IoError> {
     loop {
-        const n: i64 = libc::write(fd, bytes.as_pointer(), bytes.length() as u64);
+        const n: i64 = libc::write(file_descriptor, bytes.as_pointer(), bytes.length() as u64);
         if (n >= 0) { return Result::Ok(n); }
         const err: IoError = IoError::from_errno(libc::errno());
         match (err.kind) {
@@ -51,22 +53,77 @@ public function write_file_descriptor(fd: i32, bytes: &Slice<u8>) -> Result<i64,
     }
 }
 
+/// Write to a pipe as `write_file_descriptor` does, failing with `BrokenPipe`
+/// where nobody reads it any more. Such a write raises SIGPIPE, whose default
+/// action ends the process, so it is made with SIGPIPE blocked in this thread, and
+/// the one it left pending is taken off again before the thread's own mask
+/// returns - unless one was pending before, which is left for its owner.
+![target(unix)]
+internal function write_pipe(file_descriptor: i32, bytes: &Slice<u8>) -> Result<i64, IoError> {
+    mut pipe_signal: [u8; 128] = [0; 128];
+    mut previous_mask: [u8; 128] = [0; 128];
+    mut pending: [u8; 128] = [0; 128];
+    libc::sigemptyset(&pipe_signal[0]);
+    libc::sigaddset(&pipe_signal[0], libc::SIGPIPE);
+    libc::pthread_sigmask(libc::SigprocmaskHow::SIG_BLOCK, &pipe_signal[0], &previous_mask[0]);
+    libc::sigemptyset(&pending[0]);
+    libc::sigpending(&pending[0]);
+    const already_pending: boolean = libc::sigismember(&pending[0], libc::SIGPIPE) == 1;
+    const written: Result<i64, IoError> = write_file_descriptor(file_descriptor, bytes);
+    if (!already_pending) {
+        libc::sigpending(&pending[0]);
+        if (libc::sigismember(&pending[0], libc::SIGPIPE) == 1) {
+            mut taken: i32 = 0;
+            libc::sigwait(&pipe_signal[0], &taken);
+        }
+    }
+    libc::pthread_sigmask(libc::SigprocmaskHow::SIG_SETMASK, &previous_mask[0], null);
+    return written;
+}
+/// Write to a pipe, failing with `BrokenPipe` where nobody reads it any more. The
+/// write goes to the pipe's own HANDLE, so that is the error reported; the C
+/// runtime's `_write` folds it into a generic `errno`.
+![target(windows)]
+internal function write_pipe(file_descriptor: i32, bytes: &Slice<u8>) -> Result<i64, IoError> {
+    const handle: i64 = libc::_get_osfhandle(file_descriptor);
+    if (handle == -1) {
+        return Result::Err(IoError::from_errno(libc::errno()));
+    }
+    const length: u32 = min(bytes.length(), 0x7FFFFFFF) as u32;
+    mut written: u32 = 0;
+    if (syscall::WriteFile(handle as u8*, bytes.as_pointer(), length, &written, null) == 0) {
+        return Result::Err(IoError::last_os_error());
+    }
+    return Result::Ok(written as i64);
+}
+
+/// End the reads of a pipe that other threads are in: each fails. POSIX pipes are
+/// read once the system says that they are ready, so no read of one is waiting.
+![target(unix)]
+internal function end_reads(file_descriptor: i32) -> void { }
+/// End the reads of a pipe that other threads are in: each fails.
+![target(windows)]
+internal function end_reads(file_descriptor: i32) -> void {
+    const handle: i64 = libc::_get_osfhandle(file_descriptor);
+    if (handle != -1) { syscall::CancelIoEx(handle as u8*, null); }
+}
+
 /// `close(2)` wrapper. Swallows the return value because nothing
 /// sensible can be done with a close failure; the fd is gone from
 /// the process's perspective either way.
-public function close_file_descriptor(fd: i32) -> void {
-    libc::close(fd);
+public function close_file_descriptor(file_descriptor: i32) -> void {
+    libc::close(file_descriptor);
 }
 
-/// Turn `fd`'s non-blocking mode on or off, keeping its other
+/// Turn `file_descriptor`'s non-blocking mode on or off, keeping its other
 /// file-status flags.  In non-blocking mode a read with nothing
 /// available fails with `WouldBlock` instead of sleeping the thread.
 ![target(unix)]
-public function set_nonblocking(fd: i32, on: boolean) -> Result<(), IoError> {
-    const flags: i32 = libc::fcntl(fd, libc::F_GETFL, 0 as i64);
+public function set_nonblocking(file_descriptor: i32, enabled: boolean) -> Result<(), IoError> {
+    const flags: i32 = libc::fcntl(file_descriptor, libc::F_GETFL, 0 as i64);
     if (flags < 0) { return Result::Err(IoError::last_os_error()); }
-    const next: i32 = if (on) { flags | libc::O_NONBLOCK } else { flags & ~libc::O_NONBLOCK };
-    if (libc::fcntl(fd, libc::F_SETFL, next as i64) < 0) {
+    const next: i32 = if (enabled) { flags | libc::O_NONBLOCK } else { flags & ~libc::O_NONBLOCK };
+    if (libc::fcntl(file_descriptor, libc::F_SETFL, next as i64) < 0) {
         return Result::Err(IoError::last_os_error());
     }
     return Result::Ok(());
@@ -75,7 +132,7 @@ public function set_nonblocking(fd: i32, on: boolean) -> Result<(), IoError> {
 /// A C runtime descriptor on Windows has no non-blocking mode: the
 /// request fails with `Unsupported`, and the descriptor keeps blocking.
 ![target(windows)]
-public function set_nonblocking(fd: i32, on: boolean) -> Result<(), IoError> {
+public function set_nonblocking(file_descriptor: i32, enabled: boolean) -> Result<(), IoError> {
     return Result::Err(IoError::new(IoErrorKind::Unsupported, 0));
 }
 
@@ -88,10 +145,10 @@ private:
     fd: i32;
 
 public:
-    /// Read `fd` without taking it over.  The caller keeps `fd` open for
+    /// Read `file_descriptor` without taking it over.  The caller keeps `file_descriptor` open for
     /// as long as this value reads it.
-    static new(fd: i32) -> BorrowedFileDescriptor {
-        return BorrowedFileDescriptor { fd: fd };
+    static new(file_descriptor: i32) -> BorrowedFileDescriptor {
+        return BorrowedFileDescriptor { fd: file_descriptor };
     }
 }
 

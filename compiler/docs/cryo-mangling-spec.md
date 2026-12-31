@@ -56,7 +56,8 @@ TypeList    = Type { "_" Type } ;
 Type        = Prim
             | "P" Type                                         (* pointer    *)
             | "R" Type                                         (* reference  *)
-            | "A" Type                                         (* array/slice*)
+            | "A$L" Length "$G" Type                           (* fixed array *)
+            | "K" Prim ( "$L" | "$Ln" ) Length "$G"            (* a constant, as a type argument *)
             | "F$L" ParamList "$G" Type                        (* function   *)
             | "N$L" Path [ "$L" TypeList "$G" ] "$G" ;         (* named [generic] type *)
 
@@ -98,6 +99,7 @@ Type-position prefixes (a single leading letter, never preceded by `$`):
 | `A`    | Fixed array - `A$L` len `$G` + element |
 | `N`    | Named type - `N$L` Path [args] `$G`    |
 | `F`    | Function type - `F$L` params `$G` ret  |
+| `K`    | Constant argument - `K` type `$L` value `$G` |
 
 The structural return marker `$R` is always preceded by `$`; the reference prefix `R`
 never is. They are not confusable.
@@ -272,6 +274,7 @@ with `s` (`i16`). Additional rules:
 | Named type           | `N$L` Path `$G`                         | `Math::Vec2` -> `N$L4Math.4Vec2$G`|
 | Generic instance     | `N$L` Path `$L` args `$G$G`             | `Pair<int>` -> `N$L4Pair$Li$G$G`  |
 | Optional `T?`        | `N$L8Optional$L` T `$G$G`               | `int?` -> `N$L8Optional$Li$G$G`   |
+| Constant argument `N`| `K` type `$L` value `$G`                | `Grid<4>` -> `N$L4Grid$LKl$L4$G$G$G` |
 | Tuple `(T0, T1, ...)`  | `N$L5Tuple$L` T0 `_` T1 ... `$G$G`        | `(i32, i32)` -> `N$L5Tuple$Li_i$G$G` |
 | Volatile place `volatile T` | `N$L8Volatile$L` T `$G$G`        | `volatile u32*` -> `PN$L8Volatile$Lj$G$G` |
 | Function `fn(...)->R`  | `F$L` params `$G` R                     | `fn(int,int)->int` -> `F$Li_i$Gi` |
@@ -289,6 +292,10 @@ Notes:
   is part of the mangling, so `[int; 4]` and `[int; 8]` are distinct symbols.
   The length is written before the element, so a nested fixed array writes its
   outer length first: `[[u64; 2]; 3]` -> `A$L3$GA$L2$Gm`.
+- A constant given to a constant parameter (`const N: i64`) is an argument like a
+  type: the code of its type, then its value in decimal digits. A value below
+  zero has an `n` before its magnitude, `Offset<-1>` -> `N$L6Offset$LKl$Ln1$G$G$G`.
+  A `boolean` is 0 or 1 and a `char` the number of its character.
 - `Optional`, tuples and volatile places are encoded as named generics over the
   reserved names `Optional`, `Tuple` and `Volatile`, so distinct element shapes never share a symbol.
   A trait object is encoded the same way, over one reserved name per form,
