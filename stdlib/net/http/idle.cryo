@@ -1,0 +1,125 @@
+///! The connections a `Client` keeps after a response, for its next request to the
+///! same server: that one waits for no connection and no TLS handshake.
+
+namespace std::net::http::idle;
+
+import std::core::option::{ Option };
+import std::core::result::{ Result };
+import std::collections::array::{ Array };
+import std::collections::str::{ Str };
+import std::collections::string::{ String };
+import std::io::buffered::{ BufferedStream };
+import std::io::error::{ IoError };
+import std::net::http::request::{ Request };
+import std::net::http::response::{ Response };
+import std::net::http2::connection::{ Http2Connection };
+import std::net::socket::tcp::{ TcpStream };
+import std::net::tls::stream::{ TlsStream };
+import std::sync::mutex::{ Mutex };
+import std::time::clock::{ Instant };
+import std::time::duration::{ Duration };
+
+/// How long a connection is kept with nothing sent on it. Servers and what is
+/// between here and them drop one without a word after some minutes.
+private const IDLE_SECONDS: u64 = 60;
+
+/// A connection to a server, by how it is spoken to.
+internal type enum ClientConnection {
+    Http1(BufferedStream<TcpStream>);
+    Http1OverTls(BufferedStream<TlsStream>);
+    Http2(Http2Connection<TcpStream>);
+    Http2OverTls(Http2Connection<TlsStream>);
+}
+
+implement enum ClientConnection {
+    /// Send `request` to `authority` and read its response, given with the
+    /// connection where that takes another request. `keeps` is whether this side
+    /// means to send one.
+    internal static async exchange(connection: ClientConnection, request: Request, authority: String, keeps: boolean)
+        -> Result<(Response, Option<ClientConnection>), IoError> {
+        mut own: ClientConnection = connection;
+        match (own) {
+            ClientConnection::Http1(mut stream) => {
+                const (response, is_kept) = (await stream.exchange(request, keeps))?;
+                return Result::Ok((response, if (is_kept) { Option::Some(ClientConnection::Http1(stream)) } else { Option::None }));
+            }
+            ClientConnection::Http1OverTls(mut stream) => {
+                const (response, is_kept) = (await stream.exchange(request, keeps))?;
+                return Result::Ok((response, if (is_kept) { Option::Some(ClientConnection::Http1OverTls(stream)) } else { Option::None }));
+            }
+            ClientConnection::Http2(mut stream) => {
+                const response: Response = (await stream.request(request, "http", authority.as_str()))?;
+                return Result::Ok((response, if (keeps && stream.takes_requests()) { Option::Some(ClientConnection::Http2(stream)) } else { Option::None }));
+            }
+            ClientConnection::Http2OverTls(mut stream) => {
+                const response: Response = (await stream.request(request, "https", authority.as_str()))?;
+                return Result::Ok((response, if (keeps && stream.takes_requests()) { Option::Some(ClientConnection::Http2OverTls(stream)) } else { Option::None }));
+            }
+        }
+    }
+
+    /// Whether the peer has the connection open still, as far as is known here. An
+    /// HTTP/1.1 server says nothing between requests, so what has arrived ends the
+    /// connection; one of HTTP/2 may have sent a `PING` or its settings.
+    is_open(mut &this) -> boolean {
+        return match (this) {
+            ClientConnection::Http1(stream)        => { stream.transport().is_open(false) }
+            ClientConnection::Http1OverTls(stream) => { stream.transport().is_open(false) }
+            ClientConnection::Http2(stream)        => { stream.connection().transport().is_open(true) }
+            ClientConnection::Http2OverTls(stream) => { stream.connection().transport().is_open(true) }
+        };
+    }
+}
+
+private type struct IdleConnection {
+    /// The scheme, host and port it is to.
+    origin:     String;
+    since:      Instant;
+    connection: ClientConnection;
+}
+
+/// The connections a client keeps, `limit` of them at most.
+internal type struct IdleConnections {
+    limit:        i64;
+    /// The one that is idle longest first.
+    private held: Mutex<[IdleConnection]>;
+
+    internal static new(limit: i64) -> IdleConnections {
+        return IdleConnections { limit: if (limit < 0) { 0 } else { limit }, held: Mutex::<[IdleConnection]>::new([]) };
+    }
+
+    /// The connection to `origin` that was used last and is open still. Those found
+    /// closed, or kept too long, are closed here.
+    internal take(&this, origin: Str) -> Option<ClientConnection> {
+        loop {
+            const { origin: _, since, connection: found }: IdleConnection = this.last_to(origin)?;
+            mut connection: ClientConnection = found;
+            if (since.elapsed() < Duration::from_seconds(IDLE_SECONDS) && connection.is_open()) { return Option::Some(connection); }
+        }
+    }
+
+    private last_to(&this, origin: Str) -> Option<IdleConnection> {
+        mut guard = this.held.lock();
+        const held: mut &[IdleConnection] = &*guard.as_mutable_pointer();
+        for (mut i: i64 = held.length() - 1; i >= 0; i--) {
+            if (held[i].origin.as_str() == origin) { return Option::Some(held.remove(i)); }
+        }
+        return Option::None;
+    }
+
+    /// Keep `connection`, which is to `origin`. The one that is idle longest is
+    /// closed where there are as many as may be, and so is each kept too long.
+    internal put(&this, origin: String, connection: ClientConnection) -> void {
+        if (this.limit == 0) { return; }
+        // Closed once the lock is given back.
+        mut closed: [IdleConnection] = [];
+        {
+            mut guard = this.held.lock();
+            const held: mut &[IdleConnection] = &*guard.as_mutable_pointer();
+            while (!held.is_empty() && (held.length() >= this.limit || held[0].since.elapsed() >= Duration::from_seconds(IDLE_SECONDS))) {
+                closed.push(held.remove(0));
+            }
+            held.push(IdleConnection { origin: origin, since: Instant::now(), connection: connection });
+        }
+    }
+}

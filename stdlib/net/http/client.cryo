@@ -1,4 +1,4 @@
-///! HTTP client: one request per connection, by URL, over plain TCP or TLS.
+///! HTTP client: requests by URL, over plain TCP or TLS.
 ///!
 ///! `Client` takes the URL apart itself: the scheme picks plain TCP (`http`)
 ///! or TLS with certificate and hostname verification (`https`), the host is
@@ -6,7 +6,14 @@
 ///! included - is tried in turn until one connects, and the request carries a
 ///! `Host` header naming the port whenever it is not the scheme's default.
 ///!
-///! Each request opens a fresh connection and closes it after the response.
+///! A connection is kept after its response, and the next request to the same
+///! scheme, host and port goes over it, which saves the connection and the TLS
+///! handshake. `with_idle_connections` says how many are kept while nothing is sent
+///! on them, `DEFAULT_IDLE_CONNECTIONS` (8) by default; one that is idle for a
+///! minute is not used again, and dropping the client closes them all. Where the
+///! server closed a kept connection as the request was sent, a request that may be
+///! sent twice (all but `POST` and `PATCH`) is sent once more on a new one.
+///!
 ///! A client built `with_http2()` offers HTTP/2 by ALPN on `https` and uses it
 ///! when the server accepts; on plain `http` it speaks HTTP/2 from the first
 ///! byte, which only a server known to accept HTTP/2 without negotiation
@@ -43,7 +50,6 @@ import std::core::option::{ Option };
 import std::core::result::{ Result };
 import std::core::slice::{ Slice };
 import std::io::error::{ IoError, IoErrorKind };
-import std::io::traits::{ AsyncTransport };
 import std::io::buffered::{ BufferedStream };
 import std::collections::array::{ Array };
 import std::collections::str::{ Str };
@@ -60,8 +66,8 @@ import std::net::http::method::{ Method };
 import std::net::http::request::{ Request };
 import std::net::http::response::{ Response };
 import std::net::http::connection;
-import std::net::http2::connection::{ Http2Connection };
-import std::net::http2::client::{ connect };
+import std::net::http::idle::{ ClientConnection, IdleConnections };
+import std::net::http2;
 import std::future::poll;
 import std::future::waker;
 import std::future::traits::{ Future };
@@ -74,15 +80,20 @@ import std::time::duration::{ Duration };
 /// site that loads in a browser does not stop a client short of it.
 public const DEFAULT_REDIRECT_LIMIT: i64 = 20;
 
+/// How many connections a new `Client` keeps while nothing is sent on them.
+public const DEFAULT_IDLE_CONNECTIONS: i64 = 8;
+
 /// An HTTP client: a TLS configuration, whether to speak HTTP/2, an optional
-/// timeout for each request and a redirect limit. Every request opens its
-/// own connection and closes it after the response; the module note
-/// describes how a URL is resolved, connected and redirected.
+/// timeout for each request, a redirect limit and the connections it keeps
+/// between requests. One client serves several tasks at once, so a program needs
+/// one, and one that is made for each request has no connection to use again. The
+/// module note describes how a URL is resolved, connected and redirected.
 public type struct Client {
     private connector: TlsConnector;
     private http2: boolean;
     private timeout: Option<Duration>;
     private redirect_limit: i64;
+    private idle: IdleConnections;
 
     /// A client that verifies certificates against the system trust store,
     /// speaks HTTP/1.1, has no timeout and follows up to
@@ -94,7 +105,8 @@ public type struct Client {
             connector: connector,
             http2: false,
             timeout: Option::None,
-            redirect_limit: DEFAULT_REDIRECT_LIMIT
+            redirect_limit: DEFAULT_REDIRECT_LIMIT,
+            idle: IdleConnections::new(DEFAULT_IDLE_CONNECTIONS)
         });
     }
 
@@ -105,7 +117,8 @@ public type struct Client {
             connector: this.connector.with_alpn_http2(),
             http2: true,
             timeout: this.timeout,
-            redirect_limit: this.redirect_limit
+            redirect_limit: this.redirect_limit,
+            idle: IdleConnections::new(this.idle.limit)
         };
     }
 
@@ -125,6 +138,14 @@ public type struct Client {
         return this;
     }
 
+    /// Keep at most `count` connections while nothing is sent on them, to all
+    /// servers together: where there are more, the one that is idle longest is
+    /// closed. 0 closes each after its response, and tells the server so. Fluent.
+    public with_idle_connections(mut this, count: i64) -> Client {
+        this.idle = IdleConnections::new(count);
+        return this;
+    }
+
     /// Skip certificate and hostname verification. For self-signed or
     /// out-of-band-pinned servers only - never for the open web. Fluent.
     public danger_accept_invalid_certificates(this) -> Client {
@@ -132,7 +153,8 @@ public type struct Client {
             connector: this.connector.danger_accept_invalid_certificates(),
             http2: this.http2,
             timeout: this.timeout,
-            redirect_limit: this.redirect_limit
+            redirect_limit: this.redirect_limit,
+            idle: IdleConnections::new(this.idle.limit)
         };
     }
 
@@ -214,37 +236,71 @@ public type struct Client {
         }
     }
 
-    /// One request and its response on a fresh connection to `url`, every
-    /// step of it bounded by the deadline of a request that started at
+    /// One request and its response, on a kept connection to `url` or on a new one,
+    /// every step of it bounded by the deadline of a request that started at
     /// `started`.
-    private async exchange(&this, url: Url, request: Request, started: Instant)
-        -> Result<Response, IoError> {
+    private async exchange(&this, url: Url, request: Request, started: Instant) -> Result<Response, IoError> {
         mut outgoing: Request = request;
         const authority: String = url.authority();
         outgoing.headers.insert(Str::new("Host"), authority.as_str());
-        const secure: boolean = url.scheme.equals_case_insensitive("https");
-        if (!secure && !url.scheme.equals_case_insensitive("http")) {
+        const is_secure: boolean = url.scheme.equals_case_insensitive("https");
+        if (!is_secure && !url.scheme.equals_case_insensitive("http")) {
             return Result::Err(IoError::new(IoErrorKind::Unsupported, 0));
         }
-        const tcp: TcpStream = (await within(this.deadline(started), dial(url.host, url.port)))?;
-        if (!secure) {
-            if (this.http2) {
-                return await within(this.deadline(started),
-                    exchange_http2(tcp, outgoing, Str::new("http"), authority.as_str()));
+        const origin: String = f"{if (is_secure) { "https" } else { "http" }}://{url.host}:{url.port}".to_ascii_lowercase();
+        match (this.idle.take(origin.as_str())) {
+            Option::Some(kept) => {
+                const again: Option<Request> = if (outgoing.method.is_idempotent()) { Option::Some(outgoing.clone()) } else { Option::None };
+                match ((await this.send_on(kept, outgoing, authority.clone(), origin.clone(), started), again)) {
+                    // The server closed it when nothing had been sent for long enough,
+                    // which is known here only now.
+                    (Result::Err(error), Option::Some(same)) if (ends_connection(error.kind)) => { outgoing = same; }
+                    (outcome, _)                                                              => { return outcome; }
+                }
             }
-            return await within(this.deadline(started), exchange_http1(tcp, outgoing));
+            Option::None => { }
+        }
+        const connection: ClientConnection = (await this.connect(url, is_secure, started))?;
+        return await this.send_on(connection, outgoing, authority, origin, started);
+    }
+
+    /// Send `request` on `connection`, and keep that where it takes another.
+    private async send_on(&this, connection: ClientConnection, request: Request, authority: String, origin: String, started: Instant)
+        -> Result<Response, IoError> {
+        const (response, kept) = (await within(this.deadline(started),
+            ClientConnection::exchange(connection, request, authority, this.idle.limit > 0)))?;
+        match (kept) {
+            Option::Some(open) => { this.idle.put(origin, open); }
+            Option::None       => { }
+        }
+        return Result::Ok(response);
+    }
+
+    /// A new connection to `url`, over TLS where it `is_secure`.
+    private async connect(&this, url: Url, is_secure: boolean, started: Instant) -> Result<ClientConnection, IoError> {
+        const tcp: TcpStream = (await within(this.deadline(started), dial(url.host, url.port)))?;
+        if (!is_secure) {
+            const plain: BufferedStream<TcpStream> = BufferedStream::of(tcp);
+            if (!this.http2) { return Result::Ok(ClientConnection::Http1(plain)); }
+            return Result::Ok(ClientConnection::Http2((await within(this.deadline(started), http2::client::connect(plain)))?));
         }
         const handshake: TlsHandshake = this.connector.start_connect(tcp, url.host)?;
         const tls: TlsStream = (await within(this.deadline(started), handshake))?;
-        match (tls.negotiated_alpn()) {
-            AlpnProtocol::H2 => {
-                return await within(this.deadline(started),
-                    exchange_http2(tls, outgoing, Str::new("https"), authority.as_str()));
-            }
-            AlpnProtocol::Http11 => { return await within(this.deadline(started), exchange_http1(tls, outgoing)); }
-            AlpnProtocol::None   => { return await within(this.deadline(started), exchange_http1(tls, outgoing)); }
-        }
+        const protocol: AlpnProtocol = tls.negotiated_alpn();
+        const secure: BufferedStream<TlsStream> = BufferedStream::of(tls);
+        return match (protocol) {
+            AlpnProtocol::H2                          => { Result::Ok(ClientConnection::Http2OverTls((await within(this.deadline(started), http2::client::connect(secure)))?)) }
+            AlpnProtocol::Http11 | AlpnProtocol::None => { Result::Ok(ClientConnection::Http1OverTls(secure)) }
+        };
     }
+}
+
+/// Whether an error of the kind `kind` is that the peer closed the connection.
+private function ends_connection(kind: IoErrorKind) -> boolean {
+    return match (kind) {
+        IoErrorKind::UnexpectedEof | IoErrorKind::ConnectionReset | IoErrorKind::ConnectionAborted | IoErrorKind::BrokenPipe => { true }
+        _                                                                                                                  => { false }
+    };
 }
 
 /// `operation`'s own result, or `TimedOut` once `deadline` passes first. The
@@ -284,29 +340,4 @@ private async function dial(host: Str, port: u16) -> Result<TcpStream, IoError> 
         }
         index = index + 1;
     }
-}
-
-/// One HTTP/1.1 exchange on `transport`, marked `Connection: close`.
-///
-/// The whole request is encoded into the connection's outgoing buffer and
-/// flushed once, and the response comes back through the SAME buffer, which
-/// is what lets the header block and the body be read without losing bytes
-/// that arrived in the same read.
-private async function exchange_http1<S>(transport: S, request: Request) -> Result<Response, IoError>
-where S: AsyncTransport {
-    mut outgoing: Request = request;
-    outgoing.headers.insert(Str::new("Connection"), Str::new("close"));
-    mut buffered: BufferedStream<S> = BufferedStream::<S>::of(transport);
-    outgoing.encode_into(buffered.pending())?;
-    (await buffered.flush())?;
-    return await buffered.read_response();
-}
-
-/// One HTTP/2 exchange on `transport`: the connection preface, then the
-/// request as a stream with `:scheme` and `:authority` from the arguments.
-private async function exchange_http2<S>(transport: S, request: Request, scheme: Str, authority: Str)
-    -> Result<Response, IoError>
-where S: AsyncTransport {
-    mut connection: Http2Connection<S> = (await connect(BufferedStream::<S>::of(transport)))?;
-    return await connection.request(request, scheme, authority);
 }

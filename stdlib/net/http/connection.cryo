@@ -58,6 +58,7 @@ import std::collections::str::{ Str };
 import std::collections::string::{ String };
 import std::net::http::headers;
 import std::net::http::headers::{ Headers };
+import std::net::http::method::{ Method };
 import std::net::http::request::{ Request };
 import std::net::http::response::{ Response };
 import std::future::poll;
@@ -78,6 +79,15 @@ private type enum BodyFraming {
 }
 
 implement enum BodyFraming {
+    /// The framing of `response`, whose headers were read; it has no body where it
+    /// answers a request that asks for the headers alone, whatever they say.
+    private static of_response(response: &Response, has_no_body: boolean) -> Result<BodyFraming, IoError> {
+        const code: u16 = response.status.as_u16();
+        if (has_no_body) { return Result::Ok(BodyFraming::Empty); }
+        const is_empty: boolean = response.status.is_informational() || code == 204 || code == 304;
+        return BodyFraming::of(&response.headers, if (is_empty) { BodyFraming::Empty } else { BodyFraming::ToEnd });
+    }
+
     /// The framing `headers` declare. `unframed` is what a message that
     /// declares none has: `Empty` for a request, `ToEnd` for most
     /// responses.
@@ -99,6 +109,14 @@ implement enum BodyFraming {
             Option::None         => { return Result::Ok(unframed); }
         }
     }
+}
+
+/// Whether `headers` say that the connection ends with their message.
+private function asks_to_close(headers: &Headers) -> boolean {
+    for (written in headers.get_all("connection")) {
+        for (option in written.split(",")) { if (option.trim().equals_case_insensitive("close")) { return true; } }
+    }
+    return false;
 }
 
 /// Reading a whole HTTP/1.1 message off a buffered connection.
@@ -140,20 +158,47 @@ implement struct BufferedStream<S> {
     /// Read one complete response, framed the same way.
     public async read_response(mut &this) -> Result<Response, IoError>
     where S: AsyncTransport {
-        mut line: String = (await this.read_line(request::MAX_HEADER_LINE))?;
-        mut resp: Response = Response::from_status_line(line.as_str())?;
-        resp.headers = (await this.read_header_section(response::MAX_HEADER_COUNT))?;
-        const code: u16 = resp.status.as_u16();
-        mut unframed: BodyFraming = BodyFraming::ToEnd;
-        if (resp.status.is_informational() || code == 204 || code == 304) {
-            unframed = BodyFraming::Empty;
-        }
-        const framing: BodyFraming = BodyFraming::of(&resp.headers, unframed)?;
-        match ((await this.read_body(framing, response::MAX_BODY))?) {
-            Option::Some(body) => { resp.body = body; }
-            Option::None       => { return Result::Err(IoError::new(IoErrorKind::InvalidData, 0)); }
-        }
-        return Result::Ok(resp);
+        mut response: Response = (await this.read_response_head())?;
+        const framing: BodyFraming = BodyFraming::of_response(&response, false)?;
+        response.body = (await this.read_response_body(framing))?;
+        return Result::Ok(response);
+    }
+
+    /// Send `request` and read its response, given with whether the connection
+    /// takes another request: `keeps` is whether this side means to send one, and
+    /// `Connection: close` is sent where it does not.
+    internal async exchange(mut &this, request: Request, keeps: boolean) -> Result<(Response, boolean), IoError>
+    where S: AsyncTransport {
+        mut outgoing: Request = request;
+        if (!keeps) { outgoing.headers.insert("Connection", "close"); }
+        const has_no_body: boolean = outgoing.method == Method::Head;
+        const is_last: boolean = asks_to_close(&outgoing.headers);
+        outgoing.encode_into(this.pending())?;
+        (await this.flush())?;
+        mut response: Response = (await this.read_response_head())?;
+        // What goes before the response: that the request may go on, or a hint.
+        while (response.status.is_informational() && response.status.as_u16() != 101) { response = (await this.read_response_head())?; }
+        const framing: BodyFraming = BodyFraming::of_response(&response, has_no_body)?;
+        const has_end: boolean = match (framing) { BodyFraming::ToEnd => { false } _ => { true } };
+        response.body = (await this.read_response_body(framing))?;
+        const is_kept: boolean = has_end && !is_last && response.status.as_u16() != 101 && response.version == request::HTTP_VERSION
+            && !asks_to_close(&response.headers) && this.buffered().is_empty();
+        return Result::Ok((response, is_kept));
+    }
+
+    /// Read the status line and the headers of a response.
+    private async read_response_head(mut &this) -> Result<Response, IoError>
+    where S: AsyncTransport {
+        const line: String = (await this.read_line(request::MAX_HEADER_LINE))?;
+        mut response: Response = Response::from_status_line(line.as_str())?;
+        response.headers = (await this.read_header_section(response::MAX_HEADER_COUNT))?;
+        return Result::Ok(response);
+    }
+
+    /// Read a response's body framed as `framing`.
+    private async read_response_body(mut &this, framing: BodyFraming) -> Result<Array<u8>, IoError>
+    where S: AsyncTransport {
+        return (await this.read_body(framing, response::MAX_BODY))?.ok_or(IoError::new(IoErrorKind::InvalidData, 0));
     }
 
     /// Read header lines up to the blank line that ends them, refusing more

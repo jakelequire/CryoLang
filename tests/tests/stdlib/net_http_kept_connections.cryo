@@ -1,0 +1,195 @@
+///! The connections `Client` keeps between requests: which response leaves one that
+///! is used again, how many are kept, and what becomes of one the server closed.
+///!
+///! The server here numbers its connections and answers with that number, so a
+///! response says which connection it came over.
+
+![config(testing)]
+namespace CryoTests::Tests::Stdlib::NetHttpKeptConnections;
+
+import std::collections::str::{ Str };
+import std::collections::string::{ String };
+import std::core::cmp;
+import std::core::marker::{ Send };
+import std::core::mem;
+import std::core::pair::{ Pair };
+import std::future::combinator::{ Futures, Selected };
+import std::future::executor::{ Executor };
+import std::future::{ Task };
+import std::future::traits::{ Future };
+import std::future::timer::{ Sleep };
+import std::io::buffered::{ BufferedStream };
+import std::net::address::socket_address::{ SocketAddress };
+import std::net::address::url::{ Url };
+import std::net::http::client::{ Client };
+import std::net::http::method::{ Method };
+import std::net::http::request::{ Request };
+import std::net::http::response::{ Response };
+import std::net::http::status::{ StatusCode };
+import std::net::http2::server::{ Http2Server };
+import std::net::socket::tcp::{ TcpListener, TcpStream };
+import std::test::assert::{ expect_equal };
+import std::test::error::{ TestError };
+
+/// Answer the requests on `stream`, the connection numbered `number`. A path says
+/// how: `/last` closes with `Connection: close`, `/silent` closes and says nothing
+/// of it, `/until-end` has a body with no length, `/hint` has a 103 before it.
+async function answer_all(stream: TcpStream, number: i64) -> void {
+    mut connection: BufferedStream<TcpStream> = BufferedStream::of(stream);
+    loop {
+        const request: Request = match (await connection.read_request()) {
+            Result::Ok(read) => { read }
+            Result::Err(_)   => { return; }
+        };
+        const path: Str = request.path.as_str();
+        if (path == "/until-end") {
+            connection.pending().append(f"HTTP/1.1 200 OK\r\n\r\n{number}".as_bytes());
+        } else {
+            if (path == "/hint") { connection.pending().append("HTTP/1.1 103 Early Hints\r\nLink: </style.css>\r\n\r\n".as_bytes()); }
+            mut response: Response = Response::text(StatusCode::ok(), f"{number}".as_str());
+            if (path == "/last") { response.headers.insert("Connection", "close"); }
+            response.encode_into(connection.pending()).unwrap();
+            // A `HEAD` is answered with the headers of the body alone.
+            if (request.method == Method::Head) {
+                const whole: i64 = connection.pending().length();
+                connection.pending().truncate(whole - response.body.length());
+            }
+        }
+        if ((await connection.flush()).is_err()) { return; }
+        if (path == "/last" || path == "/silent" || path == "/until-end") { return; }
+    }
+}
+
+async function serve(listener: TcpListener) -> void {
+    mut own: TcpListener = listener;
+    mut number: i64 = 0;
+    loop {
+        const stream: TcpStream = match (await own.accept()) {
+            Result::Ok(accepted) => { accepted }
+            Result::Err(_)       => { return; }
+        };
+        number++;
+        mem::drop(Task::spawn(answer_all(stream, number)));
+    }
+}
+
+async function send(client: &Client, port: u16, method: Method, path: Str) -> String {
+    const url: String = f"http://127.0.0.1:{port}{path}";
+    return match (await client.send(Url::parse(url.as_str()).unwrap(), Request::new(method, path))) {
+        Result::Ok(response) => { String::from_utf8(response.body.clone()).unwrap() }
+        Result::Err(error)   => { f"error {error.describe()}" }
+    };
+}
+
+/// What `GET` of each of `paths`, one after another, is answered with.
+async function get_each(client: Client, port: u16, paths: [Str]) -> String {
+    mut said: String = String::new();
+    for (path in paths) {
+        said += (await send(&client, port, Method::Get, path)).as_str();
+        said += " ";
+    }
+    return said;
+}
+
+async function beside_the_server<F>(listener: TcpListener, work: F) -> String
+where F: Future<String> + Send {
+    return match (await Futures::select(serve(listener), work)) {
+        Selected::First(_)     => { f"the server ended" }
+        Selected::Second(said) => { said }
+    };
+}
+
+function listening() -> TcpListener { return TcpListener::bind(SocketAddress::localhost_v4(0)).unwrap(); }
+function port_of(listener: &TcpListener) -> u16 { return listener.local_address().unwrap().port; }
+
+function expect_said(client: Client, paths: [Str], want: string) -> Result<(), TestError> {
+    const listener: TcpListener = listening();
+    const port: u16 = port_of(&listener);
+    mut executor: Executor = Executor::with_threads(2);
+    return expect_equal(executor.block_on(beside_the_server(listener, get_each(client, port, paths))).as_str(), Str::new(want));
+}
+
+![test]
+function requests_go_over_one_connection() -> Result<(), TestError> {
+    return expect_said(Client::new().unwrap(), ["/", "/a", "/b"], "1 1 1 ");
+}
+
+![test]
+function a_client_that_keeps_none_opens_one_each_time() -> Result<(), TestError> {
+    return expect_said(Client::new().unwrap().with_idle_connections(0), ["/", "/", "/"], "1 2 3 ");
+}
+
+![test]
+function a_response_that_ends_the_connection_leaves_none() -> Result<(), TestError> {
+    return expect_said(Client::new().unwrap(), ["/last", "/", "/until-end", "/"], "1 2 2 3 ");
+}
+
+![test]
+function a_connection_the_server_closed_is_not_noticed() -> Result<(), TestError> {
+    return expect_said(Client::new().unwrap(), ["/silent", "/", "/silent", "/"], "1 2 2 3 ");
+}
+
+![test]
+function what_comes_before_a_response_is_passed_over() -> Result<(), TestError> {
+    return expect_said(Client::new().unwrap(), ["/hint", "/hint"], "1 1 ");
+}
+
+async function heads(client: Client, port: u16) -> String {
+    const nothing: String = await send(&client, port, Method::Head, "/");
+    const posted: String = await send(&client, port, Method::Post, "/");
+    const got: String = await send(&client, port, Method::Get, "/");
+    return f"[{nothing}] {posted} {got}";
+}
+
+![test]
+function the_response_of_a_head_has_no_body() -> Result<(), TestError> {
+    const listener: TcpListener = listening();
+    const port: u16 = port_of(&listener);
+    mut executor: Executor = Executor::with_threads(2);
+    return expect_equal(executor.block_on(beside_the_server(listener, heads(Client::new().unwrap(), port))).as_str(), Str::new("[] 1 1"));
+}
+
+/// Two requests at once need two connections, and with room for one of them the
+/// other is closed.
+async function two_at_once(client: Client, port: u16) -> String {
+    const first: i64 = await higher_of_both(&client, port);
+    const second: i64 = await higher_of_both(&client, port);
+    return f"{cmp::max(first, second)}";
+}
+async function higher_of_both(client: &Client, port: u16) -> i64 {
+    const both: Pair<String, String> = await Futures::join(send(client, port, Method::Get, "/"), send(client, port, Method::Get, "/"));
+    return cmp::max(i64::try_from(both.first.as_str()).unwrap(), i64::try_from(both.second.as_str()).unwrap());
+}
+
+![test]
+function as_many_are_kept_as_the_client_says() -> Result<(), TestError> {
+    mut said: String = String::new();
+    for (count in [1i64, 2]) {
+        const listener: TcpListener = listening();
+        const port: u16 = port_of(&listener);
+        mut executor: Executor = Executor::with_threads(2);
+        said += executor.block_on(beside_the_server(listener, two_at_once(Client::new().unwrap().with_idle_connections(count), port))).as_str();
+        said += " ";
+    }
+    return expect_equal(said.as_str(), Str::new("3 2 "));
+}
+
+/// HTTP/2: the server serves one connection and then ends, so three requests are
+/// answered only over that one.
+async function three_over_http2(server: Http2Server, port: u16) -> String {
+    mut own: Http2Server = server;
+    const client: Client = Client::new().unwrap().with_http2();
+    return match (await Futures::select(own.serve_one((request: Request) -> Response => Response::text(StatusCode::ok(), request.path.as_str())),
+        get_each(client, port, ["/1", "/2", "/3"]))) {
+        Selected::First(_)     => { f"the server ended" }
+        Selected::Second(said) => { said }
+    };
+}
+
+![test]
+function http2_requests_go_over_one_connection() -> Result<(), TestError> {
+    const server: Http2Server = Http2Server::bind(SocketAddress::localhost_v4(0)).unwrap();
+    const port: u16 = server.local_address().unwrap().port;
+    mut executor: Executor = Executor::with_threads(2);
+    return expect_equal(executor.block_on(three_over_http2(server, port)).as_str(), Str::new("/1 /2 /3 "));
+}
