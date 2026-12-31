@@ -72,9 +72,11 @@ import std::io::error::{ IoError, IoErrorKind };
 import std::io::file_descriptor;
 import std::io::traits::{ AsyncTransport, Transfer };
 import std::ffi::libc;
+import std::ffi::system_structure::{ SystemStructure };
 import std::net::address::ip::{ IpAddress };
 import std::net::address::socket_address::{ SocketAddress };
 import std::net::address::socket_address_storage;
+import std::net::address::socket_address_storage::{ SOCKET_ADDRESS_WORDS };
 import std::net::sys::{ ConnectStatus };
 import std::future::poll::{ Poll };
 import std::future::waker::{ Context };
@@ -207,24 +209,24 @@ public type struct TcpStream {
     /// limit each client. A v4 or a v6 address, as the connection is.
     /// `NotConnected` once the peer is gone and the system no longer knows it.
     public peer_address(&this) -> Result<SocketAddress, IoError> {
-        mut sockaddr_buf: [u8; 28] = [0; 28];
+        mut sockaddr_buf: SystemStructure<SOCKET_ADDRESS_WORDS> = SystemStructure::zeroed();
         mut addrlen: u32 = 28;
-        if (sys::os_getpeername(this.fd, &sockaddr_buf[0], &addrlen) < 0) {
+        if (sys::os_getpeername(this.fd, sockaddr_buf.as_mutable_pointer(), &addrlen) < 0) {
             return Result::Err(sys::last_io_error());
         }
-        return Result::Ok(socket_address_storage::unpack_sockaddr(&sockaddr_buf));
+        return Result::Ok(socket_address_storage::unpack_sockaddr(sockaddr_buf.as_slice()));
     }
 
     /// The address of this end of the connection: the local port the
     /// system chose for a stream that connected out, or the listener's
     /// address for one it accepted.
     public local_address(&this) -> Result<SocketAddress, IoError> {
-        mut sockaddr_buf: [u8; 28] = [0; 28];
+        mut sockaddr_buf: SystemStructure<SOCKET_ADDRESS_WORDS> = SystemStructure::zeroed();
         mut addrlen: u32 = 28;
-        if (sys::os_getsockname(this.fd, &sockaddr_buf[0], &addrlen) < 0) {
+        if (sys::os_getsockname(this.fd, sockaddr_buf.as_mutable_pointer(), &addrlen) < 0) {
             return Result::Err(sys::last_io_error());
         }
-        return Result::Ok(socket_address_storage::unpack_sockaddr(&sockaddr_buf));
+        return Result::Ok(socket_address_storage::unpack_sockaddr(sockaddr_buf.as_slice()));
     }
 }
 
@@ -284,8 +286,8 @@ public type struct TcpListener {
     public static bind(local: SocketAddress) -> Result<TcpListener, IoError> {
         // Pack first so an unsupported address family doesn't leak
         // a freshly-opened socket fd. 28 bytes holds a v6 sockaddr_in6.
-        mut sockaddr_buf: [u8; 28] = [0; 28];
-        const len: u32 = socket_address_storage::pack_sockaddr_in(&sockaddr_buf, &local)?;
+        mut sockaddr_buf: SystemStructure<SOCKET_ADDRESS_WORDS> = SystemStructure::zeroed();
+        const len: u32 = socket_address_storage::pack_sockaddr_in(sockaddr_buf.as_mutable_slice(), &local)?;
 
         // `SOCK_CLOEXEC` opens the listening socket close-on-exec so a
         // concurrent `fork`+`exec` does not leak it into the child. The
@@ -297,7 +299,7 @@ public type struct TcpListener {
 
         sys::os_set_reuseaddr(sock);
 
-        if (sys::os_bind(sock, &sockaddr_buf[0], len) < 0) {
+        if (sys::os_bind(sock, sockaddr_buf.as_pointer(), len) < 0) {
             const err: IoError = sys::last_io_error();
             sys::os_close_socket(sock);
             return Result::Err(err);
@@ -358,12 +360,12 @@ public type struct TcpListener {
     /// learn it (and the hermetic alternative to guessing a fixed port).
     /// Handles both v4 and v6 listeners.
     public local_address(&this) -> Result<SocketAddress, IoError> {
-        mut sockaddr_buf: [u8; 28] = [0; 28];
+        mut sockaddr_buf: SystemStructure<SOCKET_ADDRESS_WORDS> = SystemStructure::zeroed();
         mut addrlen: u32 = 28;
-        if (sys::os_getsockname(this.fd, &sockaddr_buf[0], &addrlen) < 0) {
+        if (sys::os_getsockname(this.fd, sockaddr_buf.as_mutable_pointer(), &addrlen) < 0) {
             return Result::Err(sys::last_io_error());
         }
-        return Result::Ok(socket_address_storage::unpack_sockaddr(&sockaddr_buf));
+        return Result::Ok(socket_address_storage::unpack_sockaddr(sockaddr_buf.as_slice()));
     }
 }
 
@@ -589,10 +591,10 @@ implement trait Future for struct TcpAccept {
 
     poll(mut &this, context: Context*) -> Poll<TcpAccepted> {
         const fd: i32 = this.listener.raw_file_descriptor();
-        mut addr_buf: [u8; 28] = [0; 28];
+        mut addr_buf: SystemStructure<SOCKET_ADDRESS_WORDS> = SystemStructure::zeroed();
         mut addrlen:  u32    = 28;
         loop {
-            const client: i32 = sys::os_accept(fd, &addr_buf[0], &addrlen);
+            const client: i32 = sys::os_accept(fd, addr_buf.as_mutable_pointer(), &addrlen);
             if (client >= 0) {
                 // A connection left blocking would stall the reactor's thread
                 // on its first read, so it is refused, and closed as it drops.
@@ -623,15 +625,15 @@ implement trait Future for struct TcpAccept {
 internal type struct TcpConnect {
     private parked: Parked;   // declared first, so it is released before the descriptor closes
     private fd:      i32;         // < 0 once handed over, or if it could not be opened
-    private addr:    [u8; 28];      // packed sockaddr, replayed on POSIX to poll the connect
+    private addr:    SystemStructure<SOCKET_ADDRESS_WORDS>;      // packed sockaddr, replayed on POSIX to poll the connect
     private addrlen: u32;
     private err:     Option<IoError>;  // why `fd` is < 0 before the first poll
 
     /// Open a non-blocking socket and start connecting to `remote`.
     public static start(remote: SocketAddress) -> TcpConnect {
-        mut c: TcpConnect = TcpConnect { fd: -1, addr: [0; 28], addrlen: 0,
+        mut c: TcpConnect = TcpConnect { fd: -1, addr: SystemStructure::zeroed(), addrlen: 0,
                                          err: Option::None, parked: Parked::nowhere() };
-        match (socket_address_storage::pack_sockaddr_in(&c.addr, &remote)) {
+        match (socket_address_storage::pack_sockaddr_in(c.addr.as_mutable_slice(), &remote)) {
             Result::Ok(len) => { c.addrlen = len; }
             Result::Err(e)  => { c.err = Option::Some(e); return c; }
         }
@@ -650,7 +652,7 @@ internal type struct TcpConnect {
         // wait on; `poll` reads its outcome back through `os_connect_status`
         // (re-issuing the connect on POSIX, reading `SO_ERROR` and
         // `SO_CONNECT_TIME` on Windows).
-        sys::os_connect(sock, &c.addr[0], c.addrlen);
+        sys::os_connect(sock, c.addr.as_pointer(), c.addrlen);
         return c;
     }
 
@@ -680,7 +682,7 @@ implement trait Future for struct TcpConnect {
         }
         // Asking the OS how the handshake is going is per-OS (see
         // `os_connect_status`); what to do with each answer is not.
-        match (sys::os_connect_status(this.fd, &this.addr[0], this.addrlen)) {
+        match (sys::os_connect_status(this.fd, this.addr.as_pointer(), this.addrlen)) {
             ConnectStatus::Connected => { return this.succeed(); }
             ConnectStatus::Pending   => {
                 this.parked.wait_for(this.fd, INTEREST_WRITE, context);

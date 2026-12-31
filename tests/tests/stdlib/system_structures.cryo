@@ -1,0 +1,117 @@
+///! The library gives the system no structure kept in a byte array.
+///!
+///! A `[u8; N]` lies at a multiple of 1, and the system wants a structure at a
+///! multiple of what its fields need. A program works while the array lies well
+///! by luck, so no test of what a function does finds one that may not. This
+///! reads the library's source: a byte array may only be given to a call that
+///! takes bytes, and a structure is kept in a `SystemStructure`.
+
+![config(testing)]
+namespace CryoTests::Tests::Stdlib::SystemStructures;
+
+import std::collections::string::{ String };
+import std::core::slice::{ Slice };
+import std::fs::{ Directory, DirectoryEntry, File, Path };
+import std::test::assert::{ expect_equal, expect_true };
+import std::test::error::{ TestError };
+
+/// Whether `call` takes bytes or a text, or `struct epoll_event`, which is packed
+/// and may lie anywhere.
+function takes_bytes(call: Str) -> boolean {
+    return match (call) {
+        "read" | "write" | "getcwd" | "readlink" | "realpath" | "memcpy" | "strlen" | "snprintf" | "socket_peek" => { true }
+        "epoll_ctl" | "epoll_wait"                                                                             => { true }
+        _                                                                                                      => { false }
+    };
+}
+
+function is_part_of_name(byte: u8) -> boolean {
+    return match (byte as char) {
+        '_' | '0'..='9' | 'A'..='Z' | 'a'..='z' => { true }
+        _                                       => { false }
+    };
+}
+
+/// The name that ends where `text` does.
+function last_name(text: Str) -> Str {
+    const bytes: &Slice<u8> = text.as_bytes();
+    mut from: i64 = text.length();
+    while (from > 0 && is_part_of_name(bytes[from - 1])) { from -= 1; }
+    return text.byte_substring(from, text.length());
+}
+
+/// The function of the system whose arguments `before` ends among, if it does.
+function call_around(before: Str) -> Option<Str> {
+    const bytes: &Slice<u8> = before.as_bytes();
+    mut closed: i64 = 0;
+    for (mut at: i64 = before.length() - 1; at >= 0; at--) {
+        match (bytes[at] as char) {
+            ')' => { closed += 1; }
+            '(' if (closed > 0) => { closed -= 1; }
+            '(' => {
+                const name: Str = last_name(before.byte_substring(0, at));
+                const path: Str = before.byte_substring(0, at - name.length());
+                if (path.ends_with("libc::") || path.ends_with("syscall::") || path.ends_with("sys::")) { return Option::Some(name); }
+            }
+            ';' | '{' | '}' => { return Option::None; }
+            _ => { }
+        }
+    }
+    return Option::None;
+}
+
+/// Add to `found` each call in `source`, the text of `file`, that gives the
+/// system a byte array for a structure.
+function find_in(file: Str, source: Str, found: mut &[String]) -> void {
+    mut arrays: [Str] = [];
+    mut rest: Str = source;
+    while (const Option::Some(at) = rest.find(": [u8;")) {
+        arrays.push(last_name(rest.byte_substring(0, at)));
+        rest = rest.byte_substring(at + 6, rest.length());
+    }
+    mut from: i64 = 0;
+    while (const Option::Some(at) = source.byte_substring(from, source.length()).find("[0]")) {
+        const end: i64 = from + at;
+        from = end + 3;
+        const name: Str = last_name(source.byte_substring(0, end));
+        if (!arrays.contains(&name)) { continue; }
+        match (call_around(source.byte_substring(0, end))) {
+            Option::Some(call) if (!takes_bytes(call)) => { found.push(f"{file}: `{name}` is given to `{call}`"); }
+            _                                                   => { }
+        }
+    }
+}
+
+function find_below(directory: Path, found: mut &[String], files: mut &i64) -> void {
+    for (entry in Directory::entries(directory).unwrap()) {
+        const each: DirectoryEntry = entry;
+        if (each.is_directory()) { find_below(each.path(), found, files); continue; }
+        if (!each.path().as_str().ends_with(".cryo")) { continue; }
+        *files += 1;
+        const source: String = File::read_text(each.path()).unwrap();
+        find_in(each.path().as_str(), source.as_str(), found);
+    }
+}
+
+![test]
+function a_structure_in_a_byte_array_is_found() -> Result<(), TestError> {
+    mut found: [String] = [];
+    find_in("a", "mut room: [u8; 144] = [0; 144];\nconst rc: i32 = libc::stat(name(path), &room[0]);", &found);
+    find_in("b", "mut room: [u8; 144] = [0; 144];\nconst rc: i64 = libc::read(descriptor, &room[0], 144);", &found);
+    find_in("c", "mut room: [u64; 18] = [0; 18];\nconst rc: i32 = libc::stat(name(path), &room[0]);", &found);
+    expect_equal(found.length(), 1)?;
+    expect_equal(found[0].as_str(), Str::new("a: `room` is given to `stat`"))?;
+    return Result::Ok(());
+}
+
+![test]
+function the_library_gives_the_system_no_structure_in_a_byte_array() -> Result<(), TestError> {
+    mut found: [String] = [];
+    mut files: i64 = 0;
+    find_below(Path::from("../stdlib"), &found, &files);
+    expect_true(files > 100, "the library's source is read")?;
+    mut all: String = String::new();
+    for (each in found.iterate_references()) { all += f"{each}\n"; }
+    expect_equal(all.as_str(), Str::new(""))?;
+    return Result::Ok(());
+}

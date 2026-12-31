@@ -66,6 +66,7 @@ import std::sync::mutex::{ Mutex, MutexGuard };
 import std::thread;
 import std::thread::{ JoinHandle as ThreadJoinHandle };
 import std::ffi::libc::{ EpollOp };
+import std::ffi::system_structure::{ SystemStructure };
 import std::sys::syscall;
 import std::core::mem;
 import std::future::waker::{ Context, Waker };
@@ -907,16 +908,16 @@ private function rt_backend_close(rt: mut Reactor*) -> void {
     }
     if (rt.poll_h >= 0) {
         const iocp: u8* = rt.poll_h as u8*;
-        mut entries: [u8; 1024] = [0; 1024];   // 32 * SIZEOF_OVERLAPPED_ENTRY
+        mut entries: SystemStructure<128> = SystemStructure::zeroed();   // 32 * SIZEOF_OVERLAPPED_ENTRY
         loop {
             mut removed: u32 = 0;
-            if (syscall::GetQueuedCompletionStatusEx(iocp, &entries[0], 32,
+            if (syscall::GetQueuedCompletionStatusEx(iocp, entries.as_mutable_pointer(), 32,
                                                      &removed, 0, 0) == 0) {
                 break;
             }
             if (removed == 0) { break; }
             for (mut i: u32 = 0; i < removed; i = i + 1) {
-                const e:   u8* = &entries[0] + ((i as i64) * 32);
+                const e:   u8* = entries.as_pointer() + ((i as i64) * 32);
                 const ovl: mut u8* = *((e + 8) as u64*) as mut u8*;
                 if (ovl != null) { afd_op_free(ovl as mut AfdOp*); }
             }
@@ -1011,20 +1012,24 @@ private function rt_kick(rt: Reactor*) -> void {
 private function rt_wait(rt: Reactor*, out_fds: mut i32*, out_ready: mut u32*,
                          maximum: i32, timeout_ms: i32) -> i32 {
     if (rt.poll_h < 0) { return 0; }
-    mut entries: [u8; 2048] = [0; 2048];   // RT_MAX_EVENTS * SIZEOF_OVERLAPPED_ENTRY
+    mut entries: SystemStructure<256> = SystemStructure::zeroed();   // RT_MAX_EVENTS * SIZEOF_OVERLAPPED_ENTRY
     mut cap: i32 = maximum;
     if (cap > RT_MAX_EVENTS) { cap = RT_MAX_EVENTS; }
     // A negative timeout means "wait indefinitely", which Win32 spells INFINITE.
     mut ms: u32 = 0xFFFFFFFF;
     if (timeout_ms >= 0) { ms = timeout_ms as u32; }
     mut removed: u32 = 0;
-    if (syscall::GetQueuedCompletionStatusEx(rt.poll_h as u8*, &entries[0], cap as u32,
+    if (syscall::GetQueuedCompletionStatusEx(rt.poll_h as u8*, entries.as_mutable_pointer(), cap as u32,
                                              &removed, ms, 0) == 0) {
-        return 0;   // timed out, or the port reported an error: just wait again
+        // Waiting again after anything but a timeout would fail again, for ever,
+        // and leave the program hanging with nothing said.
+        const error: u32 = syscall::GetLastError();
+        if (error != syscall::WAIT_TIMEOUT) { panic(f"the reactor cannot wait for the system: Windows error {error}".into_raw(), intrinsics::location()); }
+        return 0;
     }
     mut out: i32 = 0;
     for (mut i: u32 = 0; i < removed; i = i + 1) {
-        const e:   u8* = &entries[0] + ((i as i64) * 32);
+        const e:   u8* = entries.as_pointer() + ((i as i64) * 32);
         const ovl: mut u8* = *((e + 8) as u64*) as mut u8*;
         if (ovl == null) { continue; }        // the kick
         mut op: mut AfdOp* = ovl as mut AfdOp*;
