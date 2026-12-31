@@ -25,7 +25,7 @@ import std::collections::str::{ Str };
 import std::core::option::{ Option };
 import std::ffi::libc;
 import compiler::names::{ InternTable, LibraryPart, QualifiedName, SymbolStr };
-import compiler::options::{ BuildOptions, SourceOverride };
+import compiler::options::{ BuildOptions, Gate, SourceOverride };
 import std::collections::hashmap::{ HashMap };
 import std::core::pair::{ Pair };
 import std::core::mem;
@@ -362,10 +362,10 @@ public:
     /// has no tokens, and that failure as its report.
     private scan_file(mut &this, intern: mut InternTable*, file_path: string) -> ScannedFile {
         match (this.source_for(file_path)) {
-            Option::Some(source) => { return ScannedFile::of(intern, file_path, source.text, this.goes_on_refused()); }
+            Option::Some(source) => { return ScannedFile::of(intern, file_path, source.text, this.goes_on_refused(), this.options); }
             Option::None         => { }
         }
-        mut unread: ScannedFile = ScannedFile::of(intern, file_path, "", false);
+        mut unread: ScannedFile = ScannedFile::of(intern, file_path, "", false, this.options);
         unread.lexed = LexedSource { tokens: [], diagnostics: [Diagnostic::error(ErrorCode::E0801_FILE_READ_ERROR,
             fmt::format("Could not read source file: %s", file_path))] };
         return unread;
@@ -477,6 +477,12 @@ public:
         return overall_ok;
     }
 
+    /// What the index of the root `dir` is kept by: a gate on a `module` line leaves
+    /// it in some builds only, so each kind of build has its own.
+    private index_name(&this, dir: string) -> string {
+        return if (this.options == null) { dir } else { f"{dir}\n{this.options.gate_answers()}".into_raw() };
+    }
+
     /// Index the root `dir`: walk it, read each .cryo file's namespace
     /// declaration and `module` lines, and register namespace -> file_path
     /// in ns_map.  What a file declares is taken from the root's index cache
@@ -485,9 +491,9 @@ public:
     /// content of a file open in an editor is its buffer's.
     scan_all_project_files(mut &this, intern: mut InternTable*, dir: string) -> void {
         if (this.held_indexes != null) {
-            this.index_cache = this.held_indexes.take(dir);
+            this.index_cache = this.held_indexes.take(this.index_name(dir));
         } else if (!this.index_cache_directory.is_empty()) {
-            this.index_cache = NamespaceIndexCache::open(this.index_cache_directory.as_path(), dir);
+            this.index_cache = NamespaceIndexCache::open(this.index_cache_directory.as_path(), this.index_name(dir));
         }
         this.scan_directory(intern, dir, "");
         mut walked: NamespaceIndexCache = NamespaceIndexCache::closed();
@@ -498,7 +504,7 @@ public:
         }
         const is_routed: boolean = cryo_alloc_arena_is_active();
         cryo_alloc_arena_set_active(false);
-        this.held_indexes.put(dir, walked);
+        this.held_indexes.put(this.index_name(dir), walked);
         cryo_alloc_arena_set_active(is_routed);
     }
 
@@ -569,7 +575,7 @@ public:
         const cached: boolean = this.index_cache.read_into(relative, content, &declared);
         if (!cached) {
             const spelled: string = ModuleGraph::module_spelling(file_path).into_raw();
-            const scanned: ScannedFile = ScannedFile::of(intern, spelled, source.text, this.goes_on_refused());
+            const scanned: ScannedFile = ScannedFile::of(intern, spelled, source.text, this.goes_on_refused(), this.options);
             const scan: &ModuleScanResult = &scanned.scan;
             declared.content = String::from_string(content);
             if (scan.namespace_name.is_valid()) {
@@ -1746,6 +1752,37 @@ public:
         return i;
     }
 
+    /// Whether an `import`, `export` or `module` line begins at `at`.
+    private static at_line(tokens: &[Token], at: i64) -> boolean {
+        mut i: i64 = at;
+        while (i < tokens.length() && tokens[i].kind.is_visibility()) { i += 1; }
+        if (i >= tokens.length()) { return false; }
+        return match (tokens[i].kind) {
+            TokenType::KwImport | TokenType::KwExport | TokenType::KwModule => { true }
+            _                                                               => { false }
+        };
+    }
+
+    /// Whether the directive at `at` is a gate that does not hold in the build that
+    /// `options` describe.
+    private static leaves_out(tokens: &[Token], at: i64, options: BuildOptions*) -> boolean {
+        if (options == null) { return false; }
+        mut words: [string] = [];
+        mut i: i64 = at + 1;
+        while (i < tokens.length() && (tokens[i].kind == TokenType::Identifier || tokens[i].kind.is_keyword())) {
+            words.push(tokens[i].lexeme);
+            i += 1;
+            if (i < tokens.length() && tokens[i].kind == TokenType::LParen) { i += 1; }
+        }
+        // More than names, each in the parentheses of the one before, is no gate.
+        while (i < tokens.length() && tokens[i].kind == TokenType::RParen) { i += 1; }
+        if (i >= tokens.length() || tokens[i].kind != TokenType::RSquare) { return false; }
+        return match (Gate::of(&words)) {
+            Option::Some(gate) => { gate.leaves_out(options) }
+            Option::None       => { false }
+        };
+    }
+
     /// The position after the declaration at `at`: after the `;` that ends it, or
     /// the braces that hold its body.  A variable's value may hold braces of its own.
     private static past_declaration(tokens: &[Token], at: i64) -> i64 {
@@ -1768,8 +1805,8 @@ public:
 
     /// Scan a token stream for `namespace` and `import` declarations.
     /// Does NOT build an AST; just extracts the module-level metadata
-    /// needed for dependency discovery.
-    static scan_tokens(intern: mut InternTable*, file_path: string, tokens: &[Token]) -> ModuleScanResult {
+    /// needed for dependency discovery, as the build that `options` describe has it.
+    static scan_tokens(intern: mut InternTable*, file_path: string, tokens: &[Token], options: BuildOptions*) -> ModuleScanResult {
         mut ns: string = "";
         mut imports: [string] = [];
         mut import_spans: [SourceSpan] = [];
@@ -1980,11 +2017,20 @@ public:
             }
 
             // What a gate chooses stands as though it were written without its
-            // braces.  Any other braces hold what code decides on, or the code
-            // of a macro: a line in them names a module once they are chosen.
+            // braces, and a line or braces that one leaves out names no module.
+            // Any other braces hold what code decides on, or the code of a macro:
+            // a line in them names a module once they are chosen.
             if (tok.kind == TokenType::BangBracket) {
-                i = ModuleLoader::past_group(tokens, i);
-                if (i < len && tokens[i].kind == TokenType::LBrace) { i += 1; }
+                mut is_left_out: boolean = false;
+                while (i < len && tokens[i].kind == TokenType::BangBracket) {
+                    is_left_out = is_left_out || ModuleLoader::leaves_out(tokens, i, options);
+                    i = ModuleLoader::past_group(tokens, i);
+                }
+                if (is_left_out && ModuleLoader::at_line(tokens, i)) {
+                    i = ModuleLoader::past_declaration(tokens, i);
+                } else if (i < len && tokens[i].kind == TokenType::LBrace) {
+                    i = if (is_left_out) { ModuleLoader::past_group(tokens, i) } else { i + 1 };
+                }
                 continue;
             }
             if (tok.kind == TokenType::LBrace || tok.kind == TokenType::LParen) {
@@ -2196,16 +2242,17 @@ private type struct ScannedFile {
     lexed: LexedSource;
 
     /// Lex and scan `source`.  Where it `is_mended`, a bracket that is not closed hides
-    /// none of the lines after it.
-    static of(intern: mut InternTable*, file_path: string, source: string, is_mended: boolean) -> ScannedFile {
+    /// none of the lines after it.  A line whose gates do not hold in the build that
+    /// `options` describe is no part of the file.
+    static of(intern: mut InternTable*, file_path: string, source: string, is_mended: boolean, options: BuildOptions*) -> ScannedFile {
         mut reports: DiagnosticSink = DiagnosticSink::new();
         reports.set_config(DiagConfig::keeping_every_report());
         mut lexer: Lexer = Lexer::new(file_path, source, &reports);
         mut lexed: LexedSource = LexedSource { tokens: lexer.lex_for_parsing(), diagnostics: [] };
         const scan: ModuleScanResult = if (is_mended && !ClosedBrackets::match_in(&lexed.tokens)) {
-            ModuleLoader::scan_tokens(intern, file_path, &ClosedBrackets::of(lexed.tokens.clone()))
+            ModuleLoader::scan_tokens(intern, file_path, &ClosedBrackets::of(lexed.tokens.clone()), options)
         } else {
-            ModuleLoader::scan_tokens(intern, file_path, &lexed.tokens)
+            ModuleLoader::scan_tokens(intern, file_path, &lexed.tokens, options)
         };
         mem::swap(&lexed.diagnostics, &reports.diagnostics);
         return ScannedFile { scan: scan, lexed: lexed };

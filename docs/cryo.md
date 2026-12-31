@@ -3700,7 +3700,7 @@ An unsafe operation outside `unsafe` is reported as a warning (`W0025`) while ex
 
 `asm { ... }` embeds target assembly directly, lowering to an LLVM inline-assembly call. The block body is **raw assembly** - written without string quoting - and Cryo values are bound into it through `${ ... }` operand holes. Bare `{` and `}` are literal assembly text, so target syntax that uses braces (AVX-512 mask registers such as `{k1}`, for instance) passes straight through.
 
-A mandatory `![arch(<arch>, <dialect>)]` directive must appear immediately above the block. It names the target architecture (which *gates* the block - see below) and the assembly dialect (`intel` or `att`):
+A mandatory `![arch(<arch>, <dialect>)]` directive must appear immediately above the block. It names the processor the block is for, `x86_64` or `aarch64` (which *gates* the block - see below), and the assembly dialect (`intel` or `att`); any other name is refused (`E0152`):
 
 ```cryo
 function copy_value(value: u64) -> u64 {
@@ -3746,7 +3746,7 @@ function double(v: u64) -> u64 {
 
 **Dialects.** `intel` is destination-first and prefix-less (`mov rax, 60`); `att` is source-first with `%` registers and `$` immediates (`movq $60, %rax`). The dialect is always stated explicitly in the `![arch(...)]` directive.
 
-**Arch gating.** `<arch>` is matched against the compile target: a block whose arch differs from the target is dropped, exactly like a `![linux]` / `![windows]` gate. This lets per-architecture blocks sit side by side, each written for its own target:
+**Blocks for several processors.** `<arch>` is matched against the processor the program is built for, and a block for another is left out. So blocks for several stand side by side, each written for its own:
 
 ```cryo
 ![arch(x86_64, intel)]
@@ -3755,6 +3755,17 @@ asm { syscall }
 ![arch(aarch64, att)]
 asm { svc #0 }
 ```
+
+Where all of them are for other processors, nothing would do what they do, and that is refused (`E0655`):
+
+```cryo
+function wait() -> void {
+    ![arch(aarch64, att)]
+    asm { wfi }          // error[E0655] in a program for x86-64: `wait` has no `asm` block for `x86_64`
+}
+```
+
+The blocks of a function are taken together, those in its closures among them, and so are the blocks that a file has outside its functions. What only one processor has is put behind a gate, and is then not there for the others: `![aarch64] function wait() ...`.
 
 **OS and build gating.** A `![config(...)]` / `![windows]` / `![linux]` / `![not(...)]` gate written above an `asm` block, beside its `![arch(...)]`, drops the block when it does not hold, exactly as it drops a declaration ([section 16](#16-directives-and-attributes)). This holds at module scope and inside a body.
 
@@ -6729,7 +6740,7 @@ function main() -> i32 {
 
 The standard library's `std::future` aggregator is written the same way: `module future::poll;`, `module { future::waker; future::traits; }`, `internal module future::reactor;`.
 
-A submodule is public: `module x;` declares one, and `module { a; b; }` declares several, each entry ending in `;`. Each names a file of the declaring file's own package, looked for first beside it as `x.cryo` or `x/_module.cryo`; a line naming no such file is refused where it is written (`E0500`). Every file the build indexes to find its modules has its `module` lines checked so, whether or not the program imports that file, so whether a line is refused never depends on what the program imports. `public module` is refused (`E0117`), since there is no other kind of module for `public` to tell it from. `internal module x;` and `internal module { a; b; }` declare submodules that reach only their own package, one cryoconfig project. An import or an export of an internal module from another package is refused (`E0353`), and so is a module declared under one, which reaches no further than its parent. The line that declares a module decides its reach even when nothing a program imports loads the file holding that line, as when the program imports the module directly. Everything an internal module declares reaches its package however it is marked: a `public` function in it called from another package is `E0353`, a type named from there is `E0503`, and a public signature may not name it (`E0506`, [section 13.4](#134-visibility)).
+A submodule is public: `module x;` declares one, and `module { a; b; }` declares several, each entry ending in `;`. Each names a file of the declaring file's own package, looked for first beside it as `x.cryo` or `x/_module.cryo`; a line naming no such file is refused where it is written (`E0500`). Every file the build indexes to find its modules has its `module` lines checked so, whether or not the program imports that file, so whether a line is refused never depends on what the program imports. A line behind a platform gate names its file only where the gate holds: `![windows] module registry;` is no part of a program for Linux, which neither looks for the file nor reads it, and the same is so of a gated `import` or `export`. `public module` is refused (`E0117`), since there is no other kind of module for `public` to tell it from. `internal module x;` and `internal module { a; b; }` declare submodules that reach only their own package, one cryoconfig project. An import or an export of an internal module from another package is refused (`E0353`), and so is a module declared under one, which reaches no further than its parent. The line that declares a module decides its reach even when nothing a program imports loads the file holding that line, as when the program imports the module directly. Everything an internal module declares reaches its package however it is marked: a `public` function in it called from another package is `E0353`, a type named from there is `E0503`, and a public signature may not name it (`E0506`, [section 13.4](#134-visibility)).
 
 A `module` line is written only in an aggregator - a directory's `_module.cryo` - or in its package's root file: the program's entry point (its cryoconfig's `entry_point`, and each `[[bin]]`'s) or a library's `lib.cryo`, the standard library's among them. A `module` line in any other file is refused where it is written (`E0511`), whether or not the program imports that file, and the help names the aggregator of the file's directory to move the line into. A file is a root by being its package's entry, not by its name: a `lib.cryo` that is no library's root is any other file. So what a directory holds is declared where the directory is described, and a module never declares its siblings.
 
@@ -8115,7 +8126,7 @@ type struct Gauge {
 | `![constructor]` / `![destructor]`                        | function                           | Have the function called before `main` / when the program ends. See [section 16.1.2](#1612-before-and-after-main). |
 | `![allow(W0001)]` / `![warn(W0001)]` / `![deny(W0001)]`   | any decl, file, block              | Say how the warnings named are reported of what is in it: not at all, as warnings, or as errors. Each takes at most one `reason = "..."`, a non-empty string. See [section 16.9](#169-warnings-and-their-levels). |
 | `![implicit]`                                             | function / method                  | Two roles. On a **generic** function or method it lets a call omit the generic type arguments: the compiler recovers them by unifying the declared return type against the call's *expected* type (the type of the `const x: T = ...` it initialises). Every type parameter must appear in the return type. A call with no expected type reports `E0307`; write the arguments explicitly (`f::<T>(...)`) there. Used by `VariadicArguments::next` so `const n: i64 = va.next()` reads cleanly. On a **non-generic** function or static method of one parameter it makes the function a *converter*: a value of the parameter's type is converted to the return type where that type is declared. See [section 16.1.1](#1611-implicit-converters). |
-| `![config(<atom>)]` / `![target(<atom>)]` / `![<atom>]`   | any decl, `static_assert`, block, asm block | Platform / build-flavor gate. `<atom>` is `windows`, `linux`, `macos`, `unix`, or `not(<atom>)`. The bare-atom form (`![windows]`) is sugar for `![config(windows)]`. The decl, `static_assert`, block or `asm` block is stripped from the AST when the gate doesn't match. A field or a variant takes none (`E0151`).                                                                                                                            |
+| `![config(<atom>)]` / `![target(<atom>)]` / `![<atom>]`   | any decl, `static_assert`, block, asm block | Platform / build-flavor gate. `<atom>` is a system, `windows`, `linux`, `macos` or `unix` (the last two), a processor, `x86_64` or `aarch64`, or `not(<atom>)`. The bare-atom form (`![windows]`) is sugar for `![config(windows)]`. The decl, `static_assert`, block or `asm` block is stripped from the AST when the gate doesn't match; an `import`, `export` or `module` line names no module then ([section 13.2](#132-module-aggregators)). A field or a variant takes none (`E0151`).                                                                                                                            |
 | `![repr(C)]` / `![repr(packed)]` / `![repr(transparent)]` | struct / union / enum              | Memory layout control. See [section 16.3](#163-memory-layout).                                                                                                                                                                                                                                                                                                                                                                  |
 | `![repr(u8)]`, any integer type                           | enum                               | The integer type the enum's numbers are stored in, as `: u8` after its name says it. See [section 16.3.6](#1636-enums). |
 | `![align(N)]`                                             | struct / union / enum / variable   | Minimum alignment in bytes; N must be a power of two. See [section 16.3](#163-memory-layout).                                                                                                                                                                                                                                                                                                                                   |
