@@ -3,12 +3,12 @@
 
 namespace compiler::passes::source_passes;
 
-import compiler::ast::{ DeclarationNode, DeclKind, Expansion, ImportDecl, ImportStyle, Node, ProgramNode };
+import compiler::ast::{ DeclarationNode, DeclKind, Expansion, ImportDecl, ImportStyle, Node, NodeNumbering, NodeRun, ProgramNode };
 import compiler::diag::{ DiagnosticSnapshot, ErrorCode, PassResult, SourceSpan };
 import compiler::lex::{ Lexer, Token };
 import compiler::modules::{ LexedSource, ModuleGraph, ModuleLoader, PathLine, SourceContext };
 import compiler::names::{ LangModule, SymbolStr };
-import compiler::parser::{ Parser };
+import compiler::parser::{ MendedText, Parser };
 import compiler::utils::{ Log, LogArea, LogLevel };
 import std::collections::str::{ Str };
 import std::core::mem;
@@ -46,8 +46,19 @@ type struct SourcePasses {
             return PassResult::failure(1);
         }
 
+        if (ctx.options.mode.goes_on_refused() && ctx.diagnostics.errors_since(snap) > 0) {
+            ctx.tokens = SourcePasses::lex_mended(ctx);
+            return PassResult::ok();
+        }
         ctx.tokens = Lexer::joined(tokens);
         return PassResult::from_snapshot(ctx.diagnostics, snap);
+    }
+
+    /// The tokens of the module, in which each literal and comment is closed, for a file
+    /// whose errors are said.
+    private static lex_mended(ctx: mut SourceContext*) -> [Token] {
+        ctx.diag_renderer.load_source(ctx.source_file);
+        return Lexer::joined(MendedText::lex(ctx.diag_renderer.get_content(ctx.source_file), ctx.source_file));
     }
 
     /// Parses the token stream into an AST.
@@ -61,15 +72,12 @@ type struct SourcePasses {
             return PassResult::failure(1);
         }
 
-        // The parser recurses once per level of nesting and refuses past its
-        // limit (E0111); a thread of its own gives that limit a stack many
-        // times what it needs, where the main thread's default stack is
-        // barely enough and runs out first when a parser frame grows.
         mut tokens: [Token] = [];
         mem::swap(&tokens, &ctx.tokens);
-        mut parser: Parser = Parser::new(tokens, ctx.source_file, ctx);
-        const parser_at: mut Parser* = &parser;
-        const root: mut ProgramNode* = Parser::on_its_own_stack(move () -> mut ProgramNode* { return parser_at.parse(); });
+        const start: NodeRun = NodeNumbering::here();
+        mut root: mut ProgramNode* = Parser::parse_file(tokens, ctx.source_file, ctx);
+        const is_mended: boolean = ctx.options.mode.goes_on_refused() && ctx.diagnostics.errors_since(snap) > 0;
+        if (is_mended) { root = MendedText::parse(SourcePasses::lex_mended(ctx), ctx.source_file, start, ctx); }
 
         if (root == null) {
             ctx.diagnostics.error(ErrorCode::E0116_PARSE_EXCEPTION,
@@ -84,7 +92,9 @@ type struct SourcePasses {
         }
 
         // Parse errors are already recorded in ctx.diagnostics via the DiagnosticSink.
-        // PassResult::from_snapshot below will pick them up automatically.
+        // PassResult::from_snapshot below will pick them up automatically.  A
+        // tree without what is wrong is one the next pass can read.
+        if (is_mended) { return PassResult::ok(); }
 
         return PassResult::from_snapshot(ctx.diagnostics, snap);
     }

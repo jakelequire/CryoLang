@@ -1,0 +1,257 @@
+///! Mended Text
+///!
+///! A file that an editor holds while its user types is seldom without a
+///! mistake.  What is wrong is said of the text as it is; this reads the same
+///! text without its mistakes, so that all the rest of the file has a tree.
+///!
+///! What is never closed is closed first (`ClosedBrackets`).  Then the line that the first error is in,
+///! or the one before it, is left out, and the rest read again, until all of it
+///! can be.  Each token
+///! stays where it is written.
+
+namespace compiler::parser::mended_text;
+
+import compiler::ast::{ NodeNumbering, NodeRun, ProgramNode };
+import compiler::diag::{ CheckAround, Diagnostic, DiagnosticSink, ErrorCode, SourceSpan };
+import compiler::lex::{ ClosedBrackets, Lexer, Token, TokenType };
+import compiler::modules::{ SourceContext };
+import compiler::parser::{ Parser };
+import compiler::utils::{ Log, LogArea, LogLevel };
+import std::collections::str::{ Str };
+import std::collections::string::{ String };
+
+/// A text as it was read once.
+type struct ReadText {
+    text:  MendedText;
+    root:  mut ProgramNode*;
+    /// The nodes after those of `root`.
+    end:   NodeRun;
+    /// Where the first error is.
+    wrong: Option<SourceSpan>;
+
+    /// Whether the first error is after that of `other`.
+    private reaches_past(&this, other: &ReadText) -> boolean {
+        return match ((this.wrong, other.wrong)) {
+            (Option::None, Option::Some(_))            => { true }
+            (Option::Some(mine), Option::Some(theirs)) => {
+                mine.start_line > theirs.start_line || (mine.start_line == theirs.start_line && mine.start_col > theirs.start_col)
+            }
+            _                                          => { false }
+        };
+    }
+}
+
+type struct MendedText {
+    private tokens: [Token];
+
+    /// How often a text is read again at most; what can be read of it then is.
+    private const MOST_READS: i64 = 60;
+
+    /// The tree of the file `file`, whose tokens are `tokens`, without what is wrong
+    /// in it.  The nodes since `start` are given up for it.  Says nothing.
+    static parse(tokens: [Token], file: string, start: NodeRun, ctx: mut SourceContext*) -> mut ProgramNode* {
+        mut best: ReadText = MendedText { tokens: tokens }.read(file, start, ctx);
+        mut reads: i64 = 1;
+        while (reads < MendedText::MOST_READS) {
+            const place: SourceSpan = match (best.wrong) {
+                Option::Some(place) => { place }
+                Option::None        => { break; }
+            };
+            // The line that the error is in, or the one before it, which may be the one
+            // that is not finished: whichever lets more of the file be read.
+            mut next: Option<ReadText> = Option::None;
+            for (at in best.text.suspects(&place).iter()) {
+                const left: Option<MendedText> = best.text.without_line_of(at);
+                if (left.is_none()) { continue; }
+                reads += 1;
+                const tried: ReadText = left.unwrap().read(file, start, ctx);
+                if (Log::enabled(LogArea::Parse, LogLevel::Debug)) {
+                    const next_error: u32 = match (&tried.wrong) { Option::Some(found) => { found.start_line } Option::None => { 0 } };
+                    Log::debug(LogArea::Parse, f"{file}: error at line {place.start_line}; without line {best.text.tokens[at].line} the next is at line {next_error}");
+                }
+                const is_better: boolean = match (&next) {
+                    Option::Some(other) => { tried.reaches_past(other) }
+                    Option::None        => { true }
+                };
+                if (is_better) { next = Option::Some(tried); }
+            }
+            match (next) {
+                Option::Some(tried) => { best = tried; }
+                Option::None        => { break; }
+            }
+        }
+        NodeNumbering::go_back(best.end);
+        return best.root;
+    }
+
+    /// Read the text once its brackets are closed.
+    private read(this, file: string, start: NodeRun, ctx: mut SourceContext*) -> ReadText {
+        const text: MendedText = MendedText { tokens: ClosedBrackets::of(this.tokens) };
+        NodeNumbering::go_back(start);
+        const around: CheckAround = ctx.diagnostics.begin_keeping();
+        const root: mut ProgramNode* = Parser::parse_file(text.tokens.clone(), file, ctx);
+        const found: [Diagnostic] = ctx.diagnostics.end_keeping(around);
+        mut wrong: Option<SourceSpan> = Option::None;
+        for (said in found.iterate_references()) {
+            if (said.severity.is_error() && said.span.has_location()) { wrong = Option::Some(said.span); break; }
+        }
+        return ReadText { text: text, root: root, end: NodeNumbering::here(), wrong: wrong };
+    }
+
+    /// The tokens of `text`, the file `file`, in which a string or a comment is not
+    /// closed: the line that opens it is read up to there.
+    static lex(text: string, file: string) -> [Token] {
+        mut mended: string = text;
+        mut reads: i64 = 0;
+        loop {
+            reads += 1;
+            mut unheard: DiagnosticSink = DiagnosticSink::new();
+            mut lexer: Lexer = Lexer::new(file, mended, &unheard);
+            const tokens: [Token] = lexer.lex();
+            const is_open: boolean = unheard.diagnostics.iterate_references().any((said: &Diagnostic) -> boolean {
+                return said.code == ErrorCode::E0002_UNTERMINATED_STRING || said.code == ErrorCode::E0012_UNTERMINATED_COMMENT;
+            });
+            const opened: Option<i64> = if (is_open && reads < MendedText::MOST_READS) { MendedText::never_closed(Str::new(mended), &tokens) } else { Option::None };
+            match (opened) {
+                Option::Some(at) => { mended = MendedText::without_rest_of_line(Str::new(mended), at); }
+                Option::None     => {
+                    mut again: Lexer = Lexer::new(file, mended, &unheard);
+                    return again.lex_for_parsing();
+                }
+            }
+        }
+    }
+
+    /// Where in `text` a literal or a comment begins that is not closed, as far as its
+    /// `tokens` show: the first string that goes on over the end of its line, for what
+    /// closes that one was meant to open another; or what follows the last token.
+    private static never_closed(text: Str, tokens: &[Token]) -> Option<i64> {
+        mut line: i64 = 1;
+        mut start: i64 = 0;
+        mut end: i64 = 0;
+        for (token in tokens.iterate_references()) {
+            if (token.kind == TokenType::EOF || token.kind == TokenType::Unknown) { continue; }
+            while (line < token.line as i64) {
+                match (text.view(start..text.length()).find("\n")) {
+                    Option::Some(at) => { start += at + 1; }
+                    Option::None     => { return Option::None; }
+                }
+                line += 1;
+            }
+            const at: i64 = start + token.column as i64 - 1;
+            end = at + token.source_length as i64;
+            const is_string: boolean = (token.kind == TokenType::StringLiteral && token.raw_marks < 0) || token.kind == TokenType::FStringLiteral;
+            if (is_string && end <= text.length() && text.view(at..end).contains("\n")) { return Option::Some(at); }
+        }
+        while (end < text.length() && text.byte_at(end).unwrap().is_whitespace()) { end += 1; }
+        return if (end < text.length()) { Option::Some(end) } else { Option::None };
+    }
+
+    /// `text` with blanks from `from` to the end of that line.
+    private static without_rest_of_line(text: Str, from: i64) -> string {
+        const length: i64 = text.view(from..text.length()).find("\n").unwrap_or(text.length() - from);
+        mut made: String = String::from_str(text.view(0..from));
+        for (_ in 0..length) { made.push(' '); }
+        made += text.view((from + length)..text.length());
+        return made.into_raw();
+    }
+
+    /// Whether the token at `position` is the first of its line.
+    private begins_line(&this, position: i64) -> boolean { return position == 0 || this.tokens[position - 1].line != this.tokens[position].line; }
+
+    /// The position of the first token on the line of the one at `position`.
+    private line_start(&this, position: i64) -> i64 {
+        mut first: i64 = position;
+        while (!this.begins_line(first)) { first -= 1; }
+        return first;
+    }
+
+    /// The position after the last token on the line of the one at `position`.
+    private line_end(&this, position: i64) -> i64 {
+        mut end: i64 = position + 1;
+        while (end < this.tokens.length() && this.tokens[end].line == this.tokens[position].line && this.tokens[end].kind != TokenType::EOF) { end += 1; }
+        return end;
+    }
+
+    /// The positions of the tokens whose lines may be what is wrong, for an error at
+    /// `place`: that of the token there; and before it that of the token before, where
+    /// what is missing at the end of a line is found missing at what follows.
+    private suspects(&this, place: &SourceSpan) -> [i64] {
+        mut at: i64 = 0;
+        while (at < this.tokens.length() - 1 && (this.tokens[at].line < place.start_line as int
+               || (this.tokens[at].line == place.start_line as int && this.tokens[at].column < place.start_col as int))) { at += 1; }
+        mut found: [i64] = [];
+        const start: i64 = this.line_start(at);
+        if (start > 0) {
+            const before: TokenType = this.tokens[start - 1].kind;
+            if (before != TokenType::Semicolon && before != TokenType::LBrace && before != TokenType::RBrace) { found.push(start - 1); }
+        }
+        if (this.tokens[at].kind != TokenType::EOF) { found.push(at); }
+        return found;
+    }
+
+    /// The text without the line of the token at `at`; none where nothing of it can be
+    /// left out.
+    private without_line_of(&this, at: i64) -> Option<MendedText> {
+        const start: i64 = this.line_start(at);
+        const end: i64 = this.line_end(at);
+        mut from: i64 = start;
+        while (from < end && ClosedBrackets::closes(this.tokens[from].kind)) { from += 1; }
+        const opens_block: boolean = this.tokens[end - 1].kind == TokenType::LBrace;
+        const to: i64 = if (opens_block) { end - 1 } else { end };
+        // What the line opens and does not close stands on, as a block of its own.
+        if (from < to) { return this.without(from, if (opens_block) { to } else { this.end_of_deeper(end, this.tokens[start].column) }); }
+        // Nothing is left of the line but its brackets, and the block is wrong here.
+        if (opens_block) { return this.without(end - 1, this.after_closing(end - 1)); }
+        const opened: i64 = this.opening(end - 1);
+        return this.without(if (opened < 0) { start } else { this.line_start(opened) }, end);
+    }
+
+    /// The position of the first token from `position` on whose line does not begin after
+    /// `column`, or closes what is opened before `position`.
+    private end_of_deeper(&this, position: i64, column: int) -> i64 {
+        mut end: i64 = position;
+        mut depth: i64 = 0;
+        while (end < this.tokens.length() && this.tokens[end].kind != TokenType::EOF && this.tokens[end].column > column) {
+            const next: i64 = this.line_end(end);
+            for (mut i: i64 = end; i < next; i++) {
+                if (ClosedBrackets::opens(this.tokens[i].kind)) { depth += 1; }
+                if (ClosedBrackets::closes(this.tokens[i].kind)) { depth -= 1; }
+                if (depth < 0) { return end; }
+            }
+            end = next;
+        }
+        return end;
+    }
+
+    /// The position after what closes the bracket at `position`.
+    private after_closing(&this, position: i64) -> i64 {
+        mut depth: i64 = 0;
+        for (mut i: i64 = position; i < this.tokens.length(); i++) {
+            if (this.tokens[i].kind == TokenType::EOF) { return i; }
+            if (ClosedBrackets::opens(this.tokens[i].kind)) { depth += 1; }
+            if (ClosedBrackets::closes(this.tokens[i].kind)) { depth -= 1; }
+            if (depth == 0) { return i + 1; }
+        }
+        return this.tokens.length();
+    }
+
+    /// The position of the bracket that the one at `position` closes; -1 for none.
+    private opening(&this, position: i64) -> i64 {
+        mut depth: i64 = 0;
+        for (mut i: i64 = position; i >= 0; i--) {
+            if (ClosedBrackets::closes(this.tokens[i].kind)) { depth += 1; }
+            if (ClosedBrackets::opens(this.tokens[i].kind)) { depth -= 1; }
+            if (depth == 0) { return i; }
+        }
+        return -1;
+    }
+
+    /// The text without the tokens from `from` up to `to`; none where there are none.
+    private without(&this, from: i64, to: i64) -> Option<MendedText> {
+        if (from >= to) { return Option::None; }
+        mut kept: [Token] = [];
+        for (mut i: i64 = 0; i < this.tokens.length(); i++) { if (i < from || i >= to) { kept.push(this.tokens[i]); } }
+        return Option::Some(MendedText { tokens: kept });
+    }
+}

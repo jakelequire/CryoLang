@@ -7,13 +7,10 @@
 ///! standard library's, a dependency's) is answered from that project's
 ///! analysis instead, and is never analysed as a project of its own while
 ///! one holds it: a jump into the standard library lands in the analysis
-///! the jump came from.  Each project has one analysis that answers questions: the
-///! last one whose every module lexed and parsed, so the name layer stamped
-///! the whole tree.  An analysis of a buffer that does not parse publishes
-///! its diagnostics and is then released, leaving the previous answers in
-///! place - a half-typed line does not take every answer away.  Where there are
-///! none yet, the text is read once more with that line empty, and answers
-///! from that (`Project::analyse_mended`).
+///! the jump came from.  Each project has one analysis that answers questions:
+///! the last one that read every module.  A half-typed line does not take the
+///! answers away: the compiler says what is wrong, and then reads the rest of
+///! the file without it (`compiler::parser::mended_text`).
 ///!
 ///! A project lives while it answers for an open document: when a close
 ///! leaves it answering none, it is released with its analyses, and a
@@ -66,8 +63,7 @@ import compiler::options::{ SourceOverride, YieldHook };
 import compiler::modules::{ ModuleGraph, ModuleOrigin, ModulePath, NamespaceIndexes };
 import compiler::project::{ ProjectConfig };
 import compiler::diag::diagnostic;
-import compiler::diag::{ DiagnosticSink, Severity };
-import compiler::lex::{ Lexer, TokenType };
+import compiler::diag::{ Severity };
 import compiler::hir::{ HirOwner };
 import compiler::driver::instance;
 import compiler::ast::node_arena;
@@ -79,8 +75,6 @@ import lsp::handlers::filled_call::{ CallPlace };
 import lsp::protocol::conv;
 import lsp::protocol::jsonrpc;
 import lsp::server::docs;
-import lsp::server::line_index;
-import lsp::server::line_index::{ Columns };
 import lsp::server::diag_render_cache;
 import lsp::server::code_runs::{ CodeProcess, CodeRun, FilledCallRun, Findings, RunAnswer, RunEnd, RunPermissions, RunRequest };
 import std::ffi::libc;
@@ -145,12 +139,6 @@ implement trait Drop for Analysis {
     drop(mut &this) -> void { this.release(); }
 }
 
-
-/// The text of an open buffer with the line an error is on left empty.
-type struct MendedText {
-    path: String;
-    text: String;
-}
 
 type struct Project {
     /// Which analysis a file belongs to (`Projects::key_for`).
@@ -227,9 +215,9 @@ type struct Project {
     }
 
     /// Run one analysis of the project, with every open buffer in place of
-    /// its file, and each of `mended` in place of its buffer.  The analysis is
-    /// returned unadopted.  The compiler calls `hook` between modules.
-    analyse(mut &this, docs: &docs::Docs, mended: &Array<MendedText>, hook: virtual YieldHook*) -> Analysis {
+    /// its file.  The analysis is returned unadopted.  The compiler calls
+    /// `hook` between modules.
+    analyse(mut &this, docs: &docs::Docs, hook: virtual YieldHook*) -> Analysis {
         mut a: Analysis = Analysis::none();
 
         // Everything the context points into is made here, with arena
@@ -240,11 +228,7 @@ type struct Project {
         mut overlay_texts: Array<string> = Array::<string>::new();
         for (d in docs.by_uri.value_references()) {
             const path_c: String = PathFinder::build_cstring_buffer(d.path.as_str());
-            mut read: str::Str = d.text.as_str();
-            for (mut i: i64 = 0; i < mended.length(); i++) {
-                if (mended[i].path.as_str() == d.path.as_str()) { read = mended[i].text.as_str(); }
-            }
-            const text_c: String = PathFinder::build_cstring_buffer(read);
+            const text_c: String = PathFinder::build_cstring_buffer(d.text.as_str());
             overlay_paths.push(path_c.as_pointer() as string);
             overlay_texts.push(text_c.as_pointer() as string);
             a.keep.push(path_c);
@@ -293,7 +277,7 @@ type struct Project {
         this.owed = false;
         this.edited = false;
         const started: Instant = Instant::now();
-        mut a: Analysis = this.analyse(docs, &Array::<MendedText>::new(), hook);
+        mut a: Analysis = this.analyse(docs, hook);
         const milliseconds: u64 = started.elapsed().as_milliseconds();
         Log::info(LogArea::Lsp, f"analysed {this.key.as_str()} in {milliseconds} ms");
         this.analysed = true;
@@ -303,7 +287,6 @@ type struct Project {
             this.adopt(&a, milliseconds, docs);
         } else {
             mem::swap(&this.last, &a);
-            if (this.current.ctx == null && !this.runs_code) { this.analyse_mended(docs, hook); }
         }
         mem::drop(a);
     }
@@ -325,80 +308,6 @@ type struct Project {
             const read: Option<str::Str> = this.current.text_read(d.path.as_str());
             if (read.is_some()) { d.adopt_text(read.unwrap_or(str::Str::from(""))); }
         }
-    }
-
-    /// Analyse the project with the lines left empty that kept its buffers from
-    /// being read, where no analysis answers yet: a file may be opened with a
-    /// line half typed.  A line that differs is one edited since, so what is
-    /// typed on it is completed as any edit is.  What is published stays the
-    /// analysis of the buffers as they are.
-    private analyse_mended(mut &this, docs: mut &docs::Docs, hook: virtual YieldHook*) -> void {
-        mut mended: Array<MendedText> = Array::<MendedText>::new();
-        if (!Project::mend(&this.last, &mended)) { return; }
-        for (mut tried: i64 = 0; tried < 3; tried++) {
-            const started: Instant = Instant::now();
-            mut a: Analysis = this.analyse(docs, &mended, hook);
-            if (a.ctx != null && a.ctx.frontend_complete) {
-                this.adopt(&a, started.elapsed().as_milliseconds(), docs);
-                return;
-            }
-            if (!Project::mend(&a, &mended)) { return; }
-        }
-    }
-
-    /// Put into `mended` the text of the buffer that holds the first error of
-    /// `read`, with the line empty where what it stopped at follows; whether one
-    /// was found.
-    private static mend(read: &Analysis, mended: mut &Array<MendedText>) -> boolean {
-        if (read.ctx == null) { return false; }
-        const diags: &[diagnostic::Diagnostic] = &read.ctx.diagnostics.diagnostics;
-        for (mut i: i64 = 0; i < diags.length(); i++) {
-            const d: &diagnostic::Diagnostic = &diags[i];
-            const is_error: boolean = match (d.severity) {
-                Severity::Error => { true }
-                _               => { false }
-            };
-            if (!is_error || !d.span.has_location()) { continue; }
-            const text: str::Str = match (read.text_read(str::Str::new(d.span.file))) {
-                Option::Some(found) => { found }
-                Option::None        => { return false; }
-            };
-            const without: String = match (Project::without_line_before(text, d.span.start_line as i64, d.span.start_col as i64)) {
-                Option::Some(made) => { made }
-                Option::None       => { return false; }
-            };
-            for (mut k: i64 = 0; k < mended.length(); k++) {
-                if (mended[k].path.as_str() == str::Str::new(d.span.file)) {
-                    mended[k].text = without;
-                    return true;
-                }
-            }
-            mended.push(MendedText { path: String::from_str(str::Str::new(d.span.file)), text: without });
-            return true;
-        }
-        return false;
-    }
-
-    /// `text` with the line empty that holds the last token before the place
-    /// `line` and `column`: what is missing at the end of a line is found
-    /// missing at what follows, which may be far below.  None where no token
-    /// is before it.
-    private static without_line_before(text: str::Str, line: i64, column: i64) -> Option<String> {
-        mut unheard: DiagnosticSink = DiagnosticSink::new();
-        mut lexer: Lexer = Lexer::new("<mended>", String::with_null(text).into_raw(), &unheard);
-        mut held_by: i64 = 0;
-        for (token in lexer.lex_for_parsing()) {
-            if (token.kind == TokenType::EOF || token.line as i64 > line || (token.line as i64 == line && token.column as i64 >= column)) { break; }
-            const is_comment: boolean = token.kind == TokenType::Comment || token.kind == TokenType::DocCommentBlock || token.kind == TokenType::DocCommentLine;
-            if (!is_comment) { held_by = token.line as i64; }
-        }
-        if (held_by == 0) { return Option::None; }
-        const lines: line_index::LineIndex = line_index::LineIndex::build(text);
-        const written: str::Str = Columns::line_of(text, &lines, (held_by - 1) as u32);
-        const from: i64 = lines.line_start((held_by - 1) as u32);
-        mut made: String = String::from_str(text.view(0..from));
-        made.append(text.view((from + written.length())..text.length()));
-        return Option::Some(made);
     }
 
     /// Whether this project's current analysis holds file `path` as a

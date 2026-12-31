@@ -54,6 +54,13 @@ that runs to the end, so a project's mode follows how long it takes on
 your machine. Until an analysis finishes, questions are answered from the
 last one, with positions carried over to the text you have typed since.
 
+A line you have not finished, a block you have not closed or an import of a
+module that is not there yet leaves the rest of the file, and of the project,
+answering. The errors shown are those a build gives. To answer the rest, the
+server closes what is open where the indentation says it ends, and reads on
+without the line that is wrong. While there is a syntax error, nothing is said
+of errors of another kind, as in a build.
+
 ## What a macro call becomes
 
 With the cursor on the name of a macro, as in `guard!(...)`, the lightbulb

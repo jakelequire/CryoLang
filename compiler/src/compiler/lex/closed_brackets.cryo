@@ -1,0 +1,107 @@
+///! Closed Brackets
+///!
+///! The tokens of a file in which a bracket is not closed, as when its user is
+///! typing it, with that closed.  Where it would end is told by where the lines
+///! begin: a block ends where one begins at the column of the line that opened
+///! it, or before.
+
+namespace compiler::lex::closed_brackets;
+
+import compiler::lex::{ Token, TokenType };
+
+/// A `{`, `(` or `[` that is not closed yet.
+type struct OpenedBracket {
+    kind:   TokenType;
+    /// The column at which its line begins.
+    indent: int;
+    /// Whether it is the `(` of a `for`, in which a `;` stands.
+    of_for: boolean;
+}
+
+type struct ClosedBrackets {
+    /// Whether a token of `kind` closes a bracket.
+    static closes(kind: TokenType) -> boolean { return kind == TokenType::RBrace || kind == TokenType::RParen || kind == TokenType::RSquare; }
+
+    /// Whether each bracket in `tokens` is closed by one of its kind, and none closes
+    /// nothing.
+    static match_in(tokens: &[Token]) -> boolean {
+        mut open: [OpenedBracket] = [];
+        for (token in tokens.iterate_references()) {
+            if (ClosedBrackets::opens(token.kind)) {
+                open.push(OpenedBracket { kind: token.kind, indent: token.column, of_for: false });
+            } else if (ClosedBrackets::closes(token.kind)) {
+                if (open.is_empty() || ClosedBrackets::opened_by(&open, token.kind) != open.length() - 1) { return false; }
+                open.pop();
+            }
+        }
+        return open.is_empty();
+    }
+
+    /// Whether a token of `kind` opens a bracket: the `![` of an attribute is one token.
+    static opens(kind: TokenType) -> boolean {
+        return kind == TokenType::LBrace || kind == TokenType::LParen || kind == TokenType::LSquare || kind == TokenType::BangBracket;
+    }
+
+    /// `tokens` with each bracket closed that nothing closes, and without what closes
+    /// none.  Where all of them match, the tokens as they are, however the lines begin.
+    static of(tokens: [Token]) -> [Token] {
+        if (ClosedBrackets::match_in(&tokens)) { return tokens; }
+        mut open: [OpenedBracket] = [];
+        mut made: [Token] = [];
+        mut indent: int = 0;
+        for (mut i: i64 = 0; i < tokens.length(); i++) {
+            const token: Token = tokens[i];
+            const is_first: boolean = i == 0 || tokens[i - 1].line != token.line;
+            if (is_first) { indent = token.column; }
+            if (ClosedBrackets::closes(token.kind)) {
+                const is_block: boolean = token.kind == TokenType::RBrace;
+                // A `}` that begins a line closes what a line of its column opened.
+                if (is_block && is_first) {
+                    while (!open.is_empty() && open[open.length() - 1].indent > token.column) { ClosedBrackets::close_last(&open, &made); }
+                }
+                const wanted: i64 = ClosedBrackets::opened_by(&open, token.kind);
+                if (wanted < 0 || (is_block && is_first && open[wanted].indent < token.column)) { continue; }
+                while (open.length() - 1 > wanted) { ClosedBrackets::close_last(&open, &made); }
+                open.pop();
+            } else if (is_first || token.kind == TokenType::EOF) {
+                const column: int = if (token.kind == TokenType::EOF) { 0 } else { token.column };
+                while (!open.is_empty() && open[open.length() - 1].indent >= column) { ClosedBrackets::close_last(&open, &made); }
+            } else if (token.kind == TokenType::Semicolon) {
+                while (!open.is_empty() && open[open.length() - 1].kind == TokenType::LParen && !open[open.length() - 1].of_for) { ClosedBrackets::close_last(&open, &made); }
+            }
+            if (ClosedBrackets::opens(token.kind)) {
+                open.push(OpenedBracket { kind: token.kind, indent: indent, of_for: i > 0 && tokens[i - 1].kind == TokenType::KwFor });
+            }
+            made.push(token);
+        }
+        return made;
+    }
+
+    /// The position in `open` of the bracket that a `closing` one closes; -1 for none.
+    /// None but a `}` closes what a `{` after it is in.
+    private static opened_by(open: &[OpenedBracket], closing: TokenType) -> i64 {
+        const is_opened_by = (kind: TokenType) -> boolean {
+            return match (closing) {
+                TokenType::RBrace => { kind == TokenType::LBrace }
+                TokenType::RParen => { kind == TokenType::LParen }
+                _                 => { kind == TokenType::LSquare || kind == TokenType::BangBracket }
+            };
+        };
+        for (mut i: i64 = open.length() - 1; i >= 0; i--) {
+            if (is_opened_by(open[i].kind)) { return i; }
+            if (open[i].kind == TokenType::LBrace) { return -1; }
+        }
+        return -1;
+    }
+
+    /// Close the last bracket of `open` after the last token of `made`.
+    private static close_last(open: mut &[OpenedBracket], made: mut &[Token]) -> void {
+        const (kind, text): (TokenType, string) = match (open.pop().unwrap().kind) {
+            TokenType::LBrace => { (TokenType::RBrace, "}") }
+            TokenType::LParen => { (TokenType::RParen, ")") }
+            _                 => { (TokenType::RSquare, "]") }
+        };
+        const before: Token = made[made.length() - 1];
+        made.push(Token::new_with_extent(kind, text, before.line, before.column + before.source_length, 0));
+    }
+}

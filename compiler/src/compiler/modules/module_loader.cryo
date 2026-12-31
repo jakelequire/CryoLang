@@ -13,7 +13,7 @@ import compiler::modules::{
     IndexedFile, IndexedModule, LexedSource, ModuleGraph, ModuleInfo, ModuleOrigin, ModulePackage, NamespaceIndexCache, NamespaceIndexes, PackageLibrary, PackageRoots,
     RecordedEdge,
 };
-import compiler::lex::{ Lexer, Token, TokenType };
+import compiler::lex::{ ClosedBrackets, Lexer, Token, TokenType };
 import compiler::project::{ DirectoryListing, Manifest, ProjectConfig, SourceText, SourceTexts, VendorPin };
 import compiler::vendor::{ AutoVendor, NativeBindings, VendorRegistry };
 import compiler::deps::{ LockedVendor, NativeCopy };
@@ -355,14 +355,17 @@ public:
     }
 
 
+    /// Whether discovery goes on past what refuses the program (`CompileMode::goes_on_refused`).
+    private goes_on_refused(&this) -> boolean { return this.options != null && this.options.mode.goes_on_refused(); }
+
     /// Read and lex the module file `file_path`.  One that cannot be read
     /// has no tokens, and that failure as its report.
     private scan_file(mut &this, intern: mut InternTable*, file_path: string) -> ScannedFile {
         match (this.source_for(file_path)) {
-            Option::Some(source) => { return ScannedFile::of(intern, file_path, source.text); }
+            Option::Some(source) => { return ScannedFile::of(intern, file_path, source.text, this.goes_on_refused()); }
             Option::None         => { }
         }
-        mut unread: ScannedFile = ScannedFile::of(intern, file_path, "");
+        mut unread: ScannedFile = ScannedFile::of(intern, file_path, "", false);
         unread.lexed = LexedSource { tokens: [], diagnostics: [Diagnostic::error(ErrorCode::E0801_FILE_READ_ERROR,
             fmt::format("Could not read source file: %s", file_path))] };
         return unread;
@@ -412,11 +415,10 @@ public:
         // library without one, or with files outside it, is reported alone.
         const libraries_named: boolean = this.report_libraries_without_namespace(sink);
         const libraries_whole: boolean = this.report_namespaces_outside_libraries(sink);
-        if (!libraries_named || !libraries_whole) { return false; }
-        if (!this.report_namespace_clashes(sink)) { return false; }
-        if (!this.report_module_lines(intern, sink)) { return false; }
+        const is_sound: boolean = libraries_named && libraries_whole && this.report_namespace_clashes(sink) && this.report_module_lines(intern, sink);
+        if (!is_sound && !this.goes_on_refused()) { return false; }
 
-        return this.discover_module(intern, graph, sink, entry_path);
+        return this.discover_module(intern, graph, sink, entry_path) && is_sound;
     }
 
     /// Recursively walk `dir`, calling `discover_module` on every `.cryo`
@@ -567,7 +569,7 @@ public:
         const cached: boolean = this.index_cache.read_into(relative, content, &declared);
         if (!cached) {
             const spelled: string = ModuleGraph::module_spelling(file_path).into_raw();
-            const scanned: ScannedFile = ScannedFile::of(intern, spelled, source.text);
+            const scanned: ScannedFile = ScannedFile::of(intern, spelled, source.text, this.goes_on_refused());
             const scan: &ModuleScanResult = &scanned.scan;
             declared.content = String::from_string(content);
             if (scan.namespace_name.is_valid()) {
@@ -2193,12 +2195,18 @@ private type struct ScannedFile {
     scan:  ModuleScanResult;
     lexed: LexedSource;
 
-    static of(intern: mut InternTable*, file_path: string, source: string) -> ScannedFile {
+    /// Lex and scan `source`.  Where it `is_mended`, a bracket that is not closed hides
+    /// none of the lines after it.
+    static of(intern: mut InternTable*, file_path: string, source: string, is_mended: boolean) -> ScannedFile {
         mut reports: DiagnosticSink = DiagnosticSink::new();
         reports.set_config(DiagConfig::keeping_every_report());
         mut lexer: Lexer = Lexer::new(file_path, source, &reports);
         mut lexed: LexedSource = LexedSource { tokens: lexer.lex_for_parsing(), diagnostics: [] };
-        const scan: ModuleScanResult = ModuleLoader::scan_tokens(intern, file_path, &lexed.tokens);
+        const scan: ModuleScanResult = if (is_mended && !ClosedBrackets::match_in(&lexed.tokens)) {
+            ModuleLoader::scan_tokens(intern, file_path, &ClosedBrackets::of(lexed.tokens.clone()))
+        } else {
+            ModuleLoader::scan_tokens(intern, file_path, &lexed.tokens)
+        };
         mem::swap(&lexed.diagnostics, &reports.diagnostics);
         return ScannedFile { scan: scan, lexed: lexed };
     }
