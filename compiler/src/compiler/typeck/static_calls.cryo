@@ -34,7 +34,7 @@ import compiler::types::{
     DeclarationIndex, FamilyOwner, HeadBound, HeadTerms, HeadUnifier, InferCtx, OverloadId, ResolutionContext, TemplateEntry, TemplateKind, TraitImplHead,
     TypeArena, TypeKind, TypeRef, WrittenArguments,
 };
-import compiler::names::{ DefId, DefKind, LangItem, ResBase, SymbolStr };
+import compiler::names::{ DefId, DefKind, InternTable, LangItem, ResBase, SymbolStr };
 import compiler::typeck::{
     BodyChecker, BoundedArgument, CalledFunction, ConstantReading, GenericFunction, HeldSuffix, InstanceParts, MethodCandidate, MethodHeads, MethodRules, MissingMethod, NamedMethods, OfferedMethod, OwnerUse, SignatureRules,
     AliasUse, TraitAnswer, TraitMethod, TypeArguments, WrittenCall, WrittenConstant,
@@ -72,9 +72,8 @@ type struct PathCall {
     id:        HirExpressionId;
     callee:    HirExpressionId;
     name:      SymbolStr;
-    /// The type and the method as the path writes them.
+    /// The type as the path writes it.
     owner:     string;
-    shown:     string;
     owner_span: SourceSpan;
     /// The type arguments written after the type.
     owner_written: [HirTypeId];
@@ -95,6 +94,9 @@ type struct PathCall {
     /// The one method it names by itself, a piece of the program that `$`
     /// inserts; none for a name, which all of the name may be meant by.
     method:    Option<OverloadId>;
+
+    /// The type and the method as the path writes them.
+    shown(&this, names: InternTable*) -> string { return f"{this.owner}::{names.resolve(this.name)}".into_raw(); }
 
     /// Whether the path names its trait by a head.
     is_by_head(&this) -> boolean { return this.required.is_valid() && this.receiver.is_none(); }
@@ -278,7 +280,7 @@ implement struct BodyChecker {
     /// The call `id` by `callee`, which is `path`, of a type and a method.
     path_call(&this, id: HirExpressionId, callee: HirExpressionId, path: &HirPath, arguments: &[HirExpressionId], expected: TypeRef) -> PathCall {
         return PathCall {
-            id: id, callee: callee, name: path.relative[0].name, owner: this.head_text(path), shown: this.path_text(path), owner_span: path.name_span,
+            id: id, callee: callee, name: path.relative[0].name, owner: this.head_text(path), owner_span: path.name_span,
             owner_written: path.arguments.clone(), name_span: path.relative[0].span, written: path.relative[0].arguments.clone(), arguments: arguments.clone(), expected: expected,
             required: this.trait_named(&path.relative[0]), head: "", asked: [], receiver: Option::None, method: this.method_named(&path.relative[0]),
         };
@@ -297,7 +299,7 @@ implement struct BodyChecker {
             Option::None           => { return this.wait(id, "call"); }
         };
         return this.call_by_path(&owner, &PathCall {
-            id: id, callee: callee, name: name, owner: named, shown: fmt::format("%s::%s", named, this.ctx.resolve_str(name)).into_raw(),
+            id: id, callee: callee, name: name, owner: named,
             owner_span: SourceSpan::none(), owner_written: [], name_span: SourceSpan::none(), written: [], arguments: ends.clone(), expected: expected,
             required: DefId::invalid(), head: "", asked: [], receiver: Option::None, method: Option::None,
         });
@@ -306,7 +308,7 @@ implement struct BodyChecker {
     /// Check `call` of the method it names of `owner`.
     call_by_path(mut &this, owner: &PathOwner, call: &PathCall) -> TypeRef {
         if (this.calls_constant(owner, call.name, call.required, &call.asked)) {
-            return this.call_of_value(call.id, call.callee, f"`{call.shown}`".into_raw(), false, &call.arguments, call.expected);
+            return this.call_of_value(call.id, call.callee, false, &call.arguments, call.expected);
         }
         if (this.is_bounded_subject(owner.value)) { return this.call_on_parameter(owner, call); }
         if (!this.has_declared_methods(owner.value)) { return this.wait(call.id, "call"); }
@@ -406,7 +408,7 @@ implement struct BodyChecker {
                 }
                 _ => { }
             }
-            if (this.refuse_passed(&call.arguments, &passed, &taking, f"`{this.ctx.resolve_str(call.name)}`".into_raw())) { return TypeRef::invalid(); }
+            if (this.refuse_passed(&call.arguments, &passed, &taking, this.ctx.resolve_str(call.name))) { return TypeRef::invalid(); }
         }
         if (call.required.is_valid() && owner.declared.is_valid()) {
             if (this.refuse_shared(call, &passed, wanted)) { return TypeRef::invalid(); }
@@ -426,7 +428,7 @@ implement struct BodyChecker {
     /// parameters; whether it writes any.
     private refuse_written(mut &this, call: &PathCall) -> boolean {
         if (call.written.is_empty()) { return false; }
-        this.type_arguments().excess(call.shown, 0, call.written.length(), this.owner.expression(call.id).span);
+        this.type_arguments().excess(call.shown(this.ctx.intern_table), 0, call.written.length(), this.owner.expression(call.id).span);
         this.path_arguments(call, &[]);
         return true;
     }
@@ -539,7 +541,7 @@ implement struct BodyChecker {
         method.is_method = this.is_of_generic(owner);
         if (method.waits) { return this.wait(call.id, "call"); }
         mut written: [TypeRef] = [];
-        match (this.written_arguments(&method, call.shown, &call.written, this.owner.expression(call.id).span)) {
+        match (this.written_arguments(&method, if (call.written.is_empty()) { "" } else { call.shown(this.ctx.intern_table) }, &call.written, this.owner.expression(call.id).span)) {
             TypeArguments::Bound(named) => { written = named; }
             TypeArguments::Waits        => { return this.wait(call.id, "call"); }
             TypeArguments::Refused      => { this.arguments_for(&call.arguments, &[]); return TypeRef::invalid(); }
@@ -567,7 +569,7 @@ implement struct BodyChecker {
         if (method.waits) { return this.wait(call.id, "call"); }
         const span: SourceSpan = this.owner.expression(call.id).span;
         mut written: [TypeRef] = [];
-        match (this.written_arguments(&method, call.shown, &call.written, span)) {
+        match (this.written_arguments(&method, if (call.written.is_empty()) { "" } else { call.shown(this.ctx.intern_table) }, &call.written, span)) {
             TypeArguments::Bound(named) => { written = named; }
             TypeArguments::Waits        => { return this.wait(call.id, "call"); }
             TypeArguments::Refused      => { this.arguments_for(&call.arguments, &[]); return TypeRef::invalid(); }
@@ -1166,7 +1168,7 @@ implement struct BodyChecker {
         if (!call.written.is_empty()) {
             const meant: [MethodCandidate] = this.written_for(owner.value, &offered, count, call.written.length());
             if (meant.is_empty()) {
-                return this.refuse_written_count(&NamedMethods::taking(&rules, &offered, count)[0], owner.value, call.shown, &call.written, &call.arguments,
+                return this.refuse_written_count(&NamedMethods::taking(&rules, &offered, count)[0], owner.value, call.shown(this.ctx.intern_table), &call.written, &call.arguments,
                     this.owner.expression(call.id).span);
             }
             offered = meant;
@@ -1237,7 +1239,7 @@ implement struct BodyChecker {
             if (offered[i].is_generic) {
                 match (this.generic_method(&offered[i], owner.value)) {
                     Option::Some(method) => {
-                        match (this.written_arguments(&method, call.shown, &call.written, this.owner.expression(call.id).span)) {
+                        match (this.written_arguments(&method, if (call.written.is_empty()) { "" } else { call.shown(this.ctx.intern_table) }, &call.written, this.owner.expression(call.id).span)) {
                             TypeArguments::Bound(written) => {
                                 if (this.fits(&method, &written, &call.arguments, given, call.expected)) { taking.push(offered[i]); }
                             }
@@ -1306,7 +1308,7 @@ implement struct BodyChecker {
         }
         if (offered.length() == 1 && !is_generic_owner) {
             this.arguments_for(&call.arguments, &[]);
-            this.calls().count(&written, fmt::format("function `%s`", name).into_raw(), this.signature_rules().function(offered[0].signature));
+            this.calls().count_of(&written, "function", name, this.signature_rules().function(offered[0].signature));
             return TypeRef::invalid();
         }
         mut statics: [TypeRef] = [];
@@ -1332,7 +1334,7 @@ implement struct BodyChecker {
             return;
         }
         const written: string = this.ctx.resolve_str(call.name);
-        const missing: Diagnostic = this.ctx.with_left_out_member(&this.method_refusals().missing_in_path(call.shown, span), call.name, looked_in, span);
+        const missing: Diagnostic = this.ctx.with_left_out_member(&this.method_refusals().missing_in_path(call.shown(this.ctx.intern_table), span), call.name, looked_in, span);
         mut refusal: Diagnostic = missing.did_you_mean(written, variants, "variant", call.name_span, call.name_span.has_location());
         if (refusal.children.length() == missing.children.length()) {
             refusal = missing.did_you_mean(written, this.heads().names_called(owner.declared, looked_in, true), "method", call.name_span, call.name_span.has_location());

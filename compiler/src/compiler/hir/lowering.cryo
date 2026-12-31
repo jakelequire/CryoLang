@@ -230,6 +230,7 @@ type struct LoweredFunction {
 /// before it.
 type struct HirLeftBody {
     function_: NodeInPass;
+    written:   FunctionDecl*;
     owner:     OwnerId;
     place:     HirPlace;
 }
@@ -348,6 +349,8 @@ type struct HirLowering {
     /// owner yet; none where that has its body.
     left_bodies: [HirLeftBody];
     left_here:   Option<HirLeftBody>;
+    /// The bodies lowered only where something uses them, by their owners.
+    put_off:     HashMap<u32, HirLeftBody>;
     /// The locals that a part of some code uses and another declares, each
     /// refused once.
     parted:   [SymbolID];
@@ -401,7 +404,7 @@ type struct HirLowering {
             refused_bodies: [], bodies_read: HashMap::<DefKey, HirEnvironmentId, GlobalAllocator, FnvHasher>::new(),
             has_refused: false, codes_of_attributes: HashMap::<u32, HirAttributeCode, GlobalAllocator, FnvHasher>::new(),
             sites: [], sites_before: 0, choices: [], choices_before: 0, pasted_at: Option::None, codes: [], templates: [], templates_before: 0,
-            left_bodies: [], left_here: Option::None, parted: [], places_of: HashMap::<u32, WrittenPlaces, GlobalAllocator, FnvHasher>::new(), written_attributes: [],
+            left_bodies: [], left_here: Option::None, put_off: HashMap::<u32, HirLeftBody>::new(), parted: [], places_of: HashMap::<u32, WrittenPlaces, GlobalAllocator, FnvHasher>::new(), written_attributes: [],
             beside: HashMap::<HirCarriedAttribute, CompileTimeForm*, GlobalAllocator, FnvHasher>::new(), failures: [],
         };
     }
@@ -1335,8 +1338,11 @@ type struct HirLowering {
         }
         match (left) {
             Option::Some(body) => {
-                this.program.leave_body(id);
-                this.left_bodies.push(HirLeftBody { function_: body.function_, owner: id, place: body.place });
+                const of_owner: HirLeftBody = HirLeftBody { function_: body.function_, written: body.written, owner: id, place: body.place };
+                if (this.answers.table().is_body_left(body.function_)) {
+                    this.program.leave_body(id);
+                    this.left_bodies.push(of_owner);
+                } else { this.put_off(of_owner); }
             }
             Option::None       => { }
         }
@@ -1816,8 +1822,8 @@ type struct HirLowering {
         mut body: Option<HirExpressionId> = Option::None;
         if (f.body != null && !bare) {
             const node: NodeInPass = this.node(d.id);
-            if (this.answers.table().is_body_left(node)) {
-                this.left_here = Option::Some(HirLeftBody { function_: node, owner: OwnerId { index: 0 }, place: this.place });
+            if (this.answers.table().is_body_left(node) || this.is_put_off(f, node)) {
+                this.left_here = Option::Some(HirLeftBody { function_: node, written: f, owner: OwnerId { index: 0 }, place: this.place });
             } else { body = Option::Some(this.lower_body(f.body, node)); }
         }
         this.place.pasted = around;
@@ -1827,6 +1833,34 @@ type struct HirLowering {
             documentation: documentation, span: this.declared_at(span), name_span: this.declared_at(d.name_span),
         };
         return LoweredFunction { item: item, origin: HirLowering::origin_of(d), body: body };
+    }
+
+    /// Whether the body of the function `node`, declared by `f`, is lowered only
+    /// where something uses it: one of the library, whose own build found nothing
+    /// wrong with it.  What the body of an `async` function holds decides the fields
+    /// of its future, and code that runs in one is what may make the function one of
+    /// versions, so those are lowered with the program's.
+    private is_put_off(&this, f: FunctionDecl*, node: NodeInPass) -> boolean {
+        return this.ctx.module_graph.modules[this.module_index as i64].is_left && this.nodes.version_lambdas.is_none() && !f.is_async
+            && !f.is_declared_by_body() && !this.declared.runs_in(node).holds_one;
+    }
+
+    private put_off(mut &this, left: HirLeftBody) -> void {
+        this.program.put_off_body(left.owner);
+        this.put_off.insert(left.owner.index, left);
+    }
+
+    /// The body of `owner`, which was put off, lowered now; none where nothing was.
+    lower_put_off(mut &this, owner: OwnerId) -> Option<LoweredPiece> {
+        const left: HirLeftBody = this.put_off.remove(&owner.index)?;
+        return Option::Some(this.lower_left(&left));
+    }
+
+    /// Lower the body `left` after the nodes its owner has.
+    private lower_left(mut &this, left: &HirLeftBody) -> LoweredPiece {
+        this.pasted_at = Option::None;
+        this.follow(this.program.owner(left.owner), &left.place);
+        return this.piece(this.lower_body(left.written.body, left.function_));
     }
 
     /// Lower `body`, that of the function `node`, where lowering stands.
@@ -1842,7 +1876,7 @@ type struct HirLowering {
 
     /// Lower the body of `function_`, which was left, for each owner it is lowered as:
     /// those.
-    lower_left_body(mut &this, function_: NodeInPass, body: Stmt*) -> [OwnerId] {
+    lower_left_body(mut &this, function_: NodeInPass) -> [OwnerId] {
         mut owners: [OwnerId] = [];
         mut left: [HirLeftBody] = [];
         mem::swap(&left, &this.left_bodies);
@@ -1851,9 +1885,11 @@ type struct HirLowering {
                 this.left_bodies.push(each);
                 continue;
             }
-            this.pasted_at = Option::None;
-            this.follow(this.program.owner(each.owner), &each.place);
-            const { nodes: nodes, root: root }: LoweredPiece = this.piece(this.lower_body(body, function_));
+            if (this.is_put_off(each.written, function_)) {
+                this.put_off(each);
+                continue;
+            }
+            const { nodes: nodes, root: root }: LoweredPiece = this.lower_left(&each);
             this.program.give_body(each.owner, nodes, root);
             owners.push(each.owner);
         }

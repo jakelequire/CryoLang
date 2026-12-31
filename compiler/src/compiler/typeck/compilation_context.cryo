@@ -11,7 +11,7 @@ import compiler::hir::{ HirItemKind, HirOwner, HirProgram };
 import compiler::resolver::{ Declared, GivenLater, NameContext, Resolutions, Resolver };
 import compiler::modules::{ ModuleGraph, ModuleInfo, ModuleOrigin, ModulePath, SourceContext };
 import compiler::typeck::{ AskedProgram, BodyChecker, CodeValues, CompileTimeRunner, CheckedBodies, CheckedProgram, ClosureForms, FunctionVersions, HeldAttribute, SignatureRules, WrittenTexts };
-import compiler::options::{ BuildOptions };
+import compiler::options::{ BuildOptions, SourceOverride };
 import compiler::diag::{ Diagnostic, DiagnosticSink, ErrorCode, ProgramFileNames, Severity, SourceSpan };
 import compiler::names::{ DefId, DefKind, DefTable, InternTable, LangItem, LibraryPart, QualifiedName, SymbolID, SymbolStr };
 import compiler::types::{
@@ -324,7 +324,7 @@ public:
         // types.
         const held: ObjectType* = this.type_arena.lookup(object).as_object();
         if (held.called_as().is_some()) {
-            return this.intern_table.intern(MangledName::for_called_table(this.intern_table, this.type_arena, this.type_arena.concrete(value)).as_string());
+            return this.intern_table.intern(MangledName::for_called_table(this.intern_table, this.type_arena, this.type_arena.concrete(value)));
         }
         return this.trait_table_symbol(held.trait_def, &held.args, value);
     }
@@ -338,7 +338,7 @@ public:
         const owner: SymbolStr = InstanceTypes { ctx: &this }.methods_under(this.type_arena.concrete(value), trait_def);
         return this.intern_table.intern(MangledName::for_object_table(this.intern_table, this.type_arena,
             QualifiedName::from_symbol(this.defs.path_of(trait_def).spelling()), &arguments,
-            QualifiedName::from_symbol(owner)).as_string());
+            QualifiedName::from_symbol(owner)));
     }
 
     /// Whether the program has core alone, and generates the code of what it uses
@@ -346,8 +346,23 @@ public:
     generates_library(&this) -> boolean { return this.options.library == LibraryPart::Core && this.options.mode.codegen_enabled(); }
 
     /// Whether the functions of the library are built only where the program uses
-    /// them: it links the library's archive, or generates the library.
-    leaves_library(&this) -> boolean { return this.prebuilt_stdlib != null || this.generates_library(); }
+    /// them: it links the library's archive, or generates the library.  An editor
+    /// shows what is wrong in a project, which the library is no part of.
+    leaves_library(&this) -> boolean {
+        return this.prebuilt_stdlib != null || this.generates_library() || (this.options.mode.answers_editor() && !this.module_graph.builds_standard_library);
+    }
+
+    /// Say which modules are those whose functions are left, once every module is
+    /// known.  A file that is open in an editor is read like the program's own.
+    /// A build asked for the text of what it analyses writes every body, and
+    /// leaves none.
+    leave_library(mut &this) -> void {
+        if (!this.leaves_library() || this.options.emitted_form.extension().is_some()) { return; }
+        for (mut i: i64 = 0; i < this.module_graph.modules.length(); i++) {
+            const module_: mut ModuleInfo* = &this.module_graph.modules[i];
+            module_.is_left = module_.origin == ModuleOrigin::Stdlib && SourceOverride::content_for(&this.options.source_overrides, module_.file_path).is_none();
+        }
+    }
 
     /// Whether `file` is a file of the standard library.
     is_library_file(&this, file: string) -> boolean {
@@ -360,12 +375,7 @@ public:
     /// nothing wrong, so this build needs the body only where the program does:
     /// to generate its code, where no archive holds it, to make an instance of
     /// it, or to give a module a copy.
-    /// A build asked for the text of what it analyses writes every body, and
-    /// leaves none.
-    is_left_function(&this, owner: &HirOwner) -> boolean {
-        if (!this.leaves_library() || !owner.has_body() || this.options.emitted_form.extension().is_some()) { return false; }
-        return this.module_graph.modules[owner.module_index as i64].origin == ModuleOrigin::Stdlib;
-    }
+    is_left_function(&this, owner: &HirOwner) -> boolean { return owner.has_body() && this.module_graph.modules[owner.module_index as i64].is_left; }
 
     /// Whether `owner` is a global of a library that this program generates what
     /// it uses of, so that it is generated only where something reads it.

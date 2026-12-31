@@ -7,10 +7,10 @@
 
 namespace compiler::modules::module_loader;
 
-import compiler::ast::{ CodePass, DeclarationNode, ImportDecl, ImportStyle };
+import compiler::ast::{ CodePass, cryo_alloc_arena_is_active, cryo_alloc_arena_set_active, DeclarationNode, ImportDecl, ImportStyle };
 import compiler::diag::{ DiagConfig, Diagnostic, DiagnosticSink, ErrorCode, find_best_candidate, SourceSpan };
 import compiler::modules::{
-    IndexedFile, IndexedModule, LexedSource, ModuleGraph, ModuleInfo, ModuleOrigin, ModulePackage, NamespaceIndexCache, PackageLibrary, PackageRoots,
+    IndexedFile, IndexedModule, LexedSource, ModuleGraph, ModuleInfo, ModuleOrigin, ModulePackage, NamespaceIndexCache, NamespaceIndexes, PackageLibrary, PackageRoots,
     RecordedEdge,
 };
 import compiler::lex::{ Lexer, Token, TokenType };
@@ -174,13 +174,16 @@ private:
     searched: HashMap<String, String, GlobalAllocator, FnvHasher>;
 
     // The index cache of the root `scan_all_project_files` is indexing,
-    // when `index_cache_open`.
+    // closed when none stands in for reading its files.
     index_cache: NamespaceIndexCache;
-    index_cache_open: boolean;
 
     // Where the roots' index caches live (`set_namespace_index_directory`);
     // empty when this discovery keeps none.
     index_cache_directory: PathBuf;
+
+    // The indexes the process holds between its compilations; null when it
+    // holds none.
+    held_indexes: mut NamespaceIndexes*;
 
 public:
     /// The language server's open buffers.  A file one of them names is
@@ -254,8 +257,8 @@ public:
             listings:       DirectoryListings::new(),
             searched:       HashMap::<String, String, GlobalAllocator, FnvHasher>::new(),
             index_cache:    NamespaceIndexCache::closed(),
-            index_cache_open: false,
             index_cache_directory: PathBuf::new(),
+            held_indexes: null,
             lsp_overrides:    [],
             options:          null,
             vendor_registry:  VendorRegistry::empty(),
@@ -326,6 +329,11 @@ public:
     set_namespace_index_directory(mut &this, directory: PathBuf) -> void {
         this.index_cache_directory = directory;
     }
+
+    /// Take what files declare from `indexes`, and leave there what this
+    /// discovery reads, where it is not null.  Called once, before
+    /// `discover_project`.
+    hold_indexes(mut &this, indexes: mut NamespaceIndexes*) -> void { this.held_indexes = indexes; }
 
     /// The compilation's options, whose hook discovery calls before each
     /// file it reads.  Called once, before `discover_project`.
@@ -471,21 +479,35 @@ public:
     /// declaration and `module` lines, and register namespace -> file_path
     /// in ns_map.  What a file declares is taken from the root's index cache
     /// when the cache holds the file's present content, and read by lexing
-    /// it otherwise; the cache is rewritten when it held anything else.  An
-    /// open editor buffer is the content the walk must read, so no cache is
-    /// used while any is open, nor when this discovery keeps none.
+    /// it otherwise; the cache is rewritten when it held anything else.  The
+    /// content of a file open in an editor is its buffer's.
     scan_all_project_files(mut &this, intern: mut InternTable*, dir: string) -> void {
-        const use_cache: boolean = this.lsp_overrides.length() == 0
-            && !this.index_cache_directory.is_empty();
-        if (use_cache) {
+        if (this.held_indexes != null) {
+            this.index_cache = this.held_indexes.take(dir);
+        } else if (!this.index_cache_directory.is_empty()) {
             this.index_cache = NamespaceIndexCache::open(this.index_cache_directory.as_path(), dir);
         }
-        this.index_cache_open = use_cache;
         this.scan_directory(intern, dir, "");
-        if (use_cache) {
-            this.index_cache.save();
+        mut walked: NamespaceIndexCache = NamespaceIndexCache::closed();
+        mem::swap(&walked, &this.index_cache);
+        if (this.held_indexes == null) {
+            walked.save();
+            return;
         }
-        this.index_cache_open = false;
+        const is_routed: boolean = cryo_alloc_arena_is_active();
+        cryo_alloc_arena_set_active(false);
+        this.held_indexes.put(dir, walked);
+        cryo_alloc_arena_set_active(is_routed);
+    }
+
+    /// Record in the open index what the file at `relative` declares.
+    private keep_indexed(mut &this, relative: string, declared: &IndexedFile, was_read: boolean) -> void {
+        if (!this.index_cache.is_open()) { return; }
+        const is_routed: boolean = cryo_alloc_arena_is_active();
+        // A held index outlives this compilation's arena.
+        if (this.index_cache.is_held) { cryo_alloc_arena_set_active(false); }
+        this.index_cache.keep(relative, declared, was_read);
+        cryo_alloc_arena_set_active(is_routed);
     }
 
     /// Walk `dir`, `relative` below the root being indexed, registering
@@ -542,8 +564,7 @@ public:
         const source: SourceText = read.unwrap_or(SourceText::of(String::new()));
         const content: string = Manifest::hex128(source.digest);
         mut declared: IndexedFile = IndexedFile::none();
-        const cached: boolean = this.index_cache_open
-            && this.index_cache.read_into(relative, content, &declared);
+        const cached: boolean = this.index_cache.read_into(relative, content, &declared);
         if (!cached) {
             const spelled: string = ModuleGraph::module_spelling(file_path).into_raw();
             const scanned: ScannedFile = ScannedFile::of(intern, spelled, source.text);
@@ -560,7 +581,7 @@ public:
             }
             if (read.is_some()) { this.scanned_files.insert(Str::new(spelled), scanned); }
         }
-        if (this.index_cache_open) { this.index_cache.keep(relative, &declared, !cached); }
+        this.keep_indexed(relative, &declared, !cached);
         if (declared.namespace_name.length() > 0) {
             this.ns_map.insert(String::from_str(declared.namespace_name.as_str()), file_path);
             this.record_namespace_owner(declared.namespace_name.as_str(), file_path);

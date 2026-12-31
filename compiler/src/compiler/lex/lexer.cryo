@@ -1,5 +1,6 @@
 namespace compiler::lex::lexer;
 
+import compiler::ast::{ cryo_alloc_arena_is_active, cryo_alloc_arena_set_active };
 import compiler::lex::{ SourceLocation, Token, TokenType };
 import compiler::diag::{ Diagnostic, DiagnosticSink, ErrorCode, SourceSpan, Suggestion };
 import compiler::utils::{ Keyword, Log, LogArea, LogLevel };
@@ -57,7 +58,7 @@ public:
         this.buffer_end   = this.buffer + (size as i64);
         this.current      = this.buffer_start + Lexer::text_start(Str::from(this.source));
 
-        mut tokens: [Token] = [];
+        mut tokens: [Token] = Lexer::room_for(size as i64);
 
         while (!this.at_end()) {
             tokens.push(this.lex_token());
@@ -79,57 +80,54 @@ public:
     /// already holds.  Doc comments stay, for the parser to attach to the
     /// declaration after them.
     lex_for_parsing(mut &this) -> [Token] {
-        const tokens: [Token] = this.lex();
-        mut kept: [Token] = [];
-        for (mut i: i64 = 0; i < tokens.length(); i++) {
-            if (tokens[i].kind != TokenType::Comment && tokens[i].kind != TokenType::Unknown) {
-                kept.push(tokens[i]);
-            }
-        }
-        return kept;
+        mut tokens: [Token] = this.lex();
+        tokens.retain((token: &Token) -> boolean { return token.kind != TokenType::Comment && token.kind != TokenType::Unknown; });
+        return tokens;
     }
 
     /// `tokens` with string literals written one after another as one:
     /// `"abc" "def"` is `"abcdef"`.  Any other token is as the lexer made it, a
     /// lone literal too, whose `source_length` is of what is written.
-    static joined(tokens: &[Token]) -> [Token] {
-        mut kept: [Token] = [];
+    static joined(mut tokens: [Token]) -> [Token] {
+        mut kept: i64 = 0;
         mut j: i64 = 0;
         while (j < tokens.length()) {
-            if (tokens[j].kind == TokenType::StringLiteral
-                && j + 1 < tokens.length()
-                && tokens[j + 1].kind == TokenType::StringLiteral) {
-                mut combined: string = tokens[j].lexeme;
+            const first: Token = tokens[j];
+            mut token: Token = first;
+            while (first.kind == TokenType::StringLiteral && j + 1 < tokens.length() && tokens[j + 1].kind == TokenType::StringLiteral) {
+                j += 1;
+                const next: Token = tokens[j];
                 // Each piece's byte count, not its text's: a NUL inside
                 // one is kept with what follows it.
-                mut clen: i64 = tokens[j].text_length;
-                const start_line: int = tokens[j].line;
-                const start_col:  int = tokens[j].column;
-                mut total_src_extent: int = tokens[j].source_length;
-                while (j + 1 < tokens.length() && tokens[j + 1].kind == TokenType::StringLiteral) {
-                    j += 1;
-                    const next: string = tokens[j].lexeme;
-                    const nlen: i64 = tokens[j].text_length;
-                    mut sb: String = String::with_capacity(clen + nlen + 1);
-                    sb.append(Str::from_raw(combined as u8*, clen));
-                    sb.append(Str::from_raw(next as u8*, nlen));
-                    combined = sb.into_raw();
-                    clen = clen + nlen;
-                    // What stands between two literals of a line is in the
-                    // text's place too.
-                    total_src_extent = if (tokens[j].line == start_line) { tokens[j].column - start_col } else { total_src_extent };
-                    total_src_extent += tokens[j].source_length;
-                }
-                kept.push(Token::new_string(combined, clen, start_line, start_col, total_src_extent, tokens[j].raw_marks));
-            } else {
-                kept.push(tokens[j]);
+                const length: i64 = token.text_length + next.text_length;
+                mut text: String = String::with_capacity(length + 1);
+                text.append(Str::from_raw(token.lexeme as u8*, token.text_length));
+                text.append(Str::from_raw(next.lexeme as u8*, next.text_length));
+                // What stands between two literals of a line is in the
+                // text's place too.
+                const extent: int = if (next.line == first.line) { next.column - first.column } else { token.source_length };
+                token = Token::new_string(text.into_raw(), length, first.line, first.column, extent + next.source_length, next.raw_marks);
             }
+            tokens[kept] = token;
+            kept += 1;
             j += 1;
         }
-        return kept;
+        tokens.truncate(kept);
+        return tokens;
     }
 
 private:
+    /// Room for the tokens of a text of `size` bytes.  They are done with once
+    /// the text is parsed, long before the arena gives anything back, so they
+    /// lie outside it.
+    static room_for(size: i64) -> [Token] {
+        const is_routed: boolean = cryo_alloc_arena_is_active();
+        cryo_alloc_arena_set_active(false);
+        const tokens: [Token] = Array::<Token>::with_capacity(size / 4 + 16);
+        cryo_alloc_arena_set_active(is_routed);
+        return tokens;
+    }
+
     lex_token(mut &this) -> Token {
         this.skip_whitespace();
 

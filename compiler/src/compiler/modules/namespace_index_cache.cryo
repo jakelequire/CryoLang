@@ -18,6 +18,7 @@ import std::collections::str::{ Str };
 import std::collections::hashmap::{ HashMap };
 import std::core::option::{ Option };
 import std::core::hash::{ FnvHasher };
+import std::core::mem;
 import std::alloc::allocator::{ GlobalAllocator };
 
 /// What one .cryo file declares that discovery's namespace index records:
@@ -72,11 +73,13 @@ type struct NamespaceIndexCache {
     kept:      [IndexedFile];
     /// The walk read a file the cache did not hold as it is.
     read_new:  boolean;
+    /// A process that indexes the root again holds it (`NamespaceIndexes`).
+    is_held:   boolean;
 
     static closed() -> NamespaceIndexCache {
         return NamespaceIndexCache {
             path: "", at: HashMap::<String, i64, GlobalAllocator, FnvHasher>::new(), files: [],
-            kept_at: [], kept: [], read_new: false,
+            kept_at: [], kept: [], read_new: false, is_held: false,
         };
     }
 
@@ -148,11 +151,14 @@ type struct NamespaceIndexCache {
         return cache;
     }
 
+    /// Whether it may stand in for reading a file.
+    is_open(&this) -> boolean { return this.is_held || this.path.length() > 0; }
+
     /// Fill `out` with what the cache holds for the file at `relative` when
     /// it was read from content with digest `content`, and say whether it
     /// does.
     read_into(&this, relative: string, content: string, out: mut IndexedFile*) -> boolean {
-        if (this.path.length() == 0) { return false; }
+        if (!this.is_open()) { return false; }
         const key: String = String::from_string(relative);
         const index: i64 = match (this.at.get(&key)) {
             Option::Some(i) => { i }
@@ -220,6 +226,16 @@ type struct NamespaceIndexCache {
         NamespaceIndexCache::prune(directory, NAMESPACE_INDEX_CACHES_KEPT);
     }
 
+    /// Hold what this walk kept, for the next walk of the root.
+    private turn(mut &this) -> void {
+        this.at.clear();
+        for (mut i: i64 = 0; i < this.kept_at.length(); i++) { this.at.insert(this.kept_at[i].clone(), i); }
+        this.files = [];
+        mem::swap(&this.files, &this.kept);
+        this.kept_at = [];
+        this.read_new = false;
+    }
+
     /// Remove the caches in `directory` beyond the `keep` most recently
     /// written: each compiler that indexes a root leaves one.
     static prune(directory: Path, keep: i64) -> void {
@@ -257,6 +273,28 @@ type struct NamespaceIndexCache {
             times[oldest] = -1;
             remaining -= 1;
         }
+    }
+}
+
+/// The namespace index of each root, for a process that indexes the same roots
+/// again and again and writes nothing: the language server's.  What it holds
+/// outlives every compilation, so it is changed outside a compilation's arena.
+type struct NamespaceIndexes {
+    private of_root: HashMap<String, NamespaceIndexCache, GlobalAllocator, FnvHasher>;
+
+    static new() -> NamespaceIndexes { return NamespaceIndexes { of_root: HashMap::<String, NamespaceIndexCache, GlobalAllocator, FnvHasher>::new() }; }
+
+    /// Take out the index of `root`, for a walk of it.
+    take(mut &this, root: string) -> NamespaceIndexCache {
+        mut index: NamespaceIndexCache = this.of_root.remove(&String::from_string(root)).unwrap_or(NamespaceIndexCache::closed());
+        index.is_held = true;
+        return index;
+    }
+
+    /// Put back the index of `root` once it was walked.
+    put(mut &this, root: string, mut index: NamespaceIndexCache) -> void {
+        index.turn();
+        this.of_root.insert(String::from_string(root), index);
     }
 }
 

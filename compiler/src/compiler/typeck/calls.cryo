@@ -291,7 +291,6 @@ implement struct BodyChecker {
     }
 
     private call_as_written(mut &this, id: HirExpressionId, callee: HirExpressionId, arguments: &[HirExpressionId], expected: TypeRef) -> TypeRef {
-        mut called: string = "the called function value";
         mut is_computed: boolean = false;
         match (&this.owner.expression(callee).kind) {
             HirExpressionKind::Path(path) => {
@@ -322,7 +321,7 @@ implement struct BodyChecker {
                 }
                 match (this.named_variant(&path, expected)) {
                     Option::Some(named) => {
-                        if (this.refuse_marked(id, arguments, this.path_text(&path))) { return TypeRef::invalid(); }
+                        if (this.is_marked(arguments) && this.refuse_marked(id, arguments, this.path_text(&path))) { return TypeRef::invalid(); }
                         return this.variant_call(id, callee, &path, &named, arguments);
                     }
                     Option::None        => { }
@@ -330,14 +329,11 @@ implement struct BodyChecker {
                 const through: DefId = this.trait_of_path(&path);
                 if (through.is_valid()) { return this.trait_call(id, callee, &path, through, arguments, expected); }
                 if (!path.relative.is_empty() && !this.constant_named(&path).is_valid()) { return this.static_call(id, callee, &path, arguments, expected); }
-                called = fmt::format("`%s`", this.path_text(&path)).into_raw();
             }
             HirExpressionKind::Local(local) => {
                 if (this.refuse_marked(id, arguments, this.ctx.resolve_str(this.owner.local(local).name))) { return TypeRef::invalid(); }
-                called = fmt::format("`%s`", this.ctx.resolve_str(this.owner.local(local).name)).into_raw();
             }
             HirExpressionKind::Member(_, _) => {
-                called = "the called field";
                 this.called_members.push(callee);
             }
             HirExpressionKind::QualifiedPath(path, implemented) => {
@@ -345,7 +341,7 @@ implement struct BodyChecker {
             }
             _ => { is_computed = true; }
         }
-        return this.call_of_value(id, callee, called, is_computed, arguments, expected);
+        return this.call_of_value(id, callee, is_computed, arguments, expected);
     }
 
     /// Check the call `id` by `callee` of the function `named`, whose arguments
@@ -361,10 +357,20 @@ implement struct BodyChecker {
         return this.call_of_function(id, callee, path, named, arguments);
     }
 
-    /// Check the call `id` of the value `callee`, shown as `called`, with
-    /// `arguments`, where a value of type `expected` is expected; `is_computed`
+    /// How a message names the value `callee` that is called.
+    private value_called(&this, callee: HirExpressionId) -> string {
+        return match (&this.owner.expression(callee).kind) {
+            HirExpressionKind::Path(path)             => { f"`{this.path_text(&path)}`".into_raw() }
+            HirExpressionKind::QualifiedPath(path, _) => { f"`{this.path_text(&path)}`".into_raw() }
+            HirExpressionKind::Local(local)           => { f"`{this.ctx.resolve_str(this.owner.local(local).name)}`".into_raw() }
+            HirExpressionKind::Member(_, _)           => { "the called field" }
+            _                                         => { "the called function value" }
+        };
+    }
+
+    /// Check the call `id` of the value `callee` with `arguments`, where a value of type `expected` is expected; `is_computed`
     /// says whether it is one the program computes, and not one it names.
-    call_of_value(mut &this, id: HirExpressionId, callee: HirExpressionId, called: string, is_computed: boolean, arguments: &[HirExpressionId],
+    call_of_value(mut &this, id: HirExpressionId, callee: HirExpressionId, is_computed: boolean, arguments: &[HirExpressionId],
                   expected: TypeRef) -> TypeRef {
         const waiting: i64 = this.results.waiting.length();
         const held: TypeRef = this.as_bounds_give(this.expression(callee, TypeRef::invalid()));
@@ -407,14 +413,16 @@ implement struct BodyChecker {
         const given: [TypeRef] = this.arguments_for(arguments, &function_.param_types);
         if (this.passes_closure(&given)) {
             const taking: string = match (&this.owner.expression(callee).kind) {
-                HirExpressionKind::Local(_)        => { f"the function value {called}".into_raw() }
+                HirExpressionKind::Local(_)        => { f"the function value {this.value_called(callee)}".into_raw() }
                 HirExpressionKind::Member(_, name) => { f"`{this.ctx.resolve_str(name.name)}`".into_raw() }
-                _                                  => { called }
+                _                                  => { this.value_called(callee) }
             };
-            this.refuse_passed(arguments, &given, &function_.param_types, taking);
+            this.refuse_closures(arguments, &given, &function_.param_types, taking);
         }
-        if (!this.calls().count(&this.written_call(id, arguments), called, function_)) {
+        if (SignatureRules::takes_count(function_, arguments.length())) {
             this.give_arguments(arguments, &given, &function_.param_types);
+        } else {
+            this.calls().count(&this.written_call(id, arguments), this.value_called(callee), function_);
         }
         return function_.return_type;
     }
@@ -464,7 +472,7 @@ implement struct BodyChecker {
         if (generic.is_empty() && plain.is_empty()) {
             this.arguments_for(arguments, &[]);
             if (named.entries.length() == 1) {
-                this.calls().count(&call, fmt::format("function `%s`", this.path_text(path)).into_raw(), this.signature_rules().function(named.signatures[0]));
+                this.calls().count_of(&call, "function", this.path_text(path), this.signature_rules().function(named.signatures[0]));
             } else { this.calls().count_of_family(&call, "function", this.path_text(path), &named.signatures); }
             return Option::Some(TypeRef::invalid());
         }
@@ -497,7 +505,7 @@ implement struct BodyChecker {
         const name: string = this.path_text(path);
         if (named.entries.length() == 1) {
             const only: FunctionType* = rules.function(named.signatures[0]);
-            if (!this.calls().count(&call, fmt::format("function `%s`", name).into_raw(), only)) {
+            if (!this.calls().count_of(&call, "function", name, only)) {
                 const form: FormCalled = this.form_called(named, 0, name, arguments, &given);
                 this.give_arguments(arguments, &given, &this.parameters_of(form, &only.param_types, &given));
                 if (only.is_variadic) { this.refuse_unreadable(arguments, &given, only.param_types.length()); }
