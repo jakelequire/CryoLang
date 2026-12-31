@@ -889,7 +889,9 @@ the comparison reads:
 - `added-archive:<module>` in `tests/started-passing` - a module the change
   adds to the standard library, by its full name
   (`added-archive:std::target`).  Its objects are in the tree's archives
-  alone and are left out of the archive comparison.  The line fails when the
+  alone and are left out of the archive comparison, and the unit suite's own
+  object of it, the generic instances of it that the unit tests use, is left
+  out of the tests' comparison.  The line fails when the
   baseline's archives hold the module too, when none of the tree's does, and
   when it names no module of the standard library; an added module that no
   line declares fails as an object only one run has.  Only a run against the
