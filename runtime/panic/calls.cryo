@@ -1,4 +1,5 @@
-///! runtime/panic/calls: the calls that led to a panic, which its report shows.
+///! runtime/panic/calls: the calls that led to a panic or a crash, which its
+///! report shows.
 ///!
 ///! A panic that unwinds is reported once the frames it came through are gone,
 ///! so where each of their calls returns to is recorded as it is raised.  That
@@ -56,10 +57,18 @@ type struct RecordedCalls {
     shown:    u64;
     /// Whether the last of those catches it.
     caught:   boolean;
+    /// Whether the first is where the program crashed.
+    is_crash: boolean;
+
+    /// Note the call that returns to `address`.
+    add(mut &this, address: u64) -> void {
+        if (this.count < NEAREST) { this.nearest[this.count] = address; } else { this.farthest[(this.count - NEAREST) % FARTHEST] = address; }
+        this.count = this.count + 1;
+    }
 }
 
 ![config(not(no_runtime))]
-function no_calls() -> RecordedCalls { return RecordedCalls { nearest: [0; 40], farthest: [0; 24], count: 0, shown: 0, caught: false }; }
+function no_calls() -> RecordedCalls { return RecordedCalls { nearest: [0; 40], farthest: [0; 24], count: 0, shown: 0, caught: false, is_crash: false }; }
 
 /// The unwinder's walk of the stack, which calls `visit` with each frame and
 /// `given`, the innermost first, until it answers other than 0.
@@ -78,13 +87,40 @@ function record(calls: mut RecordedCalls*) -> void {
     calls.caught = false;
 }
 
+/// Fill `calls` with where the thread was at `address` when it was told of a
+/// crash, and those that led there.
+![config(linux)] ![config(not(no_runtime))]
+function record_from(calls: mut RecordedCalls*, address: u64) -> void {
+    calls.count = 0;
+    calls.is_crash = true;
+    mut found: FramesFrom = FramesFrom { calls: calls, start: address, is_started: false };
+    _Unwind_Backtrace(record_frame_from, &found as i64);
+    if (calls.count == 0) { calls.add(address); }
+    calls.shown = calls.count;
+}
+
+/// The frames of a stack from the one at `start` on: those before it are of what
+/// was called to report it.
+![config(linux)] ![config(not(no_runtime))]
+type struct FramesFrom {
+    calls:      mut RecordedCalls*;
+    start:      u64;
+    is_started: boolean;
+}
+
+![config(linux)] ![config(not(no_runtime))]
+function record_frame_from(context: i64, given: i64) -> i32 {
+    const found: mut FramesFrom* = given as mut FramesFrom*;
+    if (_Unwind_GetIP(context) as u64 == found.start) { found.is_started = true; }
+    return if (found.is_started) { record_frame(context, found.calls as i64) } else { 0 };
+}
+
 ![config(not(no_runtime))]
 function record_frame(context: i64, given: i64) -> i32 {
     const calls: mut RecordedCalls* = given as mut RecordedCalls*;
     const address: u64 = _Unwind_GetIP(context) as u64;
     if (address == 0) { return 0; }
-    if (calls.count < NEAREST) { calls.nearest[calls.count] = address; } else { calls.farthest[(calls.count - NEAREST) % FARTHEST] = address; }
-    calls.count = calls.count + 1;
+    calls.add(address);
     return 0;
 }
 
@@ -126,43 +162,146 @@ function write_report(opening: string, msg: string, loc: Sys::Location*, calls: 
     mut report: [u8; 16384] = [0; 16384];
     mut length: u64 = Sys::panic_report(&report[0], opening, msg, loc);
     const image: Image = OwnFile::open_image();
-    if (!image.functions.is_none()) {
-        const start: u64 = length;
-        mut is_after_panic: boolean = false;
-        mut left_out: u64 = 0;
-        mut places: CodePlaces = CodePlaces::none();
-        mut i: u64 = 0;
-        while (i < calls.shown) {
-            if (!is_kept(calls, i)) {
-                left_out = left_out + 1;
-                i = i + 1;
-                continue;
-            }
-            // An address a call returns to is past the call.
-            Dwarf::places_of(&image, call_at(calls, i) - 1, &places);
-            i = i + 1;
-            // The function that catches is none of the calls, but what stands in
-            // line in it may be.
-            const count: u64 = if (calls.caught && i == calls.shown && places.count > 0) { places.count - 1 } else { places.count };
-            mut p: u64 = 0;
-            while (p < count) {
-                const place: CodePlace* = &places.places[p];
-                p = p + 1;
-                if (place.is_made) { continue; }
-                if (!is_after_panic && is_named(loc.function, place.function_name)) {
-                    // The calls so far are of what the function called to panic.
-                    is_after_panic = true;
-                    length = start;
-                    continue;
-                }
-                if (left_out > 0) { length = left_out_line(&report[0], length, left_out); }
-                left_out = 0;
-                length = call_line(&report[0], length, place);
-            }
-        }
-    }
+    length = add_calls(&report[0], length, &image, calls, loc.function);
     OwnFile::close_image(&image);
     Sys::write_all(&report[0] as i64, length);
+}
+
+/// Report a crash as a panic is: `<opening><file>:<line> in <function>: <what>`,
+/// then the calls that led there.  The first address in `calls` is where the
+/// crash is.  Where that is in no function of Cryo, the one that called what
+/// it is in is named.
+![config(not(no_runtime))]
+function write_crash_report(opening: string, what: string, calls: RecordedCalls*) -> void {
+    mut report: [u8; 16384] = [0; 16384];
+    mut length: u64 = 0;
+    const image: Image = OwnFile::open_image();
+    mut place: CodePlace = CodePlaces::none().places[0];
+    const found: u64 = first_known(&image, calls, &place);
+    Sys::append_report_text(&report[0], &length, REPORT_CAPACITY, opening);
+    if (found < calls.shown) {
+        Sys::append_report_text(&report[0], &length, REPORT_CAPACITY, if (found == 0) { " at " } else { " in code called at " });
+        append_place(&report[0], &length, &place);
+        Sys::append_report_text(&report[0], &length, REPORT_CAPACITY, " in ");
+        Sys::append_report_text(&report[0], &length, REPORT_CAPACITY, place.function_name);
+    }
+    Sys::append_report_text(&report[0], &length, REPORT_CAPACITY, ": ");
+    Sys::append_report_text(&report[0], &length, REPORT_CAPACITY, what);
+    report[length] = 10;   // '\n'
+    length = length + 1;
+    if (found < calls.shown) { length = add_calls(&report[0], length, &image, calls, place.function_name); }
+    OwnFile::close_image(&image);
+    Sys::write_all(&report[0] as i64, length);
+}
+
+/// Write where a crash is that has already been told of, and the calls that led
+/// there.
+![config(not(no_runtime))]
+function write_calls(calls: RecordedCalls*) -> void {
+    mut report: [u8; 16384] = [0; 16384];
+    const image: Image = OwnFile::open_image();
+    const length: u64 = add_calls(&report[0], 0, &image, calls, null);
+    OwnFile::close_image(&image);
+    Sys::write_all(&report[0] as i64, length);
+}
+
+/// Which of `calls` is the first in a function of Cryo, and into `place` where
+/// that is; how many there are where none is.
+![config(not(no_runtime))]
+function first_known(image: Image*, calls: RecordedCalls*, place: mut CodePlace*) -> u64 {
+    if (image.functions.is_none()) { return calls.shown; }
+    mut places: CodePlaces = CodePlaces::none();
+    mut i: u64 = 0;
+    while (i < calls.shown && i < NEAREST) {
+        Dwarf::places_of(image, looked_up(calls, i), &places);
+        mut p: u64 = 0;
+        while (p < places.count) {
+            if (!places.places[p].is_made) {
+                *place = places.places[p];
+                return i;
+            }
+            p = p + 1;
+        }
+        i = i + 1;
+    }
+    return calls.shown;
+}
+
+/// The address the call at `i` is looked up by.  One a call returns to is past
+/// the call; one a crash is at is its own.
+![config(not(no_runtime))]
+function looked_up(calls: RecordedCalls*, i: u64) -> u64 { return if (i == 0 && calls.is_crash) { call_at(calls, 0) } else { call_at(calls, i) - 1 }; }
+
+/// How many lines a call that is made over and over has, one after another; the
+/// rest of its calls are counted.
+![config(not(no_runtime))]
+const LINES_OF_ONE_CALL: u64 = 3;
+
+/// Add to `report`, which holds `length` bytes, a line for each of `calls` after
+/// the one in the function `told_of`, for all of them where that is null; how
+/// many bytes it holds then.
+![config(not(no_runtime))]
+function add_calls(report: mut u8*, length: u64, image: Image*, calls: RecordedCalls*, told_of: string) -> u64 {
+    if (image.functions.is_none()) { return length; }
+    mut end: u64 = length;
+    mut is_after: boolean = told_of == null;
+    mut left_out: u64 = 0;
+    // The call before, and how often it was made one after another.
+    mut before: CodePlace = CodePlaces::none().places[0];
+    mut repeated: u64 = 0;
+    mut places: CodePlaces = CodePlaces::none();
+    mut i: u64 = 0;
+    while (i < calls.shown) {
+        if (!is_kept(calls, i)) {
+            left_out = left_out + 1;
+            i = i + 1;
+            continue;
+        }
+        Dwarf::places_of(image, looked_up(calls, i), &places);
+        i = i + 1;
+        // The function that catches is none of the calls, but what stands in
+        // line in it may be.
+        const count: u64 = if (calls.caught && i == calls.shown && places.count > 0) { places.count - 1 } else { places.count };
+        mut p: u64 = 0;
+        while (p < count) {
+            const place: CodePlace* = &places.places[p];
+            p = p + 1;
+            if (place.is_made) { continue; }
+            if (!is_after && is_named(told_of, place.function_name)) {
+                // The calls so far are of what the function called to panic.
+                is_after = true;
+                end = length;
+                repeated = 0;
+                before = CodePlaces::none().places[0];
+                continue;
+            }
+            if (left_out == 0 && is_same_call(&before, place)) {
+                repeated = repeated + 1;
+                if (repeated <= LINES_OF_ONE_CALL) { end = call_line(report, end, place, "    called from "); }
+                continue;
+            }
+            end = repeated_line(report, end, repeated);
+            repeated = 1;
+            end = count_line(report, end, left_out, " more call ...", " more calls ...");
+            left_out = 0;
+            end = call_line(report, end, place, if (told_of == null && i == 1 && p == 1) { "    in " } else { "    called from " });
+            before = *place;
+        }
+    }
+    return repeated_line(report, end, repeated);
+}
+
+/// Add the line for a call that was made `count` times, where that is more than
+/// have a line each, as `call_line` does.
+![config(not(no_runtime))]
+function repeated_line(report: mut u8*, length: u64, count: u64) -> u64 {
+    return if (count <= LINES_OF_ONE_CALL) { length } else { count_line(report, length, count - LINES_OF_ONE_CALL, " more of the same call ...", " more of the same call ...") };
+}
+
+/// Whether two calls are at one line of one function.
+![config(not(no_runtime))]
+function is_same_call(a: CodePlace*, b: CodePlace*) -> boolean {
+    return a.line == b.line && a.line != 0 && OwnFile::is_same(a.function_name, b.function_name) && OwnFile::is_same(a.file, b.file);
 }
 
 /// Whether `written`, the function a panic's line names, is `name`: a macro's
@@ -175,35 +314,44 @@ function is_named(written: string, name: string) -> boolean {
     return name[i] == 0 && (written[i] == 0 || written[i] == 44);   // ','
 }
 
-/// Add the line for the call at `place` to `report`, which holds `length`
+/// Add a line of `opening` and the call at `place` to `report`, which holds `length`
 /// bytes; how many it holds then.
 ![config(not(no_runtime))]
-function call_line(report: mut u8*, length: u64, place: CodePlace*) -> u64 {
+function call_line(report: mut u8*, length: u64, place: CodePlace*, opening: string) -> u64 {
     mut end: u64 = length;
-    Sys::append_report_text(report, &end, REPORT_CAPACITY, if (place.is_macro) { "    called from macro " } else { "    called from " });
+    Sys::append_report_text(report, &end, REPORT_CAPACITY, opening);
+    if (place.is_macro) { Sys::append_report_text(report, &end, REPORT_CAPACITY, "macro "); }
     Sys::append_report_text(report, &end, REPORT_CAPACITY, place.function_name);
     if (place.file[0] != 0) {
         Sys::append_report_text(report, &end, REPORT_CAPACITY, " at ");
-        if (place.directory[0] != 0) {
-            Sys::append_report_text(report, &end, REPORT_CAPACITY, place.directory);
-            Sys::append_report_text(report, &end, REPORT_CAPACITY, "/");
-        }
-        Sys::append_report_text(report, &end, REPORT_CAPACITY, place.file);
-        if (place.line != 0 && end + 21 < REPORT_CAPACITY) {
-            Sys::append_report_text(report, &end, REPORT_CAPACITY, ":");
-            Sys::append_u64(report, &end, place.line);
-        }
+        append_place(report, &end, place);
     }
     return ended_line(report, length, end);
 }
 
-/// Add the line for `count` calls that were not kept, as `call_line` does.
+/// Append the file of `place` and its line there.
 ![config(not(no_runtime))]
-function left_out_line(report: mut u8*, length: u64, count: u64) -> u64 {
+function append_place(report: mut u8*, end: mut u64*, place: CodePlace*) -> void {
+    if (place.directory[0] != 0) {
+        Sys::append_report_text(report, end, REPORT_CAPACITY, place.directory);
+        Sys::append_report_text(report, end, REPORT_CAPACITY, "/");
+    }
+    Sys::append_report_text(report, end, REPORT_CAPACITY, place.file);
+    if (place.line != 0 && *end + 21 < REPORT_CAPACITY) {
+        Sys::append_report_text(report, end, REPORT_CAPACITY, ":");
+        Sys::append_u64(report, end, place.line);
+    }
+}
+
+/// Add the line for `count` calls that have none, `one` or `many` after the
+/// number, as `call_line` does; none for no calls.
+![config(not(no_runtime))]
+function count_line(report: mut u8*, length: u64, count: u64, one: string, many: string) -> u64 {
+    if (count == 0) { return length; }
     mut end: u64 = length;
     Sys::append_report_text(report, &end, REPORT_CAPACITY, "    ... ");
     if (end + 20 < REPORT_CAPACITY) { Sys::append_u64(report, &end, count); }
-    Sys::append_report_text(report, &end, REPORT_CAPACITY, if (count == 1) { " more call ..." } else { " more calls ..." });
+    Sys::append_report_text(report, &end, REPORT_CAPACITY, if (count == 1) { one } else { many });
     return ended_line(report, length, end);
 }
 

@@ -10854,7 +10854,7 @@ Before `main` runs:
   ([section 3](#3-variables-and-constants)), the standard library's first. A
   panic there has no catch around it: it writes its report and the process exits
   with 101.
-- **On Windows, crash handling is installed** (section 26.4) for the main thread.
+- **Crash reports are installed** (section 26.4) for the main thread.
 
 ### 26.2 Program Exit
 
@@ -10983,7 +10983,8 @@ panicked at main.cryo:4:66 in main::Player::load: called Option::unwrap() on a N
 - The functions of the standard library in between are shown. Those that panic for
   the program, such as `unwrap`, are not, and neither is what starts `main`.
 - Of more than 64 calls, those nearest the panic and those the thread started with
-  are shown, with `... 945 more calls ...` between them.
+  are shown, with `... 945 more calls ...` between them. A call that is made over
+  and over has three lines, and `... 37 more of the same call ...` after them.
 - A panic that `catch_unwind` stops writes nothing, so no calls either.
 - The names come from the debug information in the program's own file, so a debug
   build always shows them, and a release build only with `-g`. There the calls of
@@ -11095,28 +11096,59 @@ function count_up(reached: u64) -> u64 {
 }
 ```
 
-**On Windows**, a stack overflow on any thread the program runs - the main thread
-or one started with `thread::spawn` - writes this line to standard error:
+A crash is reported on standard error in the form of a panic's report: where the
+program was, what it did, and the calls that led there
+([section 26.3](#263-panics) says how those are found, and what a release build
+shows of them).
+
+```text
+crashed at src/main.cryo:12 in main::Player::load: read through a null pointer
+    called from main::main at src/main.cryo:31
+```
+
+- What it did is one of these: it read, wrote or called through a null pointer; it
+  used memory that is not its own, or an address no memory can have; it met an
+  instruction the processor does not have; code that is not Cryo's divided a whole
+  number by zero, or used a part of a mapped file that the file does not have. An
+  address below 64 KiB counts as a null pointer: it is a field of what the pointer
+  should have led to.
+- A crash in code that is not Cryo's, a function of the C library say, names the
+  function that called it: `crashed in code called at src/main.cryo:12 in ...`.
+- A thread that uses up its stack has a line of its own, and the calls after it:
 
 ```text
 stack overflow: the thread used up its stack, most often through recursion that does not end
+    in main::count_up at src/main.cryo:2
+    called from main::count_up at src/main.cryo:2
+    called from main::count_up at src/main.cryo:2
+    ... 37 more of the same call ...
+    ... 104053 more calls ...
+    called from main::count_up at src/main.cryo:2
+    called from main::count_up at src/main.cryo:2
+    called from main::count_up at src/main.cryo:2
+    ... 15 more of the same call ...
+    called from main::main at src/main.cryo:6
 ```
 
-and the process ends with the system's status for it, `0xC00000FD` (3221225725;
-PowerShell shows `-1073741571`). Each of those threads keeps the last 20 KiB of its
-stack back for writing the report, so a thread has that much less stack for its
-own frames. A thread that foreign code started keeps no such room. Any other crash
-- an access violation is `0xC0000005` (3221225477, `-1073741819`) - is not reported:
-the process ends with the system's status for it. In every case the C output
-streams are flushed first, so what the program printed before the crash reaches its
-file or pipe.
+- The report and the flush of what the program printed come first; then the system
+  ends the program as it would have without them, so its status is the system's, and
+  a debugger or a core dump finds it where it crashed.
 
-**On Linux**, a crash is not reported today. A stack overflow and an invalid memory
-access both end the process with the signal `SIGSEGV` and nothing written; a shell
-shows status 139 (128 + 11), as does `cryo run`. Output still buffered when the
-signal arrives is lost: when standard output is a file or a pipe, that is
-everything `println` wrote since the buffer was last flushed. A report and a flush
-on Linux are on the [roadmap](https://cryolang.org/docs/language/roadmap#runtime-and-diagnostics).
+**On Windows**, a stack overflow ends the process with `0xC00000FD` (3221225725;
+PowerShell shows `-1073741571`) and an access to memory that is not the program's
+with `0xC0000005` (3221225477, `-1073741819`). Each thread the program starts keeps
+the last 48 KiB of its stack back for the report, so it has that much less for its
+own frames.
+
+**On Linux**, both end the process with the signal `SIGSEGV`; a shell shows status
+139 (128 + 11), as does `cryo run`. Each thread the program starts has a second
+stack for the report, 128 KiB of address space that takes no memory until then. A
+signal that something else handles is left to it: a handler that the program
+installs, or that was there when it started. One that another process sends is no
+crash, and is not reported.
+
+A thread that foreign code started reports its crashes as well, but may not have
+the room to report that its stack is used up.
 
 A freestanding program reports no crash on either system.
 
@@ -11158,8 +11190,8 @@ global allocator.
 | `main` returned `n`                           | `n` modulo 256                         | `n`                                           |
 | `std::sys::exit(n)`                           | `n` modulo 256                         | `n`                                           |
 | A panic, a failed check, out of memory        | 101                                    | 101                                           |
-| Stack overflow                                | signal `SIGSEGV`, no report (139)      | `0xC00000FD`, reported                        |
-| Invalid memory access                         | signal `SIGSEGV`, no report (139)      | `0xC0000005`, not reported                    |
+| Stack overflow                                | signal `SIGSEGV` (139)                 | `0xC00000FD`                                  |
+| Invalid memory access                         | signal `SIGSEGV` (139)                 | `0xC0000005`                                  |
 
 A status in parentheses is what a shell and `cryo run` show for a signal. The
 runtime defines no other code. `ExitStatus.shell_status()` in `std::process`
@@ -11302,14 +11334,14 @@ Cryo targets x86-64 only: Linux (ELF, linked against glibc by `cc`, or staticall
 for a freestanding program) and Windows (`x86_64-pc-windows-gnu`, linked by the
 mingw-w64 toolchain). Where the runtime's behaviour differs:
 
-| Behaviour                          | Linux                                                  | Windows                                                       |
-| ---------------------------------- | ------------------------------------------------------ | ------------------------------------------------------------- |
-| Arguments and environment          | the bytes the system passed                            | read as UTF-16 and converted to UTF-8; hidden `=C:` entries left out |
-| Exit code a parent sees            | the low 8 bits                                         | all 32 bits                                                   |
-| Stack overflow                     | `SIGSEGV`, no report, buffered output lost             | reported on every Cryo thread, output flushed, `0xC00000FD`   |
-| Invalid memory access              | `SIGSEGV`, no report, buffered output lost             | not reported, output flushed, `0xC0000005`                    |
-| `std::sys::exit`                   | output flushed, then `exit_group`                      | C library `exit`: output flushed                              |
-| Stack kept back on each thread     | none                                                   | 20 KiB, for the overflow report                               |
+| Behaviour                              | Linux                                              | Windows                                                       |
+| -------------------------------------- | -------------------------------------------------- | ------------------------------------------------------------- |
+| Arguments and environment              | the bytes the system passed                        | read as UTF-16 and converted to UTF-8; hidden `=C:` entries left out |
+| Exit code a parent sees                | the low 8 bits                                     | all 32 bits                                                   |
+| Stack overflow                         | reported, output flushed, `SIGSEGV`                | reported, output flushed, `0xC00000FD`                        |
+| Invalid memory access                  | reported, output flushed, `SIGSEGV`                | reported, output flushed, `0xC0000005`                        |
+| `std::sys::exit`                       | output flushed, then `exit_group`                  | C library `exit`: output flushed                              |
+| Room for the report of a used-up stack | a second stack of 128 KiB for each thread          | 48 KiB kept back of each thread's stack                       |
 
 ### 26.9 Debuggers
 
