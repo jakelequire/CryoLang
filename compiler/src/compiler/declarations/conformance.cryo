@@ -4,7 +4,7 @@
 
 namespace compiler::declarations::conformance;
 
-import compiler::diag::{ ErrorCode, SourceSpan };
+import compiler::diag::{ Diagnostic, ErrorCode, SourceSpan };
 import compiler::typeck::{ CompilationContext };
 import compiler::types::{
     ArrayType, AssociatedType, AssocProjectionType, FunctionType, ObjectType, PointerType, ReferenceType, Type, TypeArena, TypeKind, TypeRef,
@@ -119,9 +119,9 @@ type struct ImplementationConformance {
         }
         for (mut i: i64 = 0; i < required.parameters.length(); i++) {
             if (this.same_type(required.parameters[i], written.parameters[i], true)) { continue; }
-            this.report(written.parameter_spans[i],
+            this.differs(required.parameters[i], written.parameters[i], written.parameter_spans[i],
                 fmt::format("parameter %lld of `%s` is `%s` in trait `%s`, but `%s` here",
-                    i + 1, name, this.shown(required.parameters[i]), this.trait_name, this.shown(written.parameters[i])));
+                    i + 1, name, this.shown_required(required.parameters[i]), this.trait_name, this.shown(written.parameters[i])));
         }
         // An `async` method's result is its future, which the trait spells
         // as a projection and the implementation's lowering builds later.
@@ -136,19 +136,43 @@ type struct ImplementationConformance {
         }
         if (required.is_constant) {
             if (!this.same_type(required.result, written.result, true)) {
-                this.report(written.span,
-                    f"the constant `{name}` is `{this.shown(required.result)}` in trait `{this.trait_name}`, but `{this.shown(written.result)}` here");
+                this.differs(required.result, written.result, written.span,
+                    f"the constant `{name}` is `{this.shown_required(required.result)}` in trait `{this.trait_name}`, but `{this.shown(written.result)}` here");
             }
             return;
         }
         if (!this.same_type(required.result, written.result, true)) {
-            this.report(written.span,
+            this.differs(required.result, written.result, written.span,
                 fmt::format("`%s` returns `%s` in trait `%s`, but `%s` here",
-                    name, this.shown(required.result), this.trait_name, this.shown(written.result)));
+                    name, this.shown_required(required.result), this.trait_name, this.shown(written.result)));
         }
     }
 
     private shown(&this, ty: TypeRef) -> string { return this.ctx.type_resolver.message_display(ty); }
+
+    /// The trait's type `required`, what code gives in it as it is for the
+    /// implementation.
+    private shown_required(&this, required: TypeRef) -> string {
+        return this.shown(if (this.is_by_code(required)) { this.at_implementation(required) } else { required });
+    }
+
+    /// Say `message` at `at`: the implementation's `written` is not the trait's
+    /// `required`.
+    private differs<T>(&this, required: TypeRef, written: TypeRef, at: SourceSpan, message: T) -> void where T: Display {
+        mut refusal: Diagnostic = Diagnostic::error(ErrorCode::E0312_TRAIT_IMPL_MISMATCH, message).at(at);
+        if (this.is_by_code(required) && this.is_by_code(written)) {
+            refusal = refusal.with_note("code that is written in two places may give two types, whatever it does")
+                .help("name what it gives, `type Name<T> = ...;`, and write that name in both");
+        }
+        this.ctx.emit_diagnostic(refusal);
+    }
+
+    /// Whether `ty` names what code gives for types that are not known yet.
+    private is_by_code(&this, ty: TypeRef) -> boolean {
+        mut named: [TypeRef] = [];
+        this.ctx.type_arena.projections_in(ty, &named);
+        return named.iter().any((each: TypeRef) -> boolean { return this.ctx.type_arena.projection_by_code(each).is_some(); });
+    }
 
     private report<T>(&this, at: SourceSpan, message: T) -> void where T: Display {
         this.ctx.emit_error_at(ErrorCode::E0312_TRAIT_IMPL_MISMATCH, message, at);
@@ -175,6 +199,7 @@ type struct ImplementationConformance {
         }
         if (rt.kind == TypeKind::AssocProjection) {
             const projection: AssocProjectionType* = rt.as_assoc_projection();
+            if (projection.is_by_code()) { return trait_side && this.same_type(this.at_implementation(required), written, false); }
             const bound: TypeRef = this.bound_projection(projection, trait_side);
             if (bound.is_valid()) { return this.same_type(bound, written, false); }
             // An associated type of the type implemented for that nothing
@@ -280,6 +305,13 @@ type struct ImplementationConformance {
         }
         const found: TypeRef = this.ctx.type_resolver.concrete_projection(base, projection.slot, projection.owning_trait, &trait_arguments);
         return if (found.is_valid()) { this.ctx.type_resolver.member_at(this.member_of(projection), found, &arguments) } else { found };
+    }
+
+    /// `required`, which the trait says code gives, as it is for the implementation.
+    private at_implementation(&this, required: TypeRef) -> TypeRef {
+        mut known: TypeSubstitution = TypeSubstitution::from_params(&this.given.params, &this.given.replacements);
+        known.add(this.placeholder(), if (this.owner_arguments.is_empty()) { this.owner } else { this.ctx.type_arena.create_instantiation(this.owner, &this.owner_arguments) });
+        return this.ctx.type_resolver.apply_reduced(&known, required);
     }
 
     private member_of(&this, projection: AssocProjectionType*) -> AssociatedType {

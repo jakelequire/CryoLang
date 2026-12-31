@@ -10,7 +10,7 @@
 
 namespace compiler::resolver::name_resolution;
 
-import compiler::resolver::{ AliasDeclRef, AliasPathRef, AskedName, BoundImport, DecidedItem, DeclaredMacro, DeclaredSoFar, GivenAnswer, GivenBlock, LeftBody, LeftLine, LibraryNameKind, LibraryNames, LibraryOffer, MissingName, NameContext, MadeOf, NamedAlias, NamedDefinitions, NamedType, NameOwner, Namespace, NamesOfBlock, NameTrial, PlacedNames, PutCode, Reading, Resolver, resolver, SaidOfVariants, Scope, ScopeID, ScopeKind, ShownNames, Symbol, SymbolKind, SymbolVisibility, TrialEnd, UnknownName, WrittenRuns };
+import compiler::resolver::{ AliasDeclRef, AliasPathRef, AskedName, BoundImport, DecidedItem, DeclaredMacro, DeclaredSoFar, GivenAnswer, GivenBlock, GivenPlace, LeftBody, LeftLine, LibraryNameKind, LibraryNames, LibraryOffer, MissingName, NameContext, MadeOf, NamedAlias, NamedDefinitions, NamedType, NameOwner, Namespace, NamesOfBlock, NameTrial, PlacedNames, PutCode, Reading, Resolver, resolver, SaidOfVariants, Scope, ScopeID, ScopeKind, ShownNames, Symbol, SymbolKind, SymbolVisibility, TrialEnd, UnknownName, WrittenRuns };
 import compiler::names::{ DeclName, DefId, DefKind, InternTable, LangItem, QualifiedName, Res, ResBase, ResSlot, SymbolID, SymbolStr };
 import std::collections::hashset::{ HashSet };
 import std::core::intrinsics;
@@ -22,7 +22,7 @@ import std::core::option::{ Option };
 import compiler::diag::{ CheckAround, Diagnostic, DiagnosticSnapshot, ErrorCode, find_best_candidate, PassResult, SourceSpan, Suggestion };
 import compiler::ast::{
     AlignofExpr, annotation_span, AppliedAttribute, ArrayAnnotation, ArrayExpr, AssociatedTypeBinding, AssocTypeDeclNode, BinaryExpr, BindingPattern, BlockStmt, CallExpr, CastExpr, CoalesceExpr, CodeAnnotation,
-    CodeExpr, CodeFunction, CodePass, CompileTimeFor, CompileTimeForm, DecidesCode, DeclarationNode, DeclKind, DeclStmt, DestructureBinding, DestructureDecl, DirectiveNode,
+    CodeExpr, CodeFunction, CodePass, CompileTimeFor, CompileTimeForm, DecidesCode, DeclarationNode, DeclKind, DeclStmt, DestructureBinding, DestructureDecl, Directive, DirectiveNode,
     DoWhileStmt, EnumDecl, EnumPattern, EnumVariant, ExpressionNode, ExprKind, ExternBlock, FieldDecl, ForInStmt, FormatStringExpr, FormEntries, ForStmt,
     FunctionDecl, GenericAnnotation, GenericParamDecl, IdentifierExpr, IfExpr, IfStmt, ImplBlock, ImplTraitAnnotation, ImportDecl, ImportStyle, InsertionExpr, IntrinsicDecl, ItemInPass, ItemsOfCode,
     KindKeyword, LambdaExpr, Listed, LoopStmt, MacroDecl, MatchArmNode, MatchExpr, MatchStmt, MemberAccessExpr, MethodDecl, NamedAnnotation, NamedArgumentExpr,
@@ -192,6 +192,8 @@ type struct NameResolver {
     /// Whether the walk is in the code of a macro where that is declared, which is
     /// where it is said whether what `$` inserts may stand there.
     in_macro: boolean;
+    /// Whether a body declares that macro.
+    is_macro_of_body: boolean = false;
     /// The insertion that hands code on whole to another macro, while it is
     /// visited: only there does `$body` stand with none of its values.
     handed_on: ExpressionNode*;
@@ -230,6 +232,12 @@ type struct NameResolver {
     typed_in_macro: [Pair<SymbolID, TypeAnnotation*>];
     /// The macros called so far in the body being walked.
     macros_called: [DeclaredMacro];
+    /// The innermost pipe into a call that is being walked; null for none.
+    pipe:          PipeExpr*;
+    /// The macro's call that is resolved now that what it is given is known, and where each
+    /// of its arguments stands; null and none for any other.
+    given_call:    ExpressionNode* = null;
+    given_places:  [GivenPlace] = [];
     /// The code being walked that is put among a file's declarations; null
     /// elsewhere.
     put_here:      ExpressionNode*;
@@ -296,6 +304,7 @@ type struct NameResolver {
             in_given_body:     false,
             typed_in_macro:    [],
             macros_called:     [],
+            pipe:              null,
             put_here:          null,
             put_in_list:       null,
             declared_in_forms: [],
@@ -962,6 +971,11 @@ type struct NameResolver {
             | DeclKind::Destructure(_) | DeclKind::Method(_) => {}
             DeclKind::Macro(macro_node) => {
                 const (name, visibility): (SymbolStr, SymbolVisibility) = (macro_node.name.spelling(this.pass), this.symbol_visibility(macro_node.visibility));
+                // The parser has refused one that is written.
+                const known: string = this.resolver.intern_table.resolve(name);
+                if (macro_node.is_attribute && macro_node.name.inserted(CodePass::as_written()) != null && Directive::is_built_in(known)) {
+                    this.ctx.diagnostics.emit(Directive::taken(known, decl.name_span));
+                }
                 const sym_id: SymbolID = if (macro_node.is_attribute) { this.resolver.declare_attribute(name, decl.span, visibility) } else { this.resolver.declare_macro(name, decl.span, visibility) };
                 const def: DefId = this.resolver.get_symbol(sym_id).def;
                 this.ctx.resolutions.define(this.pass.of(decl.id), def);
@@ -1295,7 +1309,7 @@ type struct NameResolver {
 
     /// Resolve the names in `condition`, that of an `#if`, which is lowered when
     /// it is run.
-    private walk_condition(mut &this, condition: ExpressionNode*) -> void {
+    walk_condition(mut &this, condition: ExpressionNode*) -> void {
         const outside: boolean = this.ctx.resolutions.defer(true);
         this.runs_here(condition);
         this.walk_expr(condition);
@@ -1346,6 +1360,18 @@ type struct NameResolver {
             this.ctx.diagnostics.emit(this.ctx.declared_again(ErrorCode::E0205_REDEFINED_SYMBOL,
                 f"the {if (again.kind == SymbolKind::Attribute) { "attribute" } else { "name" }} `{this.name_shown(again.def)}` is already declared in this scope", again.name,
                 this.name_declared(&again), this.name_declared(&this.resolver.get_symbol(meets[i].first))));
+        }
+    }
+
+    /// Refuse `declared`, a macro of a body, where its block declares a local of its name.
+    private refuse_macro_beside_local(&this, declared: DeclarationNode*) -> void {
+        const name: SymbolStr = DeclarationNode::macro_of(declared).name.spelling(this.pass);
+        for (each in this.resolver.declared_here(name).iter()) {
+            const before: Symbol = this.resolver.get_symbol(each);
+            if (before.kind == SymbolKind::Macro) { continue; }
+            this.ctx.diagnostics.emit(this.ctx.declared_again(ErrorCode::E0205_REDEFINED_SYMBOL,
+                f"the name `{this.resolver.intern_table.resolve(name)}` is already declared in this scope", name, declared.name_span, before.declaring_span));
+            return;
         }
     }
 
@@ -1933,6 +1959,7 @@ type struct NameResolver {
         if (this.in_given_body)               { return f"the code of an attribute does not see the names of the function it is on: where that has a parameter `{name}`, write `($\"{name}\")`".into_raw(); }
         if (this.code_of.target != null) { return "the code of an attribute sees what its own file declares, and what the attribute takes; it does not see the names where the attribute is written"; }
         if (this.inserted == e) { return f"`$` pastes what a parameter of the macro takes: declare it, `{name}: #{if (this.inserts_type) { "type" } else { "expression" }}`".into_raw(); }
+        if (this.is_macro_of_body) { return f"the code of a macro that a function declares sees what is declared before the macro: declare `{name}` before it, or take it as a parameter".into_raw(); }
         return f"a macro's code does not see the names of its caller: take the value as a parameter, `{name}: #expression`, and write `${name}`".into_raw();
     }
 
@@ -3477,7 +3504,7 @@ type struct NameResolver {
 
     /// Resolve what `repeated` goes through, and stand where its names are seen
     /// (`close_repeated`).
-    private open_repeated(mut &this, repeated: CompileTimeFor*) -> void {
+    open_repeated(mut &this, repeated: CompileTimeFor*) -> void {
         const header: ForInStmt* = repeated.header.as_for_in();
         const whole: SourceSpan = SourceSpan::covering(repeated.header.span, repeated.body.span);
         if (repeated.is_written_out()) { this.ctx.resolutions.insert_given(); } else { this.ctx.resolutions.note_run(); }
@@ -3498,7 +3525,7 @@ type struct NameResolver {
         }
     }
 
-    private close_repeated(mut &this) -> void {
+    close_repeated(mut &this) -> void {
         this.resolver.exit_scope();
         this.resolver.exit_scope();
     }
@@ -6096,6 +6123,10 @@ implement trait Walk for struct NameResolver {
         const asked: i64 = this.resolver.open_names.asked.length();
         mut sym_id: SymbolID = this.resolver.lookup_value(
             node.name, this.resolver.current_scope);
+        if (this.macro_callee == e) {
+            const local: SymbolID = this.resolver.local_macro(node.name, this.resolver.current_scope);
+            if (local.is_valid()) { sym_id = local; }
+        }
         // A macro is known where its call is written.
         if (sym_id.is_valid() && this.macro_callee != e && this.resolver.is_around_text(node.name, sym_id, this.resolver.current_scope)
                 && !this.names_macro(this.resolver.get_symbol(this.resolver.value_target(sym_id)).def)) {
@@ -6330,7 +6361,10 @@ implement trait Walk for struct NameResolver {
             return;
         }
         const outside: boolean = this.defer_for(&DecidesCode::written_in(e));
+        const around: PipeExpr* = this.pipe;
+        this.pipe = node;
         this.walk_called(node.callable, call, &node.arguments_of(call));
+        this.pipe = around;
         this.ctx.resolutions.defer(outside);
     }
 
@@ -6382,6 +6416,7 @@ implement trait Walk for struct NameResolver {
         if (!node.is_attribute) { this.refuse_unlike_macro(d); }
         this.resolver.enter_scope(ScopeKind::Function, node.name.text(this.resolver.intern_table, this.pass), d.span);
         this.declare_generics(node.generic_params);
+        const typed: i64 = this.typed_in_macro.length();
         this.in_macro_parameters = true;
         this.declare_parameters(&node.parameters_and_target(), if (node.is_attribute) { "attribute" } else { "macro" });
         this.in_macro_parameters = false;
@@ -6394,6 +6429,11 @@ implement trait Walk for struct NameResolver {
         }
         this.stamp_trait_bounds(&node.trait_bounds);
         const outside: boolean = this.ctx.resolutions.defer(true);
+        // One declared in a body is walked in the middle of that.
+        const returned: CodeReturns = this.returns;
+        const (walked, whose): (MacroDecl*, MacroDecl*) = (this.walked_macro, this.code_of);
+        const enclosed: boolean = this.in_macro;
+        const called: [DeclaredMacro] = mem::replace(&this.macros_called, []);
         this.returns = CodeReturns::FromMacro;
         this.walked_macro = node;
         this.code_of = node;
@@ -6401,14 +6441,14 @@ implement trait Walk for struct NameResolver {
         const around: WrittenRuns = this.ctx.resolutions.open_body();
         this.visit_code(node.body);
         this.ctx.resolutions.close_body(this.pass.of(d.id), around);
-        this.walked_macro = null;
-        this.code_of = null;
-        this.in_macro = false;
-        this.macros_called.clear();
-        this.declared_in_forms.clear();
-        this.returns = CodeReturns::FromFunction;
+        this.walked_macro = walked;
+        this.code_of = whose;
+        this.in_macro = enclosed;
+        this.macros_called = called;
+        if (walked == null) { this.declared_in_forms.clear(); }
+        this.returns = returned;
         this.ctx.resolutions.defer(outside);
-        this.typed_in_macro.clear();
+        this.typed_in_macro.truncate(typed);
         this.resolver.exit_scope();
     }
 
@@ -6648,8 +6688,19 @@ implement trait Walk for struct NameResolver {
 
     walk_decl_stmt(mut &this, s: Stmt*, node: DeclStmt*) -> void {
         if (!node.may_be_local()) { return; }
+        const is_macro: boolean = DeclarationNode::macro_of(node.declaration) != null;
+        // A macro is there for what follows it, as a local is, and its code sees
+        // the locals before it.
+        if (is_macro) {
+            this.refuse_macro_beside_local(node.declaration);
+            this.forward_declare_node(node.declaration);
+        }
+        const outer: boolean = this.is_macro_of_body;
+        this.is_macro_of_body = is_macro || outer;
         DeclStmt::walk_children(node, this);
-        this.refuse_attributes_on(&node.declaration.attached_directives, "a local variable");
+        this.is_macro_of_body = outer;
+        if (is_macro) { this.walk_attributes(node.declaration); }
+        else { this.refuse_attributes_on(&node.declaration.attached_directives, "a local variable"); }
     }
 
     walk_loop(mut &this, s: Stmt*, node: LoopStmt*) -> void { this.walk_repeated(node.body); }

@@ -1,0 +1,168 @@
+/// The types that code gives in the head of a generic declaration: what a
+/// function takes and gives, and what an alias stands for.
+///
+/// `function get<U>() -> #wider(#type U)` gives another type for each `U`, which
+/// only running the code says.  Until `U` is known that type stands for itself:
+/// it is the associated type of no trait, over the types that the parameters are
+/// (`AssocProjectionType::is_by_code`), so what puts types in place of
+/// parameters puts them in it too.  Once those name no parameter the code runs
+/// for them, and the type is the one it gives.  The length of an array is given
+/// the same way, as a constant.
+
+namespace compiler::types::types_by_code;
+
+import compiler::hir::{ HirExpressionId, HirItemKind, HirOwner, HirPath, HirProgram, HirTypeId, HirTypeKind, OwnerId };
+import compiler::diag::{ SourceSpan };
+import compiler::names::{ ResBase, SymbolID, SymbolStr };
+import compiler::types::{ AssocProjectionType, ResolutionContext, TypeRef, TypeResolver };
+import std::alloc::box::{ Box };
+import std::collections::hashmap::{ HashMap };
+
+/// Code in the head of a generic declaration that gives a type, or the length of
+/// an array.
+type struct TypeByCode {
+    owner:        OwnerId;
+    /// Which of the pieces of code in that head it is, in the order they are
+    /// written.
+    position:     i64;
+    /// What it depends on: `This` of a trait first, where it is in one.
+    is_of_trait:  boolean;
+    parameters:   [SymbolID];
+    gives_length: boolean;
+    /// How a message shows it: as it is written, or by the name of the alias that
+    /// stands for it alone, with what that is given.
+    written:      SymbolStr;
+    names_alias:  boolean;
+}
+
+/// What runs such code.
+type trait TypeMaker {
+    /// What `made` gives where its parameters are `given`; none where nothing
+    /// can run yet, and an invalid one where it was refused.
+    type_for(mut &this, made: &TypeByCode, given: &[TypeRef]) -> Option<TypeRef>;
+
+    /// Say that a type which only the types given to the function being checked
+    /// say was asked for.
+    depends_on_types(mut &this) -> void;
+
+    /// The source at `span`, for a message.
+    written_at(&this, span: SourceSpan) -> SymbolStr;
+}
+
+type struct TypesByCode {
+    /// Null where the program is not built.
+    maker:  virtual TypeMaker*;
+    /// Whoever is given one keeps it, so none moves when another is added.
+    known:  [Box<TypeByCode>];
+private:
+    /// The position of each in `known`, by its owner and its expression.
+    by_run: HashMap<u64, i64>;
+
+public:
+    static new() -> TypesByCode { return TypesByCode { maker: null, known: [], by_run: HashMap::<u64, i64>::new() }; }
+
+    /// Whether the head of a declaration has any.
+    are_in(&this) -> boolean { return !this.known.is_empty(); }
+
+    /// The number of the code that is the expression `run`, in the head of
+    /// `owner`, where it gives another type for other types; none for any other.
+    number_of(mut &this, program: &HirProgram, owner: &HirOwner, run: HirExpressionId, gives_length: boolean) -> Option<i64> {
+        const key: u64 = ((owner.id.index as u64) << 32) | (run.index as u64);
+        const known: Option<i64> = this.by_run.get(&key);
+        if (known.is_some()) { return known; }
+        const can_vary: boolean = match (&owner.item.kind) {
+            HirItemKind::Function(_) | HirItemKind::TypeAlias(_) => { true }
+            _                                                    => { false }
+        };
+        if (!can_vary || this.maker == null || owner.version_of.is_some() || !program.has_type_parameters(owner.id)) { return Option::None; }
+        if (owner.parameter_in_code(run).is_none()) { return Option::None; }
+        const position: i64 = owner.code_in_head().iterate_references().position((each: &HirExpressionId) -> boolean { return *each == run; })?;
+        mut parameters: [SymbolID] = [];
+        mut is_of_trait: boolean = false;
+        match (program.holder_of(owner.id)) {
+            Option::Some(holder) => {
+                is_of_trait = match (&program.owner(holder).item.kind) { HirItemKind::Trait(_) => { true } _ => { false } };
+                for (generic in program.owner(holder).item.generics().iter()) { parameters.push(generic.symbol); }
+            }
+            Option::None         => { }
+        }
+        for (generic in owner.item.generics().iter()) { parameters.push(generic.symbol); }
+        const names_alias: boolean = match (&owner.item.kind) {
+            HirItemKind::TypeAlias(alias) => { match (&owner.type_at(alias.target).kind) { HirTypeKind::Given(_) => { true } _ => { false } } }
+            _                             => { false }
+        };
+        const number: i64 = this.known.length();
+        this.known.push(Box::new(TypeByCode {
+            owner: owner.id, position: position, is_of_trait: is_of_trait, parameters: parameters, gives_length: gives_length,
+            names_alias: names_alias, written: if (names_alias) { owner.item.name } else { this.maker.written_at(owner.expression(run).span) },
+        }));
+        this.by_run.insert(key, number);
+        return Option::Some(number);
+    }
+}
+
+implement struct TypeResolver {
+    /// The type, or the length, that the code `run` in the head of `owner` gives
+    /// for what `ctx` binds, where it gives another one for other types; none for
+    /// any other code.
+    type_by_code(&this, program: &HirProgram, owner: &HirOwner, run: HirExpressionId, gives_length: boolean, ctx: ResolutionContext*) -> Option<TypeRef> {
+        const number: i64 = this.by_code.number_of(program, owner, run, gives_length)?;
+        const made: &TypeByCode = this.by_code.known[number].get_reference();
+        mut given: [TypeRef] = if (made.is_of_trait) { [ctx.this_type] } else { [] };
+        for (parameter in made.parameters.iter()) { given.push(ctx.lookup_binding(parameter)); }
+        if (given.iter().any((each: TypeRef) -> boolean { return !each.is_valid(); })) { return Option::Some(TypeRef::invalid()); }
+        return Option::Some(this.given_by_code(number, given));
+    }
+
+    /// The type that the code `number` gives for the types `given`: itself where
+    /// they name a type parameter, or nothing can run yet; invalid where it was
+    /// refused.
+    given_by_code(&this, number: i64, given: [TypeRef]) -> TypeRef {
+        const made: &TypeByCode = this.by_code.known[number].get_reference();
+        // What an array is as long as is a constant of that type.
+        const held: [TypeRef] = if (made.gives_length) { [this.arena.get_i64()] } else { [] };
+        const alias_of: [TypeRef] = if (made.names_alias) { given.clone() } else { [] };
+        const named: TypeRef = this.arena.create_assoc_projection(this.arena.get_tuple(given), made.written, TypeRef::invalid(), &alias_of, number, &held);
+        const standing: mut AssocProjectionType* = match (this.arena.projection_by_code(named)) {
+            Option::Some(found) => { found }
+            // It was found out before.
+            Option::None        => { return named; }
+        };
+        if (this.arena.contains_generic_param(standing.base)) {
+            this.by_code.maker.depends_on_types();
+            return named;
+        }
+        const found: TypeRef = match (this.by_code.maker.type_for(made, &this.arena.lookup(standing.base).as_tuple().elements)) {
+            Option::Some(said) => { said }
+            Option::None       => { return named; }
+        };
+        if (found.is_valid()) { standing.set_resolved_type(found); }
+        return found;
+    }
+
+    /// Whether the type `id`, written in `owner`, names an alias that code gives
+    /// another type for other types.
+    names_type_by_code(&this, program: &HirProgram, owner: &HirOwner, id: HirTypeId) -> boolean {
+        const names_one: boolean = match (&owner.type_at(id).kind) {
+            HirTypeKind::Path(path) => { this.is_alias_by_code(program, &path) }
+            _                       => { false }
+        };
+        return names_one || owner.parts_of(id).iter().any((part: HirTypeId) -> boolean { return this.names_type_by_code(program, owner, part); });
+    }
+
+    private is_alias_by_code(&this, program: &HirProgram, path: &HirPath) -> boolean {
+        const alias: &HirOwner = match (path.base) {
+            ResBase::Def(definition) => {
+                match (program.owner_of(this.decl_index.defs.table_key(definition))) {
+                    Option::Some(found) => { program.owner(found) }
+                    Option::None        => { return false; }
+                }
+            }
+            _                        => { return false; }
+        };
+        return match (&alias.item.kind) {
+            HirItemKind::TypeAlias(declared) => { !alias.code_in_head().is_empty() || this.names_type_by_code(program, alias, declared.target) }
+            _                                => { false }
+        };
+    }
+}

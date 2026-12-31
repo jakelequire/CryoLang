@@ -15,11 +15,11 @@
 
 namespace compiler::resolver::resolutions;
 
-import compiler::ast::{ BlockStmt, CodeExpr, CodePass, CodeQuestion, InsertedPart, ItemInPass, NodeInPass, PieceOfCode, Stmt, TraitRef, TypeAnnotation };
+import compiler::ast::{ BlockStmt, CodeExpr, CodePass, CodeQuestion, DirectiveNode, InsertedPart, ItemInPass, NodeInPass, PieceOfCode, Stmt, TraitRef, TypeAnnotation };
 import compiler::diag::{ Diagnostic, SourceSpan };
 import compiler::modules::{ ModulePath };
 import compiler::names::{ DefId, DefTable, LangItem, Res, ResBase, ResSlot, SymbolID, SymbolStr };
-import compiler::resolver::{ SourcePlace, ThisMeaning };
+import compiler::resolver::{ MadeMacroCall, SourcePlace, ThisMeaning };
 import std::alloc::allocator::{ GlobalAllocator };
 import std::collections::hashmap::{ HashMap };
 import std::collections::hashset::{ HashSet };
@@ -109,6 +109,8 @@ type enum NameOwner {
     AroundIt(SymbolID);
     /// In the module.
     Module(DefId);
+    /// Among the attributes seen where it is written: it is the name of this one.
+    Attribute(DirectiveNode*);
     /// Nowhere: the items it is in wait for it, and it is such a part of them.
     InItems(InsertedPart);
 }
@@ -243,6 +245,7 @@ type enum GivenAnswer {
     MacroCall(u64);
     Argument(u64);
     Sought(u64);
+    MadeCall(u64);
     Placed(u64);
     Block(u64);
     InBody(u64);
@@ -380,6 +383,9 @@ private:
     /// Each name that `$` inserts and that is refused nowhere, by the node of
     /// what inserts it.
     sought:      HashMap<u64, SoughtName, GlobalAllocator, FnvHasher>;
+    /// Each call of a macro whose name `$` makes, by node: what it is given is resolved
+    /// once the name is known.
+    made_calls:  HashMap<u64, MadeMacroCall, GlobalAllocator, FnvHasher>;
     /// Where the names are looked up in code that stands in place of a node:
     /// of what pastes code, and of each part of some.
     placed:      HashMap<u64, PlacedNames, GlobalAllocator, FnvHasher>;
@@ -464,6 +470,7 @@ private:
             GivenAnswer::MacroCall(at)  => { this.macro_calls.remove(&at); }
             GivenAnswer::Argument(at)   => { this.given_to.remove(&at); }
             GivenAnswer::Sought(at)     => { this.sought.remove(&at); }
+            GivenAnswer::MadeCall(at)   => { this.made_calls.remove(&at); }
             GivenAnswer::Placed(at)     => { this.placed.remove(&at); }
             GivenAnswer::Block(at)      => { this.block_names.remove(&at); }
             GivenAnswer::InBody(at)     => { this.wrong_in_body.remove(&at); }
@@ -523,6 +530,7 @@ public:
             attribute_names: HashMap::<u64, NamedDefinitions, GlobalAllocator, FnvHasher>::new(),
             given_to: HashMap::<u64, NodeInPass, GlobalAllocator, FnvHasher>::new(),
             sought: HashMap::<u64, SoughtName, GlobalAllocator, FnvHasher>::new(),
+            made_calls: HashMap::<u64, MadeMacroCall, GlobalAllocator, FnvHasher>::new(),
             placed: HashMap::<u64, PlacedNames, GlobalAllocator, FnvHasher>::new(),
             codes: HashMap::<u64, PutCode*, GlobalAllocator, FnvHasher>::new(),
             wrong_in_body: HashMap::<u64, [Diagnostic], GlobalAllocator, FnvHasher>::new(),
@@ -555,7 +563,7 @@ public:
 
     /// Note that `parameter` is named, where it is one of the item whose members
     /// are being decided.
-    private name_parameter(mut &this, parameter: SymbolID) -> void {
+    name_parameter(mut &this, parameter: SymbolID) -> void {
         match (&this.deciding) {
             Option::Some(item) if (!item.named.is_valid() && item.parameters.contains(&parameter)) => { item.named = parameter; }
             _                                                                                       => { }
@@ -953,6 +961,21 @@ public:
     name_sought(&this, node: NodeInPass) -> Option<&SoughtName> {
         if (!node.is_valid()) { return Option::None; }
         return this.sought.get_reference(&node.position());
+    }
+
+    /// Record that the macro that `node` calls is known once its name is: the call stands
+    /// where `made` says.
+    leave_call(mut &this, node: NodeInPass, made: MadeMacroCall) -> void {
+        this.name_later();
+        this.made_calls.insert(Resolutions::slot(node, this.names.length(), "a macro's call") as u64, made);
+        this.note(GivenAnswer::MadeCall(node.position()));
+    }
+
+    /// Where the macro's call `node` stands, whose macro is known once its name is; none
+    /// for any other call.
+    made_call(&this, node: NodeInPass) -> Option<&MadeMacroCall> {
+        if (!node.is_valid()) { return Option::None; }
+        return this.made_calls.get_reference(&node.position());
     }
 
     /// Whether the name `node` is called, where it was left open; none for any

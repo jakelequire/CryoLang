@@ -14,7 +14,7 @@ import compiler::ast::{
     annotation_span, ArrayAnnotation, ArrayExpr, BinaryExpr, CallExpr, CodePass, CompileTimeForm, ConstantAnnotation, DeclarationNode, DeclKind, DirectiveNode, EnumPattern,
     Expansion, ExpressionNode, ExprKind, FieldInit, FormatPiece, FunctionAnnotation, GenericAnnotation, IdentifierExpr, ImplTraitAnnotation,
     InferredAnnotation, InsertedPart, InsertionExpr, LambdaExpr, ListKind, LiteralKind, LiteralPattern, MatchArmNode, MatchExpr, MatchStmt, MemberAccessExpr,
-    NamedAnnotation, NameInPass, NewExpr, Node, NodeId, NodeNumbering, ObjectAnnotation, ObjectForm, OptionalAnnotation, Parentheses, PathSegment, Pattern,
+    NamedAnnotation, NameInPass, NewExpr, Node, NodeId, NodeNumbering, NodeRun, ObjectAnnotation, ObjectForm, OptionalAnnotation, Parentheses, PathSegment, Pattern,
     PatternBinding, PatternElement, PatternField, PatternKind, PatternSub, PatternTestExpr, PatternWildcard, PointerAnnotation,
     PointerMark,
     PrimitiveAnnotation, ProjectionAnnotation, RangePattern, ReferenceAnnotation, ScopeResolutionExpr, StaticMatchArmNode, StaticMatchExpr, Stmt, StmtKind,
@@ -83,6 +83,7 @@ implement struct Parser {
     /// each `??` is `Option<T> ?? T -> T`, so the rightmost operand is the
     /// bare `T` fallback and every operand to its left is an `Option<T>`.
     parse_pipe(mut &this) -> mut ExpressionNode* {
+        const from: NodeRun = NodeNumbering::here();
         mut left: mut ExpressionNode* = this.parse_conditional();
         if (left == null || this.panic_mode) { return left; }
 
@@ -98,9 +99,9 @@ implement struct Parser {
             }
             const span: SourceSpan = Parser::merge_spans(left.span, right.span);
             if (op.kind == TokenType::PipeGreater) {
-                left = ExpressionNode::pipe_expr(right, left, true, span);
+                left = ExpressionNode::pipe_expr(right, left, true, NodeNumbering::since(from), span);
             } else {
-                left = ExpressionNode::pipe_expr(left, right, false, span);
+                left = ExpressionNode::pipe_expr(left, right, false, NodeNumbering::since(from), span);
             }
         }
 
@@ -476,9 +477,10 @@ implement struct Parser {
 
     /// Parse a primary expression and then handle any postfix operations.
     parse_primary_with_postfix(mut &this) -> mut ExpressionNode* {
+        const from: NodeRun = NodeNumbering::here();
         mut expr: mut ExpressionNode* = this.parse_primary();
         if (expr == null || this.panic_mode) { return expr; }
-        return this.parse_postfix(expr);
+        return this.parse_postfix(expr, from);
     }
 
     /// Parse the `::member` at the cursor, which continues the path `expr`.  A
@@ -561,7 +563,8 @@ implement struct Parser {
     }
 
     /// Parse postfix operations: call, index, member access, ++/--.
-    parse_postfix(mut &this, mut expr: mut ExpressionNode*) -> mut ExpressionNode* {
+    /// The first node of `expr` is numbered `from`.
+    parse_postfix(mut &this, mut expr: mut ExpressionNode*, from: NodeRun) -> mut ExpressionNode* {
         // Postfix chains (`a.b.b.b...`, `a()()()...`, `a[i][i]...`) are parsed
         // iteratively but build a left-leaning tree whose height equals the
         // chain length; later recursive AST walks descend it and overflow the
@@ -581,7 +584,7 @@ implement struct Parser {
             if (this.check(TokenType::LParen)) {
                 expr = this.parse_call_args(expr);
             } else if (this.at_macro_mark()) {
-                expr = this.parse_macro_call(expr);
+                expr = this.parse_macro_call(expr, from);
             } else if (this.at_macro_mark_alone(expr)) {
                 expr = this.parse_macro_call_without_parentheses(expr);
             } else if (this.check(TokenType::LSquare)) {
@@ -807,7 +810,7 @@ implement struct Parser {
 
         // An attribute as a value, `field.has(![range])`.
         if (tok.kind == TokenType::BangBracket) {
-            const attribute: DirectiveNode* = this.parse_directive();
+            const attribute: DirectiveNode* = this.parse_directive(true);
             return ExpressionNode::of(ExprKind::Attribute(attribute), attribute.span);
         }
 
@@ -1169,7 +1172,7 @@ implement struct Parser {
         const name: ReadName = this.take_name_or_code();
         const names_more: boolean = this.check(TokenType::ColonColon)
             || (this.check(TokenType::LBrace) && !this.struct_lit_suppressed() && this.is_struct_literal_ahead());
-        if (names_more && !this.at_turbofish()) { this.note_path_head(&name); }
+        if (names_more && !this.at_turbofish()) { this.note_path_head(&name, InsertedPart::Type); }
         const expr: mut ExpressionNode* = ExpressionNode::named(name.name, name.span);
 
         // Generic arguments on the name: `Name::<T, U>`.  A bare `<` after a
@@ -1198,10 +1201,10 @@ implement struct Parser {
             call.span = this.span_from(name.token);
             return call;
         } else if (this.check(TokenType::LBrace) && !this.struct_lit_suppressed()) {
-            this.note_path_head(name);
+            this.note_path_head(name, InsertedPart::Type);
             return this.parse_struct_literal_body(WrittenPath::single(name.name, name.span), gen_args, name.token);
         } else if (this.check(TokenType::ColonColon)) {
-            this.note_path_head(name);
+            this.note_path_head(name, InsertedPart::Type);
             this.advance(); // consume '::'
             mut scope: WrittenPath = WrittenPath::empty();
             scope.push(name.name, name.span, gen_args);
@@ -1817,7 +1820,7 @@ implement struct Parser {
         // same way an identifier would, and resolve_new_expr falls back to
         // primitive resolution for it.
         const type_name: ReadName = if (this.is_primitive_type_token()) { this.take_name_or_code() } else { this.read_name_or_code("type name") };
-        this.note_path_head(&type_name);
+        this.note_path_head(&type_name, InsertedPart::Type);
         // The WHOLE path is recorded and nothing is decided here.  `new A::B`
         // can name a type `B` in module `A` or variant `B` of enum `A`, and
         // the two are told apart by what the path resolves to, not by how it
@@ -2584,7 +2587,7 @@ implement struct Parser {
     parse_path_pattern(mut &this) -> mut Pattern* {
         const start: Token = this.current();
         const first: ReadName = this.take_name_or_code();
-        this.note_path_head(&first);
+        this.note_path_head(&first, InsertedPart::Type);
         if (this.check(TokenType::LBrace)) { return this.parse_struct_pattern(WrittenPath::single(first.name, first.span), start); }
         mut arguments_at: Option<SourceSpan> = Option::None;
         mut enum_path: WrittenPath = WrittenPath::empty();

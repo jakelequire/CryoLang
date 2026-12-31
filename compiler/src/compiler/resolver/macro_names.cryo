@@ -7,7 +7,7 @@
 namespace compiler::resolver::macro_names;
 
 import compiler::resolver::{
-    CalledMacro, CodeReturns, DeclaredInForm, GivenBlock, GivenNames, InsertedAs, MacroArgument, MacroCall, NameContext, NameMeant, NameOwner, NameResolver, Namespace, PlacedNames, PutCode, Reading, ScopeID, ScopeKind, SoughtName, SourcePlace, Symbol, SymbolKind,
+    CalledMacro, CodeReturns, DecidedItem, DeclaredInForm, GivenBlock, GivenNames, InsertedAs, MacroArgument, MacroCall, NameContext, NameMeant, NameOwner, NameResolver, Namespace, PlacedNames, PutCode, Reading, ScopeID, ScopeKind, SoughtName, SourcePlace, Symbol, SymbolKind, UnseenNames,
 };
 import compiler::modules::{ ModulePath };
 import compiler::names::{ DefId, DefKind, InternTable, Res, ResBase, ResSlot, SymbolID, SymbolStr, QualifiedName };
@@ -15,8 +15,8 @@ import compiler::diag::{ Applicability, CheckAround, Diagnostic, ErrorCode, find
 import std::core::option::{ Option };
 import compiler::ast::{
     annotation_span, AskedOfCode, BinaryExpr, BlockStmt, CallExpr, CodeAnnotation, CodeExpr, CodeFunction, CodeKind, CodePass, CodeQuestion, CompileTimeForm, DecidesCode, DeclarationNode, EnumPattern,
-    DeclKind, ExpressionNode, ExprKind, FormEntries, IdentifierExpr, InsertedPart, InsertionExpr, MacroDecl, MemberAccessExpr, Node, NodeInPass, Pattern, PieceOfCode,
-    ScopeResolutionExpr, Stmt, StmtKind, TypeAnnotation, VarDecl, WrittenPath,
+    DeclKind, ExpressionNode, ExprKind, FormEntries, IdentifierExpr, InsertedPart, InsertionExpr, MacroDecl, MemberAccessExpr, Node, NodeInPass, NodeRun, Pattern, PieceOfCode, PipeExpr,
+    ScopeResolutionExpr, Stmt, StmtKind, TypeAnnotation, VarDecl, Walk, WrittenName, WrittenPath,
 };
 import compiler::lex::{ TokenType };
 import std::collections::str::{ Str };
@@ -31,12 +31,100 @@ type struct WrittenMacroCall {
     /// Whether the first of them is the value the macro is called on, written
     /// before its name.
     is_on_value: boolean;
+    /// Where each of the arguments stands, where a form is or was among them; none for any
+    /// other call, whose arguments stand where it does.
+    places:    [GivenPlace] = [];
 
     /// How many are written in the call's parentheses.
     count_given(&this) -> i64 { return this.arguments.length() - this.count_before(); }
 
     /// How many are written before the macro's name.
     count_before(&this) -> i64 { return if (this.is_on_value) { 1 } else { 0 }; }
+}
+
+/// Where an argument of a macro's call stands: in the code of a form among them, or where
+/// the call does.
+type struct GivenPlace {
+    /// Which pass over the code it is in.
+    pass:  CodePass;
+    place: SourcePlace;
+}
+
+/// The names seen in what a form among a macro's arguments holds.
+type struct GivenList {
+    entries: FormEntries*;
+    place:   SourcePlace;
+}
+
+/// Where a macro's call stands whose name `$` makes, or which an `#if` or a `#for` gives
+/// arguments: what is resolved there once that is known is resolved as it would have been.
+type struct MadeMacroCall {
+    place:    SourcePlace;
+    /// The binding declared last there: a local declared after it is not seen.
+    end:      SymbolID;
+    returns:  CodeReturns;
+    in_loop:  boolean;
+    /// The macro whose code it is in, and whether a body declares that; null for none.
+    in_macro: boolean;
+    is_macro_of_body: boolean;
+    in_placed: boolean;
+    code_of:  MacroDecl*;
+    /// The pipe that gives it a value; null for none.
+    piped:    PipeExpr*;
+    /// The nodes it is made of, with those of what is piped into it.
+    nodes:    NodeRun;
+    in_body:  boolean;
+    in_code:  boolean;
+    /// Whether it puts code among declarations, and what puts it there itself.
+    is_put:   boolean;
+    put:      PutCode*;
+    items_of: ModulePath;
+    members_decided: Option<DecidedItem>;
+    /// What the forms among its arguments hold.
+    lists:    [GivenList];
+
+    /// Where what `entries` holds stands: where the names of the forms around it are seen.
+    place_in(&this, entries: FormEntries*) -> SourcePlace {
+        for (list in this.lists.iterate_references()) { if (list.entries == entries) { return list.place; } }
+        return this.place;
+    }
+}
+
+/// The names that what a macro's call is given begins with, wherever one stands in it.
+type struct NamesGiven {
+    pass:  CodePass;
+    found: [SymbolStr];
+    /// Whether `This` is among them.
+    has_this: boolean;
+
+    private take(mut &this, name: &WrittenName) -> void {
+        match (name.known(this.pass)) {
+            Option::Some(spelled) => { this.found.push(spelled); }
+            Option::None          => { }
+        }
+    }
+}
+
+implement trait Walk for struct NamesGiven {
+    walk_identifier(mut &this, e: ExpressionNode*, n: IdentifierExpr*) -> void {
+        if (n.is_this_type_keyword) { this.has_this = true; } else { this.found.push(n.name); }
+        IdentifierExpr::walk_children(n, this);
+    }
+
+    walk_scope_resolution(mut &this, e: ExpressionNode*, n: ScopeResolutionExpr*) -> void {
+        if (!n.scope.segments.is_empty()) { this.take(&n.scope.segments[0].name); }
+        ScopeResolutionExpr::walk_children(n, this);
+    }
+
+    walk_annotation(mut &this, ann: TypeAnnotation*) -> void {
+        if (ann == null) { return; }
+        match (*ann) {
+            TypeAnnotation::Named(named) => { this.take(&named.path.segments[0].name); }
+            TypeAnnotation::ThisType(_)  => { this.has_this = true; }
+            _                            => { }
+        }
+        TypeAnnotation::walk_children(ann, this);
+    }
 }
 
 /// A macro, and the pass over the declarations around it that it is declared in.
@@ -128,7 +216,7 @@ implement struct NameResolver {
             }
             Option::None           => { }
         }
-        if (node.calls_macro() && this.refuse_made_macro_name(e, node, arguments)) { return; }
+        if (node.calls_macro() && this.given_call != e && this.leave_made_call(e, node, arguments)) { return; }
         // The callee is visited as the callee it is, so one that binds to
         // nothing is refused as a function, or a macro, rather than as a value.
         // Set for the callee's own visit only: an argument is not a callee.
@@ -141,7 +229,7 @@ implement struct NameResolver {
         if (called.is_valid()) {
             // A `#` before the call is what is said to be wrong with it.
             if (!node.calls_macro() && this.run_callee != node.callee) { this.refuse_call_without_mark(node.callee); }
-            const call: WrittenMacroCall = WrittenMacroCall { span: e.span, callee: node.callee.span, arguments: arguments, is_on_value: false };
+            const call: WrittenMacroCall = WrittenMacroCall { span: e.span, callee: node.callee.span, arguments: arguments, is_on_value: false, places: this.places_given(e) };
             this.walk_macro_call(e, node, &call, called, &this.resolver.macros_beside(called));
             return;
         }
@@ -230,7 +318,9 @@ implement struct NameResolver {
         const around: ScopeID = this.resolver.current_scope;
         const name: IdentifierExpr* = ExpressionNode::identifier_of(callee);
         if (name != null) {
-            const declared: SymbolID = this.ctx.bound_in(name.name, this.resolver.current_module_path());
+            // One that a body declares is seen from where the call is.
+            const declared: SymbolID = if (this.resolver.local_macro(name.name, around).is_valid()) { SymbolID::invalid() }
+                else { this.ctx.bound_in(name.name, this.resolver.current_module_path()) };
             if (declared.is_valid() && this.names_macro(this.resolver.get_symbol(this.resolver.value_target(declared)).def)) {
                 this.resolver.current_scope = this.ctx.scope_of(this.resolver.current_module_path());
             }
@@ -239,24 +329,153 @@ implement struct NameResolver {
         this.resolver.current_scope = around;
     }
 
-    /// Refuse the macro's call `e`, given `arguments`, where `$` makes the name of
-    /// the macro; whether it does.
-    private refuse_made_macro_name(mut &this, e: ExpressionNode*, node: CallExpr*, arguments: &[ExpressionNode*]) -> boolean {
-        const made: ExpressionNode* = match (node.callee.kind) {
-            ExprKind::ScopeResolution(path)  => { path.member_name.inserted(this.pass) }
-            ExprKind::MemberAccess(accessed) => { accessed.member.inserted(this.pass) }
-            _                                => { null }
-        };
-        if (made == null) { return false; }
-        mut d: Diagnostic = Diagnostic::error(ErrorCode::E0120_NOT_AVAILABLE_YET, "calling a macro by a name `$` makes is not available yet");
-        d = d.at_with_label(made.span, "`$` makes the name of the macro here");
-        this.ctx.diagnostics.emit(d.help("write the name of the macro"));
-        const outside: boolean = this.ctx.resolutions.defer(true);
-        this.walk_expr(ExpressionNode::insertion_of(made).value);
-        for (mut i: i64 = 0; i < arguments.length(); i++) { this.walk_unplaced_argument(ExpressionNode::argument_value(arguments[i])); }
-        this.ctx.resolutions.defer(outside);
-        this.ctx.resolutions.refuse(this.pass.of(e.id));
+    /// Leave the macro's call `e` until its name is known, where `$` makes that, and what it
+    /// is given, `arguments`, where a form is among those: each is code or a value as the
+    /// macro says.  Whether it is left.
+    private leave_made_call(mut &this, e: ExpressionNode*, node: CallExpr*, arguments: &[ExpressionNode*]) -> boolean {
+        const made: ExpressionNode* = node.made_name(this.pass);
+        const has_form: boolean = arguments.iterate_references().any((each: &ExpressionNode*) -> boolean { return CompileTimeForm::listing_in_place_of(Node::Expr(*each)) != null; });
+        if (made == null && !has_form) { return false; }
+        this.walk_inserted_name(made, NameOwner::BeforeIt);
+        if (made == null) { this.read_as_written(node.callee, true); }
+        mut lists: [GivenList] = [];
+        for (argument in arguments.iter()) { this.leave_given(argument, &lists); }
+        if (made != null && this.ctx.resolutions.refused(this.pass.of(made.id))) {
+            this.ctx.resolutions.refuse(this.pass.of(e.id));
+            return true;
+        }
+        if (this.members_decided.is_some()) { this.note_parameters_given(node, arguments); }
+        const piped: PipeExpr* = if (this.pipe != null && this.pipe.callable == e) { this.pipe } else { null };
+        this.ctx.resolutions.leave_call(this.pass.of(e.id), MadeMacroCall {
+            place: this.place(), end: this.resolver.last_declared(), returns: this.returns, in_loop: this.in_loop, in_macro: this.in_macro,
+            is_macro_of_body: this.is_macro_of_body, in_placed: this.in_placed, code_of: this.code_of,
+            piped: piped, nodes: if (piped != null) { piped.nodes } else { node.nodes },
+            in_body: this.in_body, in_code: this.in_code, is_put: this.put_here == e, put: this.put, items_of: this.items_of, members_decided: this.members_decided,
+            lists: lists,
+        });
         return true;
+    }
+
+    /// Resolve what decides `argument` of a macro's call where it is a form, and add to
+    /// `lists` where the names in what it holds are seen: that is resolved with the call.
+    private leave_given(mut &this, argument: ExpressionNode*, lists: mut &[GivenList]) -> void {
+        const form: CompileTimeForm* = CompileTimeForm::listing_in_place_of(Node::Expr(argument));
+        if (form == null) {
+            this.read_as_written(argument, false);
+            return;
+        }
+        this.ctx.resolutions.note_run();
+        match (*form) {
+            CompileTimeForm::If(choice)                                => {
+                this.walk_condition(choice.condition);
+                this.leave_list(&choice.chosen, lists);
+                this.leave_list(&choice.otherwise, lists);
+            }
+            CompileTimeForm::For(repeated) if (repeated.header != null) => {
+                this.open_repeated(repeated);
+                this.leave_list(&repeated.body, lists);
+                this.close_repeated();
+            }
+            _                                                           => { }
+        }
+    }
+
+    private leave_list(mut &this, held: &FormEntries, lists: mut &[GivenList]) -> void {
+        lists.push(GivenList { entries: held, place: this.place() });
+        const outside: boolean = this.ctx.resolutions.defer(true);
+        for (entry in held.entries.iter()) { this.leave_given(entry.as_expr(), lists); }
+        this.ctx.resolutions.defer(outside);
+    }
+
+    /// Resolve the names in `part` of a macro's call that is left until code has run, where
+    /// none runs: an editor asks for them as they are written.  It is the macro's name or
+    /// an argument; nothing is refused, since what the macro takes there is not known.
+    private read_as_written(mut &this, part: ExpressionNode*, is_name: boolean) -> void {
+        if (this.ctx.source.options.mode.runs_code()) { return; }
+        const around: CheckAround = this.ctx.diagnostics.begin_check(true);
+        const outside: boolean = this.ctx.resolutions.defer(true);
+        const callee: ExpressionNode* = this.callee;
+        if (is_name) {
+            this.callee = part;
+            this.walk_macro_name(part);
+        } else {
+            this.walk_unplaced_argument(ExpressionNode::argument_value(part));
+        }
+        this.callee = callee;
+        this.ctx.resolutions.defer(outside);
+        this.ctx.diagnostics.end_check(around);
+    }
+
+    /// Where each argument of the macro's call `e` stands, as `resolve_made_call` has them.
+    private places_given(&this, e: ExpressionNode*) -> [GivenPlace] {
+        mut places: [GivenPlace] = [];
+        if (this.given_call == e) { places.append(&this.given_places); }
+        return places;
+    }
+
+    /// Stand where argument `i` of `call` does; where the walk was, for `leave_argument`.
+    private enter_argument(mut &this, call: &WrittenMacroCall, i: i64) -> GivenPlace {
+        const outside: GivenPlace = GivenPlace { pass: this.pass, place: this.place() };
+        if (!call.places.is_empty()) { this.stand_at(&call.places[i]); }
+        return outside;
+    }
+
+    private leave_argument(mut &this, call: &WrittenMacroCall, outside: &GivenPlace) -> void {
+        if (!call.places.is_empty()) { this.stand_at(outside); }
+    }
+
+    private stand_at(mut &this, given: &GivenPlace) -> void {
+        this.pass = given.pass;
+        this.ctx.read(given.pass);
+        this.resolver.restore_scope(given.place.module, given.place.scope);
+        this.this_means = given.place.this_means;
+    }
+
+    /// Say which type parameters of the item whose members are being decided `call` is
+    /// given among `arguments`: what it puts there is decided for each type that they are.
+    private note_parameters_given(mut &this, call: CallExpr*, arguments: &[ExpressionNode*]) -> void {
+        mut given: NamesGiven = NamesGiven { pass: this.pass, found: [], has_this: false };
+        for (argument in arguments.iter()) { given.walk_expr(argument); }
+        given.walk_annotations(&call.generic_args);
+        if (given.has_this) { this.ctx.resolutions.name_decided_type(); }
+        for (name in given.found.iter()) {
+            const parameter: SymbolID = this.resolver.type_parameter(name, this.resolver.current_scope);
+            if (parameter.is_valid()) { this.ctx.resolutions.name_parameter(parameter); }
+        }
+    }
+
+    /// Resolve the names in `call`, that of a macro whose name is known by now, as they
+    /// are where `made` says it stands: it is given `arguments`, each of which is where
+    /// `places` says.
+    resolve_made_call(mut &this, call: ExpressionNode*, made: &MadeMacroCall, arguments: &[ExpressionNode*], places: &[GivenPlace]) -> void {
+        const outside: SourcePlace = this.place();
+        this.resolver.restore_scope(made.place.module, made.place.scope);
+        this.this_means = made.place.this_means;
+        this.in_body = made.in_body;
+        this.in_code = made.in_code;
+        if (made.is_put) {
+            this.put_here = call;
+            this.put_in_list = call;
+        }
+        this.put = made.put;
+        this.items_of = made.items_of;
+        this.members_decided = made.members_decided;
+        this.returns = made.returns;
+        this.in_loop = made.in_loop;
+        this.in_macro = made.in_macro;
+        this.is_macro_of_body = made.is_macro_of_body;
+        this.in_placed = made.in_placed;
+        this.code_of = made.code_of;
+        const deferred: boolean = this.ctx.resolutions.defer(true);
+        const hidden: UnseenNames = this.resolver.hide_since(made.end);
+        this.given_call = call;
+        this.given_places.clear();
+        this.given_places.append(places);
+        this.walk_called(call, ExpressionNode::call_of(call), arguments);
+        this.resolver.unseen = hidden;
+        this.ctx.resolutions.defer(deferred);
+        this.resolver.restore_scope(outside.module, outside.scope);
+        this.this_means = outside.this_means;
     }
 
     /// Refuse the call of the macro `callee` names, written with no `!`.
@@ -780,10 +999,12 @@ implement struct NameResolver {
     /// a macro is called on is resolved already.
     private walk_macro_arguments(mut &this, call: &WrittenMacroCall, read: &ReadMacroCall) -> void {
         for (mut i: i64 = call.count_before(); i < call.arguments.length(); i++) {
+            const outside: GivenPlace = this.enter_argument(call, i);
             match (read.arguments[i]) {
                 Option::Some(_) => { this.walk_macro_argument(call, read, i); }
                 Option::None    => { this.walk_unplaced_argument(ExpressionNode::argument_value(call.arguments[i])); }
             }
+            this.leave_argument(call, &outside);
         }
     }
 
@@ -792,7 +1013,7 @@ implement struct NameResolver {
     private read_macro_call(mut &this, call: &WrittenMacroCall, called: DefId, offered: &[DefId]) -> ReadMacroCall {
         const written: &[ExpressionNode*] = call.arguments;
         // How many arguments there are is not known where a form decides it.
-        const meant: [CalledMacro] = if (this.refuse_choices_given(written, this.macro_declared(called).declaration.is_attribute)) { [] } else { this.macros_meant(call, offered) };
+        const meant: [CalledMacro] = if (this.refuse_choices_given(written)) { [] } else { this.macros_meant(call, offered) };
         for (mut i: i64 = 0; i < meant.length(); i++) {
             const one: DeclaredMacro = this.macro_declared(meant[i].definition);
             if (!one.declaration.is_attribute) { this.macros_called.push(one); }
@@ -814,6 +1035,7 @@ implement struct NameResolver {
             placed.push(-1);
             read.push(Option::None);
             if (meant.is_empty()) { continue; }
+            const outside: GivenPlace = this.enter_argument(call, i);
             match (this.parameter_given(call, i, meant[0].definition, &giving)) {
                 Option::Some(parameter) => {
                     giving[parameter] = i;
@@ -823,15 +1045,16 @@ implement struct NameResolver {
                 }
                 Option::None => { }
             }
+            this.leave_argument(call, &outside);
             if (read[i].is_none()) { is_refused = true; }
         }
         if (!is_refused) { is_refused = this.refuse_missing_arguments(call, &taken, &giving); }
         return ReadMacroCall { macros: meant, taken: taken, arguments: read, parameters: placed, is_refused: is_refused };
     }
 
-    /// Refuse each `#if` and `#for` among `written`, what a macro is given; whether there
-    /// was one.
-    private refuse_choices_given(&this, written: &[ExpressionNode*], is_attribute: boolean) -> boolean {
+    /// Refuse each `#if` and `#for` among `written`, what an attribute is given; whether
+    /// there was one.  Those that a macro is given are known by here.
+    private refuse_choices_given(&this, written: &[ExpressionNode*]) -> boolean {
         mut is_refused: boolean = false;
         for (mut i: i64 = 0; i < written.length(); i++) {
             const form: CompileTimeForm* = CompileTimeForm::in_place_of(Node::Expr(written[i]));
@@ -840,9 +1063,9 @@ implement struct NameResolver {
                 CompileTimeForm::For(_) => { "#for" }
                 _                       => { "#if" }
             };
-            mut d: Diagnostic = Diagnostic::error(ErrorCode::E0120_NOT_AVAILABLE_YET, f"`{word}` among what {if (is_attribute) { "an attribute" } else { "a macro" }} is given is not available yet");
+            mut d: Diagnostic = Diagnostic::error(ErrorCode::E0120_NOT_AVAILABLE_YET, f"`{word}` among what an attribute is given is not available yet");
             d = d.at_with_label(written[i].span, "written correctly, but nothing expands it");
-            this.ctx.diagnostics.emit(d.help(if (is_attribute) { f"write `{word}` around what the attribute is written on" } else { f"write `{word}` around the call, or in the code the macro is given" }));
+            this.ctx.diagnostics.emit(d.help(f"write `{word}` around what the attribute is written on"));
             is_refused = true;
         }
         return is_refused;
@@ -890,7 +1113,10 @@ implement struct NameResolver {
     private macro_on_value(&this, member: MemberAccessExpr*) -> SymbolID {
         if (member == null || member.parenthesized || member.language_item.is_some()) { return SymbolID::invalid(); }
         return match (member.member.known(this.pass)) {
-            Option::Some(name) => { this.ctx.macro_on_value(name, this.resolver.current_module_path()) }
+            Option::Some(name) => {
+                const local: SymbolID = this.resolver.local_macro(name, this.resolver.current_scope);
+                if (local.is_valid() && !this.ctx.called_on_value(local).is_empty()) { local } else { this.ctx.macro_on_value(name, this.resolver.current_module_path()) }
+            }
             Option::None       => { SymbolID::invalid() }
         };
     }
@@ -906,7 +1132,9 @@ implement struct NameResolver {
         if (bound.is_valid() && !is_ambiguous) {
             mut written: [ExpressionNode*] = [member.object];
             written.append(arguments);
-            const call: WrittenMacroCall = WrittenMacroCall { span: e.span, callee: member.member_span, arguments: &written, is_on_value: true };
+            mut places: [GivenPlace] = this.places_given(e);
+            if (!places.is_empty()) { places.insert(0, GivenPlace { pass: this.pass, place: this.place() }); }
+            const call: WrittenMacroCall = WrittenMacroCall { span: e.span, callee: member.member_span, arguments: &written, is_on_value: true, places: places };
             const offered: [DefId] = this.ctx.called_on_value(bound);
             this.walk_macro_call(e, node, &call, offered[0], &offered);
             return;
@@ -1843,6 +2071,7 @@ implement struct NameResolver {
         this.this_means = sought.place.this_means;
         const meant: NameMeant = match (sought.owner) {
             NameOwner::BeforeIt | NameOwner::InItems(_) => { NameMeant { answer: Option::None, member: DefId::invalid() } }
+            NameOwner::Attribute(directive) => { NameMeant { answer: this.attribute_meant_by(directive, name, span), member: DefId::invalid() } }
             NameOwner::AroundIt(end) => { NameMeant { answer: Option::Some(this.value_meant(name, end, function_, sought.is_called, span)), member: DefId::invalid() } }
             NameOwner::Module(asked) => {
                 const path: ModulePath = this.ctx.module_graph.declaring_module(asked);
@@ -1984,9 +2213,7 @@ implement struct NameResolver {
             _                        => { return Res::Err; }
         };
         if (!this.names_macro(answer.def_id())) { return answer; }
-        mut d: Diagnostic = Diagnostic::error(ErrorCode::E0120_NOT_AVAILABLE_YET, f"calling the macro `{written}` by a name `$` makes is not available yet");
-        d = d.at_with_label(span, f"`$` makes the name `{written}` here");
-        this.ctx.diagnostics.emit(d.help(f"write its name: `{written}!(...)`"));
+        if (is_called) { this.ctx.diagnostics.emit(NameContext::call_without_mark(span, written)); } else { this.ctx.diagnostics.emit(NameContext::macro_as_value(span, written)); }
         return Res::Err;
     }
 
@@ -2079,9 +2306,7 @@ implement struct NameResolver {
     /// Refuse the macro `written` names at `e`, where a value stands and no
     /// call of it does.
     refuse_macro_as_value(&this, e: ExpressionNode*, written: string) -> void {
-        mut d: Diagnostic = Diagnostic::error(ErrorCode::E0201_UNDEFINED_VARIABLE, f"expected a value, found macro `{written}`");
-        d = d.at_with_label(e.span, "a macro, not a value");
-        this.ctx.diagnostics.emit(d.help(f"a macro is only called, `{written}!(..)`"));
+        this.ctx.diagnostics.emit(NameContext::macro_as_value(e.span, written));
         this.ctx.resolutions.restate(this.pass.of(e.id), Res::Err);
     }
 }

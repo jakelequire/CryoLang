@@ -456,7 +456,7 @@ implement struct Parser {
             // to the next declaration.
             mut pending: [DirectiveNode*] = [];
             while (this.at_attribute(false)) {
-                const d: DirectiveNode* = this.parse_directive();
+                const d: DirectiveNode* = this.parse_directive(false);
                 if (d != null) { pending.push(d); }
                 this.collect_doc_comments();
                 if (this.items_end(in_braces)) { break; }
@@ -683,7 +683,7 @@ implement struct Parser {
 
         // Directive: ![name] or ![name(args)]
         if (tok.kind == TokenType::BangBracket) {
-            return Node::Directive(this.parse_directive());
+            return Node::Directive(this.parse_directive(false));
         }
 
         // `static_assert` is a reserved keyword.
@@ -1831,7 +1831,7 @@ implement struct Parser {
             mut pending_dirs: [DirectiveNode*] = [];
             const numbered_from: NodeRun = NodeNumbering::here();
             while (this.at_attribute(true)) {
-                const d: DirectiveNode* = this.parse_directive();
+                const d: DirectiveNode* = this.parse_directive(false);
                 if (d != null) { pending_dirs.push(d); }
                 this.collect_doc_comments();
                 if (this.check(TokenType::RBrace) || this.is_at_end()) { break; }
@@ -2293,7 +2293,7 @@ implement struct Parser {
             mut pending_dirs: [DirectiveNode*] = [];
             const numbered_from: NodeRun = NodeNumbering::here();
             while (this.at_attribute(true)) {
-                const d: DirectiveNode* = this.parse_directive();
+                const d: DirectiveNode* = this.parse_directive(false);
                 if (d != null) { pending_dirs.push(d); }
                 this.collect_doc_comments();
                 if (this.check(TokenType::RBrace) || this.is_at_end()) { break; }
@@ -2437,7 +2437,7 @@ implement struct Parser {
             // refused rather than dropped.
             mut pending_dirs: [DirectiveNode*] = [];
             while (this.at_attribute(true)) {
-                const d: DirectiveNode* = this.parse_directive();
+                const d: DirectiveNode* = this.parse_directive(false);
                 if (d != null) { pending_dirs.push(d); }
                 this.collect_doc_comments();
                 if (this.check(TokenType::RBrace) || this.is_at_end()) { break; }
@@ -3257,7 +3257,7 @@ implement struct Parser {
             // discipline.
             mut pending_dirs: [DirectiveNode*] = [];
             while (this.at_attribute(true)) {
-                const d: DirectiveNode* = this.parse_directive();
+                const d: DirectiveNode* = this.parse_directive(false);
                 if (d != null) { pending_dirs.push(d); }
                 this.collect_doc_comments();
                 if (this.check(TokenType::RBrace) || this.is_at_end()) { break; }
@@ -3408,7 +3408,7 @@ implement struct Parser {
             // and top-level directive drains.
             mut pending_dirs: [DirectiveNode*] = [];
             while (this.at_attribute(true)) {
-                const d: DirectiveNode* = this.parse_directive();
+                const d: DirectiveNode* = this.parse_directive(false);
                 if (d != null) { pending_dirs.push(d); }
                 this.collect_doc_comments();
                 if (this.check(TokenType::RBrace) || this.is_at_end()) { break; }
@@ -3915,13 +3915,13 @@ implement struct Parser {
     /// can be: bare identifier, string literal, integer literal, boolean
     /// literal, `key = value` pair, or a nested directive call
     /// (e.g. `![cfg(any(unix, windows))]`).
-    parse_directive(mut &this) -> DirectiveNode* {
+    /// It is above a declaration, but where `is_asked`: it is a value there.
+    parse_directive(mut &this, is_asked: boolean) -> DirectiveNode* {
         const start: Token = this.current();
         if (this.check(TokenType::LSquare)) { this.refuse_unmarked_attribute("an attribute is written between `![` and `]`"); } else { this.advance(); }
 
         if (this.names_no_attribute(start)) { return this.refuse_unnamed_attribute(start); }
-        if (this.at_attribute_name()) { return this.parse_attribute_use(start); }
-        if (this.insertion_length(0) > 0) { return this.parse_inserted_attribute(start); }
+        if (this.at_attribute_name()) { return this.parse_attribute_use(start, is_asked); }
         const kind_tok: Token = this.consume_directive_name();
         mut dir: mut DirectiveNode* = DirectiveNode::new(Keyword::new(kind_tok.lexeme), this.span_from_token(start));
         if (LintLevel::given_by(kind_tok.lexeme).is_some()) { this.has_lint_levels = true; }
@@ -3970,27 +3970,30 @@ implement struct Parser {
 
     /// Whether a name that is none of the compiler's follows the `![` just read.
     private at_attribute_name(&this) -> boolean {
+        if (this.insertion_length(0) > 0) { return true; }
         if (!this.names_attribute(this.current())) { return false; }
         return this.peek_at(1).kind == TokenType::ColonColon || !Directive::is_built_in(this.current().lexeme);
     }
 
     /// Parse `name(arguments)]`, or `path::name(arguments)]`, after the `![` that is
     /// `start`: an attribute that a program declares, given what a macro is.
-    private parse_attribute_use(mut &this, start: Token) -> DirectiveNode* {
+    private parse_attribute_use(mut &this, start: Token, is_asked: boolean) -> DirectiveNode* {
         const from: i64 = this.pos;
-        const first: Token = this.advance();
+        const first: Token = this.current();
         mut scope: WrittenPath = WrittenPath::empty();
-        mut last: Token = first;
-        while (this.check(TokenType::ColonColon) && this.names_attribute(this.peek_at(1))) {
-            scope.push(WrittenName::spelled(this.intern_lexeme(last)), this.span_from_token(last), []);
+        mut last: ReadName = this.take_name_or_code();
+        while (this.check(TokenType::ColonColon) && (this.names_attribute(this.peek_at(1)) || this.insertion_length(1) > 0)) {
+            this.note_inserted_name(&last, InsertedPart::Member);
+            scope.push(last.name, last.span, []);
             this.advance(); // consume '::'
-            last = this.advance();
+            last = this.take_name_or_code();
         }
+        // One that is asked for is known where the question is.
+        if (is_asked) { this.note_path_head(&last, InsertedPart::Function); } else { this.note_inserted_name(&last, InsertedPart::Function); }
         const named: SourceSpan = this.span_from(first);
-        const name: SymbolStr = this.intern_lexeme(last);
         const used: mut AttributeUse* = new AttributeUse {
-            name: if (scope.is_empty()) { ExpressionNode::identifier_expr(name, named) } else {
-                ExpressionNode::written_path_expr(scope, WrittenName::spelled(name), this.span_from_token(last), named)
+            name: if (scope.is_empty()) { ExpressionNode::named(last.name, named) } else {
+                ExpressionNode::written_path_expr(scope, last.name, last.span, named)
             },
             arguments: [], has_parentheses: this.match_tok(TokenType::LParen), written: "",
         };
@@ -4003,19 +4006,6 @@ implement struct Parser {
         used.written = this.tokens_text(from, this.pos);
         directive.used = used;
         this.end_directive(directive, start);
-        return directive;
-    }
-
-    /// Read `$name(arguments)]` after the `![` that is `start`, and refuse it whole.
-    private parse_inserted_attribute(mut &this, start: Token) -> DirectiveNode* {
-        const named: ReadName = this.take_name_or_code();
-        if (this.match_tok(TokenType::LParen)) {
-            const given: mut ExpressionNode* = ExpressionNode::call_expr(ExpressionNode::identifier_expr(this.intern_lexeme(start), named.span), named.span);
-            this.parse_arguments(Expansion::writable(ExpressionNode::call_of(given)));
-        }
-        const directive: mut DirectiveNode* = DirectiveNode::new(Keyword::new(this.written_text_of(named.span)), this.span_from_token(start));
-        this.end_directive(directive, start);
-        this.note_unavailable("naming an attribute by what `$` inserts", directive.span, named.span);
         return directive;
     }
 
@@ -4198,7 +4188,7 @@ implement struct Parser {
         if (tok.kind == TokenType::BangBracket) {
             mut pending: [DirectiveNode*] = [];
             while (this.check(TokenType::BangBracket)) {
-                const d: DirectiveNode* = this.parse_directive();
+                const d: DirectiveNode* = this.parse_directive(false);
                 if (d != null) { pending.push(d); }
                 if (this.is_at_end()) { break; }
             }

@@ -15,7 +15,7 @@ namespace compiler::types::resolver;
 import compiler::diag::{ Diagnostic, DiagnosticSink, ErrorCode, SourceSpan };
 import compiler::types::{
     ArrayType, AssociatedType, AssocProjectionType, ConstantTable, ConstantValue, DeclarationIndex, FunctionType, GenericRegistry, HirConstants, InstantiatedType, LacksConstant, MethodInfo,
-    ObjectType, OptionalType, PointerType, ReferenceType, TemplateEntry, TupleType, Type, TypeAliasType, TypeArena, TypeKind, TypeRef, TypeSubstitution,
+    ObjectType, OptionalType, PointerType, ReferenceType, TemplateEntry, TupleType, Type, TypeAliasType, TypeArena, TypeKind, TypeRef, TypeSubstitution, TypesByCode,
 };
 import compiler::ast::{ TraitDecl, TypeAnnotation };
 import compiler::names::{ DeclName, DefId, DefKind, InternTable, ResBase, SymbolID, SymbolKey, SymbolStr };
@@ -219,6 +219,8 @@ type struct TypeResolver {
     /// macro's whose declarations were put in a file, and of code made from a
     /// template.
     made_parameters:  HashMap<SymbolKey, TypeRef, GlobalAllocator, FnvHasher>;
+    /// What code in the heads of generic declarations gives.
+    by_code:          mut TypesByCode*;
 
     static new(arena: mut TypeArena*, intern_table: mut InternTable*,
                generic_registry: mut GenericRegistry*,
@@ -234,6 +236,7 @@ type struct TypeResolver {
             const_table:      const_table,
             diagnostics:      null,
             made_parameters:  HashMap::<SymbolKey, TypeRef, GlobalAllocator, FnvHasher>::new(),
+            by_code:          new TypesByCode::new(),
         };
     }
 
@@ -404,7 +407,8 @@ type struct TypeResolver {
     /// outer projection's base is built from the reduced inner one.  With
     /// `memo` the answer is also recorded on the projection type, which then
     /// reads as concrete to every later question about any type holding it;
-    /// without it nothing already built is changed.
+    /// without it nothing already built is changed.  What code gives is found out
+    /// (`given_by_code`); a type with one that was refused is invalid.
     reduce_projections(&this, ty: TypeRef, memo: boolean) -> TypeRef {
         if (!ty.is_valid()) { return ty; }
         const t: Type* = this.arena.lookup(ty);
@@ -414,6 +418,7 @@ type struct TypeResolver {
                 const proj: mut AssocProjectionType* = t.as_assoc_projection();
                 if (proj.resolved_type.is_valid()) { return proj.resolved_type; }
                 const base: TypeRef = this.reduce_projections(proj.base, memo);
+                if (proj.is_by_code()) { return this.given_by_code(proj.slot, this.arena.lookup(base).as_tuple().elements.clone()); }
                 mut trait_args: [TypeRef] = [];
                 for (mut i: i64 = 0; i < proj.trait_args.length(); i++) {
                     trait_args.push(this.reduce_projections(proj.trait_args[i], memo));
@@ -430,29 +435,39 @@ type struct TypeResolver {
             TypeKind::Pointer => {
                 const p: PointerType* = t.as_pointer();
                 const inner: TypeRef = this.reduce_projections(p.pointee, memo);
+                if (!inner.is_valid()) { return inner; }
                 if (inner == p.pointee) { return ty; }
                 return this.arena.get_pointer_to_q(inner, p.const_pointee);
             }
             TypeKind::Reference => {
                 const r: ReferenceType* = t.as_reference();
                 const inner: TypeRef = this.reduce_projections(r.referent, memo);
+                if (!inner.is_valid()) { return inner; }
                 if (inner == r.referent) { return ty; }
                 return this.arena.get_reference_to(inner, r.mutability);
             }
             TypeKind::Volatile => {
                 const inner: TypeRef = this.reduce_projections(t.as_volatile().held, memo);
+                if (!inner.is_valid()) { return inner; }
                 if (inner == t.as_volatile().held) { return ty; }
                 return this.arena.get_volatile_of(inner);
             }
             TypeKind::Array => {
                 const a: ArrayType* = t.as_array();
                 const inner: TypeRef = this.reduce_projections(a.element, memo);
+                if (!inner.is_valid()) { return inner; }
+                if (a.is_open()) {
+                    const length: TypeRef = this.reduce_projections(a.length, memo);
+                    if (!length.is_valid()) { return length; }
+                    return if (inner == a.element && length == a.length) { ty } else { this.arena.get_array_as_long(inner, length) };
+                }
                 if (inner == a.element) { return ty; }
                 return this.arena.array_with(a, inner);
             }
             TypeKind::Optional => {
                 const o: OptionalType* = t.as_optional();
                 const inner: TypeRef = this.reduce_projections(o.wrapped, memo);
+                if (!inner.is_valid()) { return inner; }
                 if (inner == o.wrapped) { return ty; }
                 return this.arena.get_optional_of(inner);
             }
@@ -475,6 +490,7 @@ type struct TypeResolver {
                 mut new_elems: [TypeRef] = [];
                 for (mut i: i64 = 0; i < tup.elements.length(); i++) {
                     const ne: TypeRef = this.reduce_projections(tup.elements[i], memo);
+                    if (!ne.is_valid()) { return ne; }
                     new_elems.push(ne);
                     if (ne != tup.elements[i]) { changed_t = true; }
                 }
@@ -487,6 +503,7 @@ type struct TypeResolver {
                 mut new_args: [TypeRef] = [];
                 for (mut i: i64 = 0; i < inst.type_args.length(); i++) {
                     const na: TypeRef = this.reduce_projections(inst.type_args[i], memo);
+                    if (!na.is_valid()) { return na; }
                     new_args.push(na);
                     if (na != inst.type_args[i]) { changed_i = true; }
                 }
@@ -499,6 +516,7 @@ type struct TypeResolver {
                 mut arguments: [TypeRef] = [];
                 for (mut i: i64 = 0; i < object.args.length(); i++) {
                     arguments.push(this.reduce_projections(object.args[i], memo));
+                    if (!arguments[i].is_valid()) { return arguments[i]; }
                     if (arguments[i] != object.args[i]) { is_changed = true; }
                 }
                 return if (is_changed) { this.arena.object_at(object, arguments) } else { ty };
@@ -653,10 +671,11 @@ type struct TypeResolver {
             TypeKind::AssocProjection => {
                 const projection: AssocProjectionType* = t.as_assoc_projection();
                 if (projection.resolved_type.is_valid()) { return this.message_display(projection.resolved_type); }
-                const named: string = this.message_display(projection.base) + "::" + this.intern_table.resolve(projection.member);
-                if (!this.arena.has_own_parameters(projection)) { return named; }
+                const member: string = this.intern_table.resolve(projection.member);
+                const named: string = if (projection.is_by_code()) { member } else { this.message_display(projection.base) + "::" + member };
+                if (!this.arena.shows_arguments(projection)) { return named; }
                 mut arguments: [string] = [];
-                for (argument in projection.method_args.iter()) { arguments.push(this.message_display(argument)); }
+                for (argument in projection.arguments_shown().iter()) { arguments.push(this.message_display(argument)); }
                 return named + "<" + arguments.join(", ").into_raw() + ">";
             }
             _ => { }

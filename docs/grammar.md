@@ -612,15 +612,17 @@ PatElem            ::= "_" | "mut"? Ident | Literal
 
 (* The parser reads everything in this section.  A macro is declared, exported
    and imported like a function, and called with a `!` after its name; the
-   names in it are resolved where it is declared.  What nothing expands yet is refused where it is written (E0120):
-   a macro declared in a function, an insertion that names a declaration, a
-   macro or what a struct literal makes where neither a piece of code nor a
-   `#for` around declarations or members holds it, one that is a pattern
-   alone, and what `#` begins except `#return`, `#const`
+   names in it are resolved where it is declared.  A macro declared
+   in a function is there for what follows it in its block (E0202), and an
+   attribute is declared outside every function (E0111).
+   What nothing expands yet is refused where it is written (E0120):
+   an insertion that names a declaration or what a struct literal makes where
+   neither a piece of code nor a `#for` around declarations or members holds
+   it, one that is a pattern alone, one that names an argument, and what `#` begins except `#return`, `#const`
    among statements, `#if` and `#for` among the declarations of a file,
    the members of what a file declares, statements, the arms of a `match`, the
    elements of an array or a tuple, the fields of a struct literal and the arguments of a
-   call that is no macro's,
+   call, a macro's too,
    `#error` and `#warning` in a body and among the declarations of a file, a
    call of the program's own function where a value, a statement, a type, a
    declaration of a file or a member of one is, `#type T` as a value,

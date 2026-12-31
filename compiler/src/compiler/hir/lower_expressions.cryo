@@ -9,23 +9,31 @@
 namespace compiler::hir::lower_expressions;
 
 import compiler::ast::{
-    annotation_span, CallExpr, CodeKind, CodePass, CompileTimeForm, DecidesCode, DeclarationNode, DirectiveNode, ExpressionNode, ExprKind, FieldInit, FormatPiece, IdentifierExpr,
-    InsertionExpr, LiteralKind, MatchArmNode, MemberAccessExpr, NamedArgumentExpr, NewExpr, Node, NodeId, NodeInPass, PieceOfCode, ReportedAs, RunExpr, ScopeResolutionExpr,
+    annotation_span, CallExpr, CodeKind, CodePass, CompileTimeForm, DecidesCode, DeclarationNode, DirectiveNode, Expansion, ExpressionNode, ExprKind, FieldInit, FormatPiece, IdentifierExpr,
+    InsertionExpr, LiteralKind, MatchArmNode, MemberAccessExpr, NamedArgumentExpr, NameOfPass, NewExpr, Node, NodeId, NodeInPass, NodeNumbering, PieceOfCode, ReportedAs, RunExpr, ScopeResolutionExpr,
     StaticMatchArmNode, Stmt, StructExpr, TypeAnnotation, VarDecl, WrittenName,
 };
-import compiler::diag::{ Diagnostic, ErrorCode, PastedCode, SourceSpan };
+import compiler::diag::{ Diagnostic, DiagnosticSnapshot, ErrorCode, PastedCode, SourceSpan };
 import compiler::hir::{
     BinaryOperator, BlockForm, CodeMaker, HirArgumentName, HirArm, HirArray, HirChange, HirChosenCode, HirCode, HirCodeId, HirEnvironmentId, HirExpressionId, HirExpressionKind,
-    HirFieldValue, HirGivenCode, HirInsertedName, HirLambda, HirLiteral, HirLocalId, HirLocalKind, HirLoopsAround, HirLowering, HirMeaning, HirMethodCall, HirNamedCode, HirNew, HirNewContent, HirOrigin, HirParameter, HirPath,
+    HirFieldValue, HirGivenCode, HirInsertedName, HirKnownCall, HirLambda, HirLiteral, HirLocalId, HirLocalKind, HirLoopsAround, HirLowering, HirMeaning, HirMethodCall, HirNamedCode, HirNew, HirNewContent, HirOrigin, HirParameter, HirPath,
     HirPatternId, HirPatternKind, HirPatternTest, HirPlace, HirPlacedName, HirPlacement, HirReport, HirRun, HirRunPlace, HirSegment, HirSpread, HirStanding, HirStatementId, HirStatementKind, HirStaticArm,
     HirStaticMatch, HirTemplate, HirTypeId, HirTypeValue, UnaryOperator, UnmarkedArguments,
 };
 import compiler::lex::{ TokenType };
 import compiler::names::{ DefId, DefKind, LangItem, Res, ResBase, ResSlot, SymbolID, SymbolStr };
-import compiler::resolver::{ NameResolver, PlacedNames, Reading, ScopeID };
+import compiler::resolver::{ GivenPlace, MadeMacroCall, NameResolver, PlacedNames, Reading, ScopeID, SourcePlace };
 import std::alloc::allocator::{ GlobalAllocator };
 import std::collections::hashmap::{ HashMap };
 import std::core::hash::{ FnvHasher };
+
+/// What a macro's call is given once each form among it is decided, and where each of that
+/// stands.
+type struct GivenArguments {
+    written:      [ExpressionNode*];
+    places:       [GivenPlace];
+    environments: [HirEnvironmentId];
+}
 
 /// Statements that a block was lowered to.
 type struct LoweredStatements {
@@ -451,7 +459,8 @@ implement struct HirLowering {
             ExprKind::Pipe(n) => {
                 const call: CallExpr* = ExpressionNode::call_of(n.callable);
                 // A macro is given the value as code, and no value yet.
-                if (this.answers.table().macro_call(this.node(n.callable.id)).is_some() || this.answers.table().refused(this.node(n.callable.id))) {
+                const called: NodeInPass = this.node(n.callable.id);
+                if (this.answers.table().macro_call(called).is_some() || this.answers.table().made_call(called).is_some() || this.answers.table().refused(this.node(n.callable.id))) {
                     return this.lower_call(n.callable, call, [], [], HirOrigin::Pipe);
                 }
                 const value: HirExpressionId = this.lower_expression(n.value);
@@ -1092,6 +1101,111 @@ implement struct HirLowering {
         return lowered;
     }
 
+    /// Lower the macro's call `e`, which stands where `made` says and whose name `$` makes:
+    /// it is known here, and the rest of the call is resolved for it.  Each place that the
+    /// call is lowered in has its own answers.
+    private lower_made_call(mut &this, e: ExpressionNode*, n: CallExpr*, made: &MadeMacroCall, origin: HirOrigin) -> HirExpressionId {
+        const around: HirPlace = this.place;
+        const call: ExpressionNode* = this.known_call(e, n, made);
+        const lowered: HirExpressionId = if (call != null) { this.lower_expression(call) } else { this.error_of([], e.span, origin) };
+        this.place = around;
+        return lowered;
+    }
+
+    /// The macro's call `e`, as `lower_made_call` has it, its names resolved: lowering
+    /// stands from here on where they are.  Null, and refused, where they mean nothing.
+    known_call(mut &this, e: ExpressionNode*, n: CallExpr*, made: &MadeMacroCall) -> ExpressionNode* {
+        const inserted: ExpressionNode* = n.made_name(this.pass());
+        mut names: [NameOfPass] = [];
+        mut name: SymbolStr = SymbolStr::empty();
+        if (inserted != null) {
+            match (this.environments.name_of(this.place.environment, inserted)) {
+                Option::Some(named) => {
+                    name = named.name;
+                    names.push(NameOfPass { insertion: inserted.id, name: name });
+                }
+                Option::None        => { return null; }
+            }
+        }
+        const environment: HirEnvironmentId = this.place.environment;
+        const around: HirPlace = this.place;
+        this.place.environment = this.pass_of_call(environment, made, names, e.span);
+        const opened: HirPlace = this.place;
+        mut given: GivenArguments = GivenArguments { written: [], places: [], environments: [] };
+        const piped: [ExpressionNode*] = if (made.piped != null) { made.piped.arguments_of(n) } else { [] };
+        const listed: &[ExpressionNode*] = if (made.piped != null) { &piped } else { &n.arguments };
+        for (argument in listed.iter()) { this.give_argument(argument, around.environment, made.place, made, &given); }
+        this.place = opened;
+        const has_form: boolean = !made.lists.is_empty();
+        const is_name: boolean = inserted != null && inserted == n.callee;
+        const call: ExpressionNode* = if (has_form || is_name) { this.call_given(n, if (is_name) { Option::Some(name) } else { Option::None }, if (has_form) { &given.written } else { &n.arguments }, e.span) } else { e };
+        const before: DiagnosticSnapshot = this.ctx.diagnostics.snapshot();
+        const outside: CodePass = this.ctx.read(this.pass());
+        mut resolver: NameResolver = NameResolver::new(this.ctx);
+        resolver.resolve_made_call(call, made, &given.written, &given.places);
+        this.ctx.read(outside);
+        if (this.ctx.diagnostics.errors_since(before) != 0) { return null; }
+        mut arguments: [HirEnvironmentId] = [];
+        if (has_form) {
+            // The value that a macro is called on is before the others.
+            if (ExpressionNode::member_access_of(n.callee) != null) { arguments.push(opened.environment); }
+            arguments.append(&given.environments);
+            this.environments.give_in(opened.environment, call, arguments.clone());
+        }
+        this.environments.call(environment, HirKnownCall { written: e, call: call, environment: opened.environment, arguments: arguments });
+        return call;
+    }
+
+    /// An environment inside `around` for the nodes of the macro's call at `span`, which
+    /// stands where `made` says: each has answers of its own there.
+    private pass_of_call(mut &this, around: HirEnvironmentId, made: &MadeMacroCall, names: [NameOfPass], span: SourceSpan) -> HirEnvironmentId {
+        const outer: CodePass = this.environments.pass_over(around);
+        const numbered_from: u64 = this.ctx.resolutions.node_count();
+        this.ctx.resolutions.reserve_nodes(numbered_from + made.nodes.length());
+        this.answers.make_room();
+        return this.environments.open_over(around, CodePass::over(made.nodes, numbered_from, names, span, this.place.pasted, outer));
+    }
+
+    /// Add `argument`, which stands where lowering does and at `place`, to what the macro's
+    /// call is `given`, or in the place of a form what it leaves there: `decided` is the
+    /// environment that says that.
+    private give_argument(mut &this, argument: ExpressionNode*, decided: HirEnvironmentId, place: SourcePlace, made: &MadeMacroCall, given: mut &GivenArguments) -> void {
+        const form: CompileTimeForm* = CompileTimeForm::listing_in_place_of(Node::Expr(argument));
+        if (form == null) {
+            given.written.push(argument);
+            given.places.push(GivenPlace { pass: this.pass(), place: place });
+            given.environments.push(this.place.environment);
+            return;
+        }
+        const around: HirPlace = this.place;
+        for (placed in this.placed_by(form, decided).unwrap()) {
+            // Each pass of a `#for` gives other values, whose names are their own.
+            if (placed.environment != decided) {
+                this.stand_in(placed.environment);
+                this.stand_in(this.pass_of_call(placed.environment, made, [], argument.span));
+            }
+            for (entry in placed.entries.entries.iter()) { this.give_argument(entry.as_expr(), placed.environment, made.place_in(placed.entries), made, given); }
+            this.place = around;
+        }
+    }
+
+    /// The call `n` at `span`, given `arguments`, as that of the macro `name` where that is
+    /// what `$` makes.
+    private call_given(mut &this, n: CallExpr*, name: Option<SymbolStr>, arguments: &[ExpressionNode*], span: SourceSpan) -> ExpressionNode* {
+        NodeNumbering::go_on(this.ctx.resolutions.node_count());
+        const callee: ExpressionNode* = match (name) { Option::Some(made) => { ExpressionNode::identifier_expr(made, n.callee.span) } Option::None => { n.callee } };
+        const call: mut ExpressionNode* = ExpressionNode::call_expr(callee, span);
+        const written: mut CallExpr* = Expansion::writable(ExpressionNode::call_of(call));
+        written.macro_mark = n.macro_mark;
+        written.arguments.append(arguments);
+        written.generic_args.append(&n.generic_args);
+        written.trailing_comma = n.trailing_comma;
+        written.spread = n.spread;
+        written.spread_mark = n.spread_mark;
+        this.end_tree();
+        return call;
+    }
+
     private lower_call_as_written(mut &this, e: ExpressionNode*, n: CallExpr*, before: [HirExpressionId], after: [HirExpressionId], origin: HirOrigin) -> HirExpressionId {
         if (this.answers.refused(this.node(e.id))) {
             mut parts: [HirExpressionId] = before;
@@ -1102,6 +1216,10 @@ implement struct HirLowering {
             parts.push(this.lower_expression(if (refused == null) { n.callee } else { refused.object }));
             parts.append(&after);
             return this.error_of(parts, e.span, origin);
+        }
+        match (this.answers.table().made_call(this.node(e.id))) {
+            Option::Some(made) => { return this.lower_made_call(e, n, made, origin); }
+            Option::None       => { }
         }
         if (this.answers.macro_call(this.node(e.id)).is_some()) {
             this.answers.name(this.node(n.callee.id));
@@ -1128,7 +1246,7 @@ implement struct HirLowering {
                     // A text is only read.
                     const subject: HirExpressionId = if (question.is_of_text()) { this.add_expression(HirExpressionKind::Borrow(asked[0]), n.arguments[0].span, HirOrigin::Generated) } else { asked[0] };
                     const attribute: DirectiveNode* = ExpressionNode::attribute_of(n.arguments[0]);
-                    const is_built_in: boolean = attribute != null && attribute.used == null;
+                    const is_built_in: boolean = attribute != null && this.asks_built_in(attribute);
                     return this.add_expression(HirExpressionKind::Ask(if (is_built_in) { question.of_built_in() } else { question }, subject), e.span, origin);
                 }
                 this.fail("a question about other than one thing", e.span);

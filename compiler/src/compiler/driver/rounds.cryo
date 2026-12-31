@@ -314,6 +314,9 @@ type struct Rounds {
     /// them, and the types that have such a constant: what reads one asks whatever
     /// that code asks, in whichever round it does.
     asking: HashSet<DefKey>;
+    /// The aliases that code gives what they stand for, and the traits with such code
+    /// in what they ask for, by themselves or by another alias they name.
+    by_code: HashSet<DefKey>;
     /// What asks what of the whole program has an attribute on it, or names what does; and
     /// the items that waited for the answer and are given it, by their nodes.
     asking_program: HashSet<DefKey>;
@@ -342,7 +345,7 @@ type struct Rounds {
         return Rounds {
             ctx: ctx, modules: modules, program: program, runs: runs, checked: checked, stamps: stamps, next: [], bodies: [], lowered: LeadingItems::new(), passed: [], lines: [], replaceable: [], undecided_types: HashSet::<u64>::new(), calls: [], unready: HashMap::<u64, [AskedName]>::new(), forms: HashMap::<u32, FormPlace, GlobalAllocator, FnvHasher>::new(),
             declared: [], held_back: [], has_library_alone: true, positions: HashMap::<u32, [i64], GlobalAllocator, FnvHasher>::new(),
-            undeclared: HashSet::<DefKey>::new(), made_by_run: HashSet::<DefKey>::new(), names_later: HashSet::<DefKey>::new(), asking: HashSet::<DefKey>::new(), asking_program: HashSet::<DefKey>::new(), told: HashSet::<u64>::new(), has_running_attribute: false, has_code: false, has_undecided: false, is_misdirected: false, undecided: [],
+            undeclared: HashSet::<DefKey>::new(), made_by_run: HashSet::<DefKey>::new(), names_later: HashSet::<DefKey>::new(), asking: HashSet::<DefKey>::new(), by_code: HashSet::<DefKey>::new(), asking_program: HashSet::<DefKey>::new(), told: HashSet::<u64>::new(), has_running_attribute: false, has_code: false, has_undecided: false, is_misdirected: false, undecided: [],
             // What an editor's program was refused for is not in it any more.
             was_refused: ctx.diagnostics.has_errors() && !ctx.options.mode.goes_on_refused(), before: ctx.diagnostics.snapshot(), holding_none: 0,
         };
@@ -736,7 +739,7 @@ type struct Rounds {
     private path_of(&this, module_index: u32) -> string { return this.ctx.intern_table.shown(this.ctx.module_graph.get_module(module_index as i64).path().decl_name()); }
 
     /// Whether something that is next, but for the form `asking`, may declare what has an
-    /// attribute on it that is written as one of `names`.
+    /// attribute on it that is written as one of `names`, or whose name `$` makes.
     private may_appear(&this, names: &[string], asking: u64) -> boolean {
         for (held in this.next.iterate_references()) {
             for (open in held.items.iterate_references()) {
@@ -748,7 +751,7 @@ type struct Rounds {
                     const items: ItemsOfCode* = if (called == null || called.is_tag()) { null } else { called.body.as_block().items };
                     if (items != null) { for (entry in items.list.entries.iter()) { DeclarationNode::add_attributes_on(entry, &given); } }
                 }
-                if (given.iterate_references().any((name: &string) -> boolean { return names.iterate_references().any((asked: &string) -> boolean { return Str::new(*asked) == Str::new(*name); }); })) { return true; }
+                if (given.iterate_references().any((name: &string) -> boolean { return names.iterate_references().any((asked: &string) -> boolean { return Str::new(*asked) == Str::new(*name) || DirectiveNode::may_be_any(*name); }); })) { return true; }
             }
         }
         return false;
@@ -829,7 +832,20 @@ type struct Rounds {
 
     /// Whether code runs to say what `open` declares: its own, or that of a constant
     /// whose value it is made of.
-    runs(&this, open: &OpenItem) -> boolean { return Rounds::runs_code(open) || this.names_any(&open.named.by_values, &this.asking); }
+    runs(&this, open: &OpenItem) -> boolean { return Rounds::runs_code(open) || this.names_any(&open.named.by_values, &this.asking) || this.names_type_by_code(open); }
+
+    /// Whether `open` names an alias that code gives what it stands for, or implements
+    /// a trait that has such code in what it asks for: what it is declared with is found
+    /// out by running that.
+    names_type_by_code(&this, open: &OpenItem) -> boolean {
+        if (this.by_code.is_empty() || CompileTimeForm::in_place_of(open.item) != null) { return false; }
+        const is_implementation: boolean = DeclarationNode::impl_of(open.item.as_decl()) != null;
+        return open.named.all.iterate_references().any((named: &DefId) -> boolean {
+            return this.ctx.names.is_among(&this.by_code, *named) && (is_implementation || !this.is_trait(*named));
+        });
+    }
+
+    private is_trait(&this, named: DefId) -> boolean { return DeclarationNode::trait_of(this.ctx.names.declared.declaration_of(named)) != null; }
 
     /// Whether code runs to say what `open` declares or, where it is a form, leaves.
     runs_to_say(&this, open: &OpenItem) -> boolean { return if (CompileTimeForm::in_place_of(open.item) != null) { !this.is_said_by_names(open) } else { this.runs(open) }; }
@@ -884,11 +900,12 @@ type struct Rounds {
         if (!this.has_run()) { return; }
         mut has_changed: boolean = true;
         while (has_changed) {
-            const before: i64 = this.asking.length();
+            const before: i64 = this.asking.length() + this.by_code.length();
             for (held in this.next.iterate_references()) {
                 NameResolutionPass::enter(this.ctx.names, held.place.module_index);
                 for (open in held.items.iterate_references()) {
                     if (CompileTimeForm::in_place_of(open.item) != null) { continue; }
+                    this.note_type_by_code(open, &held.place);
                     for (declared in NameResolutionPass::declared_by(this.ctx.names, open.item, held.place.pass).iter()) {
                         if (!declared.is_valid()) { continue; }
                         const asks: boolean = if (this.ctx.defs.kind_of(declared) == DefKind::Value) {
@@ -900,7 +917,19 @@ type struct Rounds {
                     }
                 }
             }
-            has_changed = this.asking.length() > before;
+            has_changed = this.asking.length() + this.by_code.length() > before;
+        }
+    }
+
+    /// Note that code says what `open` stands for, or asks for, where it is an alias or a
+    /// trait and does so.
+    private note_type_by_code(mut &this, open: &OpenItem, place: &ItemPlace) -> void {
+        const item: DeclarationNode* = open.item.as_decl();
+        const is_alias: boolean = DeclarationNode::alias_of(item) != null;
+        if (!is_alias && DeclarationNode::trait_of(item) == null) { return; }
+        if (!Rounds::runs_code(open) && !this.names_type_by_code(open)) { return; }
+        for (declared in NameResolutionPass::declared_by(this.ctx.names, open.item, place.pass).iter()) {
+            if (declared.is_valid()) { this.by_code.insert(this.ctx.defs.table_key(declared)); }
         }
     }
 
@@ -1736,7 +1765,10 @@ type struct Rounds {
         if (this.has_code && can_run) {
             this.open_runs();
             for (held in added.iterate_references()) {
-                for (item in held.items.iter()) { BodyChecker::run_ahead(this.ctx, this.program, item); }
+                for (item in held.items.iter()) {
+                    BodyChecker::run_ahead(this.ctx, this.program, item);
+                    if (!this.by_code.is_empty()) { BodyChecker::find_types_ahead(this.ctx, this.program, item); }
+                }
             }
             for (item in given.iter()) { BodyChecker::run_ahead(this.ctx, this.program, item); }
             this.close_runs();
@@ -2347,7 +2379,7 @@ type struct RoundWaits {
     /// function, itself or for a constant it reads: that may ask anything of a type.
     private static asks(rounds: &Rounds, open: &OpenItem) -> boolean {
         if (CompileTimeForm::in_place_of(open.item) != null) { return rounds.names_function(&open.named.all) || rounds.names_any(&open.named.all, &rounds.asking); }
-        return rounds.names_function(&open.named.by_runs) || rounds.names_any(&open.named.by_runs, &rounds.asking) || rounds.names_any(&open.named.by_values, &rounds.asking);
+        return rounds.names_type_by_code(open) || rounds.names_function(&open.named.by_runs) || rounds.names_any(&open.named.by_runs, &rounds.asking) || rounds.names_any(&open.named.by_values, &rounds.asking);
     }
 
     /// Whether `open` is a form in which code is given a type: that may ask what the
@@ -2391,6 +2423,7 @@ type struct RoundWaits {
             this.wait_for_given(rounds, at, named, if (runs) { NeedKind::Reaches } else { NeedKind::May });
         }
         for (named in open.named.by_runs.iter()) { this.wait_for(rounds, at, named, &this.declare, NeedKind::Must, true); }
+        if (rounds.names_type_by_code(open)) { for (named in open.named.all.iter()) { if (rounds.ctx.names.is_among(&rounds.by_code, named)) { this.wait_for(rounds, at, named, &this.declare, NeedKind::Must, true); } } }
         for (named in open.named.by_values.iter()) { if (rounds.ctx.names.is_among(&rounds.made_by_run, named)) { this.wait_for(rounds, at, named, &this.declare, NeedKind::Must, true); } }
         // What a type's own constants run may be made of that type, so it can do
         // without.

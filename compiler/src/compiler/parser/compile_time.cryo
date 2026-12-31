@@ -56,13 +56,13 @@ implement struct Parser {
         this.unavailable_forms.push(form);
     }
 
-    /// Keep the macro or the attribute at `written`, which `what` says is declared
-    /// in a function.
-    private note_declared_in_function(mut &this, what: string, written: SourceSpan, head: SourceSpan) -> void {
-        this.keep_unavailable(UnavailableForm {
-            what: what, written: written, head: head,
-            label: "macros are declared outside every function", instead: "move it out of the function",
-        });
+    /// Refuse the attribute whose head is `head`, declared in a function: what it
+    /// may be written on is declared in none.
+    private refuse_attribute_in_function(mut &this, head: SourceSpan) -> void {
+        this.error_count += 1;
+        const diag: Diagnostic = Diagnostic::error(ErrorCode::E0111_INVALID_SYNTAX, "attributes are declared outside every function")
+            .at_with_label(head, "nothing in a function can have this attribute");
+        this.ctx.diagnostics.emit(diag.help("move it out of the function, among the file's declarations"));
     }
 
     /// Refuse each form of the file that nothing expands (E0120).  A file
@@ -114,7 +114,7 @@ implement struct Parser {
             const head: SourceSpan = this.parse_attribute_head(declared, start);
             declaration.span = this.span_from(start);
             this.refuse_code_held(declared);
-            if (this.scope_depth > 0) { this.note_declared_in_function("declaring an attribute in a function", declaration.span, head); }
+            if (this.scope_depth > 0) { this.refuse_attribute_in_function(head); }
             return declaration;
         }
 
@@ -123,7 +123,6 @@ implement struct Parser {
             for (mut i: i64 = 0; i < generics.parameters.length(); i++) { declared.generic_params.push(generics.parameters[i]); }
             for (mut i: i64 = 0; i < generics.bounds.length(); i++) { declared.trait_bounds.push(generics.bounds[i].clone()); }
         }
-        const head: SourceSpan = this.span_from(start);
         this.parse_macro_parameters(declared);
         this.refuse_macro_return_type();
         if (this.check(TokenType::KwWhere)) {
@@ -136,7 +135,6 @@ implement struct Parser {
         this.in_macro = enclosed;
 
         declaration.span = this.span_from(start);
-        if (this.scope_depth > 0) { this.note_declared_in_function("declaring a macro in a function", declaration.span, head); }
         return declaration;
     }
 
@@ -173,9 +171,7 @@ implement struct Parser {
         const name: string = DeclarationNode::macro_of(declaration).name.text(this.ctx.intern_table, CodePass::as_written());
         if (!Directive::is_built_in(name)) { return; }
         this.error_count += 1;
-        const diag: Diagnostic = Diagnostic::error(ErrorCode::E0205_REDEFINED_SYMBOL, f"the attribute `![{name}]` is the compiler's own")
-            .at_with_label(declaration.name_span, "this name is taken in every program");
-        this.ctx.diagnostics.emit(diag.help("give the attribute another name"));
+        this.ctx.diagnostics.emit(Directive::taken(name, declaration.name_span));
     }
 
     /// Read the `...` after the type of the parameter `declaration`, where one is
@@ -985,10 +981,11 @@ implement struct Parser {
     }
 
     /// Keep `name`, which a path in an expression or a pattern begins with, when `$`
-    /// inserts it: a type, or in items a text that names one, which they wait for.
-    note_path_head(mut &this, name: &ReadName) -> void {
+    /// inserts it: a type, or in items a text that names one, which they wait for, as what
+    /// stands where `part` says.
+    note_path_head(mut &this, name: &ReadName, part: InsertedPart) -> void {
         const inserted: ExpressionNode* = name.name.inserted(CodePass::as_written());
-        if (this.in_form_items && inserted != null && !this.is_of_body(inserted)) { this.note_inserted_name(name, InsertedPart::Type); }
+        if (this.in_form_items && inserted != null && !this.is_of_body(inserted)) { this.note_inserted_name(name, part); }
     }
 
     /// Whether `inserted` reads a name that a `#const` or a `#for` in the body around
@@ -1073,7 +1070,8 @@ implement struct Parser {
     is_macro_call(&this, offset: i64) -> boolean {
         mut at: i64 = offset;
         while (this.peek_at(at).kind == TokenType::Identifier && this.peek_at(at + 1).kind == TokenType::ColonColon) { at += 2; }
-        return this.peek_at(at).kind == TokenType::Identifier && this.is_macro_mark(at + 1);
+        const length: i64 = if (this.peek_at(at).kind == TokenType::Identifier) { 1 } else { this.insertion_length(at) };
+        return length > 0 && this.is_macro_mark(at + length);
     }
 
     /// Whether `kind` is a keyword written before one declaration, which says
@@ -1106,7 +1104,7 @@ implement struct Parser {
             if (is_execute) {
                 given = this.parse_run(true);
                 this.refuse_end_after_execute();
-            } else if (this.insertion_length(0) == 0) {
+            } else if (this.insertion_length(0) == 0 || this.is_macro_call(0)) {
                 given = this.parse_expression();
                 if (given != null && !ExpressionNode::may_declare(given)) { this.refuse_value_declared(given); }
             } else {
@@ -1556,7 +1554,7 @@ implement struct Parser {
         this.is_read_again = true;
         mut directives: [DirectiveNode*] = [];
         while (this.at_attribute(false)) {
-            const directive: DirectiveNode* = this.parse_directive();
+            const directive: DirectiveNode* = this.parse_directive(false);
             if (directive != null) { directives.push(directive); }
             this.collect_doc_comments();
         }
@@ -1597,15 +1595,16 @@ implement struct Parser {
     /// Whether `callee` can be the name of a macro.
     private static may_name_macro(callee: ExpressionNode*) -> boolean {
         return match (callee.kind) {
-            ExprKind::Identifier(_) | ExprKind::ScopeResolution(_) => { true }
-            ExprKind::MemberAccess(member)                         => { !member.parenthesized }
+            ExprKind::Identifier(_) | ExprKind::ScopeResolution(_) | ExprKind::Insertion(_) => { true }
+            ExprKind::MemberAccess(member)                                                  => { !member.parenthesized }
             _                                                      => { false }
         };
     }
 
     /// Parse `callee!(arguments)`, the call of a macro, its type arguments
-    /// after the `!`: `callee!::<T>(arguments)`.  The cursor is on the `!`.
-    parse_macro_call(mut &this, callee: mut ExpressionNode*) -> mut ExpressionNode* {
+    /// after the `!`: `callee!::<T>(arguments)`.  The cursor is on the `!`, and the first
+    /// node of `callee` is numbered `from`.
+    parse_macro_call(mut &this, callee: mut ExpressionNode*, from: NodeRun) -> mut ExpressionNode* {
         if (this.is_call_too_deep()) { return null; }
         const (code, first): (i64, i64) = (this.code_outside_bodies.length(), this.pos);
         const mark: SourceSpan = this.span_from_token(this.advance());
@@ -1628,6 +1627,7 @@ implement struct Parser {
         const open: Token = this.consume(TokenType::LParen, "`(`");
         const end: Token = if (this.panic_mode) { open } else { this.parse_arguments(written) };
         call.span = Parser::merge_spans(callee.span, this.span_from_token(end));
+        written.nodes = NodeNumbering::since(from);
         this.note_code_outside_bodies(call, first, code);
         return call;
     }
@@ -2302,6 +2302,7 @@ implement struct Parser {
         const (code, first): (i64, i64) = (this.code_outside_bodies.length(), this.pos);
         const is_execute: boolean = this.at_execute();
         const start: Token = this.advance(); // consume '#'
+        const from: NodeRun = NodeNumbering::here();
         if (is_execute) {
             const executed: mut ExpressionNode* = this.parse_execute(start);
             this.note_code_outside_bodies(executed, first, code);
@@ -2340,7 +2341,7 @@ implement struct Parser {
             if (called == null || this.panic_mode) { return null; }
         }
         const head: SourceSpan = SourceSpan::covering(this.span_from_token(start), called.span);
-        if (this.at_macro_mark()) { called = this.parse_macro_call(called); }
+        if (this.at_macro_mark()) { called = this.parse_macro_call(called, from); }
         else if (this.check(TokenType::LParen) && ExpressionNode::call_of(called) == null) { called = this.parse_call_args(called); }
         const call: CallExpr* = ExpressionNode::call_of(called);
         if (call == null) {
@@ -2631,7 +2632,7 @@ implement struct Parser {
         const at: SourceSpan = this.current_span();
         const message: String = f"expected `(` and the arguments of the function `#` runs, found {this.found(this.current())}";
         const object: string = this.written_text_of(whole.span);
-        const part: mut ExpressionNode* = this.parse_postfix(whole);
+        const part: mut ExpressionNode* = this.parse_postfix(whole, NodeNumbering::here());
         if (part == null) { return null; }
         const called: CallExpr* = ExpressionNode::call_of(part);
         const written: string = this.written_text_of(part.span);

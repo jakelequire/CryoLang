@@ -1528,7 +1528,7 @@ type struct Table {
 function main() -> i32 { return sizeof(Table) as i32 - 36; }
 ```
 
-Such code runs before the declaration is there, once all that it uses is: `Header` and `room_for` come before `Table`, in whichever order and whichever files they are written. Code that uses the declaration it is part of, directly or through another, can never run and is refused (`E0120`). In the members of a generic type it may ask about the type's own parameters, and runs for each type that is given ([section 3.2](#32-choosing-code)). Code that depends on a type parameter of a function or of an alias, or on the `This` of a trait, is refused there (`E0120`), since it runs once, before any type is given.
+Such code runs before the declaration is there, once all that it uses is: `Header` and `room_for` come before `Table`, in whichever order and whichever files they are written. Code that uses the declaration it is part of, directly or through another, can never run and is refused (`E0120`). In the members of a generic type it may ask about the type's own parameters, and runs for each type that is given ([section 3.2](#32-choosing-code)). What a generic function takes and gives, what a generic alias stands for and what the methods of a trait take and give may depend on type parameters too ([section 3.3](#33-looking-at-the-program)).
 
 **What it is given.** The arguments are part of what runs: `#f(g(2))` calls `g` while compiling too. They may read literals, globals, what `#const` names, and each `const` local and parameter of a macro whose value is a constant; any other local is known only when the program runs, and reading it is refused (`E0650`), with a note at its declaration.
 
@@ -1996,6 +1996,45 @@ The braces are a block's own; those of an expression or a type may be left out w
 
 `#` before the call of such a function puts the code it gives where the call stands: a block as a statement or as a value, an expression as a value, and a type wherever one is written. In a body it is the same as naming the code with `#const` and pasting that with `$`, and what is wrong with the code is reported at the call. To have the code itself, in a function that runs while compiling, the function is called without `#` (`E0200`). Code that puts more of itself each time is refused (`E0323`). In a declaration such a type is `#f()` or `$T`, where a `#for` around the declaration names `T`; the name of a trait is written, and no code gives it (`E0111`).
 
+**Types that depend on other types.** Such a call may ask about type parameters where a function says what it takes and gives, in a `where` clause, in the length of an array, in an alias, in the methods of a trait, about `This` too, and in the types, constants and methods of a generic type. It runs once for each set of types:
+
+```cryo
+import std::fmt;
+
+/// What adding many of `t` together gives: a number with room for it.
+function total_of(t: #type) -> #type {
+    if (t.is(#type f32) || t.is(#type f64)) { return #type f64; }
+    return #type i64;
+}
+
+function bytes_of<T>() -> i64 { return sizeof(T) as i64; }
+
+type Total<T> = #total_of(#type T);
+type Bytes<T> = [u8; #bytes_of::<T>()];
+
+function sum<T>(values: &[T]) -> Total<T>
+where T: Copy {
+    mut total: Total<T> = 0 as Total<T>;
+    for (value in values.iterate_references()) { total += *value as Total<T>; }
+    return total;
+}
+
+type struct Average<T> { total: Total<T>; count: i64; }
+
+function main() -> i32 {
+    const small: [i8] = [100, 100, 100];
+    const total: i64 = sum(&small);
+    const average: Average<f32> = Average { total: 7.5, count: 3 };
+    const room: Bytes<i64> = [0; 8];
+    fmt::println(f"{total} {average.total} {sizeof(typeof(room))}");
+    return total as i32 - 300;
+}
+```
+
+The result is that very type: `Total<i8>` is `i64`, and a value of one is a value of the other. A function that names such a type is made and checked for each set of types, as one with an `#if` in it is ([section 3.2](#32-choosing-code)), so `sum` adds two values of `i64` there. Where a declaration is held to another before any type is given, as an implementation is to its trait, an alias is one type for one `T` wherever it is written, while two calls written out are two types, even two of one function (`E0312`): a type that several declarations share is given a name. `T` is not found from an argument whose type is `Total<T>`, since more than one `T` may give it, and is written or found from another (`E0307`). What the code gives is checked for each set of types: that it is a type (`E0200`), that a length is not negative (`E0239`), and that it does not need itself (`E0650`), each with a note that names the types.
+
+In the head of an `implement` block, as an associated type and as the default of a type parameter the call itself is refused (`E0120`), and the alias that names what it gives is written: `implement<T> trait Reads<Total<T>> for Cell<T>`.
+
 The code remembers what it reads of the function that writes it. A variable or a parameter of that function, such as `factor`, is in the code the value it has when the code is written, whatever it becomes later, and a type parameter is the type it is then. What is remembered becomes a part of the program, so it is a value a constant may hold (`E0651`), and it has nowhere to be assigned (`E0232`). A variable that code written in the program's own function names, `#const more = #block { count += 1; };`, is that variable itself. What the code declares is its own, and is not seen where the code is put.
 
 Each other name means what it does where the code is written, in that module. A value or a function that nothing there has the name of is looked up where the code is put, as `this` and `other` are here:
@@ -2232,7 +2271,7 @@ Each time the code is written, called a pass, the name after `#for` is that item
 
 A borrow of a piece or of a text is read through, so what `enumerate()` gives is inserted as an item of the list itself is: `#for ((i, field) in fields_of(T).enumerate()) { ... value.$field ... }`.
 
-What `$` writes stands where a name of a member, a variant, a function or a constant does in a body: in what is read, called, borrowed or assigned, and in the pattern of a variant. The name means what it would mean written there by hand. One made from text is looked up where the `$` is written: among the locals of the function or the macro it stands in, and then among what the module declares and imports. So a macro does not find a local of its caller by a text; it is given the variable as an `#expression` instead. Such a name is refused as any other is where there is none (`E0201`, `E0202`, `E0204`). A `$` before a piece stands for exactly that piece: `value.$field` reads a private field of a type of another module, as `fields_of` lists it, and the `$variant` of one enum is no pattern of another (`E0640`). A type is written the same way, `($field.type)` or `$kind`, wherever a body writes one: `const copy: ($field.type) = value.$field;`. Text that is no name, and a piece where another kind of thing stands, are refused (`E0111`).
+What `$` writes stands where a name of a member, a variant, a function or a constant does in a body: in what is read, called, borrowed or assigned, and in the pattern of a variant. The name means what it would mean written there by hand. One made from text is looked up where the `$` is written: among the locals of the function or the macro it stands in, and then among what the module declares and imports. So a macro does not find a local of its caller by a text; it is given the variable as an `#expression` instead. Such a name is refused as any other is where there is none (`E0201`, `E0202`, `E0204`). A `$` before a piece stands for exactly that piece: `value.$field` reads a private field of a type of another module, as `fields_of` lists it, and the `$variant` of one enum is no pattern of another (`E0640`). A type is written the same way, `($field.type)` or `$kind`, wherever a body writes one: `const copy: ($field.type) = value.$field;`. A macro is called with its `!` after the name, `$name!(value)` or `value.($"show_" + kind)!()` ([section 4.7](#47-macros)), and the name of an attribute is made in the same way, `![$name]` ([section 16.4](#164-attributes-a-program-declares)). Text that is no name, and a piece where another kind of thing stands, are refused (`E0111`).
 
 **Putting declarations in a file.** A `#` call of a function that gives a block, followed by `;`, stands among the declarations of a file, and puts there what the block declares:
 
@@ -2884,6 +2923,76 @@ function main() -> i32 {
 Its functions, types and globals are visible to the whole file and to the files that import it, as any others, and are declared in the file that calls the macro. A second call declares them again, which is refused where the names are the same (`E0205`, `E0206`), so a macro that is called more than once is given a name to make them of. The names it uses still mean what they do where the macro is written, private ones included, and those of a block it is given mean what they do where the caller wrote them. A value the macro is given is worked out while compiling, once, and is a constant in what the macro declares (`E0651`).
 
 A macro whose code is members, `name: T;`, methods or the variants of an enum, is called in the braces of a type, a trait, an `implement` block or an `extern` block in the same way ([section 3.4](#34-repeating-code) has the rules).
+
+**A macro of a function.** A function may declare a macro among its statements, for what it alone repeats. The code of that macro is part of the function: it reads and changes the locals declared before it, and uses the function's type parameters and `this`.
+
+```cryo
+function parse(text: string) -> i32 {
+    const bytes: &Slice<u8> = text.as_bytes();
+    mut at: i64 = 0;
+    macro next_is(wanted: u8) { at < bytes.length() && bytes[at] == wanted }
+    macro digits() {
+        {
+            mut value: i32 = 0;
+            while (at < bytes.length() && bytes[at] >= '0' as u8 && bytes[at] <= '9' as u8) {
+                value = value * 10 + (bytes[at] - '0' as u8) as i32;
+                at += 1;
+            }
+            value
+        }
+    }
+
+    mut total: i32 = digits!();
+    while (next_is!('+' as u8)) {
+        at += 1;
+        total += digits!();
+    }
+    return total;
+}
+
+function main() -> i32 { return parse("12+30+4") - 46; }
+```
+
+It is there for the statements that follow it in its block, and for no others (`E0202`): not before it, not after the block and not in another function. What is declared after it is not seen by its code (`E0201`), and neither is a local that a call of it finds beside itself: a name means what it does where the macro is written. It has the name of no local of the same block (`E0205`), while one in an inner block may have it, since a macro and a value are told apart by the `!`. A macro of an inner block is called before one of an outer block or of the file that takes as many arguments, and several may share a name as those of a file do. An attribute is declared outside every function (`E0111`).
+
+**A name that is put together.** The macro of a call may be named by `$` ([section 3.4](#34-repeating-code)), in a body, among declarations and among members:
+
+```cryo
+import std::fmt;
+
+macro check_low(value: i32) { value >= 0 }
+macro check_high(value: i32) { value <= 100 }
+
+function is_valid(value: i32) -> boolean {
+    #for (end in ["low", "high"]) {
+        if (!($"check_" + end)!(value)) { return false; }
+    }
+    return true;
+}
+
+function main() -> i32 { return if (is_valid(40) && !is_valid(140)) { 0 } else { 1 }; }
+```
+
+The name finds the macros that a written one would find there, those of the function too, and is refused as a written one is: where no macro has it (`E0202`), and where it is that of a function, which is called without the `!` (`E0111`).
+
+**Arguments that are chosen and repeated.** Among what a macro is given, `#if` chooses and `#for` repeats, as among the elements of an array. What they give is counted, named and matched to the parameters as though it were written there, and may be code, a type or an argument by name:
+
+```cryo
+macro total(values: #expression...) { { mut sum: i32 = 0; #for (value in values) { sum += $value; } sum } }
+macro area(width: i32, height: i32) { width * height }
+
+type struct Prices { bread: i32; milk: i32; name: string; }
+
+const IS_WIDE: boolean = true;
+
+function main() -> i32 {
+    const prices: Prices = Prices { bread: 3, milk: 2, name: "today" };
+    const sum: i32 = total!(#for (field in fields_of(Prices)) { #if (field.type.is(#type i32)) { prices.$field } }, 10);
+    return sum * area!(#if (IS_WIDE) { width: 4, height: 1 } #else { 1, 1 }) - 60;
+}
+```
+
+Too many or too few are refused as they are for any call (`E0215`, `E0216`), with a note that says which pass of the `#for` the argument is from. A function takes the arguments that are written (`E0111`), and so does an attribute (`E0120`).
 
 **Leaving.** What leads out of a macro's call depends on who wrote it:
 
@@ -8334,11 +8443,40 @@ function main() -> i32 {
 | `has(![name])` | whether the attribute is written there |
 | `get(![name])` | what it holds, each value under its parameter's name; one with `...` is a list |
 
-The attribute is asked for by its name alone (`E0150`), and a name that nothing declares is refused there (`E0153`). Asking for one that is declared for another kind of declaration, a field for one that is `on target: #struct` ([section 16.5](#165-attributes-that-add-code)), is always `false` and is warned of (`W0027`). `get` of an attribute that is not there stops the build (`E0650`), so ask `has` first where it may be missing. `has` also answers for the attributes of the compiler, `method.has(![inline])`, and `get` does not: those hold nothing a program reads. A type that no declaration of a program makes, such as `i32` or a pointer, carries none.
+The attribute is asked for by its name alone (`E0150`), and a name that nothing declares is refused there (`E0153`). A name that `$` makes asks for the attribute it spells, `field.has(![$name])`, one of the compiler's too. Asking for one that is declared for another kind of declaration, a field for one that is `on target: #struct` ([section 16.5](#165-attributes-that-add-code)), is always `false` and is warned of (`W0027`). `get` of an attribute that is not there stops the build (`E0650`), so ask `has` first where it may be missing. `has` also answers for the attributes of the compiler, `method.has(![inline])`, and `get` does not: those hold nothing a program reads. A type that no declaration of a program makes, such as `i32` or a pointer, carries none.
 
 **Where it is written.** On a type, a function, a method, a field, a variant, a trait, a constant or a macro, once on each (`E0151`). On a local (`E0102`), an import, an `implement` block, an `extern` block or another name for a type (`E0151`) it is refused, since nothing could ask for it there.
 
 **Its name.** Attributes have a name space of their own: a program may have a type, a function and an attribute named `range`. Visibility and imports are those of any declaration, so `import game::rules::{ range };` brings in an attribute as it does a function, and `![rules::range(0, 9)]` names one by its module. The name of an attribute of the compiler cannot be declared again (`E0205`). A name that no import brings in is an unknown attribute, which is only warned about where it is written (`E0153`).
+
+`$` makes the name of an attribute where it is declared and where it is written, as it makes that of a macro ([section 4.7](#47-macros)):
+
+```cryo
+import std::fmt;
+
+#for (kind in ["button", "slider"]) {
+    macro ![($"is_" + kind)(label: string)];
+}
+
+macro widget(name: string, kind: string, label: string) {
+    ![($"is_" + kind)(label)]
+    type struct ($name) { width: i32; }
+}
+
+widget!("Start", "button", "Go");
+widget!("Volume", "slider", "Loudness");
+
+function main() -> i32 {
+    #for (kind in ["button", "slider"]) {
+        #for (each in types_with(![($"is_" + kind)])) {
+            fmt::println(f"{kind} {each.text()}: {each.get(![($"is_" + kind)]).label}");
+        }
+    }
+    return 0;
+}
+```
+
+The attributes of the compiler are read before any code runs, so above a declaration their names are written out: `![$name]` is refused there where the name is one of theirs (`E0111`).
 
 ### 16.5 Attributes That Add Code
 

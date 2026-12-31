@@ -315,6 +315,14 @@ private:
     }
 }
 
+/// Bindings by their number: those that follow `after` and come before `before`.
+type struct UnseenNames {
+    after:  u64;
+    before: u64;
+
+    contains(&this, name: SymbolID) -> boolean { return name.key() > this.after && name.key() < this.before; }
+}
+
 type struct Resolver {
     /// The compilation's definitions, for a definition's path.  Borrowed;
     /// set by `CompilationContext`, which owns it.
@@ -334,6 +342,10 @@ type struct Resolver {
     next_scope_id:      u64;
     global_scope:       ScopeID;
     current_scope:      ScopeID;
+    /// The locals declared after what is being resolved, where that was left until later.
+    unseen:             UnseenNames;
+    /// The macros declared in a body, each with the scope it is declared in.
+    local_macros:       [Pair<DefId, ScopeID>];
 
     /// The symbols a written name refers to somewhere, by key, and the
     /// definitions they declare: what the unused-name lints ask.  A
@@ -437,6 +449,8 @@ type struct Resolver {
             next_scope_id:        2,
             global_scope:         global_id,
             current_scope:        global_id,
+            local_macros:         [],
+            unseen:               UnseenNames { after: 0, before: 0 },
             used_symbols:         HashMap::<u64, boolean, GlobalAllocator, FnvHasher>::new(),
             used_definitions:     HashMap::<DefKey, boolean, GlobalAllocator, FnvHasher>::new(),
             exports:              [],
@@ -574,6 +588,14 @@ type struct Resolver {
     /// The binding declared last; invalid before the first.
     last_declared(&this) -> SymbolID {
         return if (this.symbols.is_empty()) { SymbolID::invalid() } else { this.symbols[this.symbols.length() - 1].id };
+    }
+
+    /// See none of the locals that were declared since `end` was, until `unseen` is put
+    /// back to what this gives.
+    hide_since(mut &this, end: SymbolID) -> UnseenNames {
+        const outside: UnseenNames = this.unseen;
+        if (end.is_valid()) { this.unseen = UnseenNames { after: end.key(), before: this.last_declared().key() + 1 }; }
+        return outside;
     }
 
     /// Have the current scope bind each name that `from` and the scopes around it
@@ -898,6 +920,9 @@ type struct Resolver {
         return this.scopes[this.current_scope.id - 1].find(name).is_valid();
     }
 
+    /// What the current scope, and none around it, declares under `name`.
+    declared_here(&this, name: SymbolStr) -> [SymbolID] { return this.get_scope(this.current_scope).get_overloads(name); }
+
     /// Declare a variable in the current scope.  A local named `_` declares
     /// no name: its symbol holds the value to the end of the scope like any
     /// other local, but the scope never indexes it, so a scope may hold any
@@ -945,7 +970,11 @@ type struct Resolver {
     }
 
     declare_macro(mut &this, name: SymbolStr, span: SourceSpan, visibility: SymbolVisibility) -> SymbolID {
-        return this.declare(Symbol::macro_sym(this.alloc_symbol_id(), name, this.current_scope, span, this.current_module, visibility));
+        const declared: SymbolID = this.declare(Symbol::macro_sym(this.alloc_symbol_id(), name, this.current_scope, span, this.current_module, visibility));
+        if (this.get_scope(this.current_scope).kind != ScopeKind::Module) {
+            this.local_macros.push(Pair::<DefId, ScopeID>::new(this.get_symbol(declared).def, this.current_scope));
+        }
+        return declared;
     }
 
     declare_attribute(mut &this, name: SymbolStr, span: SourceSpan, visibility: SymbolVisibility) -> SymbolID {
@@ -1080,7 +1109,8 @@ type struct Resolver {
     /// under `name`.  Only the scope doors ask it.
     rib_binding(&this, scope: const Scope*, name: SymbolStr, ns: Namespace) -> SymbolID {
         const at: i64 = scope.entry_in(name, ns);
-        return if (at >= 0) { scope.symbols[at].sym } else { scope.find(name) };
+        const found: SymbolID = if (at >= 0) { scope.symbols[at].sym } else { scope.find(name) };
+        return if (this.unseen.contains(found) && !scope.kind.is_module_level()) { SymbolID::invalid() } else { found };
     }
 
     /// A bare identifier in value position is written
@@ -1155,7 +1185,7 @@ type struct Resolver {
                     if (this.import_target(&sym, Namespace::Value).is_valid()) { return all[i]; }
                     continue;
                 }
-                if (end.is_valid() && !scope.kind.is_module_level() && all[i].key() > end.key()) { continue; }
+                if (!scope.kind.is_module_level() && (this.unseen.contains(all[i]) || (end.is_valid() && all[i].key() > end.key()))) { continue; }
                 if (Namespace::Value.accepts(sym.kind) || sym.stands_for_constant) { return all[i]; }
             }
             scope_id = scope.parent_id;
@@ -1559,12 +1589,31 @@ type struct Resolver {
         return out;
     }
 
-    /// The macros that the module of the macro `d` declares under its name, `d`
-    /// among them, in the order they are declared: a call by the name means
-    /// one of them.
+    /// The macro called `name` that a body around the scope `from` declares, the
+    /// innermost; invalid where none does.
+    local_macro(&this, name: SymbolStr, from: ScopeID) -> SymbolID {
+        if (this.local_macros.is_empty()) { return SymbolID::invalid(); }
+        mut at: ScopeID = from;
+        while (at.is_valid()) {
+            const scope: const Scope* = this.get_scope(at);
+            if (scope.kind == ScopeKind::Module) { break; }
+            for (declared in scope.get_overloads(name).iter()) { if (this.get_symbol(declared).kind == SymbolKind::Macro && !this.unseen.contains(declared)) { return declared; } }
+            at = scope.parent_id;
+        }
+        return SymbolID::invalid();
+    }
+
+    /// The macros declared under the name of the macro `d` where it is, in its
+    /// module or in the block of a body, `d` among them, in the order they are
+    /// declared: a call by the name means one of them.
     macros_beside(&this, d: DefId) -> [DefId] {
         mut beside: [DefId] = [];
-        const home: const Scope* = this.get_scope(ScopeID { id: this.find_module_scope(this.graph.declaring_module(d)) });
+        const local: Option<Pair<DefId, ScopeID>> = this.local_macros.iter().find((held: &Pair<DefId, ScopeID>) -> boolean { return held.first == d; });
+        const around: ScopeID = match (local) {
+            Option::Some(held) => { held.second }
+            Option::None       => { ScopeID { id: this.find_module_scope(this.graph.declaring_module(d)) } }
+        };
+        const home: const Scope* = this.get_scope(around);
         const all: [SymbolID] = home.get_overloads(this.defs.leaf_of(d).spelling());
         for (mut i: i64 = 0; i < all.length(); i++) {
             const declared: Symbol = this.get_symbol(all[i]);

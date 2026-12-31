@@ -1,0 +1,137 @@
+/// Running the code that gives a type in the head of a generic declaration, for
+/// the types it is used with (see `compiler::types::types_by_code`).
+///
+/// It runs in the version of the declaration for those types, where they stand in
+/// place of the parameters, as the code in a generic function's body does.
+
+namespace compiler::typeck::types_by_code;
+
+import compiler::declarations::{ ImplementationHead, ItemScope };
+import compiler::diag::{ CheckAround, Diagnostic, ErrorCode, SourceSpan };
+import compiler::hir::{ HirExpressionId, HirImplementation, HirItemKind, HirOwner, HirProgram, HirTypeId, OwnerId };
+import compiler::names::{ SymbolStr };
+import compiler::typeck::{ BodyChecker, CompilationContext };
+import compiler::types::{ ConstantValue, HirConstants, ResolutionContext, TypeByCode, TypeChecker, TypeMaker, TypeRef, TypeResolver, TypeSubstitution };
+
+implement trait TypeMaker for struct CompilationContext {
+    type_for(mut &this, made: &TypeByCode, given: &[TypeRef]) -> Option<TypeRef> {
+        const ctx: mut CompilationContext* = &this;
+        if (ctx.runner.is_none()) { return Option::None; }
+        const program: &HirProgram = &ctx.program;
+        const scope: ResolutionContext = BodyChecker::written_scope(ctx, program, program.owner(made.owner));
+        mut types: TypeSubstitution = TypeSubstitution::empty();
+        mut next: i64 = 0;
+        if (made.is_of_trait) {
+            types.add(scope.this_type, given[0]);
+            next = 1;
+        }
+        for (parameter in made.parameters.iter()) {
+            types.add(scope.lookup_binding(parameter), given[next]);
+            next++;
+        }
+        // What is wrong with it is said whatever asks for it.
+        const around: CheckAround = ctx.diagnostics.begin_check(false);
+        const declares: boolean = ctx.runner.unwrap().declares(true);
+        const found: TypeRef = match (BodyChecker::version(ctx, program, made.owner, Option::None, &types, SourceSpan::none())) {
+            Option::Some(version) => { BodyChecker::given_in_head(ctx, program, version, made) }
+            Option::None          => { TypeRef::invalid() }
+        };
+        ctx.runner.unwrap().declares(declares);
+        ctx.diagnostics.end_check(around);
+        return Option::Some(found);
+    }
+
+    depends_on_types(mut &this) -> void { this.versions.reads_parts = true; }
+
+    written_at(&this, span: SourceSpan) -> SymbolStr { return this.intern_table.intern(this.source_text(span)); }
+}
+
+implement struct BodyChecker {
+    /// What the code `made` gives in `version`, which is what it is written in for
+    /// one set of types; invalid where it is refused.
+    static given_in_head(ctx: mut CompilationContext*, program: &HirProgram, version: OwnerId, made: &TypeByCode) -> TypeRef {
+        const owner: &HirOwner = program.owner(version);
+        const run: HirExpressionId = owner.code_in_head()[made.position];
+        const known: Option<TypeRef> = ctx.const_table.type_given(version, run);
+        if (known.is_some()) { return known.unwrap(); }
+        if (ctx.versions.is_finding(version, run)) {
+            ctx.const_table.record_type(version, run, TypeRef::invalid());
+            ctx.emit_diagnostic(Diagnostic::error(ErrorCode::E0650_COMPILE_TIME_RUN_FAILED, "this code needs its own result to run")
+                .at_with_label(owner.expression(run).span, "run while the program is compiled")
+                .with_note("what it runs uses the declaration that it is in the head of, for the same types"));
+            return TypeRef::invalid();
+        }
+        const scope: ResolutionContext = BodyChecker::version_scope(ctx, program, ctx.versions.of(version).unwrap());
+        const checker: TypeChecker = TypeChecker::new(ctx.type_arena, ctx.decl_index, ctx.type_resolver);
+        mut check: BodyChecker = BodyChecker::of(ctx, program, &checker, version, &scope);
+        const stood_in: i64 = BodyChecker::enter_module_of(ctx, owner);
+        ctx.versions.finding.push((version, run));
+        const found: TypeRef = if (made.gives_length) { check.length_given(run) } else { check.inserted_type(run) };
+        ctx.versions.finding.pop();
+        BodyChecker::return_to_module(ctx, stood_in);
+        // It may have been found to need itself.
+        const refused: Option<TypeRef> = ctx.const_table.type_given(version, run);
+        if (refused.is_some()) { return refused.unwrap(); }
+        ctx.const_table.record_type(version, run, found);
+        return found;
+    }
+
+    /// The length of an array that `run` gives, as a type argument; invalid where it
+    /// is refused.
+    private length_given(mut &this, run: HirExpressionId) -> TypeRef {
+        this.run_number_ahead(run, "a length");
+        const resolver: mut TypeResolver* = this.ctx.type_resolver;
+        const constants: HirConstants = HirConstants::new(this.program, this.ctx.const_table, this.ctx.intern_table).within(&this.scope);
+        const folded: ConstantValue = match (constants.fold(this.owner, run)) {
+            Option::Some(value) => { value }
+            Option::None        => { return TypeRef::invalid(); }
+        };
+        const span: SourceSpan = this.owner.expression(run).span;
+        if (resolver.array_length(folded, span, span).is_none()) { return TypeRef::invalid(); }
+        return this.ctx.type_arena.get_constant(folded.value, this.ctx.type_arena.get_i64());
+    }
+
+    /// Find out the types that the item `item` and its members are declared with and
+    /// that an alias in them gives by code, where they name no type parameter:
+    /// nothing runs while they are declared.  So are those that a trait asks of its
+    /// implementation.
+    static find_types_ahead(ctx: mut CompilationContext*, program: &HirProgram, item: OwnerId) -> void {
+        BodyChecker::find_types_of(ctx, program, item);
+        for (member in program.owner(item).item.members().iter()) { BodyChecker::find_types_of(ctx, program, member); }
+        const declared: &HirImplementation = match (&program.owner(item).item.kind) {
+            HirItemKind::Implementation(found) => { &found }
+            _                                  => { return; }
+        };
+        const head: ImplementationHead = ImplementationHead::read(ctx, program, program.owner(item), declared);
+        if (!head.implemented.is_valid() || !head.scope.this_type.is_valid()) { return; }
+        const implemented: OwnerId = match (program.owner_of(ctx.defs.table_key(head.implemented))) {
+            Option::Some(found) => { found }
+            Option::None        => { return; }
+        };
+        for (required in program.owner(implemented).item.members().iter()) {
+            const asked: &HirOwner = program.owner(required);
+            const written: [HirTypeId] = asked.declared_types();
+            if (asked.code_in_head().is_empty() && !written.iter().any((id: HirTypeId) -> boolean { return ctx.type_resolver.names_type_by_code(program, asked, id); })) { continue; }
+            mut scope: ResolutionContext = head.scope.clone();
+            ctx.type_resolver.bind_written_generics(asked.item.generics(), &scope);
+            BodyChecker::read_types(ctx, program, asked, &written, &scope);
+        }
+    }
+
+    private static find_types_of(ctx: mut CompilationContext*, program: &HirProgram, id: OwnerId) -> void {
+        const owner: &HirOwner = program.owner(id);
+        mut written: [HirTypeId] = owner.declared_types();
+        written.retain((each: &HirTypeId) -> boolean { return ctx.type_resolver.names_type_by_code(program, owner, *each); });
+        if (written.is_empty()) { return; }
+        const scope: ResolutionContext = ItemScope::of(ctx, program, id);
+        BodyChecker::read_types(ctx, program, owner, &written, &scope);
+    }
+
+    /// Read the types `written` in `owner`, for what code in them gives to be known;
+    /// what is wrong with them is said where they are declared.
+    private static read_types(ctx: mut CompilationContext*, program: &HirProgram, owner: &HirOwner, written: &[HirTypeId], scope: &ResolutionContext) -> void {
+        const around: CheckAround = ctx.diagnostics.begin_check(true);
+        for (id in written.iter()) { ctx.type_resolver.resolve_written(program, owner, id, scope); }
+        ctx.diagnostics.end_check(around);
+    }
+}

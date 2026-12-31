@@ -12,12 +12,13 @@ namespace compiler::hir::environment;
 
 import compiler::ast::{ CodeAnnotation, CodeExpr, CodeKind, CodePass, CompileTimeFor, CompileTimeIf, ExpressionNode, NodeId, NodeInPass, PatternTestExpr, PieceOfCode };
 import compiler::diag::{ PastedFrom, SourceSpan };
-import compiler::hir::{ HirCapturedId, HirExpressionId, HirLocalId, HirLoopId, HirPlacedEntries };
+import compiler::hir::{ HirCapturedId, HirExpressionId, HirLocalId, HirLoopId, HirPlacedEntries, OwnerId };
 import compiler::names::{ DefId, Res, SymbolID, SymbolKey, SymbolStr };
 import compiler::resolver::{ NameMeant, PlacedNames };
 import std::alloc::allocator::{ GlobalAllocator };
 import std::collections::hashmap::{ HashMap };
 import std::core::hash::{ FnvHasher };
+import std::core::pair::{ Pair };
 
 /// The position of an environment in `HirEnvironments`.
 type struct HirEnvironmentId with [Eq, Clone] { index: u32; }
@@ -279,6 +280,18 @@ type struct HirPutItems {
     placed: [HirPlacedEntries];
 }
 
+/// A macro's call whose name `$` makes, once that is known.
+type struct HirKnownCall {
+    written:     ExpressionNode*;
+    /// The same call, which names the macro.
+    call:        ExpressionNode*;
+    /// Where its names are.
+    environment: HirEnvironmentId;
+    /// Where each of its arguments is, where a form is among those; none for any other
+    /// call.
+    arguments:   [HirEnvironmentId] = [];
+}
+
 type struct HirInsertedCode {
     /// What inserts it: an expression whose kind is `ExprKind::Insertion` or
     /// `ExprKind::Run`.
@@ -342,6 +355,15 @@ type struct HirEnvironment {
     /// somewhere; invalid for any other code.  What its parameters are, the place
     /// it is put at says.
     body_of: DefId = DefId::invalid();
+    /// Its calls of macros by a name that `$` makes and that is known.
+    calls:   [HirKnownCall] = [];
+    /// The call that it was opened for, and where each argument of that is, where a form
+    /// is among those.
+    given_to: ExpressionNode* = null;
+    given_in: [HirEnvironmentId] = [];
+    /// The macros the code declares, a function's or a macro's, each with the item it
+    /// was lowered as there.
+    macros:  [Pair<DefId, OwnerId>] = [];
 }
 
 type struct HirEnvironments {
@@ -537,6 +559,27 @@ type struct HirEnvironments {
         this.held[id.index as i64].bound.insert(name.table_key(), HirBoundName { name: name, meaning: HirMeaning::Local(local, runs) });
     }
 
+    /// Say that the code of the environment `id` declares the macro `declared`, lowered
+    /// as `item`.
+    declare_macro(mut &this, id: HirEnvironmentId, declared: DefId, item: OwnerId) -> void {
+        this.held[id.index as i64].macros.push(Pair::<DefId, OwnerId>::new(declared, item));
+    }
+
+    /// The environment of the code around that of `from` that declares the macro
+    /// `called`, and the item it is there; none where a file declares it.
+    declaring_macro(&this, from: HirEnvironmentId, called: DefId) -> Option<(HirEnvironmentId, OwnerId)> {
+        mut at: Option<HirEnvironmentId> = Option::Some(from);
+        while (at.is_some()) {
+            const here: HirEnvironmentId = at.unwrap();
+            match (this.held[here.index as i64].macros.iter().find((held: &Pair<DefId, OwnerId>) -> boolean { return held.first == called; })) {
+                Option::Some(held) => { return Option::Some((here, held.second)); }
+                Option::None       => { }
+            }
+            at = this.held[here.index as i64].inside;
+        }
+        return Option::None;
+    }
+
     /// Say what a name pastes in the environment `id`.
     give(mut &this, id: HirEnvironmentId, given: HirGivenCode) -> void { this.held[id.index as i64].given.push(given); }
 
@@ -625,6 +668,26 @@ type struct HirEnvironments {
         }
         return Option::None;
     }
+
+    /// Say where each argument of `call` is, which the environment `id` was opened for.
+    give_in(mut &this, id: HirEnvironmentId, call: ExpressionNode*, arguments: [HirEnvironmentId]) -> void {
+        this.held[id.index as i64].given_to = call;
+        this.held[id.index as i64].given_in = arguments;
+    }
+
+    /// Where argument `i` of the macro's call `call` is, which is written in the
+    /// environment `id`.
+    argument_in(&this, id: HirEnvironmentId, call: NodeId, i: i64) -> HirEnvironmentId {
+        const environment: &HirEnvironment = &this.held[id.index as i64];
+        return if (environment.given_to != null && environment.given_to.id == call) { environment.given_in[i] } else { id };
+    }
+
+    /// Say that `known` is written in the environment `id`.
+    call(mut &this, id: HirEnvironmentId, known: HirKnownCall) -> void { this.held[id.index as i64].calls.push(known); }
+
+    /// The calls written in the environment `id` of macros whose names `$` makes and are
+    /// known.
+    calls_in(&this, id: HirEnvironmentId) -> &[HirKnownCall] { return &this.held[id.index as i64].calls; }
 
     /// Say what `insertion`, written in the environment `id`, stands for.
     stand(mut &this, id: HirEnvironmentId, insertion: ExpressionNode*, stands: HirStanding) -> void {

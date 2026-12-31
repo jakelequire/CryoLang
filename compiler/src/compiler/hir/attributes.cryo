@@ -16,11 +16,12 @@ import compiler::ast::{
 import compiler::diag::{ ErrorCode, SourceSpan };
 import compiler::hir::{
     HirArray, HirAttribute, HirAttributeTarget, HirCalledMacro, HirExpressionId, HirExpressionKind, HirField, HirFieldValue, HirGlobal, HirItem, HirItemKind, HirLowering, HirOrigin, HirPath,
-    HirNamedAttribute, HirPlace, HirRun, HirSite, HirStruct, HirTypeId, HirTypeKind, HirTypeValue, Mutability, OutsideMember, OwnerId,
+    HirInsertedName, HirNamedAttribute, HirPlace, HirRun, HirSite, HirStruct, HirTypeId, HirTypeKind, HirTypeValue, Mutability, OutsideMember, OwnerId,
 };
 import compiler::parser::{ Parser };
 import compiler::names::{ DefId, DefKind, LangItem, Res, ResBase, ResSlot, SymbolStr };
 import compiler::resolver::{ MacroArgument, MacroCall };
+import compiler::utils::{ Keyword };
 import std::collections::str::{ Str };
 import std::core::hash::{ Hash };
 
@@ -49,7 +50,9 @@ implement struct HirLowering {
                 this.answers.refused(this.node(directive.id));
                 continue;
             }
-            directives.push(Directive::of(directive));
+            mut known: Directive = Directive::of(directive);
+            if (directive.used != null) { known.name = Keyword::new(directive.shown(this.intern, this.pass())); }
+            directives.push(known);
         }
         return directives;
     }
@@ -83,11 +86,34 @@ implement struct HirLowering {
 
     name_of(&this, attribute: DefId) -> SymbolStr { return this.defs.leaf_of(attribute).spelling(); }
 
+    /// The name of the attribute `written`, which a question asks for.
+    private attribute_asked(&this, written: DirectiveNode*) -> string {
+        const made: ExpressionNode* = written.made_name(this.pass());
+        const known: Option<&HirInsertedName> = if (made == null) { Option::None } else { this.environments.name_of(this.place.environment, made) };
+        return match (known) { Option::Some(named) => { this.intern.resolve(named.name) } Option::None => { written.shown(this.intern, this.pass()) } };
+    }
+
+    /// Whether the attribute `written`, which a question asks for, is the compiler's own.
+    asks_built_in(&this, written: DirectiveNode*) -> boolean {
+        return written.used == null || (ExpressionNode::insertion_of(written.used.name) != null && Directive::is_built_in(this.attribute_asked(written)));
+    }
+
+    /// What the attribute `written`, which a question asks for, names.
+    private attribute_answered(mut &this, written: DirectiveNode*) -> ResSlot {
+        const made: ExpressionNode* = written.made_name(this.pass());
+        if (made == null) { return this.attribute_named(written.used.name); }
+        const known: &HirInsertedName = match (this.environments.name_of(this.place.environment, made)) {
+            Option::Some(named) => { named }
+            Option::None        => { return ResSlot::Pending; }
+        };
+        return match (known.meant.answer) { Option::Some(found) => { ResSlot::Answered(found) } Option::None => { ResSlot::Pending } };
+    }
+
     /// The attribute `written` where an expression is: what a question asks for.
     lower_attribute_asked(mut &this, written: DirectiveNode*, origin: HirOrigin) -> HirExpressionId {
         const span: SourceSpan = written.span;
-        const name: string = written.directive_kind.as_string();
-        if (written.used == null) {
+        const name: string = this.attribute_asked(written);
+        if (this.asks_built_in(written)) {
             const known: [string] = Directive::built_in();
             for (mut i: i64 = 0; i < known.length(); i++) {
                 if (Str::new(known[i]) == Str::new(name)) { return this.add_expression(HirExpressionKind::Attribute(HirNamedAttribute::BuiltIn(i)), span, origin); }
@@ -95,7 +121,7 @@ implement struct HirLowering {
             this.fail("an attribute that nothing declares", span);
             return this.error_of([], span, origin);
         }
-        return match (this.attribute_named(written.used.name)) {
+        return match (this.attribute_answered(written)) {
             ResSlot::Answered(Res::Def(attribute)) => { this.add_expression(HirExpressionKind::Attribute(HirNamedAttribute::Declared(attribute)), span, origin) }
             _                                      => { this.error_of([], span, origin) }
         };
@@ -216,7 +242,7 @@ implement struct HirLowering {
         }
         const site: HirSite = HirSite {
             id: this.site_of(applied.written.id, applied.written.span),
-            macros: [HirCalledMacro { definition: used.macros[0].definition, parameters: parameters }],
+            macros: [HirCalledMacro { definition: used.macros[0].definition, item: Option::None, parameters: parameters }],
             on_value: Option::None, callee: this.here(applied.written.used.name.span), mark: SourceSpan::none(), type_arguments: [], values: values,
             target: Option::Some(this.written_on(applied.item, target, within, applied.written)),
         };
