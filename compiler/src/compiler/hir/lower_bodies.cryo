@@ -21,7 +21,7 @@ import compiler::ast::{
 import compiler::diag::{ Diagnostic, ErrorCode, SourceSpan };
 import compiler::hir::{
     BinaryOperator, HirArm, HirAssembly, HirAssemblyOperand, HirBlock, HirChange, HirChosenCode, HirExpression, HirExpressionId, HirExpressionKind,
-    HirFieldPattern, HirLiteral, HirLocalId, HirLocalKind, HirLoop, HirLoopId, HirLowering, HirMeaning, HirMethodCall, HirOrigin, HirPath, HirPattern,
+    HirFieldPattern, HirLiteral, HirLocalId, HirLocalKind, HirLoop, HirLoopId, HirLowering, HirMeaning, HirMethodCall, HirOrigin, HirItemsRun, HirPath, HirPattern,
     HirPatternId, HirPatternKind, HirPatternTest, HirPlace, HirPlacedEntries, HirRun, HirRunPlace, HirSegment, HirStatement, HirStatementId, HirStatementKind, HirTypeId, HirTypeKind,
     UnaryOperator,
 };
@@ -332,8 +332,8 @@ implement struct HirLowering {
                 into.push(this.loop_statement(HirLoop { id: id, body: body, next: next, is_ended: f.condition == null }, s.span, HirOrigin::While));
             }
             StmtKind::ForIn(n) => {
-                mut kept: [HirExpressionId] = [];
-                into.push(this.lower_for_in(s, n, &kept));
+                mut passes: HirItemsRun = HirItemsRun::none();
+                into.push(this.lower_for_in(s, n, &passes));
             }
         }
     }
@@ -438,15 +438,15 @@ implement struct HirLowering {
     }
 
     /// What goes through the items of `repeated` while compiling, as code that
-    /// runs then, with what it keeps for each of its names added to `kept`.
-    lower_items(mut &this, repeated: CompileTimeFor*, kept: mut &[HirExpressionId]) -> HirExpressionId {
+    /// runs then, with what that goes through and keeps of each item noted in `passes`.
+    lower_items(mut &this, repeated: CompileTimeFor*, passes: mut &HirItemsRun) -> HirExpressionId {
         const first_expression: u32 = this.nodes.expressions.next();
         const around: HirPlace = this.enter_run();
         this.place.environment = this.environments.open(Option::Some(around.environment));
         const header: ForInStmt* = repeated.header.as_for_in();
         const gone_through: HirStatementId = match (this.answers.name(this.node(header.next))) {
-            ResSlot::Answered(Res::Def(_)) => { this.lower_for_in(repeated.header, header, kept) }
-            _                              => { this.lower_by_position(repeated.header.span, header, kept) }
+            ResSlot::Answered(Res::Def(_)) => { this.lower_for_in(repeated.header, header, passes) }
+            _                              => { this.lower_by_position(repeated.header.span, header, passes) }
         };
         const called: HirExpressionId = this.block_of([gone_through], repeated.collection.span, HirOrigin::ForIn);
         this.place = around;
@@ -458,9 +458,10 @@ implement struct HirLowering {
     /// program with no `Iterator`, the same as a loop that counts:
     ///
     ///     { let row = c; let mut at: i64 = 0; loop L next at += 1 if (at < count of row) { let x = row[at]; body } else break L }
-    private lower_by_position(mut &this, span: SourceSpan, n: ForInStmt*, kept: mut &[HirExpressionId]) -> HirStatementId {
+    private lower_by_position(mut &this, span: SourceSpan, n: ForInStmt*, passes: mut &HirItemsRun) -> HirStatementId {
         const origin: HirOrigin = HirOrigin::While;
         const collection: HirExpressionId = this.lower_expression(n.collection);
+        passes.collection = collection;
         const row: HirLocalId = this.declare(this.answers.binding(this.node(n.iterator)), n.iterator_name, HirLocalKind::Generated, false, span, SourceSpan::none());
         const held: HirStatementId = this.bound_to(row, Option::None, collection, span);
         const position: HirLocalId = this.declare(SymbolID::invalid(), this.intern.intern("position"), HirLocalKind::Generated, true, span, SourceSpan::none());
@@ -477,7 +478,7 @@ implement struct HirLowering {
         const element: HirExpressionId = this.add_expression(HirExpressionKind::Index(from, at), span, origin);
         const item: HirLocalId = this.declare_item(n);
         const taken: HirStatementId = this.bound_to(item, Option::None, element, n.binding_span);
-        const pass: HirExpressionId = this.block_of([taken, this.statement_of(this.lower_pass(id, n, item, kept), span, origin)], span, origin);
+        const pass: HirExpressionId = this.block_of([taken, this.statement_of(this.lower_pass(id, n, item, passes), span, origin)], span, origin);
         const leave: HirExpressionId = this.add_expression(HirExpressionKind::Break(Option::Some(id)), span, origin);
         const chosen: HirExpressionId = this.add_expression(HirExpressionKind::If(is_within, pass, Option::Some(leave)), span, origin);
         const stepped: HirExpressionId = this.add_expression(HirExpressionKind::Local(position), span, origin);
@@ -504,18 +505,19 @@ implement struct HirLowering {
 
     /// What the loop `id` over `n` runs for the item that `item` holds: a tuple
     /// pattern takes it apart before the body, which reads the names it
-    /// binds.  A `#for` keeps what its names are, each added to `kept`.
-    private lower_pass(mut &this, id: HirLoopId, n: ForInStmt*, item: HirLocalId, kept: mut &[HirExpressionId]) -> HirExpressionId {
+    /// binds.  A `#for` keeps what its names are, each noted in `passes`.
+    private lower_pass(mut &this, id: HirLoopId, n: ForInStmt*, item: HirLocalId, passes: mut &HirItemsRun) -> HirExpressionId {
         const origin: HirOrigin = HirOrigin::ForIn;
         mut taken_apart: Option<HirStatementId> = Option::None;
         if (n.pattern != null) {
             const destructure: DestructureDecl* = DeclarationNode::destructure_of(n.pattern);
             const taken: HirPatternId = this.lower_destructure_pattern(destructure);
+            passes.pattern = Option::Some(taken);
             const value: HirExpressionId = this.add_expression(HirExpressionKind::Local(item), n.binding_span, origin);
             taken_apart = Option::Some(this.add_statement(
                 HirStatementKind::Let(taken, Option::None, Option::Some(value)), n.binding_span, origin));
         }
-        const body: HirExpressionId = if (n.body != null) { this.loop_body(id, n.body) } else { this.lower_kept(n, kept) };
+        const body: HirExpressionId = if (n.body != null) { this.loop_body(id, n.body) } else { this.lower_kept(n, passes) };
         const body_span: SourceSpan = if (n.body != null) { n.body.span } else { n.binding_span };
         return match (taken_apart) {
             Option::Some(statement) => {
@@ -527,25 +529,26 @@ implement struct HirLowering {
     }
 
     /// What gives the compiler what the names of `n` are in one pass.
-    private lower_kept(mut &this, n: ForInStmt*, kept: mut &[HirExpressionId]) -> HirExpressionId {
+    private lower_kept(mut &this, n: ForInStmt*, passes: mut &HirItemsRun) -> HirExpressionId {
         const names: [SymbolID] = this.names_of(n, this.pass());
         for (mut i: i64 = 0; i < names.length(); i++) {
             match (this.environments.meaning_of(this.place.environment, names[i])) {
-                Option::Some(HirMeaning::Local(local, _)) => { kept.push(this.add_expression(HirExpressionKind::Local(local), n.binding_span, HirOrigin::ForIn)); }
+                Option::Some(HirMeaning::Local(local, _)) => { passes.kept.push(this.add_expression(HirExpressionKind::Local(local), n.binding_span, HirOrigin::ForIn)); }
                 _                                      => { this.fail("a name of a `#for` that nothing declares", n.binding_span); }
             }
         }
-        return this.block_of([this.statement_of(this.add_expression(HirExpressionKind::Keep(kept.clone()), n.binding_span, HirOrigin::ForIn), n.binding_span, HirOrigin::ForIn)],
+        return this.block_of([this.statement_of(this.add_expression(HirExpressionKind::Keep(passes.kept.clone()), n.binding_span, HirOrigin::ForIn), n.binding_span, HirOrigin::ForIn)],
             n.binding_span, HirOrigin::ForIn);
     }
 
     /// The loop that `s`, `n`, is; a `#for`, which has no body, adds what it
     /// keeps in a pass to `kept`.
-    lower_for_in(mut &this, s: Stmt*, n: ForInStmt*, kept: mut &[HirExpressionId]) -> HirStatementId {
+    lower_for_in(mut &this, s: Stmt*, n: ForInStmt*, passes: mut &HirItemsRun) -> HirStatementId {
         const span: SourceSpan = s.span;
         const origin: HirOrigin = HirOrigin::ForIn;
         const option: ResSlot = this.answers.name(this.node(s.id));
         const collection: HirExpressionId = this.lower_expression(n.collection);
+        passes.collection = collection;
         const iterator: HirLocalId = this.declare(this.answers.binding(this.node(n.iterator)), n.iterator_name,
             HirLocalKind::Generated, true, span, SourceSpan::none());
         const iterator_pattern: HirPatternId = this.add_pattern(HirPatternKind::Binding(iterator), span, origin);
@@ -569,7 +572,7 @@ implement struct HirLowering {
         const item_pattern: HirPatternId = this.add_pattern(HirPatternKind::Binding(item), n.binding_span, origin);
         const some: HirPatternId = this.option_variant(option, LangItem::OptionSome, [item_pattern], n.binding_span, origin);
 
-        const body: HirExpressionId = this.lower_pass(id, n, item, kept);
+        const body: HirExpressionId = this.lower_pass(id, n, item, passes);
         const leave: HirExpressionId = this.add_expression(HirExpressionKind::Break(Option::Some(id)), span, origin);
         const none: HirPatternId = this.option_variant(option, LangItem::OptionNone, [], span, origin);
         const arms: [HirArm] = [

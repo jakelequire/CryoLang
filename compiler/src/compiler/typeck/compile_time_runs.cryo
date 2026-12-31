@@ -5,12 +5,12 @@
 
 namespace compiler::typeck::compile_time_runs;
 
-import compiler::ast::{ CodeKind, ListKind, ReportedAs, RunExpr };
+import compiler::ast::{ CodeKind, ListKind, LiteralKind, ReportedAs, RunExpr };
 import compiler::declarations::{ ItemScope };
 import compiler::diag::{ Diagnostic, DiagnosticSnapshot, ErrorCode, SourceSpan, Suggestion };
 import compiler::hir::{
-    HirArrayLength, HirCapturedId, HirChoiceId, HirExpressionId, HirExpressionKind, HirGivenCode, HirItemKind, HirOwner, HirProgram, HirReport, HirRun, HirStanding, HirTypeId, HirTypeKind,
-    OwnerId,
+    BinaryOperator, HirArray, HirArrayLength, HirCapturedId, HirChoiceId, HirExpressionId, HirExpressionKind, HirGivenCode, HirItemKind, HirLocalId, HirOwner, HirItemsRun, HirPatternId, HirPatternKind, HirProgram,
+    HirReport, HirRun, HirStanding, HirTypeId, HirTypeKind, OwnerId, UnaryOperator,
 };
 import compiler::names::{ DefId, LangItem, SymbolStr };
 import compiler::resolver::{ InsertedAs, NamedPiece };
@@ -411,6 +411,7 @@ implement struct BodyChecker {
 
     /// Have `runner` run `called`.
     private run_here(mut &this, runner: virtual mut &CompileTimeRunner, called: HirExpressionId, span: SourceSpan) -> CompileTimeAnswer<StaticData> {
+        match (this.plain_value(called)) { Option::Some(plain) => { return CompileTimeAnswer::Given(plain); } Option::None => { } }
         const around: AroundRun = this.begin_run(called, span);
         const given: CompileTimeAnswer<StaticData> = runner.run(&this.results, called, span);
         this.end_run(around);
@@ -436,6 +437,110 @@ implement struct BodyChecker {
         }
         const constant: ConstantValue = this.constants().of_literals().fold(this.owner, value)?;
         return if (constant.overflow.is_some()) { Option::None } else { Option::Some(StaticData::Integer(constant.value)) };
+    }
+
+    /// What `value`, which is checked, is where nothing has to run for it: a name of a
+    /// `#for`, a type, a literal, or a cast to an integer type or a comparison of integers
+    /// that are such.  None for anything else, and for what a run would refuse.
+    private plain_value(mut &this, value: HirExpressionId) -> Option<StaticData> {
+        const named: Option<StaticData> = this.type_written_as(value);
+        if (named.is_some()) { return named; }
+        return match (&this.owner.expression(value).kind) {
+            HirExpressionKind::Literal(literal) if (literal.kind == LiteralKind::String) => { StaticData::address_of_literal(literal.kind, literal.text, literal.byte_length) }
+            HirExpressionKind::Binary(operator, left, right)                             => { this.plain_comparison(operator, left, right) }
+            _                                                                            => { Option::Some(StaticData::Integer(this.plain_integer(value)?)) }
+        };
+    }
+
+    /// The integer, truth or character that `value` is, as by `plain_value`.
+    private plain_integer(mut &this, value: HirExpressionId) -> Option<FoldedInteger> {
+        match (this.kept_value(value)) {
+            Option::Some(kept) => { return match (kept.value) { CompileTimeValue::Integer(number) => { Option::Some(number) } _ => { Option::None } }; }
+            Option::None       => { }
+        }
+        const held: TypeRef = this.results.type_of(value);
+        const written: HirExpressionId = match (&this.owner.expression(value).kind) {
+            HirExpressionKind::Cast(from, _) if (this.is_integer(held) && this.is_integer(this.results.type_of(from))) => {
+                return this.plain_integer(from)?.wrapped_to(this.ctx.type_arena.resolve_display_name(held));
+            }
+            HirExpressionKind::Unary(UnaryOperator::Negate, operand) => { operand }
+            _                                                        => { value }
+        };
+        match (&this.owner.expression(written).kind) { HirExpressionKind::Literal(_) => { } _ => { return Option::None; } }
+        const constant: ConstantValue = this.constants().of_literals().fold(this.owner, value)?;
+        // One that its type does not hold is for the run to refuse.
+        const fits: boolean = constant.overflow.is_none() && constant.value.wrapped_to(this.ctx.type_arena.resolve_display_name(held))? == constant.value;
+        return if (fits) { Option::Some(constant.value) } else { Option::None };
+    }
+
+    private is_integer(&this, held: TypeRef) -> boolean { return this.ctx.type_arena.kind_of(held) == TypeKind::Int; }
+
+    /// Whether `left` compares to `right` as `operator` says, as by `plain_value`.
+    private plain_comparison(mut &this, operator: BinaryOperator, left: HirExpressionId, right: HirExpressionId) -> Option<StaticData> {
+        const held: TypeRef = this.results.type_of(left);
+        // What compares two values of any other type is code.
+        if (!this.is_integer(held) || this.results.type_of(right) != held) { return Option::None; }
+        const is_met: boolean = match (operator) {
+            BinaryOperator::Equal        => { this.plain_integer(left)? == this.plain_integer(right)? }
+            BinaryOperator::NotEqual     => { this.plain_integer(left)? != this.plain_integer(right)? }
+            BinaryOperator::Less         => { this.plain_integer(left)? < this.plain_integer(right)? }
+            BinaryOperator::LessEqual    => { this.plain_integer(left)? <= this.plain_integer(right)? }
+            BinaryOperator::Greater      => { this.plain_integer(left)? > this.plain_integer(right)? }
+            BinaryOperator::GreaterEqual => { this.plain_integer(left)? >= this.plain_integer(right)? }
+            // What an operation gives may be past what its type holds, which a run refuses.
+            _                            => { return Option::None; }
+        };
+        return Option::Some(StaticData::Integer(FoldedInteger::truth(is_met)));
+    }
+
+    /// What each name of the `#for` whose passes are `made` is in each pass, where the
+    /// list is written out and all in it is plain: no code of the program is asked.
+    private passes_written_as(mut &this, made: &HirItemsRun) -> Option<[[StaticData]]> {
+        const elements: &[HirExpressionId] = match (&this.owner.expression(made.collection).kind) {
+            HirExpressionKind::Array(HirArray::Elements(written)) => { &written }
+            _                                                     => { return Option::None; }
+        };
+        mut passes: [[StaticData]] = [];
+        for (element in elements.iter()) {
+            mut taken: [(HirLocalId, HirExpressionId)] = [];
+            match (made.pattern) {
+                Option::Some(pattern) => { if (!this.takes_apart(pattern, element, &taken)) { return Option::None; } }
+                Option::None          => { }
+            }
+            mut pass: [StaticData] = [];
+            for (kept in made.kept.iter()) {
+                const part: HirExpressionId = match (made.pattern) {
+                    Option::Some(_) => {
+                        const local: HirLocalId = match (&this.owner.expression(kept).kind) { HirExpressionKind::Local(named) => { named } _ => { return Option::None; } };
+                        taken.iter().find((each: &(HirLocalId, HirExpressionId)) -> boolean { return each.0 == local; })?.1
+                    }
+                    Option::None    => { element }
+                };
+                if (this.results.type_used(part) != this.results.type_of(kept)) { return Option::None; }
+                pass.push(this.plain_value(part)?);
+            }
+            passes.push(pass);
+        }
+        return Option::Some(passes);
+    }
+
+    /// Note in `taken` which part of `value` each name of `pattern` holds; whether the
+    /// value is written as the tuples that `pattern` takes apart.
+    private takes_apart(&this, pattern: HirPatternId, value: HirExpressionId, taken: mut &[(HirLocalId, HirExpressionId)]) -> boolean {
+        return match (&this.owner.pattern(pattern).kind) {
+            HirPatternKind::Binding(local) => {
+                taken.push((local, value));
+                true
+            }
+            HirPatternKind::Tuple(names)   => {
+                match (&this.owner.expression(value).kind) {
+                    HirExpressionKind::Tuple(parts) => { (0..names.length()).all((i: i64) -> boolean { return this.takes_apart(names[i], parts[i], taken); }) }
+                    _                               => { false }
+                }
+            }
+            // What no name holds may be code that has to run all the same.
+            _                              => { false }
+        };
     }
 
     /// The type that `value` names where it is written, or where a macro's call gives it.
@@ -667,9 +772,9 @@ implement struct BodyChecker {
     }
 
     /// Check `items`, which goes through the items of a `#for`, and run it: the
-    /// passes it has, what each of `kept` was in each recorded.  None where it
-    /// is refused, or nothing runs in this build.
-    passes_of(mut &this, items: HirExpressionId, kept: &[HirExpressionId]) -> Option<KnownPasses> {
+    /// passes it has, which are `made` of what each name was in each, recorded.  None
+    /// where it is refused, or nothing runs in this build.
+    passes_of(mut &this, items: HirExpressionId, made: &HirItemsRun) -> Option<KnownPasses> {
         const run: &HirRun = this.owner.run_at(items)?;
         const called: HirExpressionId = run.called;
         const span: SourceSpan = this.owner.expression(items).span;
@@ -678,7 +783,11 @@ implement struct BodyChecker {
         if (code.given.is_valid() && this.stops_at_no_end(run, span)) { return Option::None; }
         const runner: virtual mut &CompileTimeRunner = code.runner?;
         const around: AroundRun = this.begin_run(called, span);
-        const each: CompileTimeAnswer<[[StaticData]]> = runner.passes(&this.results, called, kept, span);
+        const kept: &[HirExpressionId] = &made.kept;
+        const each: CompileTimeAnswer<[[StaticData]]> = match (this.passes_written_as(made)) {
+            Option::Some(written) => { CompileTimeAnswer::Given(written) }
+            Option::None          => { runner.passes(&this.results, called, kept, span) }
+        };
         this.end_run(around);
         return match (each) {
             CompileTimeAnswer::Given(passes) => {
