@@ -292,7 +292,9 @@ which refuses it.
 of their own, where a call writes its arguments where the called body reads
 them, so a call the program makes takes nothing of the host's stack. Only a
 call that no instruction makes does: C's calls back, the first value of a
-global, a thread's start, a signal's function.
+global, a thread's start, a signal's function. A thread takes 1 GB of
+addresses for that stack. On Linux it is given memory only as such calls nest,
+so the host does not count all of it as in use (`deep_thread.cryo`).
 
 Before `main` the library is told of the program's arguments - its own name,
 the path of its source, and those given after `--` - and of the environment
