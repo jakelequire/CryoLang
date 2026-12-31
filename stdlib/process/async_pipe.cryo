@@ -1,0 +1,270 @@
+///! The pipes of a child process, for a task: what the child prints is awaited,
+///! and what it reads is written without a worker of the executor waiting for it.
+///!
+///!     mut child: Child = command.spawn()?;
+///!     mut printed: AsyncChildStdout = AsyncChildStdout::from(child.stdout.take().unwrap());
+///!     const first: Array<u8> = (await printed.read_some(4096))?;
+///!
+///! Where the system tells when a pipe is ready, a task waits on the executor's
+///! reactor and holds no thread. Windows does not tell it of a pipe, so a thread of
+///! the blocking pool waits there for each pipe that is being read or written.
+///! Either way giving up a wait loses nothing: what the child printed is there for
+///! the next read.
+
+namespace std::process::async_pipe;
+
+import std::core::result::{ Result };
+import std::core::convert::{ From };
+import std::core::drop::{ Drop };
+import std::core::mem;
+import std::collections::array::{ Array };
+import std::ffi::libc;
+import std::fs::async_file::{ AsyncFile };
+import std::future::poll::{ Poll };
+import std::future::reactor::{ INTEREST_READ, INTEREST_WRITE, Parked, Reactor };
+import std::future::traits::{ Future };
+import std::future::waker::{ Context };
+import std::io::error::{ IoError, IoErrorKind };
+import std::io::file_descriptor;
+import std::io::traits::{ AsyncTransport, Transfer };
+import std::process::child::{ ChildStderr, ChildStdin, ChildStdout };
+
+/// How many bytes `read_to_end` asks for at a time.
+private const READ_CHUNK: i64 = 65536;
+
+/// This process's end of a pipe, which it closes when it is dropped.
+![target(unix)]
+internal type struct AsyncPipe {
+    private fd: i32;
+
+    /// Take over the pipe end `file_descriptor`; one of -1 is no pipe, and gives
+    /// nothing to read.
+    internal static over(file_descriptor: i32) -> AsyncPipe {
+        // Best effort: a descriptor that refuses the mode still works, and holds
+        // the worker while it waits.
+        if (file_descriptor >= 0) { mem::drop(file_descriptor::set_nonblocking(file_descriptor, true)); }
+        return AsyncPipe { fd: file_descriptor };
+    }
+
+    /// Read into `buffer` once; zero bytes mean that every writer has closed the
+    /// pipe.
+    internal async read_into(mut &this, buffer: Array<u8>) -> Transfer {
+        return await PipeTransfer { parked: Parked::nowhere(), fd: this.fd, is_write: false, bytes: buffer };
+    }
+
+    /// Write from `buffer` once, as much as the pipe takes.
+    internal async write_from(mut &this, buffer: Array<u8>) -> Transfer {
+        return await PipeTransfer { parked: Parked::nowhere(), fd: this.fd, is_write: true, bytes: buffer };
+    }
+}
+/// This process's end of a pipe, which it closes when it is dropped.
+![target(windows)]
+internal type struct AsyncPipe {
+    private file: AsyncFile;
+
+    /// Take over the pipe end `file_descriptor`; one of -1 is no pipe.
+    internal static over(file_descriptor: i32) -> AsyncPipe {
+        return AsyncPipe { file: AsyncFile::from_pipe(file_descriptor) };
+    }
+
+    /// Read into `buffer` once; zero bytes mean that every writer has closed the
+    /// pipe.
+    internal async read_into(mut &this, buffer: Array<u8>) -> Transfer { return await this.file.read_into(buffer); }
+
+    /// Write from `buffer` once, as much as the pipe takes.
+    internal async write_from(mut &this, buffer: Array<u8>) -> Transfer { return await this.file.write_from(buffer); }
+}
+
+![target(unix)]
+implement trait Drop for struct AsyncPipe {
+    drop(mut &this) -> void {
+        if (this.fd >= 0) { file_descriptor::close_file_descriptor(this.fd); }
+        this.fd = -1;
+    }
+}
+
+implement struct AsyncPipe {
+    /// Read what the pipe has, at most `limit` bytes.
+    internal async read_some(mut &this, limit: i64) -> Result<Array<u8>, IoError> {
+        mut buffer: Array<u8> = Array::<u8>::new();
+        buffer.resize(limit, 0);
+        mut transfer: Transfer = await this.read_into(buffer);
+        const bytes: Array<u8> = transfer.take_buffer();
+        transfer.outcome()?;
+        return Result::Ok(bytes);
+    }
+
+    /// Read until every writer has closed the pipe, keeping the first `keep`
+    /// bytes, or all of them for a negative `keep`. The rest is read and thrown
+    /// away, so the writer never waits for a full pipe and the reader never holds
+    /// more than `keep`.
+    internal async read_to_end(mut &this, keep: i64) -> Result<Array<u8>, IoError> {
+        mut found: Array<u8> = Array::<u8>::new();
+        mut buffer: Array<u8> = Array::<u8>::new();
+        loop {
+            buffer.resize(READ_CHUNK, 0);
+            mut transfer: Transfer = await this.read_into(buffer);
+            buffer = transfer.take_buffer();
+            const count: i64 = transfer.outcome()?;
+            if (count == 0) { return Result::Ok(found); }
+            const kept: i64 = if (keep < 0) { count } else { (keep - found.length()).clamp(0, count) };
+            found.try_append(buffer.as_slice().subslice(0, kept))?;
+        }
+    }
+
+    /// Write every byte of `bytes`.
+    internal async write_all(mut &this, bytes: Array<u8>) -> Result<(), IoError> {
+        mut pending: Array<u8> = bytes;
+        while (!pending.is_empty()) {
+            mut transfer: Transfer = await this.write_from(pending);
+            const offered: Array<u8> = transfer.take_buffer();
+            const written: i64 = transfer.outcome()?;
+            if (written == 0) { return Result::Err(IoError::new(IoErrorKind::WriteZero, 0)); }
+            pending = Array::<u8>::new();
+            pending.append(offered.as_slice().subslice(written, offered.length()));
+        }
+        return Result::Ok(());
+    }
+}
+
+/// One read or write of a pipe the system tells the readiness of. It owns the
+/// buffer until it is over; the descriptor stays with the pipe, so giving this up
+/// takes nothing from it.
+![target(unix)]
+private type struct PipeTransfer {
+    parked:   Parked;
+    fd:       i32;
+    is_write: boolean;
+    bytes:    Array<u8>;
+
+    /// Read or write once: as much as the pipe takes or gives now.
+    private attempt(mut &this) -> Result<i64, IoError> {
+        if (this.is_write) { return file_descriptor::write_pipe(this.fd, this.bytes.as_slice()); }
+        return if (this.fd < 0) { Result::Ok(0) } else { file_descriptor::read_file_descriptor(this.fd, this.bytes.as_mutable_slice()) };
+    }
+
+    /// Wait on this thread until the pipe is ready, for a poll that no executor
+    /// makes: there is no reactor to wait on.
+    private wait_here(&this) -> void {
+        mut slot: libc::pollfd = libc::pollfd { fd: this.fd, events: if (this.is_write) { libc::POLLOUT } else { libc::POLLIN }, revents: 0 };
+        libc::poll(&slot, 1, -1);
+    }
+}
+
+![target(unix)]
+implement trait Future for struct PipeTransfer {
+    type Output = Transfer;
+
+    poll(mut &this, context: Context*) -> Poll<Transfer> {
+        loop {
+            const outcome: Result<i64, IoError> = this.attempt();
+            const waits: boolean = match (&outcome) { Result::Err(error) => { error.kind == IoErrorKind::WouldBlock } Result::Ok(_) => { false } };
+            if (!waits) {
+                this.parked.release();
+                if (!this.is_write) { this.bytes.truncate(match (&outcome) { Result::Ok(count) => { count } Result::Err(_) => { 0 } }); }
+                return Poll::Ready(Transfer { buf: mem::replace(&this.bytes, Array::<u8>::new()), result: outcome });
+            }
+            if (Reactor::current() == null) { this.wait_here(); continue; }
+            // Armed after the attempt that found nothing: what came in between is
+            // still reported, since the reactor reports a state and not a change.
+            this.parked.wait_for(this.fd, if (this.is_write) { INTEREST_WRITE } else { INTEREST_READ }, context);
+            return Poll::Pending;
+        }
+    }
+}
+
+/// The pipe a child reads its standard input from, written by a task. Made from
+/// the child's own: `AsyncChildStdin::from(child.stdin.take().unwrap())`.
+/// Dropping it closes the pipe, which is the end of the child's input. A write
+/// after the child has closed its input, or ended, fails with `BrokenPipe`.
+public type struct AsyncChildStdin {
+    private pipe: AsyncPipe;
+
+    /// Write every byte of `bytes`, waiting while the pipe is full, as it is once
+    /// the child reads slower than this writes. The bytes are taken owned: a
+    /// borrowed slice could not be held across the wait.
+    public async write_all(mut &this, bytes: Array<u8>) -> Result<(), IoError> { return await this.pipe.write_all(bytes); }
+}
+
+/// What a child writes to its standard output, read by a task. Made from the
+/// child's own: `AsyncChildStdout::from(child.stdout.take().unwrap())`. For a
+/// child whose whole output is wanted, `Command.collect` reads both pipes and
+/// waits for its end.
+///
+/// `BufferedStream::of(printed)` reads ahead, to take the output apart by lines.
+public type struct AsyncChildStdout {
+    private pipe: AsyncPipe;
+
+    /// Read what the child has printed and nobody has read, at most `limit`
+    /// bytes, waiting until there is something. An empty array means that there
+    /// is no more: the child has closed its output, or ended.
+    public async read_some(mut &this, limit: i64) -> Result<Array<u8>, IoError> { return await this.pipe.read_some(limit); }
+
+    /// Read everything the child prints from here on, until it closes its output
+    /// or ends.
+    public async read_to_end(mut &this) -> Result<Array<u8>, IoError> { return await this.pipe.read_to_end(-1); }
+}
+
+/// What a child writes to its standard error, read by a task, as
+/// `AsyncChildStdout` reads its output. A child that writes much to both waits
+/// for a full pipe that nobody reads: read them together, with `Futures::join`.
+public type struct AsyncChildStderr {
+    private pipe: AsyncPipe;
+
+    /// Read what the child has written there and nobody has read, at most `limit`
+    /// bytes, waiting until there is something. An empty array means that there
+    /// is no more.
+    public async read_some(mut &this, limit: i64) -> Result<Array<u8>, IoError> { return await this.pipe.read_some(limit); }
+
+    /// Read everything the child writes there from here on, until it closes it or
+    /// ends.
+    public async read_to_end(mut &this) -> Result<Array<u8>, IoError> { return await this.pipe.read_to_end(-1); }
+}
+
+implement trait From<ChildStdin> for struct AsyncChildStdin {
+    static from(pipe: ChildStdin) -> AsyncChildStdin {
+        mut taken: ChildStdin = pipe;
+        return AsyncChildStdin { pipe: AsyncPipe::over(taken.into_descriptor()) };
+    }
+}
+
+implement trait From<ChildStdout> for struct AsyncChildStdout {
+    static from(pipe: ChildStdout) -> AsyncChildStdout {
+        mut taken: ChildStdout = pipe;
+        return AsyncChildStdout { pipe: AsyncPipe::over(taken.into_descriptor()) };
+    }
+}
+
+implement trait From<ChildStderr> for struct AsyncChildStderr {
+    static from(pipe: ChildStderr) -> AsyncChildStderr {
+        mut taken: ChildStderr = pipe;
+        return AsyncChildStderr { pipe: AsyncPipe::over(taken.into_descriptor()) };
+    }
+}
+
+/// The reading half alone: a write fails with `Unsupported`.
+implement trait AsyncTransport for struct AsyncChildStdout {
+    async read_into(mut &this, buffer: Array<u8>) -> Transfer { return await this.pipe.read_into(buffer); }
+
+    async write_from(mut &this, buffer: Array<u8>) -> Transfer {
+        return Transfer { buf: buffer, result: Result::Err(IoError::new(IoErrorKind::Unsupported, 0)) };
+    }
+}
+
+/// The reading half alone: a write fails with `Unsupported`.
+implement trait AsyncTransport for struct AsyncChildStderr {
+    async read_into(mut &this, buffer: Array<u8>) -> Transfer { return await this.pipe.read_into(buffer); }
+
+    async write_from(mut &this, buffer: Array<u8>) -> Transfer {
+        return Transfer { buf: buffer, result: Result::Err(IoError::new(IoErrorKind::Unsupported, 0)) };
+    }
+}
+
+/// The writing half alone: a read fails with `Unsupported`.
+implement trait AsyncTransport for struct AsyncChildStdin {
+    async read_into(mut &this, buffer: Array<u8>) -> Transfer {
+        return Transfer { buf: Array::<u8>::new(), result: Result::Err(IoError::new(IoErrorKind::Unsupported, 0)) };
+    }
+
+    async write_from(mut &this, buffer: Array<u8>) -> Transfer { return await this.pipe.write_from(buffer); }
+}

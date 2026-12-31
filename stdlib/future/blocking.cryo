@@ -62,6 +62,8 @@
 
 namespace std::future::blocking;
 
+import std::core::option::{ Option };
+import std::core::pointer;
 import std::core::result::{ Result };
 import std::core::pointer::{ NonNull };
 import std::core::drop;
@@ -72,7 +74,9 @@ import std::sync::mutex::{ Mutex, MutexGuard };
 import std::sync::condition_variable::{ ConditionVariable };
 import std::thread;
 import std::thread::{ JoinHandle as ThreadJoinHandle };
-import std::future::waker::{ Waker };
+import std::future::poll::{ Poll };
+import std::future::traits::{ Future };
+import std::future::waker::{ Context, Waker };
 import std::core::mem;
 import std::core::intrinsics;
 
@@ -195,6 +199,163 @@ internal type struct BlockingJob {
         // exists — harmless only because it holds its own reference, never a
         // read of this block.
     }
+}
+
+
+/// Work that a thread of the pool does while the task that asked for it waits.
+/// What it needs and what it finds are its own fields, so whoever handed it in
+/// gets both back with it.
+internal type trait BlockingWork {
+    /// Do the work, on a thread of the pool.
+    run(mut &this) -> void;
+
+    /// End what `run` waits for, where the system can: nobody wants its result
+    /// any more. It is called on another thread, before `run`, during it or after
+    /// it, so it may read only what `run` leaves alone.
+    interrupt(&this) -> void { }
+}
+
+/// The block that work handed to the pool lives in. The job header is first,
+/// since the pool reaches the block through it. The work is written once the
+/// block exists and is gone from it once `is_taken` says so.
+private type struct OffloadedBlock<W> {
+    private job:      BlockingJob;
+    private work:     W;
+    private is_taken: boolean;
+}
+
+/// `run_fn` for an `OffloadedBlock`: do the work where it lies. The pool
+/// publishes the job's status under its lock after this returns, which orders
+/// every write here before the reads of the side that waited. A vtable entry, so
+/// a free function.
+private function offloaded_run<W>(pointer: mut u8*) -> void
+where W: BlockingWork {
+    const block: mut OffloadedBlock<W>* = pointer as mut OffloadedBlock<W>*;
+    block.work.run();
+}
+
+/// `drop_fn` for an `OffloadedBlock`: release the work unless it was taken, and
+/// free the block. Runs on whichever side lets go of the block last. A vtable
+/// entry, so a free function.
+private function offloaded_free<W>(pointer: mut u8*) -> void {
+    const block: mut OffloadedBlock<W>* = pointer as mut OffloadedBlock<W>*;
+    if (!block.is_taken) { pointer::drop_in_place::<W>(&block.work); }
+    mut alloc: GlobalAllocator = GlobalAllocator::new();
+    alloc.deallocate(NonNull::new(pointer), Layout::of::<OffloadedBlock<W>>());
+}
+
+/// Work handed to the pool, held until it is done and taken back.
+///
+/// Waiting for it and owning it are apart: `finished` gives a future that only
+/// waits, so a task that gives up the wait leaves the work here, and what it
+/// found can still be taken later. Dropping this gives up the work itself:
+/// it is asked to stop where it can, and a thread still in it releases it.
+///
+/// Where no pool can take the work - the thread is no executor's worker, the pool
+/// is shutting down or could not create a thread - `start` does it at once,
+/// slowly, but to an answer rather than a wait nothing ends.
+internal type struct Offloaded<W> {
+    private block: mut OffloadedBlock<W>*;   // null once the work was taken
+
+internal:
+    /// Hand `work` to the pool of the executor that polls this thread.
+    static start(work: W) -> Offloaded<W>
+    where W: BlockingWork {
+        mut alloc: GlobalAllocator = GlobalAllocator::new();
+        const block: mut OffloadedBlock<W>* = match (alloc.allocate(Layout::of::<OffloadedBlock<W>>())) {
+            Result::Ok(raw) => { raw.cast::<OffloadedBlock<W>>().as_pointer() }
+            Result::Err(_)  => { panic("Offloaded::start: allocation failed", intrinsics::location()) }
+        };
+        BlockingJob::initialize(&block.job, offloaded_run::<W>, offloaded_free::<W>);
+        // The slot holds nothing yet, so the store releases nothing.
+        pointer::write(&block.work, work);
+        block.is_taken = false;
+        const pool: mut BlockingPool* = BlockingPool::current();
+        if (pool == null || !pool.submit(&block.job)) {
+            block.work.run();
+            block.job.status.store(JOB_DONE, MemoryOrder::Release);
+        }
+        return Offloaded::<W> { block: block };
+    }
+
+    /// Whether the work is over: done, or never to be, since the pool stopped
+    /// before a thread reached it.
+    is_finished(&this) -> boolean {
+        return this.block.job.status.load(MemoryOrder::Acquire) != JOB_PENDING;
+    }
+
+    /// A future that is ready once the work is over.
+    finished(&this) -> OffloadedEnd {
+        this.block.job.retain();
+        return OffloadedEnd { job: &this.block.job };
+    }
+
+    /// The work back, with what it found. It must be over.
+    take(mut this) -> W
+    where W: BlockingWork {
+        if (!this.is_finished()) { panic("Offloaded.take: the work is still being done", intrinsics::location()); }
+        const slot: W* = &this.block.work;
+        mut work: W;
+        // `is_taken` makes the block leave the work alone, so this is its one
+        // owner.
+        unsafe { work = pointer::read(slot); }
+        this.block.is_taken = true;
+        return work;
+    }
+}
+
+implement<W> trait Drop for struct Offloaded<W>
+where W: BlockingWork {
+    drop(mut &this) -> void {
+        if (!this.is_finished()) { this.block.work.interrupt(); }
+        this.block.job.release();
+    }
+}
+
+/// The wait for work handed to the pool, which `Offloaded.finished` gives. It
+/// holds a reference of its own to the block, and dropping it gives up the wait
+/// alone.
+internal type struct OffloadedEnd {
+    private job: mut BlockingJob*;
+}
+
+implement trait Future for struct OffloadedEnd {
+    type Output = ();
+
+    poll(mut &this, context: Context*) -> Poll<()> {
+        // A pool that has stopped may be gone, lock and all, so work that is
+        // over is not armed: arming takes the pool's lock.
+        if (this.job.status.load(MemoryOrder::Acquire) != JOB_PENDING) { return Poll::Ready(()); }
+        return if (this.job.arm(context.waker()) == JOB_PENDING) { Poll::Pending } else { Poll::Ready(()) };
+    }
+}
+
+implement trait Drop for struct OffloadedEnd {
+    drop(mut &this) -> void { this.job.release(); }
+}
+
+/// A call that takes nothing, as work for the pool.
+private type struct OffloadedCall<F, O> {
+    private call:   Option<F>;   // until it is made
+    private output: Option<O>;
+}
+
+implement<F, O> trait BlockingWork for struct OffloadedCall<F, O>
+where F: () -> O {
+    run(mut &this) -> void {
+        const call: F = this.call.take().unwrap();
+        this.output = Option::Some(call());
+    }
+}
+
+/// What `call` returns, made on a thread of the pool; none where the pool
+/// stopped before a thread reached it.
+internal async function offload<F, O>(call: F) -> Option<O>
+where F: () -> O {
+    mut offloaded: Offloaded<OffloadedCall<F, O>> = Offloaded::start(OffloadedCall::<F, O> { call: Option::Some(call), output: Option::None });
+    await offloaded.finished();
+    mut done: OffloadedCall<F, O> = offloaded.take();
+    return done.output.take();
 }
 
 

@@ -1,0 +1,423 @@
+///! AsyncFile: an open file whose reads and writes a task awaits.
+///!
+///!     mut file: AsyncFile = (await AsyncFile::open("notes.txt"))?;
+///!     const first: Array<u8> = (await file.read_some(4096))?;
+///!     const text: String = (await AsyncFile::read_text("config.toml"))?;
+///!
+///! A system says of a file that it is always ready, however long the disk takes,
+///! so a read cannot be waited for the way one of a socket is. Each operation
+///! is done by a thread of the executor's blocking pool instead, and the task that
+///! awaits it leaves its worker free for the others.
+///!
+///! That handover costs more than a small read of a file the system has in
+///! memory: read or write some kilobytes at once, or do the whole job in one call
+///! (`read_text`, `write_bytes`). `BufferedStream::of(file)` reads ahead, for a
+///! file that is taken apart by lines or by fields. Outside an executor's worker
+///! there is no pool, and the operation is done on the thread that polls it.
+
+namespace std::fs::async_file;
+
+import std::core::option::{ Option };
+import std::core::result::{ Result };
+import std::core::convert::{ From };
+import std::core::atomic::{ Atomic, MemoryOrder };
+import std::core::mem;
+import std::core::slice::{ Slice };
+import std::collections::array::{ Array };
+import std::collections::string::{ String };
+import std::fs::file::{ File, OpenOptions };
+import std::fs::metadata::{ Metadata };
+import std::fs::path::{ Path, PathBuf };
+import std::future::blocking;
+import std::future::blocking::{ BlockingWork, Offloaded };
+import std::io::error::{ IoError, IoErrorKind };
+import std::io::file_descriptor;
+import std::io::traits::{ AsyncTransport, Read, Seek, SeekFrom, Transfer, Write };
+
+/// How many bytes `read_to_end` asks for at a time.
+private const READ_CHUNK: i64 = 65536;
+
+/// What a thread of the pool is to do with a file.
+private type enum FileRequest {
+    /// Read once, at most as many bytes as the buffer has.
+    Read;
+    /// Write every byte of the buffer.
+    Write;
+    /// Go to a place, and say where that is.
+    Seek(SeekFrom);
+    /// Cut or extend the file to this many bytes.
+    SetLength(i64);
+    /// Put what was written on the storage device.
+    Synchronize;
+    /// Read what the file is.
+    ReadMetadata;
+}
+
+/// One operation of a file, as work for the pool: it holds the file and the
+/// buffer until the operation is over.
+private type struct FileWork {
+    file:     Option<File>;
+    /// The file's own descriptor, which `interrupt` reads.
+    fd:       i32;
+    /// Whether it is a pipe, whose reads may never end.
+    is_pipe:  boolean;
+    /// Whether nobody wants the result any more.
+    unwanted: Atomic<boolean>;
+    request:  FileRequest;
+    bytes:    Array<u8>;
+    /// How many bytes were read or written, or where the file is now.
+    count:    Result<i64, IoError>;
+    /// Why a write stopped after some of its bytes.
+    stopped:  Option<IoError>;
+    metadata: Option<Metadata>;
+
+    /// Write the buffer until all of it is written or a write fails.
+    private write_all(mut &this, file: mut &File) -> Result<i64, IoError> {
+        mut written: i64 = 0;
+        while (written < this.bytes.length()) {
+            const failure: IoError = match (this.write_some(file, this.bytes.as_slice().subslice(written, this.bytes.length()))) {
+                Result::Ok(count) if (count > 0) => { written += count; continue; }
+                Result::Ok(_)                    => { IoError::new(IoErrorKind::WriteZero, 0) }
+                Result::Err(error)               => { error }
+            };
+            if (written == 0) { return Result::Err(failure); }
+            this.stopped = Option::Some(failure);
+            break;
+        }
+        return Result::Ok(written);
+    }
+
+    private write_some(&this, file: mut &File, bytes: &Slice<u8>) -> Result<i64, IoError> {
+        return if (this.is_pipe) { file_descriptor::write_pipe(this.fd, bytes) } else { file.write_some(bytes) };
+    }
+
+    /// Read what there is, at most as many bytes as the buffer has.
+    private read_some(mut &this, file: mut &File) -> Result<i64, IoError> {
+        if (this.unwanted.load(MemoryOrder::Acquire)) { return Result::Err(IoError::new(IoErrorKind::Interrupted, 0)); }
+        if (this.fd < 0) { return Result::Ok(0); }
+        return file.read(this.bytes.as_mutable_slice());
+    }
+}
+
+implement trait BlockingWork for struct FileWork {
+    run(mut &this) -> void {
+        mut file: File = this.file.take().unwrap();
+        this.count = match (this.request) {
+            FileRequest::Read              => { this.read_some(&file) }
+            FileRequest::Write             => { this.write_all(&file) }
+            FileRequest::Seek(from)        => { file.seek(from) }
+            FileRequest::SetLength(length) => { file.set_length(length).map((_done: ()) => 0i64) }
+            FileRequest::Synchronize       => { file.synchronize_all().map((_done: ()) => 0i64) }
+            FileRequest::ReadMetadata      => {
+                match (file.metadata()) {
+                    Result::Ok(found)  => { this.metadata = Option::Some(found); Result::Ok(0) }
+                    Result::Err(error) => { Result::Err(error) }
+                }
+            }
+        };
+        this.file = Option::Some(file);
+    }
+
+    /// A read of a pipe waits for as long as its writer likes, so one that nobody
+    /// wants is ended. What was written is still written to its end.
+    interrupt(&this) -> void {
+        if (!this.is_pipe) { return; }
+        match (this.request) {
+            FileRequest::Read => {
+                this.unwanted.store(true, MemoryOrder::Release);
+                file_descriptor::end_reads(this.fd);
+            }
+            _                 => { }
+        }
+    }
+}
+
+/// An open file whose operations are awaited, closed when it is dropped.
+/// `open`, `create` and `open_with` open one as `File`'s do, and
+/// `AsyncFile::from(file)` takes over a `File`. Beside one read or write at a
+/// time, a whole file is read or written by one call, as with `File`.
+///
+/// Giving up an operation, as `Futures::timeout` does, gives up the wait: the
+/// system finishes what it began, and the file stays open. The next operation
+/// waits for it first. Nothing that was read is lost, since the next read gives
+/// it, and a write that failed unseen is reported by the next write or
+/// `synchronize_all`.
+///
+/// ```cryo
+/// import std::collections::array::{ Array };
+/// import std::fs::{ AsyncFile };
+/// import std::future::executor::{ Executor };
+/// import std::io::error::{ IoError };
+///
+/// async function size_of_first_part(path: Str) -> Result<i64, IoError> {
+///     mut file: AsyncFile = (await AsyncFile::open(path))?;
+///     const bytes: Array<u8> = (await file.read_some(4096))?;
+///     return Result::Ok(bytes.length());
+/// }
+///
+/// mut executor: Executor = Executor::new();
+/// match (executor.block_on(size_of_first_part("notes.txt"))) {
+///     Result::Ok(size)   => { println(f"{size} bytes"); }
+///     Result::Err(error) => { println(f"{error}"); }
+/// }
+/// ```
+public type struct AsyncFile {
+    // None while a thread works on it.
+    private file:    Option<File>;
+    private fd:      i32;
+    private is_pipe: boolean;
+    // An operation begun and not yet taken back: the one awaited now, or one
+    // that was given up.
+    private begun:   Option<Offloaded<FileWork>>;
+    // What a read that was given up found, not given to anyone yet.
+    private unread:  Array<u8>;
+    // Why a write that was given up failed.
+    private failure: Option<IoError>;
+
+    /// Open `path` for reading. A failure names `path`.
+    public static async open(path: Path) -> Result<AsyncFile, IoError> {
+        mut options: OpenOptions = OpenOptions::new();
+        options = options.read(true);
+        return await AsyncFile::opened(PathBuf::from(path.as_str()), options);
+    }
+
+    /// Open `path` for writing, creating the file or emptying an existing one.
+    /// A failure names `path`.
+    public static async create(path: Path) -> Result<AsyncFile, IoError> {
+        mut options: OpenOptions = OpenOptions::new();
+        options = options.write(true).create(true).truncate(true);
+        return await AsyncFile::opened(PathBuf::from(path.as_str()), options);
+    }
+
+    /// Open `path` as `options` ask. A failure names `path`.
+    public static async open_with(path: Path, options: OpenOptions) -> Result<AsyncFile, IoError> {
+        return await AsyncFile::opened(PathBuf::from(path.as_str()), options);
+    }
+
+    /// Take over the end of a pipe that `file_descriptor` is, for a system that
+    /// does not tell when it is ready.
+    internal static from_pipe(file_descriptor: i32) -> AsyncFile {
+        mut made: AsyncFile = AsyncFile::from(File::from_file_descriptor(file_descriptor));
+        made.is_pipe = true;
+        return made;
+    }
+
+    private static async opened(path: PathBuf, options: OpenOptions) -> Result<AsyncFile, IoError> {
+        const opening: Option<Result<File, IoError>> = await blocking::offload(move () => File::open_with(path.as_path(), &options));
+        return Result::Ok(AsyncFile::from(AsyncFile::answer(opening)?));
+    }
+
+    /// The whole of the file at `path` as text. Fails with `InvalidData` if the
+    /// bytes are not UTF-8; every failure names `path`.
+    public static async read_text(path: Path) -> Result<String, IoError> {
+        const named: PathBuf = PathBuf::from(path.as_str());
+        return AsyncFile::answer(await blocking::offload(move () => File::read_text(named.as_path())));
+    }
+
+    /// The whole of the file at `path` as bytes. Every failure names `path`.
+    public static async read_bytes(path: Path) -> Result<Array<u8>, IoError> {
+        const named: PathBuf = PathBuf::from(path.as_str());
+        return AsyncFile::answer(await blocking::offload(move () => File::read_bytes(named.as_path())));
+    }
+
+    /// Make the file at `path` hold exactly `text`, creating it if needed. Every
+    /// failure names `path`.
+    public static async write_text(path: Path, text: String) -> Result<(), IoError> {
+        const named: PathBuf = PathBuf::from(path.as_str());
+        return AsyncFile::answer(await blocking::offload(move () => File::write_text(named.as_path(), text.as_str())));
+    }
+
+    /// Make the file at `path` hold exactly `bytes`, creating it if needed. Every
+    /// failure names `path`.
+    public static async write_bytes(path: Path, bytes: Array<u8>) -> Result<(), IoError> {
+        const named: PathBuf = PathBuf::from(path.as_str());
+        return AsyncFile::answer(await blocking::offload(move () => File::write_bytes(named.as_path(), bytes.as_slice())));
+    }
+
+    /// Add `text` to the end of the file at `path`, creating it if needed. Every
+    /// failure names `path`.
+    public static async append_text(path: Path, text: String) -> Result<(), IoError> {
+        const named: PathBuf = PathBuf::from(path.as_str());
+        return AsyncFile::answer(await blocking::offload(move () => File::append_text(named.as_path(), text.as_str())));
+    }
+
+    /// What the pool found; `Interrupted` where it stopped first.
+    private static answer<T>(found: Option<Result<T, IoError>>) -> Result<T, IoError> {
+        return match (found) {
+            Option::Some(answer) => { answer }
+            Option::None         => { Result::Err(IoError::new(IoErrorKind::Interrupted, 0)) }
+        };
+    }
+
+    /// Read what comes next in the file, at most `limit` bytes. An empty array
+    /// means the end of the file; fewer than `limit` does not.
+    public async read_some(mut &this, limit: i64) -> Result<Array<u8>, IoError> {
+        mut buffer: Array<u8> = Array::<u8>::new();
+        buffer.resize(limit, 0);
+        mut transfer: Transfer = await this.read_into(buffer);
+        const bytes: Array<u8> = transfer.take_buffer();
+        transfer.outcome()?;
+        return Result::Ok(bytes);
+    }
+
+    /// Read from where the file is to its end.
+    public async read_to_end(mut &this) -> Result<Array<u8>, IoError> {
+        mut found: Array<u8> = Array::<u8>::new();
+        loop {
+            const bytes: Array<u8> = (await this.read_some(READ_CHUNK))?;
+            if (bytes.is_empty()) { return Result::Ok(found); }
+            found.try_append(bytes.as_slice())?;
+        }
+    }
+
+    /// Write every byte of `bytes` where the file is, or at its end for a file
+    /// opened to append. The bytes are taken owned: a borrowed slice could not be
+    /// held across the wait.
+    public async write_all(mut &this, bytes: Array<u8>) -> Result<(), IoError> {
+        mut pending: Array<u8> = bytes;
+        while (!pending.is_empty()) {
+            mut transfer: Transfer = await this.write_from(pending);
+            const offered: Array<u8> = transfer.take_buffer();
+            const written: i64 = transfer.outcome()?;
+            pending = Array::<u8>::new();
+            // Some of it is left where a write stopped, and the next says why.
+            pending.append(offered.as_slice().subslice(written, offered.length()));
+        }
+        return Result::Ok(());
+    }
+
+    /// Go to `from` for the next read or write, and return that place as bytes
+    /// from the start.
+    public async seek(mut &this, from: SeekFrom) -> Result<i64, IoError> {
+        await this.settle_place();
+        const work: FileWork = await this.perform(FileRequest::Seek(from), Array::<u8>::new());
+        return work.count;
+    }
+
+    /// What the open file is: its type, size and modification time.
+    public async metadata(mut &this) -> Result<Metadata, IoError> {
+        const work: FileWork = await this.perform(FileRequest::ReadMetadata, Array::<u8>::new());
+        work.count?;
+        return Result::Ok(work.metadata.unwrap());
+    }
+
+    /// Cut the file to `length` bytes, or extend it with zero bytes to that
+    /// length. The place of the next read or write does not move.
+    public async set_length(mut &this, length: i64) -> Result<(), IoError> {
+        const work: FileWork = await this.perform(FileRequest::SetLength(length), Array::<u8>::new());
+        work.count?;
+        return Result::Ok(());
+    }
+
+    /// Wait until everything written to the file is on the storage device,
+    /// metadata included, for data that must survive a power failure.
+    public async synchronize_all(mut &this) -> Result<(), IoError> {
+        const work: FileWork = await this.perform(FileRequest::Synchronize, Array::<u8>::new());
+        match (this.failure.take()) {
+            Option::Some(error) => { return Result::Err(error); }
+            Option::None        => { }
+        }
+        work.count?;
+        return Result::Ok(());
+    }
+
+    /// The file as a `File`, once an operation that was given up is over. It is
+    /// at the place the last operation left it.
+    public async into_file(mut this) -> File {
+        await this.settle_place();
+        return this.file.take().unwrap();
+    }
+
+    /// Wait for an operation that was given up, and keep what it found.
+    private async settle(mut &this) -> void {
+        match (&this.begun) {
+            Option::Some(begun) => { await begun.finished(); }
+            Option::None        => { return; }
+        }
+        mut work: FileWork = this.taken_back();
+        match ((work.request, work.count)) {
+            (FileRequest::Read, Result::Ok(count))   => { this.unread.append(work.bytes.as_slice().subslice(0, count)); }
+            // A read meets its error again.
+            (FileRequest::Read, Result::Err(_))      => { }
+            (FileRequest::Write, Result::Ok(_))      => { if (work.stopped.is_some()) { this.failure = work.stopped.take(); } }
+            (FileRequest::Write, Result::Err(error)) => { this.failure = Option::Some(error); }
+            _                                        => { }
+        }
+    }
+
+    /// Settle, and be where the last read that gave its bytes ended: what one
+    /// that was given up read beyond is there to be read again.
+    private async settle_place(mut &this) -> void {
+        await this.settle();
+        const beyond: i64 = this.unread.length();
+        if (beyond == 0) { return; }
+        this.unread.clear();
+        // What cannot be sought has no places to go back to.
+        const _work: FileWork = await this.perform(FileRequest::Seek(SeekFrom::Current(-beyond)), Array::<u8>::new());
+    }
+
+    /// Do `request` with `bytes` on a thread of the pool, after what was begun
+    /// before.
+    private async perform(mut &this, request: FileRequest, bytes: Array<u8>) -> FileWork {
+        await this.settle();
+        const begun: Offloaded<FileWork> = Offloaded::start(FileWork {
+            file: this.file.take(), fd: this.fd, is_pipe: this.is_pipe, unwanted: Atomic::<boolean>::new(false), request: request, bytes: bytes,
+            count: Result::Err(IoError::new(IoErrorKind::Interrupted, 0)), stopped: Option::None, metadata: Option::None,
+        });
+        const end: blocking::OffloadedEnd = begun.finished();
+        // It is held here while it is awaited, so that giving up the wait leaves
+        // it to the next operation.
+        this.begun = Option::Some(begun);
+        await end;
+        return this.taken_back();
+    }
+
+    /// The operation that is over, the file taken from it again.
+    private taken_back(mut &this) -> FileWork {
+        mut work: FileWork = this.begun.take().unwrap().take();
+        this.file = work.file.take();
+        return work;
+    }
+}
+
+implement trait From<File> for struct AsyncFile {
+    /// Take over `file`, at the place it is at.
+    static from(file: File) -> AsyncFile {
+        const fd: i32 = file.raw_file_descriptor();
+        return AsyncFile {
+            file: Option::Some(file), fd: fd, is_pipe: false, begun: Option::None, unread: Array::<u8>::new(), failure: Option::None,
+        };
+    }
+}
+
+implement trait AsyncTransport for struct AsyncFile {
+    async read_into(mut &this, buffer: Array<u8>) -> Transfer {
+        mut bytes: Array<u8> = buffer;
+        await this.settle();
+        if (!this.unread.is_empty()) {
+            const count: i64 = this.unread.length().clamp(0, bytes.length());
+            mut rest: Array<u8> = Array::<u8>::new();
+            rest.append(this.unread.as_slice().subslice(count, this.unread.length()));
+            this.unread.truncate(count);
+            bytes = mem::replace(&this.unread, rest);
+            return Transfer { buf: bytes, result: Result::Ok(count) };
+        }
+        mut work: FileWork = await this.perform(FileRequest::Read, bytes);
+        mut read: Array<u8> = mem::replace(&work.bytes, Array::<u8>::new());
+        read.truncate(match (&work.count) { Result::Ok(count) => { count } Result::Err(_) => { 0 } });
+        return Transfer { buf: read, result: work.count };
+    }
+
+    async write_from(mut &this, buffer: Array<u8>) -> Transfer {
+        await this.settle_place();
+        match (this.failure.take()) {
+            Option::Some(error) => { return Transfer { buf: buffer, result: Result::Err(error) }; }
+            Option::None        => { }
+        }
+        mut work: FileWork = await this.perform(FileRequest::Write, buffer);
+        // The next write says why this one stopped, where it wrote some.
+        this.failure = work.stopped.take();
+        const offered: Array<u8> = mem::replace(&work.bytes, Array::<u8>::new());
+        return Transfer { buf: offered, result: work.count };
+    }
+}

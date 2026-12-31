@@ -1,0 +1,171 @@
+///! `AsyncChildStdin`, `AsyncChildStdout` and `AsyncChildStderr` - the pipes of a
+///! child process, read and written by a task while the child runs.
+
+![config(testing)]
+namespace CryoTests::Tests::Stdlib::ProcessAsyncPipes;
+
+import std::collections::array::{ Array };
+import std::collections::str::{ Str };
+import std::collections::string::{ String };
+import std::core::pair::{ Pair };
+import std::future;
+import std::future::combinator::{ Futures };
+import std::future::executor::{ Executor };
+import std::io::buffered::{ BufferedStream };
+import std::io::error::{ IoError, IoErrorKind };
+import std::io::traits::{ AsyncRead };
+import std::process::{ AsyncChildStderr, AsyncChildStdin, AsyncChildStdout, Child, Command, ExitStatus, Stdio };
+import std::test::assert::{ expect, expect_equal };
+import std::test::error::{ TestError };
+import std::time::clock::{ Instant };
+import std::time::duration::{ Duration };
+
+// A child that prints a line, waits for some two seconds and prints another.
+![target(windows)]
+function slow() -> Command { return Command::shell_command("echo one& ping -n 3 127.0.0.1 >nul& echo two"); }
+![target(unix)]
+function slow() -> Command { return Command::shell_command("echo one; sleep 2; echo two"); }
+
+// A child that prints each line it is given.
+![target(windows)]
+function echoing() -> Command { return Command::shell_command("findstr x*"); }
+![target(unix)]
+function echoing() -> Command { return Command::new("cat"); }
+
+// A child that ends at once and reads nothing.
+function ending() -> Command { return Command::shell_command("exit 0"); }
+
+function bytes_of(text: Str) -> Array<u8> {
+    mut bytes: Array<u8> = [];
+    bytes.append(text.as_bytes());
+    return bytes;
+}
+
+function trimmed(bytes: Array<u8>) -> String { return String::from_str(String::from_utf8(bytes).unwrap().as_str().trim()); }
+
+async function read_while_it_runs() -> Result<String, IoError> {
+    mut command: Command = slow();
+    command.stdout(Stdio::Piped);
+    mut child: Child = command.spawn()?;
+    mut printed: AsyncChildStdout = AsyncChildStdout::from(child.stdout.take().unwrap());
+    mut found: String = trimmed((await printed.read_some(100))?);
+    // The read that is given up is still under way: its bytes are the next read's.
+    match (await Futures::timeout(Duration::from_milliseconds(100), printed.read_some(100))) {
+        Result::Ok(_)  => { found += " in time"; }
+        Result::Err(_) => { found += " given up"; }
+    }
+    found += f" {String::from_utf8((await printed.read_some(1))?).unwrap()}".as_str();
+    found += f" {trimmed((await printed.read_to_end())?)}".as_str();
+    const status: ExitStatus = (await child.join())?;
+    return Result::Ok(f"{found} {status.success()}");
+}
+
+![test]
+function output_is_read_while_the_child_runs() -> Result<(), TestError> {
+    mut executor: Executor = Executor::with_threads(1);
+    return expect_equal(executor.block_on(read_while_it_runs()).unwrap().as_str(), Str::new("one given up t wo true"));
+}
+
+![test]
+function output_is_read_with_no_executor() -> Result<(), TestError> {
+    mut command: Command = echoing();
+    command.stdout(Stdio::Piped).stdin(Stdio::Piped);
+    mut child: Child = command.spawn().unwrap();
+    mut printed: AsyncChildStdout = AsyncChildStdout::from(child.stdout.take().unwrap());
+    future::block_on(send(AsyncChildStdin::from(child.stdin.take().unwrap()), 3)).unwrap();
+    expect_equal(trimmed(future::block_on(printed.read_to_end()).unwrap()).as_str().lines().count(), 3)?;
+    child.wait().unwrap();
+    return Result::Ok(());
+}
+
+async function send(pipe: AsyncChildStdin, count: i64) -> Result<(), IoError> {
+    mut given: AsyncChildStdin = pipe;
+    return await given.write_all(bytes_of("line of text\n".repeat(count).as_str()));
+}
+
+async function count_lines(pipe: AsyncChildStdout) -> Result<i64, IoError> {
+    mut stream: BufferedStream<AsyncChildStdout> = BufferedStream::of(pipe);
+    mut lines: i64 = 0;
+    loop {
+        const end: i64 = stream.scan_for(10, 0);
+        if (end > 0) { stream.consume(end); lines++; continue; }
+        if ((await stream.fill())? == 0) { return Result::Ok(lines); }
+    }
+}
+
+// Far more than a pipe holds goes both ways, so each side waits for the other.
+async function echo_much() -> Result<i64, IoError> {
+    mut command: Command = echoing();
+    command.stdout(Stdio::Piped).stdin(Stdio::Piped);
+    mut child: Child = command.spawn()?;
+    const { first, second }: Pair<Result<(), IoError>, Result<i64, IoError>> = await Futures::join(
+        send(AsyncChildStdin::from(child.stdin.take().unwrap()), 50000), count_lines(AsyncChildStdout::from(child.stdout.take().unwrap())));
+    first?;
+    (await child.join())?;
+    return second;
+}
+
+![test]
+function a_child_is_written_and_read_at_once() -> Result<(), TestError> {
+    mut executor: Executor = Executor::with_threads(1);
+    return expect_equal(executor.block_on(echo_much()).unwrap(), 50000);
+}
+
+async function read_errors() -> Result<String, IoError> {
+    mut command: Command = Command::shell_command("echo wrong 1>&2");
+    command.stderr(Stdio::Piped);
+    mut child: Child = command.spawn()?;
+    mut told: AsyncChildStderr = AsyncChildStderr::from(child.stderr.take().unwrap());
+    const text: String = trimmed((await told.read_to_end())?);
+    (await child.join())?;
+    return Result::Ok(text);
+}
+
+![test]
+function standard_error_is_read() -> Result<(), TestError> {
+    mut executor: Executor = Executor::with_threads(1);
+    return expect_equal(executor.block_on(read_errors()).unwrap().as_str(), Str::new("wrong"));
+}
+
+async function write_to_one_that_ended() -> Result<(), IoError> {
+    mut command: Command = ending();
+    command.stdin(Stdio::Piped);
+    mut child: Child = command.spawn()?;
+    mut given: AsyncChildStdin = AsyncChildStdin::from(child.stdin.take().unwrap());
+    (await child.join())?;
+    return await given.write_all(bytes_of("text\n".repeat(50000).as_str()));
+}
+
+![test]
+function writing_to_a_child_that_ended_fails() -> Result<(), TestError> {
+    mut executor: Executor = Executor::with_threads(1);
+    match (executor.block_on(write_to_one_that_ended())) {
+        Result::Ok(_)      => { return expect(false, "it was written"); }
+        Result::Err(error) => { return expect(error.kind == IoErrorKind::BrokenPipe, "another kind of error"); }
+    }
+}
+
+async function leave_a_read() -> Result<(), IoError> {
+    mut command: Command = slow();
+    command.stdout(Stdio::Piped);
+    mut child: Child = command.spawn()?;
+    mut printed: AsyncChildStdout = AsyncChildStdout::from(child.stdout.take().unwrap());
+    (await printed.read_some(100))?;
+    match (await Futures::timeout(Duration::from_milliseconds(50), printed.read_some(100))) {
+        Result::Ok(read) => { read?; }
+        Result::Err(_)   => { }
+    }
+    return Result::Ok(());
+}
+
+// The executor ends the thread that is in the read, and does not wait for the
+// child to print or to end.
+![test]
+function a_pipe_that_is_dropped_holds_up_nothing() -> Result<(), TestError> {
+    const start: Instant = Instant::now();
+    {
+        mut executor: Executor = Executor::with_threads(1);
+        executor.block_on(leave_a_read()).unwrap();
+    }
+    return expect(start.elapsed() < Duration::from_milliseconds(1500), "it waited for the child");
+}
