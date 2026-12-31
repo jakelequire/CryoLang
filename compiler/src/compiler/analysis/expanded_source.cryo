@@ -17,7 +17,7 @@ import compiler::ast::{
     annotation_span, ArrayAnnotation, ArrayExpr, AssociatedTypeBinding, BinaryExpr, BindingPattern, BlockStmt, CallExpr, CodeAnnotation, CodeExpr, CodeKind, CodePass,
     CompileTimeForm, DeclarationNode, DeclKind, DeclStmt, Directive, DestructureBinding, DestructureDecl, DirectiveNode, DoWhileStmt, EnumDecl, EnumPattern, ExpressionNode, ExprKind, ExprStmt, FieldDecl,
     FieldInit, ForInStmt, FormatStringExpr, FormEntries, ForStmt, FunctionDecl, IdentifierExpr, IfExpr, IfStmt, ImplBlock, ImportDecl, InsertionExpr, ItemInPass, LambdaExpr, Listed, ListKind, LoopStmt, MacroDecl,
-    MatchArmNode, MatchExpr, MatchStmt, MethodDecl, NamedArgumentExpr, NewExpr, Node, NodeId, Pattern, PatternBinding, PatternElement, PatternField, PatternTestExpr, PieceOfCode, PipeExpr, ProgramNode, ReturnStmt, RunExpr,
+    LiteralKind, MatchArmNode, MatchExpr, MatchStmt, MethodDecl, NamedArgumentExpr, NewExpr, Node, NodeId, Pattern, PatternBinding, PatternElement, PatternField, PatternTestExpr, PieceOfCode, PipeExpr, ProgramNode, ReturnStmt, RunExpr,
     ScopeResolutionExpr, StaticMatchArmNode, Stmt, StmtKind, StructDecl, StructExpr, StructPattern, TraitBound, TypeAnnotation, UnaryExpr, UnionDecl, VarDecl, Visibility, Walk, WhileStmt, WrittenName,
     WrittenPath,
 };
@@ -1291,6 +1291,13 @@ type struct CodeFiller {
         return Option::None;
     }
 
+    /// The name that `insertion` inserts, in a function that is made for each set of types
+    /// too where every one of them has it.
+    private name_known(&this, insertion: ExpressionNode*) -> Option<&HirInsertedName> {
+        const named: Option<&HirInsertedName> = this.name_inserted(insertion);
+        return if (named.is_some()) { named } else { this.name_in_versions(insertion) };
+    }
+
     /// The name that `insertion`, in a function made once for each set of types, inserts
     /// in every one of them: it reads nothing that depends on the types.  None where it
     /// does, and where the function is made for none.
@@ -1318,6 +1325,47 @@ type struct CodeFiller {
                 true
             }
             _                               => { false }
+        };
+    }
+
+    /// The text of the name that `insertion` inserts, of a member, in code that nothing was
+    /// made of: the function is used with no types, or an arm is for others.  None where the
+    /// types may decide it.
+    private name_around(&this, insertion: ExpressionNode*) -> Option<string> {
+        const value: ExpressionNode* = ExpressionNode::pasted_value(insertion);
+        return if (value == null) { Option::None } else { this.text_around(value) };
+    }
+
+    /// The text that `value` is, as `is_said_around` looks for it.  A number is one only
+    /// where nothing is put together with it but in a format string.
+    private text_around(&this, value: ExpressionNode*) -> Option<string> {
+        match (value.kind) {
+            ExprKind::Literal(written) if (written.literal_kind == LiteralKind::String) => { return Option::Some(written.value); }
+            ExprKind::Identifier(_)                                                     => { return this.said_in_text(value); }
+            ExprKind::Binary(joined) if (joined.op.kind == TokenType::Plus && this.is_text_around(joined.left) && this.is_text_around(joined.right)) => {
+                return Option::Some(f"{this.text_around(joined.left)?}{this.text_around(joined.right)?}".into_raw());
+            }
+            ExprKind::FormatString(written)                                             => {
+                mut whole: String = String::new();
+                for (piece in written.pieces.iter()) {
+                    if (piece.value != null && piece.builder != LangItem::FormatAppendDisplay) { return Option::None; }
+                    whole.append(if (piece.value == null) { piece.text } else { this.text_around(piece.value)? });
+                }
+                return Option::Some(whole.into_raw());
+            }
+            _                                                                           => { return Option::None; }
+        }
+    }
+
+    private is_text_around(&this, value: ExpressionNode*) -> boolean {
+        return match (value.kind) {
+            ExprKind::Identifier(_) => {
+                match (this.known_here(value)) {
+                    Option::Some(known) => { known.path.is_empty() && this.program.ctx.is_text(known.held) }
+                    Option::None        => { false }
+                }
+            }
+            _                       => { true }
         };
     }
 
@@ -1678,6 +1726,8 @@ type struct CodeFiller {
         }
         const name: string = this.name_text(named.name);
         const piece: TextPiece = match (named.meant.answer) {
+            // The module it is of stands before it.
+            _ if (named.meant.member.is_valid()) => { TextPiece::Text(name) }
             Option::Some(Res::Local(symbol)) => {
                 match (this.program.local_around(this.place.code, symbol)) {
                     Option::Some(local) => { TextPiece::Local(LocalUse { local: local, shorthand: "" }) }
@@ -2885,7 +2935,21 @@ implement trait Walk for CodeFiller {
 
     /// A name that the pass over the declarations it is in knows is written with the
     /// others of its entries.
-    walk_name(mut &this, name: &WrittenName) -> void { this.walk_expr(name.inserted(this.place.nodes)); }
+    walk_name(mut &this, name: &WrittenName) -> void {
+        const inserted: ExpressionNode* = name.inserted(this.place.nodes);
+        if (inserted != null && !this.is_template && this.name_known(inserted).is_none()) {
+            match ((ExpressionNode::insertion_of(inserted), this.name_around(inserted))) {
+                (insertion, Option::Some(text)) if (insertion != null) => {
+                    const (start, end): (i64, i64) = this.name_extent(inserted, insertion);
+                    this.put(start, end, [TextPiece::Text(text)]);
+                    this.walk_annotations(&insertion.generic_args);
+                    return;
+                }
+                _ => { }
+            }
+        }
+        this.walk_expr(inserted);
+    }
 
     /// A member that a form left in its item is written where the form is.
     visits_declaration(mut &this, d: DeclarationNode*) -> boolean {
@@ -3093,8 +3157,7 @@ implement trait Walk for CodeFiller {
             Option::Some(piece) => { this.put_value(e, &piece, this.stands_alone(e)); }
             Option::None if (this.is_template) => { InsertionExpr::walk_children(n, this); }
             Option::None        => {
-                const known: Option<&HirInsertedName> = this.name_inserted(e);
-                match (if (known.is_some()) { known } else { this.name_in_versions(e) }) {
+                match (this.name_known(e)) {
                     Option::Some(named) => { this.write_name(e, n, named); }
                     // It says what it is once the function is made for some types.
                     Option::None        => { this.program.undecided += 1; }
@@ -3560,7 +3623,7 @@ implement trait Walk for CodeFiller {
 
     walk_scope_resolution(mut &this, e: ExpressionNode*, n: ScopeResolutionExpr*) -> void {
         const inserted: ExpressionNode* = n.member_name.inserted(this.place.nodes);
-        const named: Option<&HirInsertedName> = if (inserted == null) { Option::None } else { this.name_inserted(inserted) };
+        const named: Option<&HirInsertedName> = if (inserted == null) { Option::None } else { this.name_known(inserted) };
         const member: DefId = match (named) {
             Option::Some(name) => { name.meant.member }
             Option::None       => { this.program.ctx.resolutions.member(this.place.nodes.of(e.id)) }
