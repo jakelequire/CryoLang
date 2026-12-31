@@ -115,13 +115,8 @@ type struct DeclarationEmitter {
     const OBJECT_TABLE_SIZE:      i64 = 1;
     const OBJECT_TABLE_ALIGNMENT: i64 = 2;
 
-    /// The word of a trait-object table holding the method at `index` among
-    /// the table's methods (`GenericRegistry::object_table_index`): past the
-    /// three reserved words, the drop, the size and the alignment.  The
-    /// table is built and a call through it loads by this one answer.
-    static object_table_word(index: i64) -> i64 {
-        return 3 + index;
-    }
+    /// How many those are.
+    const OBJECT_TABLE_RESERVED:  i64 = 3;
 
     static null() -> DeclarationEmitter {
         return DeclarationEmitter {
@@ -306,13 +301,15 @@ type struct DeclarationEmitter {
 
     // Trait-object tables
 
-    /// The LLVM type of the table of an object of `trait_`: three reserved
-    /// words, the type's release, its size and its alignment, then a word per
-    /// method of the trait and its supertraits, in the table's order
-    /// (`GenericRegistry::object_table_index`).
+    /// The LLVM type of the table of an object of `trait_`, or of a function
+    /// type where that is invalid: a word for each thing it holds.
     object_table_type(&this, trait_: DefId) -> LType {
-        const methods: i64 = if (trait_.is_valid()) { this.ctx.declared.object_table_method_count(trait_) } else { 1 };
-        return LType::array_of(LType::pointer_to(LType::i8()), DeclarationEmitter::object_table_word(methods) as u32);
+        mut words: i64 = 0;
+        for (part in this.ctx.declared.object_table_parts(trait_)) {
+            words += part.method_count + if (part.starts_table) { DeclarationEmitter::OBJECT_TABLE_RESERVED } else { 0 };
+        }
+        if (!trait_.is_valid()) { words = DeclarationEmitter::OBJECT_TABLE_RESERVED + 1; }
+        return LType::array_of(LType::pointer_to(LType::i8()), words as u32);
     }
 
     /// The global holding the table `symbol`, of an object of `trait_`, or of
@@ -331,8 +328,8 @@ type struct DeclarationEmitter {
     /// called on, and the signature it is called at.  None when the table
     /// has no such method.
     object_method(mut &this, object: LValue, object_type: ObjectType*, declaring_trait: DefId, slot: i64) -> Option<ObjectMethod> {
-        const index: i64 = this.ctx.declared.object_table_index(object_type.trait_def, declaring_trait, slot);
-        if (index < 0) { return Option::None; }
+        const word: i64 = this.ctx.declared.object_table_word(object_type.trait_def, declaring_trait, slot, DeclarationEmitter::OBJECT_TABLE_RESERVED);
+        if (word < 0) { return Option::None; }
         const (declared, within): (DeclarationNode*, CodePass) = this.ctx.declared.get_trait_decl(declaring_trait).methods[slot].at(this.ctx.declared.pass_of(declaring_trait));
         const name: SymbolStr = DeclarationNode::fn_of(declared).name.spelling(within);
         const method: MethodInfo* = this.ctx.type_resolver.recorded_trait(declaring_trait).required_method(name);
@@ -347,7 +344,7 @@ type struct DeclarationEmitter {
         const plan: SignaturePlan = this.abi.classify_signature(&parameters,
             this.ctx.type_resolver.object_method_type(object_type, declaring_trait, this.arena_type(method.function_type).as_function().return_type), false);
         const data: LValue = this.builder.build_extract_value(object, 0, "object.data");
-        const held: LValue = this.object_table_entry(object, DeclarationEmitter::object_table_word(index));
+        const held: LValue = this.object_table_entry(object, word);
         return Option::Some(ObjectMethod {
             function_: held, data: data, plan: plan, located: located,
         });
@@ -358,7 +355,7 @@ type struct DeclarationEmitter {
     /// behind it first.
     object_call(mut &this, object: LValue, signature: FunctionType*) -> ObjectMethod {
         return ObjectMethod {
-            function_: this.object_table_entry(object, DeclarationEmitter::object_table_word(0)), data: this.builder.build_extract_value(object, 0, "object.data"),
+            function_: this.object_table_entry(object, DeclarationEmitter::OBJECT_TABLE_RESERVED), data: this.builder.build_extract_value(object, 0, "object.data"),
             plan: this.call_plan(signature), located: false,
         };
     }
@@ -379,17 +376,35 @@ type struct DeclarationEmitter {
         return this.builder.build_load(held, this.builder.build_gep(held, table, at.as_pointer() as mut void*, 1, "object.slot"), "object.method");
     }
 
+    /// `object`, of a type whose table holds that of one of a supertrait `word`
+    /// words in, as an object of that supertrait.
+    object_of_supertrait(mut &this, object: LValue, word: i64) -> LValue {
+        const at: [LValue] = [LType::const_int(LType::i64(), word as u64, false)];
+        const table: LValue = this.builder.build_extract_value(object, 1, "object.table");
+        return this.builder.build_insert_value(object, this.builder.build_gep(LType::pointer_to(LType::i8()), table, at.as_pointer() as mut void*, 1, "object.inherited"), 1, "object.table");
+    }
+
     /// Define `table`.  `release` is the function that releases the value
     /// behind an object in full, or null, and `methods` are the functions it
     /// holds, null for a method unavailable on an object.
     define_object_table(mut &this, table: &ObjectTable, release: LValue, methods: &[LValue]) -> void {
         const word: LType = LType::pointer_to(LType::i8());
-        mut words: [mut void*] = [
+        const reserved: [mut void*] = [
             release.raw,
             llvm::LLVMConstIntToPtr(this.expr_ops.codegen_sizeof(table.owner).raw, word.raw),
             llvm::LLVMConstIntToPtr(this.expr_ops.codegen_alignof(table.owner).raw, word.raw),
         ];
-        for (mut i: i64 = 0; i < methods.length(); i++) { words.push(methods[i].raw); }
+        mut words: [mut void*] = [];
+        mut taken: i64 = 0;
+        for (part in this.ctx.declared.object_table_parts(table.trait_)) {
+            if (part.starts_table) { words.append(&reserved); }
+            for (mut i: i64 = 0; i < part.method_count; i++) { words.push(methods[taken + i].raw); }
+            taken += part.method_count;
+        }
+        if (!table.trait_.is_valid()) {
+            words.append(&reserved);
+            words.push(methods[0].raw);
+        }
         const global: LValue = this.object_table_global(table.symbol, table.trait_);
         global.set_initializer(LType::const_array(word, words.as_pointer() as mut void*, words.length() as u32));
         global.set_global_constant(true);
@@ -474,11 +489,10 @@ type struct DeclarationEmitter {
         };
     }
 
-    /// The function that computes the module's started globals, opened with
-    /// the builder at its entry, or an invalid value when the module has
-    /// none.  Internal: each module has its own, under the same name.
+    /// The function that computes the module's started globals and calls what
+    /// it has to be called before `main`, opened with the builder at its
+    /// entry.  Internal: each module has its own, under the same name.
     begin_global_initializer(mut &this) -> LValue {
-        if (this.started.is_empty()) { return LValue::null(); }
         const fn_ty: LType = LType::function_type(LType::void_type(), null, 0, false);
         const fn_val: LValue = this.llvm_module.add_function(MangledName::new("__cryo.global_init"), fn_ty);
         fn_val.set_linkage(LLinkage::Internal);
@@ -490,6 +504,17 @@ type struct DeclarationEmitter {
             llvm::LLVMSetCurrentDebugLocation2(this.builder.raw, null);
         }
         return fn_val;
+    }
+
+    /// Have C's `atexit` call `function_`, which takes nothing, when the program
+    /// ends.
+    call_at_exit(mut &this, function_: LValue) -> void {
+        const taken: [mut void*] = [LType::pointer_to(LType::i8()).raw];
+        const type_: LType = LType::function_type(LType::i32(), taken.as_pointer() as mut void*, 1, false);
+        const named: MangledName = MangledName::new("atexit");
+        const found: LValue = this.llvm_module.get_named_function(named);
+        const passed: [mut void*] = [function_.raw];
+        this.builder.build_call(type_, if (found.is_valid()) { found } else { this.llvm_module.add_function(named, type_) }, passed.as_pointer() as mut void*, 1, "");
     }
 
     /// Close the initializer `begin_global_initializer` opened and have it

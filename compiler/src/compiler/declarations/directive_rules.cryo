@@ -10,6 +10,8 @@
 ///                                 taking a single value converts to its result
 ///   ![entry]                  : function: marker for "program entry"
 ///   ![test]                   : function: a unit test
+///   ![constructor]            : function: called before `main`
+///   ![destructor]             : function: called when the program ends
 ///   ![test_child]             : function: not a test; one a test starts as a
 ///                                 child process by name (`TestChild::command`)
 ///   ![ignore]                 : a `![test]` function: skipped unless
@@ -26,6 +28,8 @@
 ///   ![section("name")]        : function, method: the section it is placed in
 ///   ![must_use]               : function, method, type: a statement that
 ///                                 discards the value warns
+///   ![pure]                   : function, method, a trait's method: it changes
+///                                 only what its `mut` parameters lead to
 ///   ![thread_local]           : global: one instance for each thread
 ///   ![align(N)]               : type: at least N bytes of alignment
 ///   ![repr(C)] / ![repr(packed)] / ![repr(transparent)] : type: its layout
@@ -58,7 +62,7 @@ import compiler::options::{ CompileMode };
 import compiler::ast::{ Directive, DirectiveArgument, DirectiveArgumentKind, DirectiveValue };
 import compiler::modules::{ ModulePath };
 import compiler::passes::{ LintScopes };
-import compiler::types::{ DeclarationIndex, OverloadId, Type, TypeKind, TypeRef };
+import compiler::types::{ ConstantValue, DeclarationIndex, OverloadId, Type, TypeKind, TypeRef };
 import compiler::names::{ DefId, LangItem };
 import std::collections::str::{ Str };
 import std::fmt;
@@ -85,8 +89,10 @@ type enum DirectiveTarget {
     TypeAlias;
     Variable;
     Implementation;
-    /// An `extern` block, or a function declared in one.
+    /// An `extern` block.
     Extern;
+    /// A function declared in one.
+    ExternFunction;
     Import;
     StaticAssertion;
 }
@@ -109,6 +115,7 @@ implement enum DirectiveTarget {
             DirectiveTarget::Variable       => { "variable" }
             DirectiveTarget::Implementation => { "impl block" }
             DirectiveTarget::Extern         => { "extern block" }
+            DirectiveTarget::ExternFunction => { "extern function" }
             DirectiveTarget::Import         => { "import" }
             DirectiveTarget::StaticAssertion => { "static assertion" }
         };
@@ -140,6 +147,8 @@ type struct DirectedFunction {
     only_assembly: boolean;
     /// Whether it has type parameters of its own.
     is_generic:    boolean;
+    /// Whether it has a parameter or a result.
+    takes_or_gives: boolean;
 }
 
 /// What a module's directives say about tests, gathered while they are read.
@@ -190,6 +199,7 @@ type struct DirectiveRules {
     static applies_unconditionally(name: string, target: DirectiveTarget) -> boolean {
         return match (name) {
             "inline" | "noinline" | "caller_location" | "no_mangle" | "weak" => { target.is_function_or_method() }
+            "pure"                                 => { target.is_function_or_method() || target == DirectiveTarget::ExternFunction }
             "must_use"                             => { target.is_function_or_method() || target.has_layout() }
             "thread_local"                         => { target == DirectiveTarget::Variable }
             "functions_only"                       => { target == DirectiveTarget::Extern }
@@ -305,9 +315,13 @@ type struct DirectiveRules {
                 this.takes_none(directive);
                 this.placed(directive, DirectiveRules::applies_unconditionally(name, target), "function or method", target);
             }
-            "entry" | "test" | "ignore" | "should_panic" | "test_child" | "naked" => {
+            "entry" | "constructor" | "destructor" | "test" | "ignore" | "should_panic" | "test_child" | "naked" => {
                 this.takes_none(directive);
                 this.placed(directive, target == DirectiveTarget::Function, "function", target);
+            }
+            "pure" => {
+                this.takes_none(directive);
+                this.placed(directive, DirectiveRules::applies_unconditionally(name, target), "function or method", target);
             }
             // A trait method is not a target: a call reaches the implementing
             // method, which does not carry the trait's directives.
@@ -477,24 +491,48 @@ type struct DirectiveRules {
         }
     }
 
-    /// An enum's tag and payload have no packed and no transparent layout,
-    /// and its tag's type is written after its name, not here.
+    /// An enum's tag and payload have no packed and no transparent layout.  An
+    /// integer type is the one an enum's numbers are stored in.
     private representation(&this, directive: &Directive, target: DirectiveTarget) -> void {
         if (!this.takes(directive, 1)) { return; }
         match (directive.arguments[0].identifier()) {
             Option::Some(layout) => {
-                if (layout != "C" && layout != "packed" && layout != "transparent") {
+                const is_integer: boolean = DirectiveRules::is_integer_type(layout);
+                if (layout != "C" && layout != "packed" && layout != "transparent" && !is_integer) {
                     this.bad_argument(directive.span, fmt::format(
-                        "directive `![repr]`: unknown layout `%s` (expected `C`, `packed`, or `transparent`)", layout));
+                        "directive `![repr]`: unknown layout `%s` (expected `C`, `packed`, `transparent`, or on an enum an integer type such as `u8`)", layout));
                     return;
                 }
                 if (!this.placed(directive, target.has_layout(), "struct/union/enum", target)) { return; }
+                if (is_integer) {
+                    if (target != DirectiveTarget::Enum) {
+                        this.ctx.emit_error_at(ErrorCode::E0151_DIRECTIVE_MISPLACED,
+                            f"directive `![repr({layout})]` only applies to enums, whose numbers it stores in a `{layout}`", directive.span);
+                    }
+                    return;
+                }
                 if (layout != "C" && target == DirectiveTarget::Enum) {
                     this.ctx.emit_error_at(ErrorCode::E0151_DIRECTIVE_MISPLACED,
                         fmt::format("directive `![repr(%s)]` only applies to structs or unions", layout), directive.span);
                 }
             }
             Option::None => { this.argument_must_be(directive, 0, "an identifier"); }
+        }
+    }
+
+    /// Whether `name` is the name of an integer type, which `![repr]` stores an
+    /// enum's numbers in.
+    static is_integer_type(name: string) -> boolean { return name != "char" && ConstantValue::integer_kind_of(name).is_some(); }
+
+    /// Refuse (E0152) the integer type that a `![repr]` of `directives` names, on an
+    /// enum that writes one after its name.
+    second_integer_type(&this, directives: &[Directive]) -> void {
+        for (directive in directives.iterate_references()) {
+            if (!directive.is("repr")) { continue; }
+            const named: string = directive.arguments[0].identifier().unwrap_or("");
+            this.ctx.emit_diagnostic(Diagnostic::error(ErrorCode::E0152_DIRECTIVE_BAD_ARG,
+                f"directive `![repr({named})]` is on an enum that says its integer type after its name")
+                .at(directive.span).suggest(Suggestion::machine_applicable(directive.span, "", "remove the directive")));
         }
     }
 
@@ -567,7 +605,7 @@ type struct DirectiveRules {
             Option::None => { }
         }
         const may_be_one: boolean = match (target) {
-            DirectiveTarget::Function | DirectiveTarget::Method | DirectiveTarget::TraitMethod | DirectiveTarget::Extern
+            DirectiveTarget::Function | DirectiveTarget::Method | DirectiveTarget::TraitMethod | DirectiveTarget::ExternFunction
             | DirectiveTarget::Struct | DirectiveTarget::Enum | DirectiveTarget::Trait | DirectiveTarget::Variant => { true }
             _ => { false }
         };
@@ -625,6 +663,9 @@ type struct DirectiveRules {
                         "directive `![naked]` requires the function body to be a single `asm { }` block", directive.span);
                 }
             }
+            "pure" => { effects.pure = this.may_be_pure(directive, function_); }
+            "constructor" => { effects.constructor = this.may_be_called_by_start(directive, function_); }
+            "destructor"  => { effects.destructor = this.may_be_called_by_start(directive, function_); }
             "test"         => { effects.test = true; }
             "test_child"   => { effects.test_child = true; }
             "ignore"       => { effects.ignored = true; }
@@ -645,29 +686,53 @@ type struct DirectiveRules {
         return false;
     }
 
+    /// Whether `function_` can be pure, refused when it cannot: a future is
+    /// changed each time it is polled.
+    private may_be_pure(&this, directive: &Directive, function_: &DirectedFunction) -> boolean {
+        if (!function_.is_async) { return true; }
+        this.misplaced(directive, "`![pure]` cannot be applied to an async function: what it does is done as its future is polled", "remove the `![pure]` directive");
+        return false;
+    }
+
+    /// Whether what the program starts and ends with can call `function_`, which
+    /// `directive` asks for, refused when it cannot: it has nothing to give the
+    /// function and no use for a result.
+    private may_be_called_by_start(&this, directive: &Directive, function_: &DirectedFunction) -> boolean {
+        const name: string = directive.name.as_string();
+        const why: string = if (function_.is_generic) { "is generic, and nothing says for which types it would be called" }
+            else if (function_.is_async) { "is `async`, and no executor runs then" }
+            else if (function_.takes_or_gives) { "takes a value or gives one, and nothing is there to give it or to read it" }
+            else if (this.ctx.options.freestanding()) { "is in a program without the C runtime, which is what calls it" }
+            else { return true; };
+        this.misplaced(directive, f"directive `![{name}]` is on a function that {why}", f"remove the `![{name}]` directive");
+        return false;
+    }
+
     /// Whether `function_` can take its caller's location, refused when it
     /// cannot: the location follows the written arguments, and a variadic
-    /// call's have no fixed end; an `async` body runs in its future's
-    /// `poll`, where no caller's location is passed.
+    /// call's have no fixed end.
     private may_be_caller_located(&this, directive: &Directive, function_: &DirectedFunction) -> boolean {
-        if (!function_.is_variadic && !function_.is_async) { return true; }
-        this.misplaced(directive, if (function_.is_variadic) {
-            "`![caller_location]` cannot be applied to a variadic function: its caller's location would be passed among the variadic arguments"
-        } else {
-            "`![caller_location]` cannot be applied to an async function: its body runs when its future is polled, where no caller's location is passed"
-        }, "remove the `![caller_location]` directive");
+        if (!function_.is_variadic) { return true; }
+        this.misplaced(directive,
+            "`![caller_location]` cannot be applied to a variadic function: its caller's location would be passed among the variadic arguments",
+            "remove the `![caller_location]` directive");
         return false;
     }
 
     /// What `directive` asks of a trait's method, whose body `has_body` when
     /// the trait gives a default one.  The body takes `![caller_location]`,
-    /// which each implementation's copy of it carries.  Of the others only
-    /// `![language]`, `![deprecated]` and the levels of warnings have an effect
+    /// which each implementation's copy of it carries, and `![pure]`, which
+    /// without a body is asked of each implementation.  Of the others only `![language]`, `![deprecated]` and the levels of warnings have an effect
     /// there, so one is refused.
     private trait_method(&this, directive: &Directive, method: &DirectedFunction, has_body: boolean,
                          effects: mut &FunctionEffects) -> void {
         if (directive.is("language") || directive.is("deprecated") || LintLevel::given_by(directive.name.as_string()).is_some()) {
             this.check(directive, DirectiveTarget::TraitMethod);
+            return;
+        }
+        if (directive.is("pure")) {
+            this.takes_none(directive);
+            this.function(directive, method, effects);
             return;
         }
         const name: string = directive.name.as_string();
@@ -687,7 +752,7 @@ type struct DirectiveRules {
             return;
         }
         this.misplaced(directive, fmt::format(
-            "directive `![%s]` does not apply to a trait method; a trait's methods take only `![language]`, `![deprecated]`, `![allow]`, `![warn]` and `![deny]`, and a default body `![caller_location]`",
+            "directive `![%s]` does not apply to a trait method; a trait's methods take only `![language]`, `![deprecated]`, `![pure]`, `![allow]`, `![warn]` and `![deny]`, and a default body `![caller_location]`",
             name), f"remove the misplaced `![{name}]` directive");
     }
 
@@ -748,6 +813,7 @@ type struct DirectiveRules {
             }
             const layout: string = directive.arguments[0].identifier().unwrap_or("");
             if (layout == "C") { effects.repr_c = true; }
+            effects.repr_integer = DirectiveRules::is_integer_type(layout);
             if (target == DirectiveTarget::Enum) { return; }
             if (layout == "transparent") { effects.repr_transparent = true; }
             if (layout == "packed") {

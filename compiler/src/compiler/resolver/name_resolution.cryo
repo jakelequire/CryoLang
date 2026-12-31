@@ -24,7 +24,7 @@ import compiler::ast::{
     AlignofExpr, annotation_span, AppliedAttribute, ArrayAnnotation, ArrayExpr, AssociatedTypeBinding, AssocTypeDeclNode, BinaryExpr, BindingPattern, BlockStmt, CallExpr, CastExpr, CoalesceExpr, CodeAnnotation,
     CodeExpr, CodeFunction, CodePass, CompileTimeFor, CompileTimeForm, DecidesCode, DeclarationNode, DeclKind, DeclStmt, DestructureBinding, DestructureDecl, DirectiveNode,
     DoWhileStmt, EnumDecl, EnumPattern, EnumVariant, ExpressionNode, ExprKind, ExternBlock, FieldDecl, ForInStmt, FormatStringExpr, FormEntries, ForStmt,
-    FunctionDecl, GenericAnnotation, GenericParamDecl, IdentifierExpr, IfExpr, IfStmt, ImplBlock, ImportDecl, ImportStyle, InsertionExpr, IntrinsicDecl, ItemInPass, ItemsOfCode,
+    FunctionDecl, GenericAnnotation, GenericParamDecl, IdentifierExpr, IfExpr, IfStmt, ImplBlock, ImplTraitAnnotation, ImportDecl, ImportStyle, InsertionExpr, IntrinsicDecl, ItemInPass, ItemsOfCode,
     KindKeyword, LambdaExpr, Listed, LoopStmt, MacroDecl, MatchArmNode, MatchExpr, MatchStmt, MemberAccessExpr, MethodDecl, NamedAnnotation, NamedArgumentExpr,
     NameInPass, NewExpr, Node, NodeId, NodeInPass, ObjectAnnotation, ObjectForm, Pattern, PatternBinding, PatternTestExpr, PieceOfCode, PipeExpr, ProgramNode, ProjectionAnnotation,
     RangeExpr, ReportedAs, ReturnStmt, RunExpr, ScopeResolutionExpr, SizeofExpr, StaticAssertItem, StaticMatchArmNode, StaticMatchExpr, StaticMatchStmt, Stmt,
@@ -3002,9 +3002,70 @@ type struct NameResolver {
         this.refuse_trait_type(ann, SourceSpan::none(), "", "", "a trait used as a type");
     }
 
+    /// Stamp `ann`, the type of a function's result or of a variable: the two
+    /// that `implement Trait` may stand for, since the function's body or the
+    /// variable's value says which type it is.
+    private stamp_result_or_variable(mut &this, ann: TypeAnnotation*) -> void {
+        const opaque: ImplTraitAnnotation* = TypeAnnotation::implementation_of(ann);
+        if (opaque == null) { this.stamp_annotation(ann); } else { this.stamp_implemented(&opaque.bounds); }
+    }
+
+    /// Stamp `ann`, the type of the result of a function that has no body here to
+    /// say which type `implement Trait` is.
+    private stamp_result_declared(mut &this, ann: TypeAnnotation*) -> void {
+        const opaque: ImplTraitAnnotation* = TypeAnnotation::implementation_of(ann);
+        if (opaque == null) { this.stamp_annotation(ann); return; }
+        this.stamp_implemented(&opaque.bounds);
+        this.refuse_opaque(opaque, "the result of a function without a body",
+            String::from_str("write the type itself; in a trait, declare a type that each implementation says, `type Made;`, and give `This::Made`"));
+    }
+
+    private stamp_result_of_lambda(mut &this, ann: TypeAnnotation*) -> void {
+        const opaque: ImplTraitAnnotation* = TypeAnnotation::implementation_of(ann);
+        if (opaque == null) { this.stamp_annotation(ann); return; }
+        this.stamp_implemented(&opaque.bounds);
+        this.refuse_opaque(opaque, "the result of a closure", String::from_str("leave the type out: the closure's body says it"));
+    }
+
+    /// Stamp the type `parameter` is declared with.
+    private stamp_parameter_type(mut &this, parameter: VarDecl*) -> void {
+        const opaque: ImplTraitAnnotation* = TypeAnnotation::implementation_of(parameter.type_annotation);
+        if (opaque == null) { this.stamp_annotation(parameter.type_annotation); return; }
+        this.stamp_implemented(&opaque.bounds);
+        const name: string = parameter.name.text(this.resolver.intern_table, this.pass);
+        const traits: string = TypeAnnotation::spell_traits(&opaque.bounds, this.resolver.intern_table);
+        this.refuse_opaque(opaque, "a parameter", f"to take any type that implements it, use a type parameter: `function f<T>({name}: T) where T: {traits}`");
+    }
+
+    /// Stamp `ann`, the type of `what`, a part of a type.
+    private stamp_held_type(mut &this, ann: TypeAnnotation*, what: string) -> void {
+        const opaque: ImplTraitAnnotation* = TypeAnnotation::implementation_of(ann);
+        if (opaque == null) { this.stamp_annotation(ann); return; }
+        this.stamp_implemented(&opaque.bounds);
+        const traits: string = TypeAnnotation::spell_traits(&opaque.bounds, this.resolver.intern_table);
+        this.refuse_opaque(opaque, what, f"to hold any type that implements it, give the type a parameter, `<T>` with `where T: {traits}`, and write `T` here");
+    }
+
+    /// Stamp the traits that a type is said to implement.
+    private stamp_implemented(mut &this, traits: &[TypeAnnotation*]) -> void {
+        for (listed in traits.iterate_references()) { this.stamp_annotation_tree(*listed); }
+    }
+
+    /// E0313 at `opaque`, `implement Trait` as the type of `what`, or, where that
+    /// is empty, in another place where nothing says which type it stands for.
+    private refuse_opaque(&this, opaque: ImplTraitAnnotation*, what: string, help: String) -> void {
+        this.ctx.resolutions.refuse(this.pass.of(opaque.id));
+        const spelled: string = "implement " + TypeAnnotation::spell_traits(&opaque.bounds, this.resolver.intern_table);
+        const message: String = if (Str::new(what).is_empty()) { f"`{spelled}` cannot be written here" } else { f"{what} cannot be declared `{spelled}`" };
+        mut d: Diagnostic = Diagnostic::error(ErrorCode::E0313_TRAIT_AS_TYPE, message);
+        d = d.at_with_label(opaque.span, "nothing says which type this is");
+        d = d.with_note("`implement Trait` stands for one type that is found elsewhere: a function's body says it for the result, and a value for the variable it is given to");
+        this.ctx.diagnostics.emit(d.help(help));
+    }
+
     private stamp_object(mut &this, o: ObjectAnnotation*) -> void {
         this.stamp_annotation_tree(o.trait_annotation);
-        for (mut i: i64 = 0; i < o.bounds.length(); i++) { this.stamp_annotation_tree(o.bounds[i]); }
+        this.stamp_implemented(&o.bounds);
         this.refuse_object_of_non_trait(o);
         this.refuse_object_bounds(o);
     }
@@ -3132,9 +3193,8 @@ type struct NameResolver {
                 this.refuse_type_argument_count(g);
             }
             TypeAnnotation::ImplTrait(imp) => {
-                for (mut i: i64 = 0; i < imp.bounds.length(); i++) {
-                    this.stamp_annotation_tree(imp.bounds[i]);
-                }
+                this.stamp_implemented(&imp.bounds);
+                this.refuse_opaque(imp, "", String::from_str("write the type itself"));
             }
             // `typeof(expr)` carries an expression whose names are written
             // here like any other: `x` in `const y: typeof(x)` is the local
@@ -4298,7 +4358,7 @@ type struct NameResolver {
         this.declare_generics(node.generic_params);
 
         this.declare_parameters(&node.parameters, "function");
-        this.stamp_annotation(node.return_type_annotation);
+        if (node.has_body()) { this.stamp_result_or_variable(node.return_type_annotation); } else { this.stamp_result_declared(node.return_type_annotation); }
         this.stamp_trait_bounds(&node.trait_bounds);
         const inside: SourcePlace = this.place();
         this.resolver.exit_scope();
@@ -4332,7 +4392,7 @@ type struct NameResolver {
             this.ctx.resolutions.bind(this.pass.of(param_decl.id), param_sym);
             // After `declare_generics`, so a parameter spelled `T` is answered
             // as the generic param it names rather than searched for as a type.
-            this.stamp_annotation(param.type_annotation);
+            this.stamp_parameter_type(param);
         }
     }
 
@@ -5528,7 +5588,7 @@ implement trait Walk for struct NameResolver {
             // a type exactly as a field declaration does.
             const outside: AroundMember = this.open_member(declared.id, within, declared.span, around);
             this.keep_names_of(declared);
-            this.stamp_annotation_list(&variant.associated_types);
+            for (held in variant.associated_types.iterate_references()) { this.stamp_held_type(*held, "what a variant holds"); }
             this.walk_member_attributes(declared, &outside, around);
             this.close_member(&outside);
         }
@@ -5702,7 +5762,7 @@ implement trait Walk for struct NameResolver {
     }
 
     walk_var(mut &this, d: DeclarationNode*, node: VarDecl*) -> void {
-        this.stamp_annotation(node.type_annotation);
+        this.stamp_result_or_variable(node.type_annotation);
         // The value is written before the name is in scope, so one that
         // names it reads what an outer scope calls so.
         if (node.has_initializer()) {
@@ -5816,7 +5876,7 @@ implement trait Walk for struct NameResolver {
 
     walk_field(mut &this, d: DeclarationNode*, node: FieldDecl*) -> void {
         // The field itself was declared with its owner.
-        this.stamp_annotation(node.type_annotation);
+        this.stamp_held_type(node.type_annotation, "a field");
         FieldDecl::walk_children(node, this);
     }
 
@@ -6301,9 +6361,9 @@ implement trait Walk for struct NameResolver {
             const param_decl: DeclarationNode* = node.parameters[i];
             const param: VarDecl* = DeclarationNode::var_of(param_decl);
             this.ctx.resolutions.bind(this.pass.of(param_decl.id), this.resolver.declare_parameter(param.name.spelling(this.pass), param_decl.span));
-            this.stamp_annotation(param.type_annotation);
+            this.stamp_parameter_type(param);
         }
-        this.stamp_annotation(node.return_type_ann);
+        this.stamp_result_of_lambda(node.return_type_ann);
 
         // Visit body
         const outside: CodeReturns = this.returns;

@@ -437,7 +437,22 @@ No value has type `void`, so nothing that holds one is declared with it: a varia
 
 In performance-sensitive or cross-platform code, prefer the explicit-width forms (`i32`, `u64`, `f64`) so the layout is unambiguous. The shorthand aliases exist for ergonomics.
 
-`char` and `u8` classify ASCII with methods of the same names and meaning: `is_digit`, `is_alpha`, `is_hex_digit`, `is_whitespace`, `is_uppercase` (`A`-`Z`), `is_lowercase` (`a`-`z`), and the case folds `to_ascii_lowercase` and `to_ascii_uppercase`. A `char` outside ASCII, a non-ASCII letter among them, answers false to each test and folds to itself; so does a `u8` of 0x80 or above.
+A `char` answers what it is in any language: `is_alpha`, `is_alphanumeric`, `is_uppercase`, `is_lowercase` and `is_whitespace` are true of `é`, `Ж` and `語` as they are of `a`, by what the Unicode Character Database says of each. The same questions of ASCII alone are `is_ascii_alpha`, `is_ascii_alphanumeric`, `is_ascii_uppercase`, `is_ascii_lowercase` and `is_ascii_whitespace`, which is what a parser of a file format asks. `is_digit` (`0`-`9`) and `is_hex_digit` are of ASCII, and so are the case folds `to_ascii_lowercase` and `to_ascii_uppercase`, which leave every other `char` as it is.
+
+The other case of a letter may be more than one `char`, so a text is what has it: `to_uppercase` and `to_lowercase` give a new `String`.
+
+```cryo
+import std::fmt;
+
+function main() -> i32 {
+    fmt::println(f"{'é'.is_alpha()} {'é'.is_ascii_alpha()}");   // true false
+    fmt::println(f"{"straße".to_uppercase()}");                // STRASSE
+    fmt::println(f"{"ΟΔΟΣ".to_lowercase()}");                  // οδος
+    return 0;
+}
+```
+
+A `u8` is a byte and no letter of a language: its methods of these names answer for ASCII, and one of 0x80 or above answers false to each and folds to itself.
 
 `string` is a NUL-terminated raw byte pointer matching the C ABI. Inside the standard library, length-typed UTF-8 is modelled by [`Str`](#19-the-standard-library) (borrowed) and [`String`](#19-the-standard-library) (owned). At the FFI boundary, `Str::new` reads a `string` from C, and `String::with_null` makes a NUL-terminated copy whose `as_c_string` hands it to C. A program asks its questions of a `string`'s text with the methods of `Str`, called straight on it: `text.contains("::")` is `Str::new(text).contains("::")`. `Str`'s text methods (`contains`, `starts_with`, `ends_with`, `find`, `find_last`, `split`, `split_nonempty`, `split_once`, `split_once_from_end`, `strip_prefix`, `strip_suffix`, `replace`, `equals_case_insensitive`, `common_prefix_length`) take the text they search for as a `Str` by value, so a literal argument is converted where it is passed and a `String` is read as its view (section 16.1.1). What such a call gives is what `Str`'s method gives, so `text.trim()` is a `Str`, and `Str`'s `find`, `find_last`, `find_byte` and `find_last_byte` answer an `Option`. The text methods a `string` has of its own, which come first, are `length` and `eq`, the door for a NUL-terminated string from C, which may be removed after 1.0 (a number is read with `Str.parse::<T>()`, a path taken apart with `Path`); `a + b` on two `string`s is a fresh concatenation, through the method that claims the language item `string_append` (the standard library's internal `append` on `string`), bound where the `+` is written and never by its name: a program's own `append` is not it, and one on `string` taking the same parameters is refused as a second definition of the standard library's (`E0308`, [section 12.1](#121-inherent-implementation)). A `string`, a `Str` and a `String` compare with `==` and `!=` against each other, by their bytes and in either order (`view == "abc"`, `"abc" == owned`; [section 10.6](#106-operator-overloading)).
 
@@ -520,7 +535,22 @@ function main() -> i32 {
 }
 ```
 
-A fixed array does not convert to a dynamic one: `const d: [int] = buf;` is refused (E0200).  A dynamic array has `Array`'s methods, iterates with `for` as `Array` does, and is indexed through `Array`'s `Index` and `IndexMutable` implementations: a read `xs[i]` is `*(xs.index(i))` and a written one `*(xs.index_mutable(i))` ([section 10.6](#106-operator-overloading)), for an index of any integer type, in a generic body as anywhere else.  An index out of range panics, and the report names the `xs[i]` that wrote it (`![caller_location]`, [section 4.5](#45-intrinsic-functions)).
+A fixed array given where a dynamic one of the same element is declared becomes one:
+
+```cryo
+function count(items: [i32]) -> i64 { return items.length(); }
+
+function main() -> i32 {
+    const fixed: [i32; 3] = [1, 2, 3];
+    mut grows: [i32] = fixed;              // three elements, in memory of its own
+    grows.push(4);
+    return (count(fixed) + grows.length() - 7) as i32;
+}
+```
+
+The elements are moved into memory the array allocates, or copied where they are `Copy`, so each such place costs an allocation: a function that only reads its elements takes `&[T]`, which costs none. It holds wherever a type is declared for a value ([section 16.1.1](#1611-implicit-converters) lists the places), and in generic code the call finds `T`. A method that takes the fixed array itself is chosen first. Nothing turns a dynamic array into a fixed one (`E0200`).
+
+A dynamic array has `Array`'s methods, iterates with `for` as `Array` does, and is indexed through `Array`'s `Index` and `IndexMutable` implementations: a read `xs[i]` is `*(xs.index(i))` and a written one `*(xs.index_mutable(i))` ([section 10.6](#106-operator-overloading)), for an index of any integer type, in a generic body as anywhere else.  An index out of range panics, and the report names the `xs[i]` that wrote it (`![caller_location]`, [section 4.5](#45-intrinsic-functions)).
 
 A fixed array `[T; N]` has `Eq`, `Ord` and `Hash` exactly when `T` does. No implementation can name the array's length, so the compiler answers for it: a call of the trait's method on the array - `a.equals(&b)`, `a.compare(&b)`, `a.hash(&hasher)` - is the call on the `&Slice<T>` over its elements, and each argument the method takes as `&This` is that argument's slice. The same holds in a generic body whose type argument is the array: `same<T: Eq>(a: &T, b: &T)` called with two `&[u8; 4]` compares their elements, and a struct holding a `[u8; 4]` field can name these traits in its `with` clause. Slices compare element by element, so two arrays are equal when every element is; they order lexicographically - the first unequal pair decides, and a slice that is a prefix of the other orders first; and they hash their length, then each element in order.
 
@@ -1282,8 +1312,13 @@ declaration* it introduces an implement block - the two never overlap.)
   one is typed by the trait (`mut z: implement Iterator<(i32, i32)> =
   a.zip(b);`) and driven with `next`, `for` or a consuming method.
 
+Anywhere else nothing says which type is meant, so `implement Trait` is
+refused (`E0313`): as the type of a parameter, a field, what an enum's variant
+holds or an alias, and inside another type (`Option<implement Trait>`).
+
 To accept *any* iterator as a **parameter**, use a generic with a trait bound
-instead - that is the tool for the input side:
+instead - that is the tool for the input side, and a type that holds one takes
+a type parameter in the same way:
 
 ```cryo
 import std::core::iter::{ Iterator };
@@ -2371,6 +2406,33 @@ function main() -> int {
 
 The return type follows the parameter list, separated by `->`. If you omit it, the function returns `void`. Parameters take the form `name: Type` and may not be inferred: a parameter written without its type is refused where it is written (`E0104`). A parameter has no default value, so a call gives every argument; one written with `= value` is refused (`E0111`).
 
+**Arguments given by name.** A call may give an argument by the name of its parameter, `name: value`. Those given in order come first, and those given by name follow in any order:
+
+```cryo
+type struct Window {
+    title: string;
+
+    resized(&this, width: i64, height: i64) -> i64 { return width * height; }
+}
+
+function open(title: string, width: i64, height: i64) -> Window { return Window { title: title }; }
+
+function main() -> i32 {
+    const window: Window = open("Notes", height: 600, width: 800);
+    return (window.resized(height: 3, width: 4) - 12) as i32;
+}
+```
+
+They are for functions, methods and static functions alike, and for one with type parameters; a macro's are given in the same way ([section 4.7](#47-macros)). Each parameter gets one argument: a name that no parameter has and a parameter given twice are refused (`E0215`), and so are a parameter left out (`E0216`) and an argument given in order after one given by name (`E0214`).
+
+- The arguments are evaluated in the order the call writes them, whatever the order of the parameters.
+- Of overloads, a call means those that have parameters of the names it gives, and its types choose among them as ever ([section 4.6](#46-overloading)). Where two of them would take the arguments in different orders, the call is ambiguous (`E0154`).
+- A method that an implementation gives is called by the names its trait declares, whether through a value of the type, a bound or a trait object, so an implementation may call its parameters what it likes.
+- A method's receiver has no name. In a call through a path, `Window::resized(&window, height: 3, width: 4)`, it comes first.
+- A function type names no parameters, so a call through a function value gives its arguments in order, and so does a variant of an enum (`E0111`).
+
+The names of a function's parameters are therefore part of what a library offers: one that gives a parameter another name breaks the calls that name it.
+
 Functions can be recursive, and there is no forward-declaration requirement: the compiler collects every function signature in a dedicated pass before type-checking any body, so call ordering in source is irrelevant.
 
 ### 4.2 Generic Functions
@@ -2546,7 +2608,7 @@ function main() -> i32 {
 }
 ```
 
-Inside a function marked `![caller_location]`, `location()` is instead the place of the call to that function: every call passes the address of its own `Location` as a hidden trailing argument, and a call made from inside another `![caller_location]` function passes on the one it was given, so a chain of them reports the first call outside the chain - its file, line, column and function. A lambda written in such a body is a function of its own and not `![caller_location]`: a place made in it is its own.  The standard library's index bounds check is marked this way, so an out-of-range `xs[i]` reports the line of the `xs[i]`, and so are `Option`'s `unwrap`, `unwrap_pointer` and `expect` and `Result`'s `unwrap`, `expect`, `unwrap_err` and `expect_err`, and the prelude's `assert`, `unreachable` and `todo`, so their panic names the line that called them.  So is every other public function and method of the standard library that panics on an argument it was given - an index, a range or a position out of bounds, a zero size, step or capacity, an alignment that is not a power of two, a range whose low end is not below its high end, or arithmetic on a `Duration` or an `Instant` that leaves its range: `Array`'s `insert` and `remove`, `Layout::new`, `cmp::clamp`, `Iterator`'s `step_by`, `RandomSource`'s `next_range` and `d1 + d2` among them, though not an `async` one, where the directive is refused.  Such a function cannot be taken as a value (E0151), by its name, its path, or a static method's path: a call through the value would have no location to pass.  The type check refuses it, so `cryo check` and the editor report it.  The directive is refused on a variadic function or method (E0151): the hidden argument follows the written ones, and a variadic call's written arguments have no fixed end.  It is refused on an `async` function or method, and on a trait's `async` default body (E0151): the body runs when the future is polled, where no caller's location is passed.  On a trait method it marks the default body: each implementation that takes the default takes its caller's location with it, and one that writes the method itself marks its own method or does not.  A call through a trait object is of the trait's method, so it passes its place where that one is marked, whatever the implementation behind the object writes; where only the implementation's own is marked, `location()` in it is the place the method is declared at.  A trait method with no default body has no body to mark, so the directive is refused there (E0151).
+Inside a function marked `![caller_location]`, `location()` is instead the place of the call to that function: every call passes the address of its own `Location` as a hidden trailing argument, and a call made from inside another `![caller_location]` function passes on the one it was given, so a chain of them reports the first call outside the chain - its file, line, column and function. A lambda written in such a body is a function of its own and not `![caller_location]`: a place made in it is its own.  The standard library's index bounds check is marked this way, so an out-of-range `xs[i]` reports the line of the `xs[i]`, and so are `Option`'s `unwrap`, `unwrap_pointer` and `expect` and `Result`'s `unwrap`, `expect`, `unwrap_err` and `expect_err`, and the prelude's `assert`, `unreachable` and `todo`, so their panic names the line that called them.  So is every other public function and method of the standard library that panics on an argument it was given - an index, a range or a position out of bounds, a zero size, step or capacity, an alignment that is not a power of two, a range whose low end is not below its high end, or arithmetic on a `Duration` or an `Instant` that leaves its range: `Array`'s `insert` and `remove`, `Layout::new`, `cmp::clamp`, `Iterator`'s `step_by`, `RandomSource`'s `next_range` and `d1 + d2` among them.  Such a function cannot be taken as a value (E0151), by its name, its path, or a static method's path: a call through the value would have no location to pass.  The type check refuses it, so `cryo check` and the editor report it.  The directive is refused on a variadic function or method (E0151): the hidden argument follows the written ones, and a variadic call's written arguments have no fixed end.  In an `async` function or method it is the place of the call that made the future, wherever the future is awaited or spawned: the future keeps it.  On a trait method it marks the default body: each implementation that takes the default takes its caller's location with it, and one that writes the method itself marks its own method or does not.  A call through a trait object is of the trait's method, so it passes its place where that one is marked, whatever the implementation behind the object writes; where only the implementation's own is marked, `location()` in it is the place the method is declared at.  A trait method with no default body has no body to mark, so the directive is refused there (E0151).
 
 ```cryo
 import std::core::intrinsics;
@@ -2662,7 +2724,7 @@ function main() -> i32 { return total!(Point) + amount!(Color, Color::Mixed(6)) 
 
 The type is the one the call gives, with its arguments: `$T::new(3)` for `Held<i32>` is `Held::<i32>::new(3)`, and a list `[i32]` is `Array<i32>`. A generic type given without its arguments takes them as its name does: with `Held` given, `$T<i32>` is `Held<i32>`, `$T::<i32> { value: 3 }` is a literal of it, and `new $T<i32>` makes one. Arguments for a type that has none, that has them already, or that takes another number of them are refused where the `$` is (`E0307`). A pattern names the enum alone, as every pattern does. What the type does not have is refused at the call, by the name of the type (`E0233`, `E0201`, `E0204`, `E0406`). In a body, a type that a `#const` or a `#for` names begins a path in the same way; the name of a type, a text, begins none there (`E0200`), and does in what code declares. `T::new()` without the `$` is refused (`E0203`): `T` is a value while compiling, and only a type parameter, `macro total<T>()`, is written so.
 
-Arguments are given in order and then by name, `retry!(3, body: { ... })`, the named ones in any order (`E0214`, `E0215`, `E0216`). An argument given by name, as a block that names its values or as a type, and a comma after the last argument, belong to a macro's call alone (`E0111`).
+Arguments are given in order and then by name, `retry!(3, body: { ... })`, the named ones in any order (`E0214`, `E0215`, `E0216`). They are given by name to a function as well ([section 4.1](#41-function-declarations)). An argument given as a block that names its values or as a type, and a comma after the last argument, belong to a macro's call alone (`E0111`).
 
 **What the code means.** The names in a macro's body are resolved in the macro's own module, once, so a macro may use what is private there, wherever it is called. Code the caller gives means what it does where the caller wrote it. No name in the macro's code is the caller's, and in a body none of its own is seen by the caller, so neither has to avoid the other's. The name of the macro itself is the one the module declares or imports, whatever the locals of the function are.
 
@@ -3237,7 +3299,25 @@ error[E0306]: `&[i32]` cannot be looped over: it implements neither `Iterator` n
 
 An iterable whose implementation's where-clause the type does not meet - a `HashMap<String, i32>`, a fixed array of `String` - is refused at the expression as the call of `iterate` would be (`E0358`, "the trait `Iterable` is not implemented for ..."). The refusal is the one any method call gets whose implementation's where-clause its receiver does not meet, and its note names the bound that is unmet, as the receiver's own types spell it: "the implementation of `Iterable` for this type requires `String<GlobalAllocator>: Copy`, which is not satisfied".
 
-In a generic body, a loop over a parameter whose bounds make it `Iterable` and not an `Iterator` is not supported: the loop would drive the iterator its `iterate` returns, `C::Iteration`, and the body is refused once, where it is written, whether or not anything calls it and whatever bound is written on `C::Iteration` (`E0306`, "`C` cannot be looped over in a generic body: a loop over a parameter bounded by `Iterable` is not supported"). A parameter bounded by `Iterator` is looped over in a generic body, so the loop takes the iterator: `where I: Iterator`, called with `numbers.iterate()`.
+In a generic body, a loop over a parameter bounded by `Iterable` needs one more bound, which says what its iterator, `C::Iteration`, gives:
+
+```cryo
+import std::core::iter::{ Iterable, Iterator };
+
+function total<C>(items: C) -> i32
+where C: Iterable, C::Iteration: Iterator<i32> {
+    mut sum: i32 = 0;
+    for (each in items) { sum += each; }
+    return sum;
+}
+
+function main() -> i32 {
+    const numbers: [i32] = [1, 2, 3];
+    return total(numbers) - 6;
+}
+```
+
+With a type parameter in its place, `C::Iteration: Iterator<T>`, the call finds `T` from the collection. Without the bound the loop is refused where it is written (`E0306`, "`C` cannot be looped over here: no bound says what its elements are"). A parameter bounded by `Iterator` takes the iterator itself: `where I: Iterator<i32>`, called with `numbers.iterate()`.
 
 ```cryo
 import std::collections::array::{ Array };
@@ -4385,6 +4465,22 @@ type enum Access : u32 {
 A discriminant's names mean what they mean where the enum is declared, as a constant's initializer's do, so the enum's own variants are written `Access::Read` there as everywhere outside the enum's body; a bare `Read` names a constant called `Read` if the module has one. A discriminant may name a later variant (`X = E::Y + 10; Y = 3;`). `sizeof` and `alignof` are not constants here: a tag is fixed before any layout is computed.
 
 An enum value is not an integer, and an integer is not an enum value: one passed for the other's parameter is refused (E0214). `as` converts a variant to its discriminant (`Access::Read as u32`).
+
+The other way round, an enum that lists `FromNumber` finds the variant a number stands for:
+
+```cryo
+import std::core::convert::{ FromNumber };
+
+type enum Opcode : u8 with [FromNumber] { Load = 1; Store = 2; Halt = 8; }
+
+function main() -> i32 {
+    const read: Option<Opcode> = Opcode::from_number(8);     // Some(Opcode::Halt)
+    const none: Option<Opcode> = Opcode::from_number(264);   // None, and not Halt
+    return if (read.is_some() && none.is_none()) { 0 } else { 1 };
+}
+```
+
+`from_number` takes an integer of any type and looks at all of it, so a number too large for the enum is no variant's. `8 as Opcode` checks nothing and is for a number already known to be one of the enum's.
 
 A base that is no integer type is refused where it is written (E0066): `: string`, `: f64`, and `: boolean` and `: char` too. Refused at the variant:
 
@@ -5544,13 +5640,38 @@ function main() -> i32 {
 
 **Type arguments.** The trait's arguments are written after its name, `virtual &Conv<i64>`: its type parameters first, then its associated types, each in the order the trait declares it, so `virtual mut &Iterator<i32>` binds `Iterator`'s `Item`. An object writes one argument for each of them, no more and no fewer (`E0317`, the wrong number of trait arguments, as for a bound that writes too many: "`Iterator` takes 1 type argument in an object type, and 0 are written"). A generic function's parameter is inferred through an object's arguments as through an instantiation's.
 
-**Conversion.** A value becomes an object wherever it is checked against a declared object type - an initializer, an assignment, a return, a struct-literal field, an array element, and an argument, whatever the call's callee is: a function, a method, a function value held in a local or computed by an expression, or an enum variant whose payload is the object: `&c` becomes a `virtual &Shape` or a `virtual mut &Shape`, as it becomes a `&Circle` or a `mut &Circle` parameter; a pointer `c_ptr: Circle*` becomes a `virtual Shape*`. The object holds the value's address and the table of its type's implementation of the trait. An object converts to no other object, but for one that requires `Send` or `Sync` to the same one that requires less; a reference to no `virtual Shape*`, and a pointer to no borrowed object (`E0200`).
+**Conversion.** A value becomes an object wherever it is checked against a declared object type - an initializer, an assignment, a return, a struct-literal field, an array element, and an argument, whatever the call's callee is: a function, a method, a function value held in a local or computed by an expression, or an enum variant whose payload is the object: `&c` becomes a `virtual &Shape` or a `virtual mut &Shape`, as it becomes a `&Circle` or a `mut &Circle` parameter; a pointer `c_ptr: Circle*` becomes a `virtual Shape*`. The object holds the value's address and the table of its type's implementation of the trait. An object converts to one that says less, below; a reference to no `virtual Shape*`, and a pointer to no borrowed object (`E0200`).
 
 - The value's type must implement the trait, at the object's arguments: its implementation's trait arguments and associated types must be the ones the object writes (`E0315`: "`Square` does not implement `Shape`, so `&Square` cannot become `virtual &Shape`"; "`Square` does not implement `Conv<i32>`, ..." for a `Square` implementing only `Conv<i64>`).
 - A value whose implementation is generic converts at the instantiation it has: `&b` with `b: Tank<i64>` and `implement<T> trait Sink for struct Tank<T>` becomes a `virtual mut &Sink` whose table holds `Tank<i64>`'s copies of the methods, and a `Tank<i32>` has a table of its own. So does an implementation written for one instantiation, `implement trait Meter for struct Gauge<i64>`, and the standard library's `String` as a `virtual mut &FormatWrite`.
 - In a generic body, a value whose type names a parameter converts where every copy of the body implements the trait for it: a type parameter whose bound names the trait at the object's arguments (`s` with `s: &S` and `where S: Shape` becomes a `virtual &Shape`), `This` in a default of that trait (`&this` in a default of `Shape`), and the receiver of an implementation of the trait whose methods are checked over parameters - a generic implementation's, or one written for an instantiation. Each of the three counts for the traits its trait inherits too, at the arguments written on them: with `type trait Square : Shape`, `where S: Square` and `This` in a default of `Square` give a `virtual &Shape`. An associated type the object writes must be the one the bound writes, or the parameter's own where the bound writes none (`virtual &Source<S::Item>`). The body is checked once; each copy's object holds the table of the copy's own type. A parameter no bound says implements the trait, one bounded only by traits that do not inherit it, and `This` in a default of such a trait do not convert (`E0315`: "`&T` cannot become `virtual &Shape`: `T` is a type parameter, and no bound in scope says it implements `Shape`", with a help naming the bound to add).
 
 **Supertraits.** The table holds the methods of every supertrait of the object's trait as well, so the value's type must implement each of them, directly or through another supertrait (`E0315`: "`Square` does not implement `Named`, which `Shape` requires, so `&Square` cannot become `virtual &Shape`"). A supertrait's arguments are the ones the subtrait writes on it, with the object's arguments put in for the subtrait's own: an object of `Sized<i64>`, with `type trait Sized<U> : Measure<U>`, needs the value's type to implement `Measure<i64>`. A supertrait that a type has by its parts, `Send` or `Copy`, is asked of the parts here too. An associated type of a supertrait written without arguments, `type trait Twice : Pick`, is bound by no object of the subtrait, and the value's type may bind it to anything.
+
+**An object that says less.** Where an object of a supertrait is wanted, an object of the trait is given for it, in the same form:
+
+```cryo
+import std::fmt;
+
+type trait Named { name(&this) -> string; }
+type trait Shape: Named { area(&this) -> i32; }
+
+type struct Square { side: i32; }
+implement trait Named for struct Square { name(&this) -> string { return "square"; } }
+implement trait Shape for struct Square { area(&this) -> i32 { return this.side * this.side; } }
+
+function greet(who: virtual &Named) -> void { fmt::println(f"hello, {who.name()}"); }
+
+function main() -> i32 {
+    const square: Square = Square { side: 3 };
+    const shape: virtual &Shape = &square;
+    greet(shape);
+    const named: virtual &Named = shape;
+    return if (named.name() == "square") { 0 } else { 1 };
+}
+```
+
+It costs an addition at most: the table of the supertrait lies in the table of the trait, so nothing is looked up or allocated. A `virtual Shape*` becomes a `virtual Named*` and a `Box<virtual Shape>` a `Box<virtual Named>` in the same way. A `virtual mut &Shape` is also given for a `virtual &Shape` or a `virtual &Named`, and an object that requires `Send` or `Sync` for the same one that requires less. The supertrait's arguments are those the trait writes on it; one whose associated types the trait does not write is reached by no conversion. Nothing makes an object of a trait from one of its supertrait, or from one of an unrelated trait (`E0200`).
 
 **Calls.** `s.area()` on an object calls the method its trait or one of its supertraits declares under that name, through the table: the function of the value's type's implementation of the declaring trait at the method's position, or that trait's default where the implementation writes none, with the value's address as its receiver.
 
@@ -5608,7 +5729,7 @@ type struct Pair<T: Display>
 }
 ```
 
-Nine traits can be derived, and the six text-format traits through two of them (below). Each generated method works through the type's parts in declaration order:
+Ten traits can be derived, and the six text-format traits through two of them (below). Each generated method works through the type's parts in declaration order:
 
 | Trait     | The generated method                                                                                                                   |
 | --------- | -------------------------------------------------------------------------------------------------------------------------------------- |
@@ -5619,6 +5740,7 @@ Nine traits can be derived, and the six text-format traits through two of them (
 | `Debug`   | `Point { x: 1, y: 2 }` through the formatter's `debug_struct`, a variant as `Segment(.., ..)` through `debug_tuple` and a variant without a payload as its name; `{x:#?}` writes the same members one per line. |
 | `Default` | A field with a written default takes it, every other field its type's `Default`. An enum cannot derive `Default`: which variant is the default is the type's own choice. |
 | `Described` | None: the trait's own methods look at the type while the program is compiled, and list its fields or its variants and hand out its fields by name ([section 10.9](#109-described-types)). It asks nothing of the fields' types or of a type parameter. |
+| `FromNumber` | `from_number(number)`, which gives the variant whose discriminant is `number`, and `None` where there is none ([section 9.1](#91-unit-enums)). For an enum whose variants carry nothing. |
 | `ToValue`  | A struct as a JSON object holding each field's `to_value()` under the field's name, in declaration order; an enum as the string naming its variant. |
 | `FromValue` | A struct from an object: each field from the member under its name through its type's `from_value`, a refusal there reported at that member (`at .limits.count: expected an i64, found a string`). Members the struct does not name are ignored. An absent member reads as whatever the field's type reads `null` as - an `Option` field is `None` - and a type that reads nothing from `null` refuses it as missing (`at .count: expected a value, found nothing`). An enum from the string naming one of its variants. |
 
@@ -5644,11 +5766,11 @@ type struct Server with [ToValue, FromValue] {
 
 `rename` names the member in both directions. `skip` leaves the field out of both: it is never written and is read as its type's `default()`. `default` reads an absent member as the type's `default()` instead of as `null`. `skip_none` leaves out of the written object a member whose value writes `null`, which `FromValue` then reads back as `null` reads. A `skip` or `default` field's type must have `Default`; a type parameter has only the `FromValue` bound the derived implementation places on it, so such a field of a parameter's type is refused.
 
-A generic type gets one implementation of each trait, which requires the trait of every type parameter (`Described` requires nothing of one) and keeps the type's own bounds: `Pair<T>` above derives `Eq` as `implement<T> trait Eq for Pair<T> where T: Eq, T: Display, T: Hash`. Apart from a JSON member's options there is no per-field control; a type that needs one field skipped or compared differently implements the trait by hand. `Copy` is never listed: whether a type is `Copy` is decided from its fields ([section 15.1](#151-the-copy-trait)). Since `f32` and `f64` have `Eq` and `Hash` but no `Ord`, a type with a float field derives `Eq` and `Hash` and is refused `Ord` at that field.
+A generic type gets one implementation of each trait, which requires the trait of every type parameter (`Described` and `FromNumber` require nothing of one) and keeps the type's own bounds: `Pair<T>` above derives `Eq` as `implement<T> trait Eq for Pair<T> where T: Eq, T: Display, T: Hash`. Apart from a JSON member's options there is no per-field control; a type that needs one field skipped or compared differently implements the trait by hand. `Copy` is never listed: whether a type is `Copy` is decided from its fields ([section 15.1](#151-the-copy-trait)). Since `f32` and `f64` have `Eq` and `Hash` but no `Ord`, a type with a float field derives `Eq` and `Hash` and is refused `Ord` at that field.
 
 The entry chooses what is generated by its spelling, `Eq` or `cmp::Eq`, which must name the standard library's trait where the type is declared: a module's own trait spelled `Eq` is refused, and so is a trait imported under another name (`import std::core::hash::{ Hash as H };` then `with [H]`). Everything the generated code calls - the traits' methods, `Ordering`, `Formatter` - is the standard library's own, whatever the module declares under those names.
 
-Each refusal is `E0318`, at the entry or the field it is about: an empty list, a trait listed twice, a trait that cannot be derived, a union, `Default` on an enum, `ToValue` or `FromValue` on an enum whose variants carry values, a type declared in a function body (the implementations are module items), a field or payload whose type lacks the trait ("`Wrapper` cannot derive `Hash`: field `inner` has type `Opaque`, which does not implement `Hash`"), and a `skip` or `default` field whose type lacks `Default`. A derived `Default` or `FromValue` (and so `FromJson`, `FromYaml`, `FromToml`) reaches each field's implementation through the impl-qualified path `(Trait for Type)::member`, which names a type as an implementation head does, so a field whose type is a fixed array, a pointer, a reference or a function type is refused too, and for `FromValue` one whose type is a tuple ("`Sized` cannot derive `Default`: field `a` has type `[i32; 4]`, which the derived code cannot name"); `[T]` is the array type and is named. An option `![json]` does not know is `E0152`, and the directive anywhere but on a field is `E0151`. `with` written after `where` is refused as out of order (`E0101`), and a trait both derived and implemented by hand is a conflicting implementation (`E0308`). A type whose declaration has a syntax error derives nothing: its own errors are the only ones reported. A `rename` key is the text its string literal stands for, quotes and backslashes included.
+Each refusal is `E0318`, at the entry or the field it is about: an empty list, a trait listed twice, a trait that cannot be derived, a union, `Default` on an enum, `ToValue`, `FromValue` or `FromNumber` on an enum whose variants carry values, `FromNumber` on a struct, a type declared in a function body (the implementations are module items), a field or payload whose type lacks the trait ("`Wrapper` cannot derive `Hash`: field `inner` has type `Opaque`, which does not implement `Hash`"), and a `skip` or `default` field whose type lacks `Default`. A derived `Default` or `FromValue` (and so `FromJson`, `FromYaml`, `FromToml`) reaches each field's implementation through the impl-qualified path `(Trait for Type)::member`, which names a type as an implementation head does, so a field whose type is a fixed array, a pointer, a reference or a function type is refused too, and for `FromValue` one whose type is a tuple ("`Sized` cannot derive `Default`: field `a` has type `[i32; 4]`, which the derived code cannot name"); `[T]` is the array type and is named. An option `![json]` does not know is `E0152`, and the directive anywhere but on a field is `E0151`. `with` written after `where` is refused as out of order (`E0101`), and a trait both derived and implemented by hand is a conflicting implementation (`E0308`). A type whose declaration has a syntax error derives nothing: its own errors are the only ones reported. A `rename` key is the text its string literal stands for, quotes and backslashes included.
 
 ### 10.9 Described Types
 
@@ -7593,25 +7715,28 @@ type struct Gauge {
 | --------------------------------------------------------- | ---------------------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
 | `![inline]`                                               | function, method                   | Every call is inlined, at every optimization level and across modules: a module calling the function compiles its own copy of the body, which is discarded once inlined, and the defining module keeps the one definition. A generic function's instances are inlined the same way.                                                                                                                                            |
 | `![noinline]`                                             | function, method                   | The function is never inlined.                                                                                                                                                                                                                                                                                                                                                                                                  |
-| `![caller_location]`                                      | function, method, trait method with a default body | `location()` in the body is the place of the call ([section 4.5](#45-intrinsic-functions)). The function cannot be taken as a value, and cannot be variadic or `async`. On a trait method it marks the default body, which every implementation taking the default takes with it.                                                                                                                                                                                                                                                                                 |
+| `![caller_location]`                                      | function, method, trait method with a default body | `location()` in the body is the place of the call ([section 4.5](#45-intrinsic-functions)). The function cannot be taken as a value, and cannot be variadic. On a trait method it marks the default body, which every implementation taking the default takes with it.                                                                                                                                                                                                                                                                                 |
 | `![deprecated]` / `![deprecated("msg")]`                  | any decl, field, enum variant, trait method | Whatever names it is warned of (`W0028`), with the message where there is one: `![deprecated("use `load`")]`. See [section 16.9](#169-warnings-and-their-levels). |
 | `![symbol("name")]`                                       | extern fn / method / fn definition | Override the linker symbol: Cryo callers use the declared name while the symbol emitted / resolved at link time is `name`. On an extern decl or body-less method it renames the *imported* symbol; on a function *definition* it renames the *emitted* symbol. Used by the C++ binding generator to pin a decl to its Itanium-mangled symbol.                                                                                   |
 | `![no_mangle]`                                            | function / method                  | Emit the definition under its bare declared identifier instead of the mangled `C$…` symbol, so it can be linked from C (or serve as a runtime lang-item) without a wrapper; Cryo code in any module calls it by that symbol. The preferred unmangling directive; `![symbol("name")]` is for the *rename* case.                                                                                                                                                                   |
 | `![weak]`                                                 | function / method                  | A definition of the same link name in another module replaces this one: its body is left out of the program, and every call runs the other. Alone, it is emitted with weak linkage (and an any-selection COMDAT), so on Linux a C object's definition overrides it too; on Windows the two collide at the link. For user-overridable runtime symbols (allocator, panic hook).                                                                                                                                                                                                                                               |
 | `![section("name")]`                                      | function / method                  | Place the emitted symbol in object-file section `name`.                                                                                                                                                                                                                                                                                                                                                                         |
 | `![naked]`                                                | function                           | Emit no prologue/epilogue (sets LLVM's `naked` attribute); the body must be a single `asm { … }` block that provides its own `ret`/`jmp`/exit. For a freestanding `_start` and other raw entry points. A non-`asm` body is an error (`E0151`).                                                                                                                                                                                  |
+| `![constructor]` / `![destructor]`                        | function                           | Have the function called before `main` / when the program ends. See [section 16.1.2](#1612-before-and-after-main). |
 | `![allow(W0001)]` / `![warn(W0001)]` / `![deny(W0001)]`   | any decl, file, block              | Say how the warnings named are reported of what is in it: not at all, as warnings, or as errors. Each takes at most one `reason = "..."`, a non-empty string. See [section 16.9](#169-warnings-and-their-levels). |
 | `![implicit]`                                             | function / method                  | Two roles. On a **generic** function or method it lets a call omit the generic type arguments: the compiler recovers them by unifying the declared return type against the call's *expected* type (the type of the `const x: T = ...` it initialises). Every type parameter must appear in the return type. A call with no expected type reports `E0307`; write the arguments explicitly (`f::<T>(...)`) there. Used by `VariadicArguments::next` so `const n: i64 = va.next()` reads cleanly. On a **non-generic** function or static method of one parameter it makes the function a *converter*: a value of the parameter's type is converted to the return type where that type is declared. See [section 16.1.1](#1611-implicit-converters). |
 | `![config(<atom>)]` / `![target(<atom>)]` / `![<atom>]`   | any decl, `static_assert`, block, asm block | Platform / build-flavor gate. `<atom>` is `windows`, `linux`, `macos`, `unix`, or `not(<atom>)`. The bare-atom form (`![windows]`) is sugar for `![config(windows)]`. The decl, `static_assert`, block or `asm` block is stripped from the AST when the gate doesn't match. A field or a variant takes none (`E0151`).                                                                                                                            |
 | `![repr(C)]` / `![repr(packed)]` / `![repr(transparent)]` | struct / union / enum              | Memory layout control. See [section 16.3](#163-memory-layout).                                                                                                                                                                                                                                                                                                                                                                  |
+| `![repr(u8)]`, any integer type                           | enum                               | The integer type the enum's numbers are stored in, as `: u8` after its name says it. See [section 16.3.6](#1636-enums). |
 | `![align(N)]`                                             | struct / union / enum / variable   | Minimum alignment in bytes; N must be a power of two. See [section 16.3](#163-memory-layout).                                                                                                                                                                                                                                                                                                                                   |
 | `![arch(<arch>, <dialect>)]`                              | asm block                          | Required directly above an `asm { ... }` block (see [section 6.12](#612-inline-assembly)). Names the target architecture - which *gates* the block, like `![config]` - and the assembly dialect (`intel` or `att`).                                                                                                                                                                                                             |
 | `![clobber(...)]`                                         | asm block                          | Lists registers, `flags`, or `memory` that an `asm` block overwrites but does not bind as operands.                                                                                                                                                                                                                                                                                                                             |
 | `![language("name")]`                                     | function / method / trait method / struct / enum / enum variant / trait | Marks the declaration as the language item `name`: a declaration the compiler reasons about by identity, such as the trait an operator lowers to or a function generated code calls. Only the standard library marks items: a declaration outside it is refused (`E0151`) and claims nothing. It marks each of its items so, and the compiler finds them by the directive and by nothing else; a call the compiler generates names its item and is never refused for visibility. `name` must be one of the compiler's items (`E0152`), and an item has one declaration: a second is refused at both (`E0152`).                                                                                          |
 | `![must_use]`                                             | function / method / struct / union / enum | The value must be read. A statement that discards a value of the type, or the value the function or method returns, warns (`W0017`). A value bound to a name, assigned, returned, passed on, matched, or produced as the value of a `match` expression's arm is read. Where a `?` after the call would return its error from the function, the warning shows the call with one. To discard one on purpose, bind it to `_` with its type: `const _: Token = make_token();`. Takes no arguments. |
+| `![pure]`                                                 | function / method / trait method / extern function | The function changes only its own variables and what its `mut` parameters lead to, uses no global that can change, and calls only functions that are pure too; the compiler refuses one that does more (`E0368`). See [section 16.1.3](#1613-pure-functions). |
 | `![json(rename = "key", skip, default, skip_none)]`       | field                              | Adjusts the field's member in a derived `ToValue` / `FromValue`: its key, left out entirely, read as `default()` when absent, left out when it writes `null`. See [section 10.8](#108-derived-implementations-with-). An unknown option is `E0152`. |
 
-A method declared in a trait body takes `![language]`, `![deprecated]`, `![allow]`, `![warn]` and `![deny]`, and `![caller_location]` where it has a default body; any other directive is refused there (`E0151`), and so is each written above an associated type. An enum variant takes `![language]` and `![deprecated]` and no other directive (`E0151`).
+A method declared in a trait body takes `![language]`, `![deprecated]`, `![pure]`, `![allow]`, `![warn]` and `![deny]`, and `![caller_location]` where it has a default body; any other directive is refused there (`E0151`), and so is each written above an associated type. An enum variant takes `![language]` and `![deprecated]` and no other directive (`E0151`).
 
 #### 16.1.1 Implicit Converters
 
@@ -7689,6 +7814,106 @@ The view is of the same bytes and copies nothing. A `string` does not know its l
 The test-mode directives (`![config(testing)]`, `![test]`, `![ignore]`, `![should_panic]`, `![test_child]`) are documented in the next subsection.
 
 A program may declare attributes of its own ([section 16.4](#164-attributes-a-program-declares)). A name that neither the compiler nor the program declares is warned about (`E0153`) and means nothing. A list of reserved-but-unimplemented directive names is in [section 21](#21-reserved-syntax).
+
+#### 16.1.2 Before and After `main`
+
+A function marked `![constructor]` is called before `main`, and one marked `![destructor]` when the program ends:
+
+```cryo
+import std::fmt;
+
+mut table: [i64; 4] = [0; 4];
+
+![constructor]
+private function fill_table() -> void { for (i in 0..4) { table[i] = i * i; } }
+
+![destructor]
+private function say_goodbye() -> void { fmt::println("done"); }
+
+function main() -> i32 { return (table[3] - 9) as i32; }
+```
+
+Nothing else in the program has to name such a function, and it may be private. It takes nothing, gives nothing, and is neither generic, `async` nor a method (`E0151`).
+
+- **Order.** A module's constructors run after its globals have their values, in the order they are written, and after those of every module it imports. Destructors run the other way round.
+- **When the program ends** is when `main` returns and when a panic ends the program. A program that C's `abort` or a signal stops runs none, and `std::sys::exit`, which ends it at once, runs none on Linux, so a program does not count on them there.
+- **A panic** in a constructor ends the program with exit code 101, as one in `main` does, and `main` is not called.
+- **The arguments** of the program are not known yet, so a constructor does not read `env::args()`.
+- A program without the C runtime (`no_runtime`) has nothing that would call them, so both are refused there.
+
+#### 16.1.3 Pure Functions
+
+`![pure]` says that a call of a function does nothing but give its result, and the compiler checks it:
+
+```cryo
+import std::fmt;
+
+type struct Rectangle {
+    width:  i32;
+    height: i32;
+
+    ![pure]
+    area(&this) -> i32 { return this.width * this.height; }
+}
+
+![pure]
+function doubled(shape: &Rectangle) -> i32 { return shape.area() * 2; }
+
+![pure]
+function widen(shape: mut &Rectangle, by: i32) -> void { shape.width += by; }
+
+function main() -> i32 {
+    mut shape: Rectangle = Rectangle { width: 2, height: 3 };
+    widen(&shape, 1);
+    fmt::println(f"{doubled(&shape)}");   // 18
+    return 0;
+}
+```
+
+A pure function
+
+- changes only its own variables, the memory it takes itself, and what a parameter leads to that is a `mut &T`, a `virtual mut &Trait` or a `mut T*`, or is declared `mut` and holds one;
+- uses no global that can change: a `const` may be read, a `mut` global, one of a C library and an atomic one may not;
+- calls only pure functions, and functions that never return. A panic is no change, and catching one is refused;
+- makes no volatile access and runs no assembly;
+- calls no function that it is given as a value, since that may be any function.
+
+Anything else is refused where it is written (`E0368`).
+
+**Generic functions.** A call that a bound allows is pure as far as the type argument's method is. `apply` below may be marked, and a pure function may give it `square`; one that is not pure may still give it anything:
+
+```cryo
+import std::fmt;
+
+![pure]
+function apply<F>(action: F, value: i32) -> i32
+where F: (i32) -> i32
+{
+    return action(value);
+}
+
+![pure]
+function square(value: i32) -> i32 { return value * value; }
+
+![pure]
+function fourth_power(value: i32) -> i32 { return apply(square, apply(square, value)); }
+
+function main() -> i32 {
+    fmt::println(f"{fourth_power(3)}");   // 81
+    apply((value: i32) => { fmt::println(f"{value}"); value }, 4);
+    return 0;
+}
+```
+
+The same goes for a value that the function releases: its type's `drop`, and those of its parts, must be pure. A closure written in a pure function is held to what the function is, and a derived method is pure where the methods of the parts are.
+
+**Traits.** A trait's method without a body that is marked `![pure]` asks it of every implementation, and may then be called through any trait object in a pure function. On a method with a default body the mark is that body's alone: an implementation that writes its own is free to do more. An implementation may mark its own method where the trait does not ask.
+
+**Trait objects.** Through a `virtual mut &Trait` that a parameter leads to, a pure function may call every method: what those do is what the caller gave the object for. Where a pure function makes such an object itself, the methods of the value's type must be pure.
+
+**C functions.** The compiler does not see what a function of an `extern "C"` block does. One marked `![pure]` there is taken at its word.
+
+A statement that drops the result of a pure function that has no `mut` parameter and no type parameter of its own does nothing, and is warned of (`W0017`), unless the function is marked `![caller_location]`: one such as `unwrap` is also called for its panic. An `async` function cannot be pure (`E0151`).
 
 ### 16.2 Test Directives
 
@@ -7799,7 +8024,7 @@ On an enum it means the same, simple or not: an array of an aligned enum is stri
 
 #### 16.3.6 Enums
 
-A unit enum (no variant payloads) has a discriminant whose type defaults to `i32`. The discriminant type can be set explicitly with the type-annotation syntax (not a directive):
+A unit enum (no variant payloads) has a discriminant whose type defaults to `i32`. The discriminant type can be set explicitly with the type-annotation syntax or, below, with a directive:
 
 ```cryo
 type enum Color : u8 {
@@ -7808,6 +8033,8 @@ type enum Color : u8 {
     Blue   = 2;
 }
 ```
+
+`![repr(u8)]` above the enum says the same thing: `![repr(u8)] type enum Color { Red; Green; Blue; }` is one byte wide. An enum says it once, so the two together are refused (`E0152`), and so is the directive on a struct or a union (`E0151`), which has no numbers.
 
 An ADT enum (variants with payloads) is laid out as a tag (`i32`) followed by a payload area sized to the largest variant, with padding so the payload area is naturally aligned. `![repr(C)]` on an ADT enum is reserved syntax and currently produces the same layout as the default.
 
@@ -9341,7 +9568,7 @@ function main() -> i32 {
 What 1.0 promises about the standard library, by tier (the promises about the
 language and the tools are in [section 25](#25-stability)):
 
-- **Stable**: every module not named below. A stable declaration keeps its name, its signature and its behaviour through every 1.x release; additions are made beside it. Networking's foundations are stable: the address types (`net::address`: IP and socket addresses, `Url`), DNS resolution and the TCP and UDP sockets.
+- **Stable**: every module not named below. A stable declaration keeps its name, its signature, the names of its parameters and its behaviour through every 1.x release; additions are made beside it. Networking's foundations are stable: the address types (`net::address`: IP and socket addresses, `Url`), DNS resolution and the TCP and UDP sockets.
 - **Preview**: `net::http`, `net::http2`, `net::ws` and `net::tls`. They work and are tested, and they may change shape in a 1.x release: a handler gives its answer without waiting, a body is read and written whole, and every failure is an `IoError`, each of which is expected to change.
 - **Unstable**: `ffi` (the libc and OpenSSL bindings), `sys` (raw system calls) and `core::intrinsics` (C's allocation functions and the operations the compiler lowers directly). They bind the platform's or the compiler's own interface as it is and follow it; their signatures may change in any release.
 
@@ -9483,11 +9710,8 @@ The lexer and grammar reserve the following forms because the language plans to 
 | `yield`                                       | The parser reads a `yield` expression, and it is refused (`E0209`); no generator semantics exist. `async` / `await` are fully implemented - see [section 18](#18-asynchronous-programming).                                                                                                                                     |
 | Spread `...` in calls / literals              | The token exists for variadic parameter declarations only.                                                                                                                                                                                                                                       |
 | Macros                                        | `macro` is a reserved word, so no program names anything `macro` (a member may, as it may with every keyword - [section 1.2](#12-keywords)). Macros and code that runs while compiling are described in [section 4.7](#47-macros) and [section 3.1](#31-running-code-while-compiling), and the attributes a program declares in [section 16.4](#164-attributes-a-program-declares) to [16.8](#168-finding-everything-with-an-attribute). An attribute or a macro whose name `$` inserts, the other forms `#` begins, and a `$` that names a declaration of a body or stands alone as a pattern are read and refused where they are written (`E0120`). The syntax is in [`grammar.md`](grammar.md). |
-| `![pure]`                                     | Reserved. Will assert the function has no observable side effects (enabling aggressive folding). Parsed as an unknown directive today (warning + no semantics).                                                                                                                                  |
 | `![const]`                                    | Reserved. No function needs it to run while compiling: `#` before a call does that ([section 3.1](#31-running-code-while-compiling)).                                                                                                                                                            |
 | `![noreturn]`                                 | Reserved. Will declare a function that never returns normally.                                                                                                                                                                                                                                   |
-| `![constructor]` / `![destructor]`            | Reserved. Will register functions that run before `main` / after `main` returns.                                                                                                                                                                                                                 |
-| `![repr(<int_type>)]` on enums                | Reserved. Use `type enum Foo : u8 { ... }` syntax for now; future versions may accept `![repr(u8)]` as an equivalent spelling.                                                                                                                                                                   |
 
 When any of these moves out of "reserved" and into "implemented," it will be added to the relevant section of this document and removed from this table.
 

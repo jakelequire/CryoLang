@@ -1,0 +1,395 @@
+/// The arguments a call gives by name: `resize(3, height: 4)`.
+///
+/// A call gives arguments in order and then by name, those in any order.  They
+/// are put in the order of the parameters before their types are asked, and
+/// run in the order they are written.  Of several functions of one name, only
+/// those with parameters of the names given are meant.
+///
+/// The names are those the function is declared with, and those of the trait
+/// for a method an implementation gives: a call through a bound, through an
+/// object and of the type itself read alike.
+
+namespace compiler::typeck::named_arguments;
+
+import compiler::ast::{ ReceiverForm };
+import compiler::diag::{ Diagnostic, ErrorCode, SourceSpan };
+import compiler::hir::{ HirArgumentName, HirExpressionId, HirItemKind, HirLocalId, HirMethodCall, HirOwner, HirSignature, OwnerId };
+import compiler::names::{ DefId, SymbolStr };
+import compiler::typeck::{ BodyChecker, CalledFunction, MethodCandidate, NamedFunction, NamedMethods, PathCall, PathOwner, TraitMethod, TraitMethodOn };
+import compiler::types::{ OverloadId, TypeKind, TypeRef };
+import std::collections::string::{ String };
+
+/// A parameter of a function of the program.
+type struct DeclaredParameter {
+    owner: OwnerId;
+    local: HirLocalId;
+}
+
+/// The overloads that take the names the call `call` gives, where others of
+/// their name do not.
+type struct TakenByName {
+    call:    HirExpressionId;
+    entries: [OverloadId];
+}
+
+/// The parameters of a function as a call gives them.
+type struct NamedParameters {
+    /// The overload it is; none for a method a trait declares.
+    entry:       Option<OverloadId>;
+    declared:    &HirOwner;
+    parameters:  [HirLocalId];
+    /// Whether the first is the receiver, which a path takes and no name gives.
+    has_receiver: boolean;
+    is_variadic: boolean;
+    /// The trait whose names they have; invalid where the function has its own.
+    trait_:      DefId;
+
+    name_of(&this, position: i64) -> SymbolStr { return this.declared.local(this.parameters[position]).name; }
+
+    /// The position of the parameter `name`; -1 where there is none.
+    named(&this, name: SymbolStr) -> i64 {
+        for (mut i: i64 = if (this.has_receiver) { 1 } else { 0 }; i < this.parameters.length(); i++) { if (this.name_of(i) == name) { return i; } }
+        return -1;
+    }
+}
+
+/// How arguments are for the parameters of one function.
+type enum ArgumentsPlaced {
+    /// The argument for each parameter, by position.
+    Placed([i64]);
+    /// No parameter has the name of this one.
+    Unknown(i64);
+    /// This one is for a parameter that one before it is for.
+    Again(i64, i64);
+    /// This one is past the last parameter.
+    Beyond(i64);
+    /// None is for the parameters at these positions.
+    Missing([i64]);
+}
+
+implement struct BodyChecker {
+    /// The name the argument `argument` is given by; none for one given in
+    /// order.
+    name_given(&this, argument: HirExpressionId) -> Option<HirArgumentName> {
+        for (named in this.owner.argument_names.iterate_references()) { if (named.argument == argument) { return Option::Some(*named); } }
+        return Option::None;
+    }
+
+    /// Whether one of `arguments` is given by name.
+    gives_names(&this, arguments: &[HirExpressionId]) -> boolean {
+        if (this.owner.argument_names.is_empty()) { return false; }
+        for (argument in arguments.iterate_references()) { if (this.name_given(*argument).is_some()) { return true; } }
+        return false;
+    }
+
+    /// The parameters of `called`, among them its receiver where a path calls
+    /// it, `by_path`; none for what no declaration of the program says.
+    private parameters_named(&this, called: &CalledFunction, by_path: boolean) -> Option<NamedParameters> {
+        mut declared: &HirOwner = this.declaration_called(called)?;
+        mut trait_: DefId = DefId::invalid();
+        const entry: Option<OverloadId> = match (called) {
+            CalledFunction::Declared(overload) => {
+                const given_by: DefId = this.ctx.decl_index.entry_trait(overload);
+                if (given_by.is_valid()) {
+                    match (this.method_declared_in(given_by, declared.item.name)) {
+                        Option::Some(method) => {
+                            declared = this.program.owner(method);
+                            trait_ = given_by;
+                        }
+                        Option::None         => { }
+                    }
+                }
+                Option::Some(overload)
+            }
+            _                                  => { Option::None }
+        };
+        const signature: &HirSignature = match (&declared.item.kind) {
+            HirItemKind::Function(written) | HirItemKind::Intrinsic(written) => { &written }
+            _                                                                => { return Option::None; }
+        };
+        const has_receiver: boolean = signature.receiver != ReceiverForm::NotReceiver;
+        mut parameters: [HirLocalId] = [];
+        for (mut i: i64 = if (has_receiver && !by_path) { 1 } else { 0 }; i < signature.parameters.length(); i++) { parameters.push(signature.parameters[i].local); }
+        return Option::Some(NamedParameters {
+            entry: entry, declared: declared, parameters: parameters, has_receiver: has_receiver && by_path, is_variadic: signature.is_variadic, trait_: trait_,
+        });
+    }
+
+    /// How `arguments` are for the parameters of `taken`.
+    private placed_in(&this, arguments: &[HirExpressionId], taken: &NamedParameters) -> ArgumentsPlaced {
+        mut placed: [i64] = [];
+        placed.resize(taken.parameters.length(), -1);
+        for (mut i: i64 = 0; i < arguments.length(); i++) {
+            const position: i64 = match (this.name_given(arguments[i])) {
+                Option::Some(given) => { taken.named(given.name) }
+                Option::None        => { if (i < placed.length()) { i } else { return ArgumentsPlaced::Beyond(i); } }
+            };
+            if (position < 0) { return ArgumentsPlaced::Unknown(i); }
+            if (placed[position] >= 0) { return ArgumentsPlaced::Again(i, placed[position]); }
+            placed[position] = i;
+        }
+        mut missing: [i64] = [];
+        for (mut p: i64 = 0; p < placed.length(); p++) { if (placed[p] < 0) { missing.push(p); } }
+        return if (missing.is_empty()) { ArgumentsPlaced::Placed(placed) } else { ArgumentsPlaced::Missing(missing) };
+    }
+
+    /// `arguments`, which the call `id` gives some of by name, in the order of
+    /// the parameters of the one of `offered`, all `callee`, that takes them;
+    /// none where they are refused.  Of several that do, those that do not are
+    /// left out of what the call may mean.
+    private put_in_order(mut &this, id: HirExpressionId, arguments: &[HirExpressionId], offered: &[NamedParameters], callee: string) -> Option<[HirExpressionId]> {
+        if (this.refuse_order_after_name(arguments)) { return this.refused_by_name(arguments); }
+        mut order: Option<[i64]> = Option::None;
+        mut taking: [i64] = [];
+        for (mut i: i64 = 0; i < offered.length(); i++) {
+            match (this.placed_in(arguments, &offered[i])) {
+                ArgumentsPlaced::Placed(placed) => {
+                    match (&order) {
+                        Option::Some(before) if (!before.equals(&placed)) => {
+                            this.refuse_two_orders(id, &offered[taking[0]], &offered[i], callee);
+                            return this.refused_by_name(arguments);
+                        }
+                        _                                                 => { }
+                    }
+                    order = Option::Some(placed);
+                    taking.push(i);
+                }
+                _                               => { }
+            }
+        }
+        const placed: [i64] = match (order) {
+            Option::Some(found) => { found }
+            Option::None        => {
+                this.refuse_names(id, arguments, offered, callee);
+                return this.refused_by_name(arguments);
+            }
+        };
+        if (taking.length() < offered.length()) {
+            mut entries: [OverloadId] = [];
+            for (position in taking.iterate_references()) {
+                match (offered[*position].entry) { Option::Some(entry) => { entries.push(entry); } Option::None => { } }
+            }
+            this.taken_by_name.push(TakenByName { call: id, entries: entries });
+        }
+        const taken: &NamedParameters = &offered[taking[0]];
+        mut in_order: [HirExpressionId] = [];
+        for (mut p: i64 = 0; p < placed.length(); p++) {
+            const argument: HirExpressionId = arguments[placed[p]];
+            in_order.push(argument);
+            if (this.name_given(argument).is_some()) {
+                this.results.named_parameters.insert(argument.index, DeclaredParameter { owner: taken.declared.id, local: taken.parameters[p] });
+            }
+        }
+        this.results.placed.insert(id.index, in_order.clone());
+        return Option::Some(in_order);
+    }
+
+    /// What `arguments` of a refused call are is checked on its own.
+    private refused_by_name(mut &this, arguments: &[HirExpressionId]) -> Option<[HirExpressionId]> {
+        this.arguments_for(arguments, &[]);
+        return Option::None;
+    }
+
+    /// The overloads the call `id` may mean: those of `entries`, or where only
+    /// some of them take the names it gives, those.
+    taking_names(&this, id: HirExpressionId, entries: [OverloadId]) -> [OverloadId] {
+        for (taken in this.taken_by_name.iterate_references()) {
+            if (taken.call == id) { return taken.entries.clone(); }
+        }
+        return entries;
+    }
+
+    /// Leave of `named` only what takes the names the call `id` gives.
+    keep_taking_names(&this, id: HirExpressionId, named: mut &NamedMethods) -> void {
+        for (taken in this.taken_by_name.iterate_references()) {
+            if (taken.call == id) { named.only_of(&taken.entries); }
+        }
+    }
+
+    // ---- The calls ----
+
+    /// `arguments` of the call `id` of the function `named`, shown as `shown`,
+    /// in the order of its parameters.
+    in_order_of_function(mut &this, id: HirExpressionId, arguments: &[HirExpressionId], named: &NamedFunction, shown: string) -> Option<[HirExpressionId]> {
+        mut offered: [NamedParameters] = [];
+        for (entry in named.entries.iterate_references()) {
+            match (this.parameters_named(&CalledFunction::Declared(*entry), true)) { Option::Some(taken) => { offered.push(taken); } Option::None => { } }
+        }
+        return this.put_in_order(id, arguments, &offered, f"function `{shown}`".into_raw());
+    }
+
+    /// Whether the method call `id` gives arguments by name that are not put in
+    /// order yet.
+    is_out_of_order(&this, id: HirExpressionId, call: &HirMethodCall) -> boolean {
+        return this.gives_names(&call.arguments) && !this.results.placed.contains_key(&id.index);
+    }
+
+    /// The method call `id`, `call` on a value of type `value`, with its
+    /// arguments in the order of the method's parameters; as it is where
+    /// nothing says which method it is of.
+    in_order_of_method(mut &this, id: HirExpressionId, call: &HirMethodCall, value: TypeRef) -> Option<HirMethodCall> {
+        const owner: TypeRef = this.method_owner(value);
+        const offered: [NamedParameters] = this.offered_to_names(&PathOwner::whole(value, owner), call.method.name, this.trait_called(call), &[], false);
+        const name: string = this.ctx.resolve_str(call.method.name);
+        const arguments: [HirExpressionId] = if (offered.is_empty()) { call.arguments.clone() } else {
+            this.put_in_order(id, &call.arguments, &offered, f"method `{name}`".into_raw())?
+        };
+        return Option::Some(HirMethodCall { receiver: call.receiver, method: call.method.clone(), arguments: arguments, required_trait: call.required_trait });
+    }
+
+    /// Put the arguments of `call`, through a path of the type `owner`, in the
+    /// order of the method's parameters, where some are given by name; whether
+    /// they are not refused.
+    put_path_in_order(mut &this, owner: &PathOwner, call: mut &PathCall) -> boolean {
+        if (!this.gives_names(&call.arguments) || this.calls_constant(owner, call.name, call.required, &call.asked)) { return true; }
+        const offered: [NamedParameters] = this.offered_to_names(owner, call.name, call.required, &call.asked, true);
+        if (offered.is_empty()) { return true; }
+        match (this.put_in_order(call.id, &call.arguments, &offered, f"function `{call.shown}`".into_raw())) {
+            Option::Some(in_order) => { call.arguments = in_order; }
+            Option::None           => { return false; }
+        }
+        return true;
+    }
+
+    /// The methods `name` of the type `owner`, wherever they come from, that a
+    /// call may give arguments by name.
+    private offered_to_names(&this, owner: &PathOwner, name: SymbolStr, required: DefId, asked: &[TypeRef], by_path: boolean) -> [NamedParameters] {
+        mut called: [CalledFunction] = [];
+        mut offered: [NamedParameters] = [];
+        match (this.ctx.type_arena.kind_of(owner.value)) {
+            TypeKind::Object | TypeKind::VirtualValue => {
+                const declared: [TraitMethod] = this.methods_of_trait(this.ctx.type_arena.lookup(owner.value).as_object().trait_def, name, required);
+                if (!declared.is_empty()) { called.push(CalledFunction::ThroughObject(this.program.owner(declared[0].method).item.definition)); }
+            }
+            _ => {
+                mut found: [MethodCandidate] = [];
+                if (owner.declared.is_valid()) {
+                    const named: NamedMethods = this.methods_named(owner.value, owner.declared, name, required, asked, by_path);
+                    found.append(&named.own);
+                    found.append(&named.given);
+                }
+                if (found.is_empty()) { found.append(&this.bounded_methods(owner.value, name, required, asked, by_path).given); }
+                if (found.is_empty()) { found.append(&this.methods_for_every_type(owner.value, name, required, asked, by_path)); }
+                for (candidate in found.iterate_references()) { called.push(candidate.called); }
+                if (found.is_empty() && owner.template != null) {
+                    mut methods: [TraitMethodOn] = this.methods_of_some(owner, name, required);
+                    for (method in this.methods_for_every_instance(owner, name, required, asked)) { methods.push(method); }
+                    for (method in methods.iterate_references()) {
+                        match (method.method.called) { Option::Some(by) => { called.push(by); } Option::None => { } }
+                    }
+                }
+            }
+        }
+        for (function_ in called.iterate_references()) {
+            match (this.parameters_named(function_, by_path)) { Option::Some(taken) => { offered.push(taken); } Option::None => { } }
+        }
+        return offered;
+    }
+
+    // ---- Refusals ----
+
+    /// Refuse (E0111) the names the call `id` gives its `arguments` by, where it
+    /// is of `callee`, which gives its parameters none; whether it is.
+    refuse_unplaced_names(&this, id: HirExpressionId, arguments: &[HirExpressionId], callee: string) -> boolean {
+        if (this.results.placed.contains_key(&id.index)) { return false; }
+        for (argument in arguments.iterate_references()) {
+            match (this.name_given(*argument)) {
+                Option::Some(given) => {
+                    this.ctx.emit_diagnostic(Diagnostic::arguments_without_names(callee, given.span));
+                    return true;
+                }
+                Option::None        => { }
+            }
+        }
+        return false;
+    }
+
+    /// Refuse (E0214) the first of `arguments` given in order after one given by
+    /// name; whether there is one.
+    private refuse_order_after_name(&this, arguments: &[HirExpressionId]) -> boolean {
+        mut before: Option<HirArgumentName> = Option::None;
+        for (argument in arguments.iterate_references()) {
+            const given: Option<HirArgumentName> = this.name_given(*argument);
+            match (before) {
+                Option::Some(named) if (given.is_none()) => {
+                    this.ctx.emit_diagnostic(Diagnostic::error(ErrorCode::E0214_ARGUMENT_MISMATCH, "an argument given in order follows one given by name")
+                        .at_with_label(this.owner.expression(*argument).span, "for no parameter in particular").also_at(named.span, "given by name")
+                        .help("give it by name too, or write it before those given by name"));
+                    return true;
+                }
+                _                                        => { }
+            }
+            if (before.is_none()) { before = given; }
+        }
+        return false;
+    }
+
+    /// Refuse (E0154) the call `id` of `callee`, whose overloads `first` and
+    /// `second` take the names it gives in two orders.
+    private refuse_two_orders(&this, id: HirExpressionId, first: &NamedParameters, second: &NamedParameters, callee: string) -> void {
+        mut diag: Diagnostic = Diagnostic::error(ErrorCode::E0154_AMBIGUOUS_CALL, f"more than one {callee} takes arguments of these names")
+            .at_with_label(this.owner.expression(id).span, "which is meant is ambiguous");
+        diag = diag.with_note_at(f"it may be this one: {this.names_of(first)}", first.declared.item.name_span)
+            .with_note_at(f"or this one: {this.names_of(second)}", second.declared.item.name_span);
+        this.ctx.emit_diagnostic(diag.help("write the arguments in order, without their names"));
+    }
+
+    /// Refuse the names the call `id` gives its `arguments` by, which none of
+    /// `offered`, each `callee`, takes: by the one that comes nearest.
+    private refuse_names(&this, id: HirExpressionId, arguments: &[HirExpressionId], offered: &[NamedParameters], callee: string) -> void {
+        mut nearest: i64 = 0;
+        for (mut i: i64 = offered.length() - 1; i >= 0; i--) {
+            match (this.placed_in(arguments, &offered[i])) { ArgumentsPlaced::Unknown(_) => { } _ => { nearest = i; } }
+        }
+        const taken: &NamedParameters = &offered[nearest];
+        const span: SourceSpan = this.owner.expression(id).span;
+        const help: string = this.names_of(taken);
+        match (this.placed_in(arguments, taken)) {
+            ArgumentsPlaced::Placed(_) => { }
+            ArgumentsPlaced::Unknown(argument) => {
+                const given: HirArgumentName = this.name_given(arguments[argument]).unwrap();
+                const name: string = this.ctx.resolve_str(given.name);
+                mut diag: Diagnostic = Diagnostic::error(ErrorCode::E0215_TOO_MANY_ARGS, f"{callee} has no parameter `{name}`")
+                    .at_with_label(given.span, "no parameter of this name").help(help);
+                for (other in offered.iterate_references()) {
+                    const position: i64 = other.named(given.name);
+                    if (position < 0) { continue; }
+                    this.ctx.emit_diagnostic(diag.also_at(other.declared.local(other.parameters[position]).span, f"another {callee} takes `{name}`, but not the rest of this call"));
+                    return;
+                }
+                mut free: [string] = [];
+                for (mut p: i64 = if (taken.has_receiver) { 1 } else { 0 }; p < taken.parameters.length(); p++) {
+                    if (p >= arguments.length() || this.name_given(arguments[p]).is_some()) { free.push(this.ctx.resolve_str(taken.name_of(p))); }
+                }
+                this.ctx.emit_diagnostic(diag.did_you_mean(name, free, "parameter", given.span, true));
+            }
+            ArgumentsPlaced::Again(argument, first) => {
+                const given: HirArgumentName = this.name_given(arguments[argument]).unwrap();
+                this.ctx.emit_diagnostic(Diagnostic::error(ErrorCode::E0215_TOO_MANY_ARGS, f"{callee} is given `{this.ctx.resolve_str(given.name)}` twice")
+                    .at_with_label(given.span, "given again").also_at(this.owner.expression(arguments[first]).span, "first given here").help(help));
+            }
+            ArgumentsPlaced::Beyond(argument) => {
+                this.ctx.emit_diagnostic(Diagnostic::wrong_count(callee, taken.parameters.length(), taken.is_variadic, arguments.length())
+                    .at_with_label(this.owner.expression(arguments[argument]).span, "unexpected argument").help(help));
+            }
+            ArgumentsPlaced::Missing(missing) => {
+                mut names: [string] = [];
+                for (position in missing.iterate_references()) {
+                    names.push(if (taken.has_receiver && *position == 0) { "the value it is called on" } else { f"`{this.ctx.resolve_str(taken.name_of(*position))}`".into_raw() });
+                }
+                this.ctx.emit_diagnostic(Diagnostic::wrong_count(callee, taken.parameters.length(), taken.is_variadic, arguments.length())
+                    .at_with_label(span, f"{names.join(" and ")} {if (names.length() == 1) { "is" } else { "are" }} missing").help(help));
+            }
+        }
+    }
+
+    /// What `taken` calls its parameters, for a message.
+    private names_of(&this, taken: &NamedParameters) -> string {
+        mut names: [string] = [];
+        for (mut p: i64 = if (taken.has_receiver) { 1 } else { 0 }; p < taken.parameters.length(); p++) { names.push(f"`{this.ctx.resolve_str(taken.name_of(p))}`".into_raw()); }
+        if (names.is_empty()) { return "it has no parameters"; }
+        const by: String = if (taken.trait_.is_valid()) { f", as the trait `{this.ctx.intern_table.shown(this.ctx.defs.leaf_of(taken.trait_))}` names {if (names.length() == 1) { "it" } else { "them" }}" }
+            else { String::new() };
+        return f"{if (names.length() == 1) { "its parameter is" } else { "its parameters are" }} {names.join(", ")}{by}".into_raw();
+    }
+}

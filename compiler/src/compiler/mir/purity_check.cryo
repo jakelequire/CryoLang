@@ -1,0 +1,556 @@
+/// What a function marked `![pure]` may not do, in its body as it is written:
+/// change what no `mut` parameter of its leads to, use a global that can
+/// change, or call a function that is not pure.  What a call of a trait's method
+/// by a bound runs is known only for types (`PureCalls`).
+
+namespace compiler::mir::purity_check;
+
+import compiler::declarations::{ PureFunctions };
+import compiler::diag::{ Diagnostic, ErrorCode, SourceSpan };
+import compiler::hir::{ HirOrigin, HirOwner };
+import compiler::mir::{
+    MirAggregateKind, MirBlock, MirBody, MirCall, MirCallee, MirConstantValue, MirFunction, MirLocalId, MirLocalKind, MirOperand, MirOperands, MirPlace,
+    MirProjection, MirRvalue, MirStatementKind, MirTerminatorKind,
+};
+import compiler::names::{ DefId, IntrinsicKind, LangItem, SymbolStr };
+import compiler::thir::{ BodyOwner };
+import compiler::typeck::{ CalledFunction, CompilationContext };
+import compiler::types::{ FamilyOwner, GlobalEntry, OverloadId, Type, TypeArena, TypeKey, TypeKind, TypeRef };
+import std::collections::hashmap::{ HashMap };
+import std::collections::string::{ String };
+import std::fmt;
+import std::fmt::{ Display };
+
+/// What is reached through a value of a type that nothing in the function names.
+type struct HeldByType {
+    /// A function given as a value.
+    functions: boolean;
+    /// A trait object that is not a `virtual mut &`: what its methods do was not
+    /// asked where it was made.
+    objects:   boolean;
+}
+
+implement trait Copy for struct HeldByType { }
+
+/// What the addresses in a local may lead to.
+type enum LedTo with [Eq] {
+    /// The body's own variables, what it allocates, and what a `mut` parameter
+    /// leads to.
+    Own;
+    /// The same, but a function held there may be any, and so may a trait
+    /// object's methods.
+    OwnWithFunctions;
+    /// What the parameter of this name leads to, which the caller lends to be
+    /// read.
+    Lent(SymbolStr);
+    /// Something else.
+    Elsewhere;
+}
+
+type struct PurityCheck {
+    private ctx:     mut CompilationContext*;
+    private owner:   HirOwner*;
+    private body:    MirBody*;
+    /// By local.
+    private leads:   [LedTo];
+    /// By what a closure holds, in the body of one.
+    private held:    [LedTo];
+    /// By the type of each closure made so far, what it holds leads to.
+    private made:    HashMap<u64, [LedTo]>;
+    /// What is reached through a value of each type asked about.
+    private calling: HashMap<TypeKey, HeldByType>;
+    private refused: mut &[Diagnostic];
+
+    /// Add to `refused` what the bodies of one item do that `![pure]` does not
+    /// allow, where it is marked so: its own body is the first.
+    static run(ctx: mut CompilationContext*, bodies: &[MirBody], refused: mut &[Diagnostic]) -> void {
+        const definition: DefId = match (bodies[0].owner) {
+            BodyOwner::Function(entry)      => { ctx.decl_index.entry_definition(entry) }
+            BodyOwner::TraitDefault(method) => { method }
+            _                               => { return; }
+        };
+        if (!PureFunctions::is_pure(ctx, definition)) { return; }
+        const owner: HirOwner* = match (ctx.program.owner_of(ctx.defs.table_key(definition))) {
+            Option::Some(id) => { ctx.program.owner(id) }
+            Option::None     => { return; }
+        };
+        mut check: PurityCheck = PurityCheck { ctx: ctx, owner: owner, body: &bodies[0], leads: [], held: [], made: HashMap::<u64, [LedTo]>::new(), calling: HashMap::<TypeKey, HeldByType>::new(), refused: refused };
+        for (body in bodies.iterate_references()) { check.judge(body); }
+    }
+
+    /// Judge `body` and the lambdas written in it.  What makes a closure comes
+    /// before the closure's own.
+    private judge(mut &this, body: MirBody*) -> void {
+        this.body = body;
+        this.leads = [];
+        this.held = match (body.owner) {
+            BodyOwner::Closure(of) => { this.made.remove(&of.key()).unwrap_or([]) }
+            _                      => { [] }
+        };
+        this.find_leads();
+        this.find_made();
+        for (block in body.blocks.iterate_references()) { if (!block.cleanup) { this.block(block); } }
+        for (nested in body.nested.iterate_references()) { this.judge(nested); }
+    }
+
+    /// Fill `made` with the closures that the body makes.
+    private find_made(mut &this) -> void {
+        for (block in this.body.blocks.iterate_references()) {
+            for (statement in block.statements.iterate_references()) {
+                match (&statement.kind) {
+                    MirStatementKind::Assign(place, MirRvalue::Aggregate(MirAggregateKind::Whole, values)) => {
+                        mut leads: [LedTo] = [];
+                        for (value in values.iterate_references()) { leads.push(this.led_by_operand(value)); }
+                        this.made.insert(this.body.type_of_place(this.ctx, &place).key(), leads);
+                    }
+                    _                                                                                      => { }
+                }
+            }
+        }
+    }
+
+    // ---- What the addresses lead to ----
+
+    /// Fill `leads`.  A local leads where anything put in it does, wherever that
+    /// is.
+    private find_leads(mut &this) -> void {
+        for (local in this.body.locals.iterate_references()) {
+            const is_lent: boolean = match (local.kind) { MirLocalKind::Argument => { this.is_lent(local.local_type, local.mutable) } _ => { false } };
+            const position: MirLocalId = MirLocalId { index: this.leads.length() as u32 };
+            const is_given: boolean = match (local.kind) { MirLocalKind::Argument => { !this.is_closure(position) } _ => { false } };
+            this.leads.push(if (is_lent && is_given) { LedTo::Lent(this.name_of_parameter(position)) }
+                else if (is_given && this.holds_function(local.local_type)) { LedTo::OwnWithFunctions }
+                else { LedTo::Own });
+        }
+        mut changed: boolean = true;
+        while (changed) {
+            changed = false;
+            for (block in this.body.blocks.iterate_references()) {
+                for (statement in block.statements.iterate_references()) {
+                    match (&statement.kind) {
+                        MirStatementKind::Assign(place, value) => { if (this.put(&place, this.led_by(&value, this.body.type_of_place(this.ctx, &place)))) { changed = true; } }
+                        MirStatementKind::Displace(local, from) => { if (this.put(&MirPlace::of(local), this.led_through(&from))) { changed = true; } }
+                        _                                      => { }
+                    }
+                }
+                match (&block.terminator.kind) {
+                    MirTerminatorKind::Call(call) => { if (this.put(&call.destination, this.led_by_call(&call, &block.terminator.kind.operands()))) { changed = true; } }
+                    _                             => { }
+                }
+            }
+        }
+    }
+
+    /// Whether `local` holds the address of the closure this is the body of.
+    private is_closure(&this, local: MirLocalId) -> boolean {
+        return local.index == 1 && match (this.body.owner) { BodyOwner::Closure(_) => { true } _ => { false } };
+    }
+
+    private name_of_parameter(&this, parameter: MirLocalId) -> SymbolStr {
+        for (named in this.body.variables.iterate_references()) {
+            if (named.place.is_local() && named.place.local == parameter) { return named.name; }
+        }
+        return SymbolStr::empty();
+    }
+
+    /// What the address `place` is reached through leads to.
+    private led_through(&this, place: &MirPlace) -> LedTo {
+        if (!this.is_closure(place.local)) { return this.leads[place.local.index as i64]; }
+        return match (place.projections.get(1)) {
+            Option::Some(MirProjection::Field(field)) if (field < this.held.length()) => { this.held[field] }
+            _                                                                       => { LedTo::Own }
+        };
+    }
+
+    /// Whether the value of a parameter of type `t` leads to what the caller
+    /// lends to be read, or is a function of the caller's.  What one that is
+    /// declared `mut` has the address of may be changed.
+    private is_lent(&this, t: TypeRef, is_declared_mut: boolean) -> boolean {
+        return match (this.ctx.type_arena.kind_of(this.ctx.type_arena.concrete(t))) {
+            TypeKind::Pointer | TypeKind::Reference | TypeKind::Object => { !PureFunctions::writes_through(this.ctx.type_arena, t) }
+            TypeKind::Function                                        => { true }
+            _                                                          => { !is_declared_mut && (this.is_copied_address(t, 0) || PureFunctions::has_borrow_to_change(this.ctx.type_arena, t)) }
+        };
+    }
+
+    /// Whether a value of type `t` is copied with an address in it that is
+    /// written through: it does not own what that leads to.
+    private is_copied_address(&this, t: TypeRef, depth: i64) -> boolean {
+        const arena: mut TypeArena* = this.ctx.type_arena;
+        const held: Type* = arena.lookup(arena.concrete(t));
+        if (held == null || depth > 8) { return false; }
+        match (held.kind) {
+            TypeKind::Pointer | TypeKind::Reference | TypeKind::Object => { return depth > 0 && PureFunctions::writes_through(arena, t); }
+            TypeKind::Struct | TypeKind::Tuple                        => { }
+            _                                                          => { return false; }
+        }
+        if (!this.ctx.is_copy_given(&this.body.copied, t)) { return false; }
+        const parts: i64 = if (held.kind == TypeKind::Tuple) { held.as_tuple().elements.length() } else { held.as_struct().fields.length() };
+        for (mut i: i64 = 0; i < parts; i++) { if (this.is_copied_address(arena.part_type(held, i), depth + 1)) { return true; } }
+        return false;
+    }
+
+    /// Whether a value of type `t` may lead anywhere that it does not own.
+    private is_address(&this, t: TypeRef) -> boolean {
+        return match (this.ctx.type_arena.kind_of(this.ctx.type_arena.concrete(t))) {
+            TypeKind::Pointer | TypeKind::Reference | TypeKind::Object | TypeKind::Function => { true }
+            _                                                                                => { this.is_copied_address(t, 0) }
+        };
+    }
+
+    /// Have `place` hold what leads to `to`; whether that is new.
+    private put(mut &this, place: &MirPlace, to: LedTo) -> boolean {
+        const local: i64 = place.local.index as i64;
+        if (to == LedTo::Own || place.is_behind_address()) { return false; }
+        const led: LedTo = this.led_in(to, this.body.type_of_place(this.ctx, place));
+        match (this.leads[local]) {
+            LedTo::Own                                                     => { if (led == LedTo::Own) { return false; } }
+            LedTo::OwnWithFunctions if (led != LedTo::Own && led != this.leads[local]) => { }
+            _                                                              => { return false; }
+        }
+        this.leads[local] = led;
+        return true;
+    }
+
+    /// What a value of type `t`, read from what leads to `from`, leads to.
+    private led_in(mut &this, from: LedTo, t: TypeRef) -> LedTo {
+        return match (from) {
+            LedTo::Own                                    => { LedTo::Own }
+            LedTo::OwnWithFunctions if (!this.holds_function(t) && !this.is_object(t)) => { LedTo::Own }
+            LedTo::OwnWithFunctions                       => { from }
+            _ if (this.is_address(t))                     => { from }
+            _ if (this.holds_function(t))                 => { LedTo::OwnWithFunctions }
+            _                                             => { LedTo::Own }
+        };
+    }
+
+    private is_object(&this, t: TypeRef) -> boolean {
+        return this.ctx.type_arena.kind_of(this.ctx.type_arena.concrete(t)) == TypeKind::Object;
+    }
+
+    /// Whether a function that nothing names is reached through a value of type
+    /// `t`, or a trait object whose methods may do anything.
+    private holds_function(mut &this, t: TypeRef) -> boolean {
+        const held: HeldByType = this.held_by(t);
+        return held.functions || held.objects;
+    }
+
+    private held_by(mut &this, t: TypeRef) -> HeldByType {
+        const arena: mut TypeArena* = this.ctx.type_arena;
+        const asked: TypeRef = arena.concrete(t);
+        match (this.calling.get(&asked.table_key())) {
+            Option::Some(known) => { return known; }
+            Option::None        => { }
+        }
+        // A type inside itself adds nothing to what it holds.
+        this.calling.insert(asked.table_key(), HeldByType { functions: false, objects: false });
+        const held: Type* = arena.lookup(asked);
+        if (held == null) { return HeldByType { functions: false, objects: false }; }
+        mut parts: [TypeRef] = [];
+        const is_function: boolean = this.is_any_function(asked);
+        const is_object: boolean = held.kind == TypeKind::VirtualValue || held.kind == TypeKind::Object && !held.as_object().form.is_mutable();
+        mut found: HeldByType = HeldByType { functions: is_function, objects: is_object && !is_function };
+        match (held.kind) {
+            TypeKind::Pointer | TypeKind::Reference => { parts.push(arena.pointee_of(asked)); }
+            TypeKind::Array                         => { parts.push(held.as_array().element); }
+            TypeKind::Struct                        => { for (i in 0..held.as_struct().fields.length()) { parts.push(arena.part_type(held, i)); } }
+            TypeKind::Tuple                         => { parts = held.as_tuple().elements.clone(); }
+            TypeKind::Enum                          => {
+                for (v in 0..held.as_enum().variants.length()) { for (part in arena.variant_payload_types(asked, v)) { parts.push(part); } }
+            }
+            _                                       => { }
+        }
+        for (part in parts) {
+            const of_part: HeldByType = this.held_by(part);
+            found = HeldByType { functions: found.functions || of_part.functions, objects: found.objects || of_part.objects };
+        }
+        this.calling.insert(asked.table_key(), found);
+        return found;
+    }
+
+    /// `led`, the lead of a value of type `t` that was made here or came from
+    /// elsewhere: where that has a trait object, it was not asked what its
+    /// methods do.
+    private led_as(mut &this, led: LedTo, t: TypeRef) -> LedTo {
+        return if (led == LedTo::Own && this.held_by(t).objects) { LedTo::OwnWithFunctions } else { led };
+    }
+
+    private led_by_call(mut &this, call: &MirCall, given: &MirOperands) -> LedTo {
+        return this.led_as(this.led_by_any(given), this.body.type_of_place(this.ctx, &call.destination));
+    }
+
+    private led_by(mut &this, value: &MirRvalue, t: TypeRef) -> LedTo {
+        return match (value) {
+            MirRvalue::AddressOf(place)  => { this.led_through(&place) }
+            MirRvalue::Discriminant(_)   => { LedTo::Own }
+            MirRvalue::Convert(from, _) if (this.makes_address(&from)) => { LedTo::Elsewhere }
+            MirRvalue::Convert(_, _)     => { this.led_as(this.led_by_any(&value.operands()), t) }
+            _                            => { this.led_by_any(&value.operands()) }
+        };
+    }
+
+    /// Whether an address made of `from` is made of a number.
+    private makes_address(&this, from: &MirOperand) -> boolean {
+        return this.ctx.type_arena.kind_of(this.ctx.type_arena.concrete(this.body.type_of_operand(this.ctx, from))) == TypeKind::Int;
+    }
+
+    private led_by_any(mut &this, operands: &MirOperands) -> LedTo {
+        for (mut i: i64 = 0; i < operands.length(); i++) {
+            const led: LedTo = this.led_by_operand(operands.at(i));
+            if (led != LedTo::Own) { return led; }
+        }
+        return LedTo::Own;
+    }
+
+    private led_by_operand(mut &this, operand: &MirOperand) -> LedTo {
+        return match (operand) {
+            MirOperand::Copy(place) | MirOperand::Move(place) | MirOperand::Take(place) => {
+                this.led_in(this.led_through(&place), this.body.type_of_place(this.ctx, &place))
+            }
+            // A global that can change is refused where it is used.
+            MirOperand::Constant(_)                                                     => { this.led_as(LedTo::Own, this.body.type_of_operand(this.ctx, operand)) }
+        };
+    }
+
+    // ---- What the body does ----
+
+    private block(mut &this, block: &MirBlock) -> void {
+        for (statement in block.statements.iterate_references()) { this.statement(&statement.kind, statement.origin.span); }
+        const at: SourceSpan = block.terminator.origin.span;
+        match (&block.terminator.kind) {
+            // What never returns gives nothing that depends on what it did.
+            MirTerminatorKind::Call(call) if (call.target.is_none()) => { }
+            MirTerminatorKind::Call(call)                            => {
+                this.values(&block.terminator.kind.operands(), at);
+                this.call(&call, at);
+                this.written(&call.destination, at);
+            }
+            _                                                        => { this.values(&block.terminator.kind.operands(), at); }
+        }
+    }
+
+    private statement(mut &this, statement: &MirStatementKind, at: SourceSpan) -> void {
+        this.values(&statement.operands(), at);
+        match (statement) {
+            MirStatementKind::Assign(place, value) => {
+                match (&value) {
+                    MirRvalue::VolatileRead(_)                => { this.refuse(at, "reads a volatile place", "read here", Option::None); }
+                    MirRvalue::Intrinsic(kind, named, given)  => {
+                        if (PurityCheck::has_effect(kind)) { this.called(named, at); } else { this.lends(&MirOperands::list(&given), "this", at); }
+                    }
+                    _                                         => { }
+                }
+                this.written(&place, at);
+            }
+            MirStatementKind::VolatileWrite(_, _)  => { this.refuse(at, "writes a volatile place", "written here", Option::None); }
+            MirStatementKind::Assembly(_)          => { this.refuse(at, "runs assembly", "this may do anything", Option::None); }
+            _                                      => { }
+        }
+    }
+
+    /// Whether an operation that the compiler writes out does more than give a
+    /// value or write where it is told to.
+    private static has_effect(kind: IntrinsicKind) -> boolean {
+        return match (kind) {
+            IntrinsicKind::TryCatch | IntrinsicKind::AtomicFence | IntrinsicKind::Trap | IntrinsicKind::DebugTrap | IntrinsicKind::FrameAddress
+            | IntrinsicKind::ReturnAddress | IntrinsicKind::DirentName | IntrinsicKind::DirentType
+            | IntrinsicKind::AtomicLoadU8 | IntrinsicKind::AtomicLoadU16 | IntrinsicKind::AtomicLoadU32 | IntrinsicKind::AtomicLoadU64
+            | IntrinsicKind::AtomicStoreU8 | IntrinsicKind::AtomicStoreU16 | IntrinsicKind::AtomicStoreU32 | IntrinsicKind::AtomicStoreU64
+            | IntrinsicKind::AtomicAddU8 | IntrinsicKind::AtomicAddU16 | IntrinsicKind::AtomicAddU32 | IntrinsicKind::AtomicAddU64
+            | IntrinsicKind::AtomicSubU8 | IntrinsicKind::AtomicSubU16 | IntrinsicKind::AtomicSubU32 | IntrinsicKind::AtomicSubU64
+            | IntrinsicKind::AtomicAndU8 | IntrinsicKind::AtomicAndU16 | IntrinsicKind::AtomicAndU32 | IntrinsicKind::AtomicAndU64
+            | IntrinsicKind::AtomicOrU8 | IntrinsicKind::AtomicOrU16 | IntrinsicKind::AtomicOrU32 | IntrinsicKind::AtomicOrU64
+            | IntrinsicKind::AtomicXorU8 | IntrinsicKind::AtomicXorU16 | IntrinsicKind::AtomicXorU32 | IntrinsicKind::AtomicXorU64
+            | IntrinsicKind::AtomicSwapU8 | IntrinsicKind::AtomicSwapU16 | IntrinsicKind::AtomicSwapU32 | IntrinsicKind::AtomicSwapU64
+            | IntrinsicKind::AtomicCmpxchgU8 | IntrinsicKind::AtomicCmpxchgU16 | IntrinsicKind::AtomicCmpxchgU32 | IntrinsicKind::AtomicCmpxchgU64 => { true }
+            _ => { false }
+        };
+    }
+
+    /// Refuse the globals among `read` that can change, and the functions that
+    /// are not pure.
+    private values(mut &this, read: &MirOperands, at: SourceSpan) -> void {
+        for (mut i: i64 = 0; i < read.length(); i++) {
+            match (read.at(i)) {
+                MirOperand::Constant(constant) => {
+                    match (constant.value) {
+                        MirConstantValue::Global(definition) => { this.global(definition, at); }
+                        MirConstantValue::Function(named)    => { this.called(named, at); }
+                        _                                    => { }
+                    }
+                }
+                _                              => { }
+            }
+        }
+    }
+
+    private global(mut &this, definition: DefId, at: SourceSpan) -> void {
+        const read: GlobalEntry = this.ctx.decl_index.global_entry_of_def(definition);
+        if (!read.mutable && !read.extern_symbol.is_valid() && !this.ctx.holds_atomic(read.type_ref)) { return; }
+        this.refuse(at, f"uses the global `{this.ctx.names.shown_path(definition)}`, which can change", "used here",
+            Option::Some(f"take the value as a parameter"));
+    }
+
+    private call(mut &this, call: &MirCall, at: SourceSpan) -> void {
+        const given: MirOperands = MirOperands::list(&call.arguments);
+        match (&call.callee) {
+            MirCallee::Function(MirFunction::Closure(called)) if (this.is_any_function(called)) => {
+                if (this.led_by_operand(given.at(0)) != LedTo::Own) { this.refuse_unknown(at); }
+                return;
+            }
+            MirCallee::Function(named)                      => {
+                if (!this.called(named, at)) { return; }
+                this.lends(&given, this.name_of(named), at);
+            }
+            MirCallee::Intrinsic(IntrinsicKind::TryCatch, _) => { this.refuse(at, "catches a panic", "caught here", Option::None); }
+            MirCallee::Object(trait_, position)              => {
+                const method: DefId = this.ctx.declared.trait_item_definition(trait_, position);
+                // `PureCalls` asks what the methods do where a `virtual mut &` is
+                // made; a parameter's are what the caller has it change.
+                if (!PureFunctions::is_asked(this.ctx, method) && this.led_by_operand(given.at(0)) != LedTo::Own) { this.refuse_called(method, at); return; }
+                this.lends(&given, this.ctx.names.shown_path(method), at);
+            }
+            MirCallee::Value(callee)                         => {
+                if (this.led_by_operand(&callee) != LedTo::Own) { this.refuse_unknown(at); } else { this.lends(&given, "a function", at); }
+            }
+            MirCallee::Intrinsic(_, _) | MirCallee::Allocate | MirCallee::Deallocate | MirCallee::Question(_) | MirCallee::Keep | MirCallee::Make(_) => { }
+        }
+    }
+
+    private is_any_function(&this, called: TypeRef) -> boolean {
+        return match (this.ctx.type_arena.kind_of(this.ctx.type_arena.concrete(called))) {
+            TypeKind::Function => { true }
+            TypeKind::Object   => { this.ctx.type_arena.lookup(this.ctx.type_arena.concrete(called)).as_object().called_as().is_some() }
+            _                  => { false }
+        };
+    }
+
+    /// Whether `named`, used at `at`, is pure, or is decided by the types it is
+    /// used at; refused where it is neither.
+    private called(mut &this, named: MirFunction, at: SourceSpan) -> boolean {
+        const definition: DefId = match (named) {
+            MirFunction::Declared(entry) => { this.ctx.decl_index.entry_definition(entry) }
+            MirFunction::Closure(_)      => { return true; }
+            MirFunction::At(position)    => {
+                const used: &CalledFunction = &this.body.uses[position as i64].used.called;
+                match (used) {
+                    CalledFunction::Required(_, _) | CalledFunction::ForEveryType(_, _) | CalledFunction::OfArray(_) => { return true; }
+                    _                                                                                              => { used.definition(this.ctx) }
+                }
+            }
+        };
+        if (PurityCheck::is_allowed(this.ctx, definition) || PurityCheck::is_generated(this.ctx, definition)) { return true; }
+        this.refuse_called(definition, at);
+        return false;
+    }
+
+    /// Whether a pure function may call `definition`: a pure one, one that takes
+    /// or gives back memory, and one that never returns.
+    static is_allowed(ctx: CompilationContext*, definition: DefId) -> boolean {
+        if (!definition.is_valid() || PureFunctions::is_pure(ctx, definition)) { return true; }
+        if (definition == ctx.declared.wellknown(LangItem::Alloc) || definition == ctx.declared.wellknown(LangItem::Dealloc)) { return true; }
+        const entry: OverloadId = ctx.decl_index.entry_of_def(definition);
+        if (!entry.is_valid()) { return false; }
+        const shared: DefId = ctx.declared.wellknown(LangItem::GlobalAllocator);
+        const is_of_shared: boolean = shared.is_valid() && match (ctx.decl_index.entry_owner(entry)) {
+            FamilyOwner::Type(owner)                              => { ctx.decl_index.def_of(owner, ctx.type_arena) == shared }
+            FamilyOwner::Def(owner) | FamilyOwner::Template(owner) => { owner == shared }
+        };
+        if (is_of_shared) { return true; }
+        const declared: Type* = ctx.type_arena.lookup(ctx.decl_index.entry_signature(entry));
+        return declared != null && declared.kind == TypeKind::Function && ctx.type_arena.kind_of(declared.as_function().return_type) == TypeKind::Never;
+    }
+
+    /// Whether the compiler wrote the body of `definition`, which is pure where
+    /// all it calls is (`PureCalls`).
+    static is_generated(ctx: CompilationContext*, definition: DefId) -> boolean {
+        return match (ctx.program.owner_of(ctx.defs.table_key(definition))) {
+            Option::Some(id) => { ctx.program.owner(id).origin == HirOrigin::Generated }
+            Option::None     => { false }
+        };
+    }
+
+    private name_of(&this, named: MirFunction) -> string {
+        const definition: DefId = match (named) {
+            MirFunction::Declared(entry) => { this.ctx.decl_index.entry_definition(entry) }
+            MirFunction::At(position)    => { this.body.uses[position as i64].used.called.definition(this.ctx) }
+            MirFunction::Closure(_)      => { return "a closure"; }
+        };
+        return this.ctx.names.shown_path(definition);
+    }
+
+    // ---- What it changes ----
+
+    /// Refuse what is written to `place`, where that lies behind an address that
+    /// leads out of the function.
+    private written(mut &this, place: &MirPlace, at: SourceSpan) -> void {
+        if (place.is_behind_address()) { this.changed(this.led_through(place), "changed here", at); }
+    }
+
+    /// Refuse the arguments `given` to `callee` that it may change something by
+    /// that this function may not.
+    private lends(mut &this, given: &MirOperands, callee: string, at: SourceSpan) -> void {
+        for (mut i: i64 = 0; i < given.length(); i++) {
+            const t: TypeRef = this.body.type_of_operand(this.ctx, given.at(i));
+            if (this.is_any_function(t) && this.led_by_operand(given.at(i)) != LedTo::Own) { this.refuse_unknown(at); }
+            else if (PureFunctions::writes_through(this.ctx.type_arena, t)) { this.changed(this.led_by_operand(given.at(i)), f"`{callee}` may change it", at); }
+        }
+    }
+
+    private changed<T>(mut &this, led: LedTo, label: T, at: SourceSpan) -> void where T: Display {
+        match (led) {
+            LedTo::Own | LedTo::OwnWithFunctions => { }
+            LedTo::Lent(parameter) => {
+                this.refuse(at, f"changes what `{this.ctx.resolve_str(parameter)}` leads to", label,
+                    this.with_mut(parameter));
+            }
+            LedTo::Elsewhere       => { this.refuse(at, "changes what lies outside of it", label, Option::None); }
+        }
+    }
+
+    /// What to declare the parameter as for what it leads to to be changed; none
+    /// where it is given by its value.
+    private with_mut(&this, parameter: SymbolStr) -> Option<String> {
+        for (named in this.body.variables.iterate_references()) {
+            if (named.name != parameter || !named.place.is_local()) { continue; }
+            const declared: TypeRef = this.body.local(named.place.local).local_type;
+            match (this.ctx.type_arena.kind_of(declared)) {
+                TypeKind::Pointer | TypeKind::Reference => {
+                    return Option::Some(f"declare it `mut {this.ctx.type_resolver.message_display(declared)}`, which tells the caller that it changes");
+                }
+                _                                       => { }
+            }
+        }
+        return Option::None;
+    }
+
+    // ---- Reports ----
+
+    private refuse_unknown(mut &this, at: SourceSpan) -> void {
+        this.refuse(at, "calls a function it is given, which may do anything", "this may be any function",
+            Option::Some(f"take a type parameter with a bound, `F` with `where F: (i32) -> i32`: the function is then pure wherever what it is given is"));
+    }
+
+    private refuse_called(mut &this, definition: DefId, at: SourceSpan) -> void {
+        const before: i64 = this.refused.length();
+        this.refuse(at, f"calls `{this.ctx.names.shown_path(definition)}`, which is not", "called here", Option::None);
+        if (this.refused.length() == before) { return; }
+        const declared: SourceSpan = this.ctx.defs.span_of(definition);
+        const last: Diagnostic = this.refused.pop().unwrap();
+        this.refused.push(if (declared.has_location()) { last.also_at(declared, "declared without `![pure]`") } else { last });
+    }
+
+    /// E0368: the function does `what` at `at`.  One reason is enough for each
+    /// place.
+    private refuse<W, L>(mut &this, at: SourceSpan, what: W, label: L, help: Option<String>) -> void where W: Display, L: Display {
+        for (given in this.refused.iterate_references()) { if (given.span == at) { return; } }
+        mut diagnostic: Diagnostic = Diagnostic::error(ErrorCode::E0368_NOT_PURE, f"`{this.ctx.resolve_str(this.owner.item.name)}` is marked `![pure]`, and {what}")
+            .at_with_label(at, label)
+            .with_note("a pure function changes only its own variables and what its `mut` parameters lead to, uses no global that can change, and calls only pure functions");
+        match (help) {
+            Option::Some(text) => { diagnostic = diagnostic.help(text.as_str()); }
+            Option::None       => { }
+        }
+        this.refused.push(diagnostic);
+    }
+}

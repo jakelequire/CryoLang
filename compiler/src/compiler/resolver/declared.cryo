@@ -13,6 +13,17 @@ import compiler::names::{ DefId, DefTable, InternTable, LangItem, ResBase, Symbo
 import compiler::resolver::{ Resolutions, WrittenRuns };
 import std::core::pair::{ Pair };
 
+/// The methods of one trait in the table of a trait object.
+type struct TablePart {
+    trait_def:    DefId;
+    /// Whether a table starts here, the object's own or a supertrait's in it,
+    /// with the words every table starts with.
+    starts_table: boolean;
+    /// The part that the table of an object of this trait starts at.
+    from:         i64;
+    method_count: i64;
+}
+
 /// How much was declared at some time.
 type struct DeclaredExtent {
     claims:    i64;
@@ -195,63 +206,81 @@ type struct Declared {
     }
 
     /// The traits whose methods the table of an object of `trait_def` holds,
-    /// in the table's order: each supertrait's own order first, in the order
-    /// the supertraits are written, then `trait_def` itself.  A trait
-    /// reached a second time keeps its first place, so a subtrait's table
-    /// starts with its first supertrait's whole table.  A supertrait the
+    /// each once: each supertrait's own order first, in the order the
+    /// supertraits are written, then `trait_def` itself.  A supertrait the
     /// name layer could not place, and one that inherits back from a trait
     /// still being laid out, add nothing.
     object_table_traits(&this, trait_def: DefId) -> [DefId] {
-        mut out: [DefId] = [];
-        mut open: [DefId] = [];
-        this.lay_out_object_table(trait_def, &out, &open);
-        return out;
+        mut found: [DefId] = [];
+        for (part in this.object_table_parts(trait_def)) { if (!found.contains(&part.trait_def)) { found.push(part.trait_def); } }
+        return found;
     }
 
-    lay_out_object_table(&this, trait_def: DefId, out: mut &[DefId], open: mut &[DefId]) -> void {
-        if (!trait_def.is_valid()) { return; }
-        for (mut j: i64 = 0; j < out.length(); j++) {
-            if (out[j] == trait_def) { return; }
-        }
-        for (mut j: i64 = 0; j < open.length(); j++) {
-            if (open[j] == trait_def) { return; }
-        }
-        const decl: TraitDecl* = this.get_trait_decl(trait_def);
-        if (decl == null) { return; }
+    /// What the table of an object of `trait_def` is made of, in order.  It
+    /// starts with its first supertrait's whole table, and each other
+    /// supertrait's whole table follows, unless that is in it already; its own
+    /// methods come last.  So a table holds one of each supertrait, which an
+    /// object of that supertrait is given.
+    object_table_parts(&this, trait_def: DefId) -> [TablePart] {
+        mut open: [DefId] = [];
+        return this.lay_out_object_table(trait_def, &open);
+    }
+
+    private lay_out_object_table(&this, trait_def: DefId, open: mut &[DefId]) -> [TablePart] {
+        mut parts: [TablePart] = [];
+        const decl: TraitDecl* = if (trait_def.is_valid() && !open.contains(&trait_def)) { this.get_trait_decl(trait_def) } else { null };
+        if (decl == null) { return parts; }
         open.push(trait_def);
         for (mut i: i64 = 0; i < decl.base_traits.length(); i++) {
-            this.lay_out_object_table(this.names.trait_of(&decl.base_traits[i], this.pass_of(trait_def)), out, open);
+            const base: DefId = this.names.trait_of(&decl.base_traits[i], this.pass_of(trait_def));
+            if (parts.iterate_references().any((part: &TablePart) -> boolean { return part.trait_def == base; })) { continue; }
+            const before: i64 = parts.length();
+            for (part in this.lay_out_object_table(base, open)) {
+                parts.push(TablePart { trait_def: part.trait_def, starts_table: part.starts_table, from: before + part.from, method_count: part.method_count });
+            }
         }
-        out.push(trait_def);
+        open.pop();
+        parts.push(TablePart { trait_def: trait_def, starts_table: parts.is_empty(), from: 0, method_count: decl.methods.length() });
+        return parts;
     }
 
-    /// The position among the method words of the table of an object of
-    /// `object_trait` that holds `declaring`'s method at `slot`: the
-    /// methods of every trait laid out before `declaring`
-    /// (`object_table_traits`), then `slot`.  The one answer both the table
-    /// and a call through it read; -1 when the table holds no such method.
+    /// The position among the methods of the table of an object of
+    /// `object_trait` that holds `declaring`'s method at `slot`; -1 when the
+    /// table holds no such method.
     object_table_index(&this, object_trait: DefId, declaring: DefId, slot: i64) -> i64 {
-        const traits: [DefId] = this.object_table_traits(object_trait);
         mut before: i64 = 0;
-        for (mut k: i64 = 0; k < traits.length(); k++) {
-            const decl: TraitDecl* = this.get_trait_decl(traits[k]);
-            if (traits[k] == declaring) {
-                if (slot < 0 || slot >= decl.methods.length()) { return -1; }
-                return before + slot;
-            }
-            before += decl.methods.length();
+        for (part in this.object_table_parts(object_trait)) {
+            if (part.trait_def == declaring) { return if (slot < 0 || slot >= part.method_count) { -1 } else { before + slot }; }
+            before += part.method_count;
         }
         return -1;
     }
 
-    /// How many method words the table of an object of `trait_def` holds.
-    object_table_method_count(&this, trait_def: DefId) -> i64 {
-        const traits: [DefId] = this.object_table_traits(trait_def);
-        mut n: i64 = 0;
-        for (mut k: i64 = 0; k < traits.length(); k++) {
-            n += this.get_trait_decl(traits[k]).methods.length();
+    /// The word of the table of an object of `object_trait` that holds
+    /// `declaring`'s method at `slot`, a table starting with `reserved` words
+    /// of its own; -1 when the table holds no such method.
+    object_table_word(&this, object_trait: DefId, declaring: DefId, slot: i64, reserved: i64) -> i64 {
+        mut word: i64 = 0;
+        for (part in this.object_table_parts(object_trait)) {
+            if (part.starts_table) { word += reserved; }
+            if (part.trait_def == declaring) { return if (slot < 0 || slot >= part.method_count) { -1 } else { word + slot }; }
+            word += part.method_count;
         }
-        return n;
+        return -1;
+    }
+
+    /// The word at which the table of an object of `object_trait` holds that of
+    /// one of `inherited`, its supertrait or itself: 0 for its own, for its
+    /// first supertrait's, and where it holds none.
+    object_table_within(&this, object_trait: DefId, inherited: DefId, reserved: i64) -> i64 {
+        const parts: [TablePart] = this.object_table_parts(object_trait);
+        const from: i64 = match (parts.iterate_references().find((part: &&TablePart) -> boolean { return part.trait_def == inherited; })) {
+            Option::Some(part) => { part.from }
+            Option::None       => { 0 }
+        };
+        mut word: i64 = 0;
+        for (mut i: i64 = 0; i < from; i++) { word += parts[i].method_count + if (parts[i].starts_table) { reserved } else { 0 }; }
+        return word;
     }
 
     /// Record `def` as `item`.  Only `NameContext::claim_language_item`

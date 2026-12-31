@@ -1,0 +1,298 @@
+/// Whether what a pure function runs is pure at the types it is used at: what a
+/// call by a bound of a generic function comes to, what a derived method does
+/// with its parts, and what the release of a value runs.  `PurityCheck` judges
+/// the rest in the body as it is written.
+///
+/// A generic function is pure as far as what its type arguments give it is: it
+/// is refused where a function that runs as it is written uses it so.
+
+namespace compiler::mir::pure_calls;
+
+import compiler::declarations::{ PureFunctions };
+import compiler::diag::{ Diagnostic, ErrorCode, SourceSpan };
+import compiler::hir::{ OwnerId };
+import compiler::mir::{ MirCallee, MirConstantValue, MirFunction, MirInstance, MirOperand, MirOperands, MirRvalue, MirStatementKind, MirTerminatorKind, PurityCheck, TableMethod, UnnamedUse, UsedCallee };
+import compiler::names::{ DefId };
+import compiler::resolver::{ NameContext };
+import compiler::thir::{ BodyOwner, ThirProgram };
+import compiler::typeck::{ CompilationContext };
+import compiler::types::{ FamilyOwner, OverloadId, TypeKey, TypeKind, TypeRef };
+import std::collections::hashmap::{ HashMap };
+import std::collections::hashset::{ HashSet };
+import std::collections::string::{ String };
+import std::fmt;
+
+/// What a body runs.
+type enum RunByPure {
+    Function(OverloadId);
+    /// What releases a value of the type.
+    Release(TypeRef);
+    /// What the methods of a value of the first type may do that are called
+    /// behind an object of the second in a pure function.
+    Methods(TypeRef, TypeRef);
+    /// A function that is not pure.
+    Impure(DefId);
+    /// What releases a value whose type is not known.
+    AnyRelease;
+}
+
+implement trait Copy for enum RunByPure { }
+
+implement enum RunByPure {
+    is_of_object(&this) -> boolean {
+        return match (this) { RunByPure::Methods(_, _) => { true } _ => { false } };
+    }
+}
+
+type struct UseByPure {
+    what: RunByPure;
+    at:   SourceSpan;
+}
+
+implement trait Copy for struct UseByPure { }
+
+/// A function marked `![pure]` that runs as it is written.
+type struct PureRoot {
+    entry:      OverloadId;
+    definition: DefId;
+}
+
+implement trait Copy for struct PureRoot { }
+
+type struct PureCalls {
+    private ctx:       mut CompilationContext*;
+    private program:   ThirProgram*;
+    private roots:     [PureRoot];
+    /// The entries of `roots`.
+    private reported:  HashSet<OverloadId>;
+    private functions: HashMap<OverloadId, [UseByPure]>;
+    private releases:  HashMap<TypeKey, [UseByPure]>;
+    /// By the type of a value and of the object it is behind, as a tuple.
+    private methods:   HashMap<TypeKey, [UseByPure]>;
+
+    static new(ctx: mut CompilationContext*, program: ThirProgram*) -> PureCalls {
+        return PureCalls { ctx: ctx, program: program, roots: [], reported: HashSet::<OverloadId>::new(), functions: HashMap::<OverloadId, [UseByPure]>::new(), releases: HashMap::<TypeKey, [UseByPure]>::new(), methods: HashMap::<TypeKey, [UseByPure]>::new() };
+    }
+
+    /// The key of the methods of a `value` behind an `object`.
+    static key_of(ctx: mut CompilationContext*, value: TypeRef, object: TypeRef) -> TypeKey {
+        return ctx.type_arena.concrete(ctx.type_arena.get_tuple([value, object])).table_key();
+    }
+
+    /// Keep those of `methods`, which a `value` behind an `object` is called by,
+    /// that a pure function may call: of one that is not a `virtual mut &`, the
+    /// pure ones alone.
+    note_table(mut &this, value: TypeRef, object: TypeRef, methods: &[TableMethod]) -> void {
+        mut found: [UseByPure] = [];
+        const is_changed: boolean = PureFunctions::writes_through(this.ctx.type_arena, object);
+        for (method in methods.iterate_references()) {
+            if (!method.entry.is_valid()) { continue; }
+            const run: RunByPure = this.run_at(method.entry);
+            match (run) {
+                RunByPure::Impure(_) if (!is_changed) => { }
+                _                                     => { found.push(UseByPure { what: run, at: SourceSpan::none() }); }
+            }
+        }
+        this.methods.insert(PureCalls::key_of(this.ctx, value, object), found);
+    }
+
+    /// Keep what `instance` runs, where a pure function may run it.
+    note(mut &this, instance: MirInstance*) -> void {
+        match (instance.owner) {
+            BodyOwner::Function(entry)   => {
+                const definition: DefId = this.written_in(entry);
+                const is_pure: boolean = PureFunctions::is_pure(this.ctx, definition);
+                if (!is_pure && !PurityCheck::is_generated(this.ctx, definition)) { return; }
+                if (is_pure && instance.is_as_written()) {
+                    this.roots.push(PureRoot { entry: entry, definition: definition });
+                    this.reported.insert(entry);
+                }
+                this.functions.insert(entry, this.run_by(instance));
+            }
+            BodyOwner::Release(released) => { this.releases.insert(released.table_key(), this.run_by(instance)); }
+            _                            => { }
+        }
+    }
+
+    /// The function that `entry` runs; for the call of a closure the one that the
+    /// closure is written in.
+    written_in(&this, entry: OverloadId) -> DefId {
+        const definition: DefId = this.ctx.decl_index.entry_definition(entry);
+        const made_in: Option<OwnerId> = match (this.ctx.decl_index.entry_owner(entry)) {
+            FamilyOwner::Type(owner) => { this.program.closure_made_in(owner) }
+            _                        => { Option::None }
+        };
+        return match (made_in) {
+            Option::Some(item) => { this.ctx.program.owner(item).item.definition }
+            Option::None       => { definition }
+        };
+    }
+
+    private run_by(&this, instance: MirInstance*) -> [UseByPure] {
+        mut found: [UseByPure] = [];
+        this.add(instance, &found);
+        return found;
+    }
+
+    private add(&this, instance: MirInstance*, found: mut &[UseByPure]) -> void {
+        for (mut b: i64 = 0; b < instance.body.blocks.length(); b++) {
+            if (!instance.runs(b) || instance.body.blocks[b].cleanup) { continue; }
+            for (statement in instance.body.blocks[b].statements.iterate_references()) {
+                this.add_named(instance, &statement.kind.operands(), statement.origin.span, found);
+                this.add_objects(instance, &statement.kind, statement.origin.span, found);
+            }
+            const at: SourceSpan = instance.body.blocks[b].terminator.origin.span;
+            this.add_named(instance, &instance.body.blocks[b].terminator.kind.operands(), at, found);
+            match (&instance.body.blocks[b].terminator.kind) {
+                MirTerminatorKind::Call(call) if (call.target.is_some()) => {
+                    match (&call.callee) {
+                        MirCallee::Function(named) => { this.add_function(instance, named, at, found); }
+                        _                          => { }
+                    }
+                }
+                MirTerminatorKind::Drop(drop)                            => {
+                    const released: TypeRef = this.ctx.type_arena.concrete(instance.type_of_place(&drop.place));
+                    if (this.ctx.type_arena.kind_of(released) == TypeKind::VirtualValue) { found.push(UseByPure { what: RunByPure::AnyRelease, at: at }); }
+                    else if (this.ctx.needs_release(released)) { found.push(UseByPure { what: RunByPure::Release(released), at: at }); }
+                }
+                _                                                        => { }
+            }
+        }
+        for (mut i: i64 = 0; i < instance.lambda_count(); i++) { this.add(instance.lambda(i), found); }
+    }
+
+    /// Add the methods of the value that `statement` puts behind a trait object.
+    private add_objects(&this, instance: MirInstance*, statement: &MirStatementKind, at: SourceSpan, found: mut &[UseByPure]) -> void {
+        mut made: [UnnamedUse] = [];
+        match (statement) {
+            MirStatementKind::Assign(place, MirRvalue::Convert(value, written)) => { UnnamedUse::find_made(instance, &value, written, &place, &made); }
+            _                                                                   => { }
+        }
+        for (table in made) {
+            match (table) {
+                UnnamedUse::Table(value, object) => { found.push(UseByPure { what: RunByPure::Methods(value, object), at: at }); }
+                UnnamedUse::Release(_)           => { }
+            }
+        }
+    }
+
+    /// The function `entry`, where it is followed to what it runs, or as one that
+    /// is not pure.
+    private run_at(&this, entry: OverloadId) -> RunByPure {
+        const definition: DefId = this.written_in(entry);
+        const is_closure: boolean = definition != this.ctx.decl_index.entry_definition(entry);
+        const is_followed: boolean = is_closure || PurityCheck::is_allowed(this.ctx, definition) || PurityCheck::is_generated(this.ctx, definition);
+        return if (is_followed) { RunByPure::Function(entry) } else { RunByPure::Impure(definition) };
+    }
+
+    /// Add the functions among `read`, which may be called wherever they go.
+    private add_named(&this, instance: MirInstance*, read: &MirOperands, at: SourceSpan, found: mut &[UseByPure]) -> void {
+        for (mut i: i64 = 0; i < read.length(); i++) {
+            match (read.at(i)) {
+                MirOperand::Constant(constant) => {
+                    match (constant.value) {
+                        MirConstantValue::Function(named) => { this.add_function(instance, named, at, found); }
+                        _                                 => { }
+                    }
+                }
+                _                              => { }
+            }
+        }
+    }
+
+    private add_function(&this, instance: MirInstance*, named: MirFunction, at: SourceSpan, found: mut &[UseByPure]) -> void {
+        const what: RunByPure = match (instance.callee_found(named)) {
+            Option::Some(UsedCallee::Entry(entry))               => { this.run_at(entry) }
+            Option::Some(UsedCallee::OfTable(declaring, method)) => {
+                const definition: DefId = this.ctx.declared.trait_item_definition(declaring, method);
+                if (PureFunctions::is_asked(this.ctx, definition)) { return; }
+                RunByPure::Impure(definition)
+            }
+            // `PurityCheck` judges where a function's value comes from.
+            _                                                    => { return; }
+        };
+        found.push(UseByPure { what: what, at: at });
+    }
+
+    // ---- What the pure functions come to ----
+
+    /// Whether the function `entry` is reported itself.
+    is_root(&this, entry: OverloadId) -> boolean { return this.reported.contains(&entry); }
+
+    /// Report (E0368) each place where a function marked `![pure]` that runs as
+    /// it is written comes to one that is not pure.
+    report(&this) -> void {
+        mut search: PureSearch = PureSearch { calls: &this, ctx: this.ctx, functions: HashSet::<OverloadId>::new(), releases: HashSet::<TypeKey>::new(), methods: HashSet::<TypeKey>::new() };
+        for (root in this.roots.iterate_references()) {
+            for (used in this.functions.get_reference(&root.entry).unwrap().iterate_references()) { search.judge(root, used); }
+        }
+    }
+}
+
+type struct PureSearch {
+    private calls:     PureCalls*;
+    private ctx:       mut CompilationContext*;
+    /// What was found to run only what is pure, and what is being asked about.
+    private functions: HashSet<OverloadId>;
+    private releases:  HashSet<TypeKey>;
+    private methods:   HashSet<TypeKey>;
+
+    private judge(mut &this, root: &PureRoot, used: &UseByPure) -> void {
+        const found: RunByPure = match (this.impure_in(used.what)) {
+            Option::Some(what) => { what }
+            Option::None       => { return; }
+        };
+        // What was asked about on the way was not all found to be pure.
+        this.functions.clear();
+        this.releases.clear();
+        this.methods.clear();
+        const names: NameContext* = this.ctx.names;
+        const does: String = match (used.what) {
+            RunByPure::Function(entry)   => { f"calls `{names.shown_path(this.calls.written_in(entry))}`" }
+            RunByPure::Release(released) => { f"releases a value of type `{this.ctx.type_resolver.message_display(released)}`" }
+            RunByPure::Methods(value, _) => { f"makes a trait object of a value of type `{this.ctx.type_resolver.message_display(value)}`" }
+            RunByPure::Impure(called)    => { f"calls `{names.shown_path(called)}`" }
+            RunByPure::AnyRelease        => { String::from_str("releases a value of a type that is not known") }
+        };
+        const label: String = match (found) {
+            RunByPure::Impure(called) if (used.what.is_of_object()) => { f"`{names.shown_path(called)}` may be called through it, which is not pure" }
+            RunByPure::Impure(called) => { f"this runs `{names.shown_path(called)}` here, which is not pure" }
+            _                         => { String::from_str("this releases a trait object's value, whose type may do anything then") }
+        };
+        mut diagnostic: Diagnostic = Diagnostic::error(ErrorCode::E0368_NOT_PURE, f"`{this.ctx.intern_table.shown(this.ctx.defs.leaf_of(root.definition))}` is marked `![pure]`, and {does}")
+            .at_with_label(used.at, label);
+        match (found) {
+            RunByPure::Impure(called) => {
+                const declared: SourceSpan = this.ctx.defs.span_of(called);
+                if (declared.has_location()) { diagnostic = diagnostic.also_at(declared, "declared without `![pure]`"); }
+            }
+            _                         => { }
+        }
+        this.ctx.emit_diagnostic(diagnostic.with_note("a generic function is pure where what its type arguments give it is, and a value is released by a pure function only where its `drop` is pure"));
+    }
+
+    /// What is not pure among what `what` comes to; none where all of it is.
+    private impure_in(mut &this, what: RunByPure) -> Option<RunByPure> {
+        const uses: Option<&[UseByPure]> = match (what) {
+            RunByPure::Impure(_) | RunByPure::AnyRelease => { return Option::Some(what); }
+            RunByPure::Function(entry)                   => {
+                if (this.calls.is_root(entry) || !this.functions.insert(entry)) { return Option::None; }
+                this.calls.functions.get_reference(&entry)
+            }
+            RunByPure::Methods(value, object)            => {
+                const key: TypeKey = PureCalls::key_of(this.ctx, value, object);
+                if (!this.methods.insert(key)) { return Option::None; }
+                this.calls.methods.get_reference(&key)
+            }
+            RunByPure::Release(released)                 => {
+                if (!this.releases.insert(released.table_key())) { return Option::None; }
+                this.calls.releases.get_reference(&released.table_key())
+            }
+        };
+        for (used in uses?.iterate_references()) {
+            const found: Option<RunByPure> = this.impure_in(used.what);
+            if (found.is_some()) { return found; }
+        }
+        return Option::None;
+    }
+}
