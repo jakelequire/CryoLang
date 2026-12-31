@@ -1090,6 +1090,8 @@ can sit.
 {
   "open":   ["src/main.cryo", ...],
   "moves_files": false,      the editor cannot rename files; left out, it can
+  "commands": false,         the editor has none of the commands that the server's
+                             lenses and actions name; left out, it has them
   "checks": [
     {"name": "...", "method": "definition", "at": "src/main.cryo@marker",
      "expect": "src/b.cryo@marker" | null},

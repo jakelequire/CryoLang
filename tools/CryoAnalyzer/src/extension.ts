@@ -226,9 +226,9 @@ async function startClient(context: vscode.ExtensionContext): Promise<void> {
             ...(config.codeRunLimit === null ? {} : { codeRunLimit: config.codeRunLimit }),
             // Tells the server that this editor asks the user, too.
             runCode: storedAnswers(context),
-        },
-        synchronize: {
-            fileEvents: vscode.workspace.createFileSystemWatcher('**/*.cryo'),
+            // The commands of the server's lenses and actions that this
+            // extension carries out.
+            commands: ['cryo.openRenderedDiagnostic', 'cryo.showFilledCall', 'cryo.showImplementations'],
         },
         outputChannel: outputChannel,
         middleware: {
