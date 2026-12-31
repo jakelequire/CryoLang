@@ -18,6 +18,7 @@
 namespace compiler::deps::native;
 
 import compiler::deps::{ Cache, DependencyLinks, LockedNative, Lockfile, PackageContent };
+import compiler::options::{ Environment, Target };
 import compiler::project::{ Archiver, BundledSource, CompilerDriver, DriverFacts, ExecutablePath, HostTriple, NativeLibrary, NativeUse, ProjectConfig };
 import compiler::utils::{ DirectoryLock, Log, LogArea };
 import std::collections::str::{ Str };
@@ -44,8 +45,7 @@ const BUNDLED_BUILD_VERSION: i64 = 1;
 
 /// What a build asks of its packages' native libraries.
 type struct NativeRequest {
-    /// The target triple; empty for this machine's.
-    triple:     Str;
+    target:     Target;
     /// Whether the program is linked here, so that a bundled library has to
     /// be compiled.  A run that stops before the link needs only headers.
     links:      boolean;
@@ -106,7 +106,7 @@ type struct NativeLibraries {
         mut sections: i64 = program.natives.length();
         for (mut p: i64 = 0; p < packages.length(); p++) { sections += packages[p].config.natives.length(); }
         if (sections == 0) { return found; }
-        const default_driver: string = CompilerDriver::default_for(request.triple);
+        const default_driver: string = CompilerDriver::default_for(&request.target);
         const named: string = if (default_driver.length() == 0) { "" } else { CompilerDriver::or_default(default_driver) };
         const driver: string = if (ExecutablePath::of_command(named).length() == 0) { "" } else { named };
         for (mut i: i64 = 0; i < program.natives.length(); i++) {
@@ -157,12 +157,12 @@ type struct NativeLibraries {
     private add(mut &this, library: &NativeLibrary, choice: NativeUse, program: &ProjectConfig, directory: Path,
                 package: Str, package_name_text: string, driver: string, request: &NativeRequest) -> void {
         const package_name: Str = Str::new(package_name_text);
-        const target: String = HostTriple::system_of(request.triple);
+        const target: String = request.target.system_name();
         const shown: String = f"the C library `{library.name}`, which {NativeLibraries::package_shown(package, package_name)} uses";
         mut copy: NativeCopy = NativeCopy {
             package: String::from_str(package), package_name: String::from_str(package_name),
             library: library.name.clone(), headers: [], source_path: String::new(), include_dirs: [], defines: [],
-            driver: String::from_string(driver), triple: String::from_str(request.triple),
+            driver: String::from_string(driver), triple: String::from_string(request.target.triple),
             system: [], search: [], archive: String::new(), locked: Option::None,
         };
         mut reason: String = String::new();
@@ -171,7 +171,7 @@ type struct NativeLibraries {
             const answer: Result<SystemCopy, String> = if (driver.length() == 0) {
                 Result::Err(f"there is no C compiler here for {target} to look for it with")
             } else {
-                NativeLibraries::system_copy(library, program, driver, target.as_str(), request.look_again, required)
+                NativeLibraries::system_copy(library, program, driver, &request.target, request.look_again, required)
             };
             match (answer) {
                 Result::Ok(system) => {
@@ -208,7 +208,7 @@ type struct NativeLibraries {
             fmt::eprintln(f"  help: {NativeLibraries::install_help(library)}");
             return;
         }
-        match (this.use_bundled(&copy, library, bundled.unwrap(), directory, target.as_str(), request.links)) {
+        match (this.use_bundled(&copy, library, bundled.unwrap(), directory, &request.target, request.links)) {
             Result::Ok(_)      => { this.copies.push(copy); }
             Result::Err(error) => {
                 this.failed = true;
@@ -241,13 +241,14 @@ type struct NativeLibraries {
     /// while the headers it names are unchanged; an answer that there is no
     /// copy is kept only for a library with another way to be satisfied
     /// (`required` false), and `look_again` asks whatever is kept.
-    private static system_copy(library: &NativeLibrary, program: &ProjectConfig, driver: string, target: Str,
+    private static system_copy(library: &NativeLibrary, program: &ProjectConfig, driver: string, target: &Target,
                                look_again: boolean, required: boolean) -> Result<SystemCopy, String> {
-        const host: boolean = target == HostTriple::system_of(Str::new(""));
-        const search: [String] = NativeLibraries::program_search(program, target.ends_with("windows"));
+        const system: String = target.system_name();
+        const host: boolean = system == HostTriple::of_this_machine().system_name();
+        const search: [String] = NativeLibraries::program_search(program, NativeLibraries::is_for_mingw(target));
         const kept_in: PathBuf = NativeLibraries::directory("found");
         mut question: Sha256 = Sha256::new();
-        NativeLibraries::fold(&question, target);
+        NativeLibraries::fold(&question, system.as_str());
         NativeLibraries::fold(&question, Str::new(DriverFacts::identity(driver)));
         NativeLibraries::fold_all(&question, &library.headers);
         NativeLibraries::fold_all(&question, &library.system);
@@ -271,6 +272,9 @@ type struct NativeLibraries {
         NativeLibraries::keep_answer(kept.as_path(), &answer);
         return answer;
     }
+
+    /// Whether `target` is Windows with the C library of mingw-w64.
+    private static is_for_mingw(target: &Target) -> boolean { return target.is_windows() && target.environment != Environment::Msvc; }
 
     /// The directories the program's `[link]` sections add to the linker's
     /// search for a build of its target.
@@ -401,7 +405,8 @@ type struct NativeLibraries {
     /// `directory`: its headers, and when `compile`, its archive, compiled
     /// now unless the cache holds it.
     private use_bundled(&this, copy: mut NativeCopy*, library: &NativeLibrary, source: &BundledSource, directory: Path,
-                        target: Str, compile: boolean) -> Result<(), String> {
+                        target: &Target, compile: boolean) -> Result<(), String> {
+        const system: String = target.system_name();
         const written: PathBuf = directory.join(source.source_dir.as_str());
         if (!written.as_path().is_directory()) {
             return Result::Err(f"the package has no directory `{source.source_dir}`");
@@ -421,16 +426,16 @@ type struct NativeLibraries {
         const driver: string = copy.driver.as_c_string() as string;
         if (driver.length() > 0) {
             copy.locked = Option::Some(LockedNative {
-                package: copy.package_name.clone(), library: copy.library.clone(), target: String::from_str(target),
+                package: copy.package_name.clone(), library: copy.library.clone(), target: system.clone(),
                 source: String::from("bundled"), version: content.clone(),
             });
         }
         if (!compile) { return Result::Ok(()); }
-        if (driver.length() == 0) { return Result::Err(f"there is no C compiler here for {target}; install one, or set CRYO_CC to it"); }
+        if (driver.length() == 0) { return Result::Err(f"there is no C compiler here for {system}; install one, or set CRYO_CC to it"); }
 
         mut question: Sha256 = Sha256::new();
         NativeLibraries::fold(&question, f"{BUNDLED_BUILD_VERSION}".as_str());
-        NativeLibraries::fold(&question, target);
+        NativeLibraries::fold(&question, system.as_str());
         NativeLibraries::fold(&question, Str::new(DriverFacts::identity(driver)));
         NativeLibraries::fold(&question, content.as_str());
         NativeLibraries::fold_all(&question, &files);
@@ -457,10 +462,10 @@ type struct NativeLibraries {
     /// Compile `files` and archive their objects into `archive`, in the
     /// directory `built`, whose lock is held.  The archive is named last, so
     /// one that is there is whole.
-    private static compile(copy: &NativeCopy, source: &BundledSource, files: &[String], target: Str,
+    private static compile(copy: &NativeCopy, source: &BundledSource, files: &[String], target: &Target,
                            built: Path, archive: Path) -> Result<(), String> {
         const driver: string = copy.driver.as_c_string() as string;
-        fmt::eprintln(f"note: compiling the bundled C source of `{copy.library}` ({copy.package_name}) for {target} with `{ExecutablePath::program_word(driver)}`");
+        fmt::eprintln(f"note: compiling the bundled C source of `{copy.library}` ({copy.package_name}) for {target.system_name()} with `{ExecutablePath::program_word(driver)}`");
         const root: Path = Path::from(copy.source_path.as_str());
         const at_once: i64 = thread::available_parallelism() as i64;
         mut running: [Child] = [];
@@ -525,14 +530,14 @@ type struct NativeLibraries {
     /// The command that compiles `file`.  It runs in the source directory and
     /// names the file from there, so a path the source expands (`__FILE__`)
     /// is the same from any copy of the package.
-    private static compile_command(driver: string, source: &BundledSource, root: Path, target: Str,
+    private static compile_command(driver: string, source: &BundledSource, root: Path, target: &Target,
                                    file: Str, object: Path) -> Command {
         mut compiler: Command = CompilerDriver::command(driver);
         compiler.current_directory(root.as_str());
         compiler.argument("-O2").argument("-c");
         // A program is a position-independent executable except on Windows,
         // where all code is and the driver warns of the flag.
-        if (!target.ends_with("windows")) { compiler.argument("-fPIC"); }
+        if (!NativeLibraries::is_for_mingw(target)) { compiler.argument("-fPIC"); }
         for (mut i: i64 = 0; i < source.include_dirs.length(); i++) {
             compiler.argument(f"-I{source.include_dirs[i]}".as_str());
         }

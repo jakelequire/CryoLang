@@ -13,6 +13,7 @@ import std::process::command::{ Command, Output };
 
 import compiler::codegen::{ PhaseArtifacts };
 import compiler::typeck::{ CompilationContext };
+import compiler::options::{ Target };
 import compiler::project::{ Archiver, DriverFacts, DriverLinker, ExecutablePath, PrebuiltStdlib, ProjectConfig, SourceTexts };
 import compiler::modules::{ ModuleInfo, ModuleOrigin };
 import compiler::diag::{ ErrorCode, PassResult };
@@ -27,7 +28,7 @@ type struct Linker {
     /// the target's link.
     static links(ctx: CompilationContext*) -> boolean {
         return !ctx.options.output.is_unlinked_artifact() && ctx.options.link
-            && LinkerConfig::linker_config_for_triple(ctx.options.target_triple).supported;
+            && LinkerConfig::for_target(&ctx.options.target).supported;
     }
 
     /// Linking pass.  Invokes the system linker (`cc`) to combine all
@@ -65,15 +66,15 @@ type struct Linker {
         // know how to drive end-to-end (aarch64, riscv, windows-msvc,
         // ...) `supported` is false and the build stops at its objects, as
         // it does under `--no-link`.
-        const effective_triple: string = ctx.options.target_triple;
-        const link_cfg: LinkerConfig = LinkerConfig::linker_config_for_triple(effective_triple);
+        const target: &Target = &ctx.options.target;
+        const link_cfg: LinkerConfig = LinkerConfig::for_target(target);
 
         if (!Linker::links(ctx)) {
             const obj_only_dir: PathBuf = cfg.profile_dir();
-            fmt::println(f"Produced {artifacts.object_files.length()} object file(s) for target '{ctx.options.target_triple}' in {obj_only_dir.as_str()}, not linked");
+            fmt::println(f"Produced {artifacts.object_files.length()} object file(s) for target '{ctx.options.target.triple}' in {obj_only_dir.as_str()}, not linked");
             if (!link_cfg.supported) {
-                fmt::println(f"  (this host cannot link for {ctx.options.target_triple}; link with a {ctx.options.target_triple}-aware toolchain, e.g.:");
-                fmt::println(f"     clang --target={ctx.options.target_triple} {obj_only_dir.as_str()}/*/deps/*.o -o <output>)");
+                fmt::println(f"  (this host cannot link for {ctx.options.target.triple}; link with a {ctx.options.target.triple}-aware toolchain, e.g.:");
+                fmt::println(f"     clang --target={ctx.options.target.triple} {obj_only_dir.as_str()}/*/deps/*.o -o <output>)");
             }
             return PassResult::ok();
         }
@@ -130,7 +131,7 @@ type struct Linker {
         }
 
         const probe_log: PathBuf = PathBuf::from(f"{link_rsp_path.as_str()}.probe".as_str());
-        const facts_directory: string = DriverFacts::directory_for(ctx.options.stdlib_root, effective_triple);
+        const facts_directory: string = DriverFacts::directory_for(ctx.options.stdlib_root, target.triple);
         const linker: DriverLinker = Linker::linker_for(ctx, link_cfg.driver_facts(facts_directory, probe_log.as_path()).linker);
         mut cmd: String = String::from_string(link_driver);
         match (linker) {
@@ -187,7 +188,7 @@ type struct Linker {
         //     here would put them ahead of those references, which ld would
         //     not resolve.
         if (cfg.no_runtime) {
-            if (Str::new(effective_triple).contains("windows")) {
+            if (target.is_windows()) {
                 cmd.append(Str::new(" -nostartfiles -nostdlib -Wl,-e,_start"));
             } else {
                 cmd.append(Str::new(" -nostartfiles -nostdlib -static"));
@@ -198,7 +199,7 @@ type struct Linker {
         // from one to the next (ld 2 MiB, lld 1 MiB), so a program would run
         // or overflow by which of them linked it.  It is reserved address
         // space, and only what a thread touches takes memory.
-        if (Str::new(effective_triple).contains("windows")) {
+        if (target.is_windows()) {
             cmd.append(Str::new(" -Wl,--stack,8388608"));
             // Each function has a section of its own (`LModule::separate_functions`).
             cmd.append(Str::new(" -Wl,--gc-sections"));
@@ -239,10 +240,9 @@ type struct Linker {
         // (every panic calls the external `__cryo_panic`) and, on Windows, the
         // entry.  Each comes from the archive of the build's configuration.
         if (cfg.no_runtime) {
-            Linker::append_freestanding_runtime_libs(ctx, &cmd, effective_triple);
+            Linker::append_freestanding_runtime_libs(ctx, &cmd);
         } else {
-            Linker::append_hosted_runtime_libs(ctx, &cmd, effective_triple,
-                &link_cfg, probe_log.as_path());
+            Linker::append_hosted_runtime_libs(ctx, &cmd, &link_cfg, probe_log.as_path());
         }
         // Cryo runtime support is fully inline-lowered: every intrinsic
         // with a kind (ptr_diff, fpclass, atomic_*, dirent_*, ...) is
@@ -344,7 +344,7 @@ type struct Linker {
     /// glued to the flag, so the quoting goes around the value only.
     static append_project_libraries(ctx: CompilationContext*, cmd: mut &String) -> void {
         const cfg: ProjectConfig* = ctx.project_config;
-        const windows_link: boolean = Str::new(ctx.options.target_triple).contains("windows");
+        const windows_link: boolean = ctx.options.target.is_windows();
         const os_search: &[string] = if (windows_link) { &cfg.link_search_windows }
             else { if (ctx.options.static_link) { &cfg.link_search_release_static } else { &cfg.link_search_unix } };
         const os_static: &[string] = Linker::static_inputs_of_the_system(ctx);
@@ -361,7 +361,7 @@ type struct Linker {
     /// The `static` list of the `[link]` overlay the target takes.
     private static static_inputs_of_the_system(ctx: CompilationContext*) -> &[string] {
         const cfg: ProjectConfig* = ctx.project_config;
-        if (Str::new(ctx.options.target_triple).contains("windows")) { return &cfg.link_static_windows; }
+        if (ctx.options.target.is_windows()) { return &cfg.link_static_windows; }
         return if (ctx.options.static_link) { &cfg.link_static_release_static } else { &cfg.link_static_unix };
     }
 
@@ -469,9 +469,7 @@ type struct Linker {
     /// benefit (identical ABI).  An LLVM-libunwind / freestanding combination
     /// that needs an explicit unwinder is a follow-up (a `[link]`-config knob).
     static append_hosted_runtime_libs(ctx: CompilationContext*, cmd: mut &String,
-                                      triple_text: string, link_cfg: LinkerConfig*,
-                                      probe_log: Path) -> void {
-        const triple: string = triple_text;
+                                      link_cfg: LinkerConfig*, probe_log: Path) -> void {
         const archives: [PathBuf] = Linker::runtime_archives(ctx);
         for (mut i: i64 = 0; i < archives.length(); i++) {
             cmd.append(Str::new(" "));
@@ -500,11 +498,11 @@ type struct Linker {
         // a clang driving the same gcc sysroot, resolves `_Unwind_*` from
         // `libgcc_eh`, ships no libunwind to link, and a gcc driver rejects
         // `--unwindlib` outright ("unrecognized command line option").
-        if (Str::new(triple).contains("windows")
-                && !link_cfg.driver_facts(DriverFacts::directory_for(ctx.options.stdlib_root, triple), probe_log).unwinds_with_libgcc) {
+        if (ctx.options.target.is_windows()
+                && !link_cfg.driver_facts(DriverFacts::directory_for(ctx.options.stdlib_root, ctx.options.target.triple), probe_log).unwinds_with_libgcc) {
             cmd.append(Str::new(" --unwindlib=none -Wl,-Bstatic -lunwind -Wl,-Bdynamic"));
         }
-        if (Str::new(triple).contains("windows") && !ctx.options.static_link) {
+        if (ctx.options.target.is_windows() && !ctx.options.static_link) {
             cmd.append(Str::new(" -Wl,-e,__cryo_entry"));
         }
     }
@@ -515,15 +513,13 @@ type struct Linker {
     /// `NtTerminateProcess`/`RtlVirtualUnwind` (ntdll) and
     /// `WriteFile`/`VirtualAlloc` (kernel32), so naming those first would
     /// leave its references unresolved.
-    static append_freestanding_runtime_libs(ctx: CompilationContext*, cmd: mut &String,
-                                            triple_text: string) -> void {
-        const triple: string = triple_text;
+    static append_freestanding_runtime_libs(ctx: CompilationContext*, cmd: mut &String) -> void {
         const archives: [PathBuf] = Linker::runtime_archives(ctx);
         for (mut i: i64 = 0; i < archives.length(); i++) {
             cmd.append(Str::new(" "));
             cmd.append(ToolCommand::link_quote(archives[i].as_path().as_str()));
         }
-        if (Str::new(triple).contains("windows")) {
+        if (ctx.options.target.is_windows()) {
             cmd.append(Str::new(" -lkernel32 -lntdll"));
         }
     }
@@ -644,7 +640,7 @@ type struct Linker {
     /// `path` with the active target's executable suffix (`.exe` on
     /// Windows) appended, unless it already ends with it.
     private static with_exe_suffix(path: PathBuf, ctx: CompilationContext*) -> PathBuf {
-        const lc: LinkerConfig = LinkerConfig::linker_config_for_triple(ctx.options.target_triple);
+        const lc: LinkerConfig = LinkerConfig::for_target(&ctx.options.target);
         if (path.as_str().ends_with(Str::new(lc.exe_suffix))) { return path; }
         return PathBuf::from(f"{path.as_str()}{lc.exe_suffix}".as_str());
     }

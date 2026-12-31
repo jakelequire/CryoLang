@@ -43,126 +43,46 @@ import compiler::ast::{
 };
 import compiler::diag::{ ErrorCode, PassResult, SourceSpan };
 import compiler::modules::{ SourceContext };
+import compiler::options::{ System, Target, TargetGate };
 import compiler::passes::{ LintScopes };
-import compiler::utils::{ Keyword, Log, LogArea, LogLevel };
+import compiler::utils::{ Log, LogArea, LogLevel };
 
 
-// Active-target resolution
-
-/// Atomic OS classification derived from a target triple.
-type enum HostOS {
-    Windows;
-    Linux;
-    Macos;
-    Other;
-}
-
-implement enum HostOS {
-    /// Map an LLVM target triple substring to a HostOS atom.  Triples look
-    /// like `x86_64-pc-linux-gnu`, `x86_64-pc-windows-gnu`,
-    /// `x86_64-apple-darwin`; we just substring-match the OS field.
-    static from_triple(triple: string) -> HostOS {
-        if (Str::new(triple).contains("windows")) { return HostOS::Windows; }
-        if (Str::new(triple).contains("linux"))   { return HostOS::Linux; }
-        if (Str::new(triple).contains("darwin"))  { return HostOS::Macos; }
-        if (Str::new(triple).contains("macos"))   { return HostOS::Macos; }
-        if (Str::new(triple).contains("apple"))   { return HostOS::Macos; }
-        return HostOS::Other;
-    }
-
-    /// True if `atom` (case-sensitive lowercase) names this OS.  `unix`
-    /// matches when the OS is Linux or Macos.  Unknown atoms are treated
-    /// as inactive rather than crashing - the directive processor emits a
-    /// warning for unknown vocabulary so the user still sees a real
-    /// diagnostic.
-    matches(&this, atom: Keyword) -> boolean {
-        if (atom.as_string().eq("windows")) {
-            return match (this) { HostOS::Windows => { true } _ => { false } };
-        }
-        if (atom.as_string().eq("linux")) {
-            return match (this) { HostOS::Linux => { true } _ => { false } };
-        }
-        if (atom.as_string().eq("macos")) {
-            return match (this) { HostOS::Macos => { true } _ => { false } };
-        }
-        if (atom.as_string().eq("unix")) {
-            return match (this) {
-                HostOS::Linux => { true }
-                HostOS::Macos => { true }
-                _             => { false }
-            };
-        }
-        return false;
-    }
-
-    /// True if `atom` is a recognized OS atom (one of windows/linux/macos/unix).
-    /// Used to distinguish `config(testing)` (not a platform gate; left alone)
-    /// from `config(windows)` (a platform gate; subject to evaluation).
-    static is_os_atom(atom: Keyword) -> boolean {
-        return match (atom.as_string()) {
-            "windows" | "linux" | "macos" | "unix" => { true }
-            _                                      => { false }
-        };
-    }
-}
-
-
-/// The active build configuration a `![config(...)]` gate resolves against:
-/// the target OS plus the low-level feature flags, so that atoms which name
-/// no system (`native_alloc`, ...) gate on a build flag instead of the
-/// target triple.
-///
-/// Feature flags here are MIGRATION SWITCHES, not product features: a flag
-/// exists while a subsystem's native reimplementation bakes against its libc
-/// predecessor, and is deleted (with its gated arms collapsing to the native
-/// implementation) once proven.  `native_syscalls` (Stage 2) already
-/// completed that lifecycle.
+/// What the gates of a build ask: its target, and the build flags that a gate
+/// may name.
 type struct CfgEnv {
-    os: HostOS;
+    target: Target;
+    /// The native mmap-backed heap behind `GlobalAllocator`, on every system.
     native_alloc: boolean;
+    /// Declarations of a freestanding program only, such as its `_start`.
     no_runtime: boolean;
+    /// Declarations that name the unwinding tier (`intrinsics::try_catch`, the
+    /// `__cryo_panic_taken_*` accessors), an error under `--panic=abort`: a
+    /// module has one path for each strategy, and a build takes one.
     panic_unwind: boolean;
 
-    /// Resolve from SourceContext: OS from the effective target triple
-    /// (honors `--target` / cryoconfig, host fallback), feature flags from
-    /// their context fields (cryoconfig `[low_level]`).
     static from_ctx(ctx: SourceContext*) -> CfgEnv {
-        const triple: string = ctx.options.target_triple;
-        const os: HostOS = HostOS::from_triple(triple);
-        // `native_alloc` selects the native mmap-backed heap behind
-        // `GlobalAllocator` (Low-Level Plan Stage 3).  NOT clamped per-OS: the
-        // allocator is dual-OS by design (page provider = `sys::mmap` on
-        // unix, `VirtualAlloc` on windows), so the flag is meaningful on
-        // every supported target.
         return CfgEnv {
-            os: os,
+            target:       ctx.options.target,
             native_alloc: ctx.options.native_heap(),
-            // `no_runtime` gates freestanding-only declarations (e.g. a
-            // `![config(no_runtime)]` `_start`).  Dual-OS by design.
-            no_runtime: ctx.options.freestanding(),
-            // `panic_unwind` gates declarations that reference the unwinding
-            // tier (`intrinsics::try_catch`, the `__cryo_panic_taken_*`
-            // accessors) - a hard compile error under `--panic=abort`.  Lets a
-            // module ship both a catch-isolating unwind path and a plain abort
-            // path, exactly one active per build strategy.
+            no_runtime:   ctx.options.freestanding(),
             panic_unwind: ctx.options.unwinds(),
         };
     }
 
-    /// True if `atom` names a known non-OS feature flag (parallels
-    /// `HostOS::is_os_atom`).  Keep in sync with `feature_active`.
-    static is_feature_atom(atom: Keyword) -> boolean {
-        return atom.as_string().eq("native_alloc") || atom.as_string().eq("no_runtime")
-            || atom.as_string().eq("panic_unwind");
-    }
-
-    /// Evaluate a known feature atom against this env's flags.  Precondition:
-    /// `CfgEnv::is_feature_atom(atom)` is true.
-    feature_active(&this, atom: Keyword) -> boolean {
-        if (atom.as_string().eq("native_alloc")) { return this.native_alloc; }
-        if (atom.as_string().eq("no_runtime")) { return this.no_runtime; }
-        if (atom.as_string().eq("panic_unwind")) { return this.panic_unwind; }
-        return false;
+    /// Whether what `atom` names holds in this build; none for a name that is
+    /// no gate, such as `testing`.
+    holds(&this, atom: string) -> Option<boolean> {
+        match (TargetGate::named(atom)) {
+            Option::Some(gate) => { return Option::Some(this.target.satisfies(gate)); }
+            Option::None       => { }
+        }
+        return match (atom) {
+            "native_alloc" => { Option::Some(this.native_alloc) }
+            "no_runtime"   => { Option::Some(this.no_runtime) }
+            "panic_unwind" => { Option::Some(this.panic_unwind) }
+            _              => { Option::None }
+        };
     }
 }
 
@@ -181,10 +101,20 @@ type enum CfgEvalResult {
     NotAGate;
 }
 
+implement enum CfgEvalResult {
+    /// What a gate that asks for `wanted` answers where `holds` is what it asks about.
+    static of(holds: Option<boolean>, wanted: boolean) -> CfgEvalResult {
+        return match (holds) {
+            Option::Some(held) => { if (held == wanted) { CfgEvalResult::Active } else { CfgEvalResult::Inactive } }
+            Option::None       => { CfgEvalResult::NotAGate }
+        };
+    }
+}
+
 // ConfigGating pass routines as static methods on a stateless struct.
 type struct ConfigGatingPasses {
-    /// Evaluate a single `not(<atom>)` nested call.  Returns Active if the
-    /// inner atom does NOT match the active OS, Inactive if it does.
+    /// Evaluate a single `not(<atom>)` nested call.  Returns Active where the
+    /// inner atom does NOT hold, Inactive where it does.
     static eval_not_call(inner: DirectiveNode*, env: CfgEnv) -> CfgEvalResult {
         if (inner == null) { return CfgEvalResult::NotAGate; }
         if (inner.args.length() != 1) {
@@ -196,21 +126,7 @@ type struct ConfigGatingPasses {
         if (a.kind != DirectiveArgKind::Ident) {
             return CfgEvalResult::NotAGate;
         }
-        // `not(<os-atom>)`: active when the target OS does NOT match.
-        if (HostOS::is_os_atom(Keyword::new(a.name))) {
-            if (env.os.matches(Keyword::new(a.name))) {
-                return CfgEvalResult::Inactive;
-            }
-            return CfgEvalResult::Active;
-        }
-        // `not(<feature-atom>)`: active when the feature flag is OFF.
-        if (CfgEnv::is_feature_atom(Keyword::new(a.name))) {
-            if (env.feature_active(Keyword::new(a.name))) {
-                return CfgEvalResult::Inactive;
-            }
-            return CfgEvalResult::Active;
-        }
-        return CfgEvalResult::NotAGate;
+        return CfgEvalResult::of(env.holds(a.name), false);
     }
 
     /// Classify the gate inside `![config(...)]` / `![target(...)]`.  The
@@ -223,23 +139,8 @@ type struct ConfigGatingPasses {
         }
         const a: DirectiveArg = d.args[0];
 
-        // Bare-ident form: `config(windows)` (OS atom) or
-        // `config(native_syscalls)` (feature atom).
-        if (a.kind == DirectiveArgKind::Ident) {
-            if (HostOS::is_os_atom(Keyword::new(a.name))) {
-                if (env.os.matches(Keyword::new(a.name))) {
-                    return CfgEvalResult::Active;
-                }
-                return CfgEvalResult::Inactive;
-            }
-            if (CfgEnv::is_feature_atom(Keyword::new(a.name))) {
-                if (env.feature_active(Keyword::new(a.name))) {
-                    return CfgEvalResult::Active;
-                }
-                return CfgEvalResult::Inactive;
-            }
-            return CfgEvalResult::NotAGate;
-        }
+        // Bare-ident form: `config(windows)` or `config(native_alloc)`.
+        if (a.kind == DirectiveArgKind::Ident) { return CfgEvalResult::of(env.holds(a.name), true); }
 
         // Nested call: `config(not(windows))`.
         if (a.kind == DirectiveArgKind::Nested) {
@@ -255,18 +156,15 @@ type struct ConfigGatingPasses {
         return CfgEvalResult::NotAGate;
     }
 
-    /// Evaluate one attached directive.  Maps the bare-OS-atom,
+    /// Evaluate one attached directive.  Maps the bare target name,
     /// `![not(<atom>)]`, and `![config(...)]` / `![target(...)]` forms onto
     /// a CfgEvalResult; everything else is NotAGate.
     static eval_directive(d: DirectiveNode*, env: CfgEnv) -> CfgEvalResult {
         if (d == null) { return CfgEvalResult::NotAGate; }
 
-        // Bare form: `![windows]`, `![linux]`, etc.
-        if (HostOS::is_os_atom(d.directive_kind)) {
-            if (env.os.matches(d.directive_kind)) {
-                return CfgEvalResult::Active;
-            }
-            return CfgEvalResult::Inactive;
+        // Bare form: `![windows]`, `![linux]`, etc.  A build flag has none.
+        if (TargetGate::is_name(d.directive_kind.as_string())) {
+            return CfgEvalResult::of(env.holds(d.directive_kind.as_string()), true);
         }
 
         // Bare negation: `![not(<atom>)]`.  Mirrors the nested `not(...)`
@@ -415,11 +313,7 @@ type struct ConfigGatingPasses {
         // ![not(...)] decl kept, silently producing a wrong build. Fail loudly
         // instead. Reachable only via an explicit unsupported --target; the LLVM
         // host-triple fallback always classifies.
-        const os_unknown: boolean = match (env.os) {
-            HostOS::Other => { true }
-            _             => { false }
-        };
-        if (os_unknown) {
+        if (env.target.system == System::Other) {
             ctx.diagnostics.error(ErrorCode::E0904_COMPILER_CONFIGURATION_ERROR,
                 "unsupported target triple: cannot resolve a target platform (expected windows, linux, or macos)");
             return PassResult::failure(1);
