@@ -130,6 +130,13 @@ type struct BoundedArgument {
     asked:    HeadBound;
 }
 
+/// A function named as an argument, which the callee calls with `signature`,
+/// and which says itself what it gives: the result there is not known yet.
+type struct CalledWith {
+    argument:  HirExpressionId;
+    signature: TypeRef;
+}
+
 implement struct BodyChecker {
     type_arguments(&this) -> TypeArgumentRefusals { return TypeArgumentRefusals { ctx: this.ctx }; }
 
@@ -461,13 +468,15 @@ implement struct BodyChecker {
     }
 
     /// Bind what the signature of each of `callable` says, read off the type
-    /// its subject is bound to.
+    /// its subject is bound to, or off a callable bound in scope on that.
     bind_by_signatures(&this, callable: &[CallableBound], bound: mut &InferCtx) -> void {
         for (mut i: i64 = 0; i < callable.length(); i++) {
             const subject: i64 = bound.binding_index(callable[i].subject);
-            if (subject < 0) { continue; }
-            const called: TypeRef = this.ctx.type_resolver.call_signature_of(bound.bindings[subject]);
-            if (!called.is_valid()) { continue; }
+            // One of a method's own bounds can be on a parameter of its type, which
+            // the receiver has said.
+            const given: TypeRef = if (subject < 0) { callable[i].subject } else { bound.bindings[subject] };
+            const called: TypeRef = if (this.is_declared_parameter(given)) { this.called_as(given) } else { this.ctx.type_resolver.call_signature_of(given) };
+            if (this.ctx.type_arena.kind_of(called) != TypeKind::Function) { continue; }
             mut known: HeadUnifier = HeadUnifier::selecting(this.ctx.type_arena, &bound.params);
             for (mut k: i64 = 0; k < bound.bindings.length(); k++) {
                 if (bound.bindings[k].is_valid()) { known.bindings.add(bound.params[k], bound.bindings[k]); }
@@ -926,8 +935,9 @@ implement struct BodyChecker {
     /// its type parameters, is called with, where that says something of
     /// `argument`: which of several functions a path names, and what a closure
     /// returns that does not say it.  Invalid where the clause says none, or
-    /// what it says of the argument names a type parameter of `function_` itself.
-    private called_by_bound(&this, function_: &GenericFunction, parameter: TypeRef, argument: HirExpressionId) -> TypeRef {
+    /// what it says of the argument names a type parameter of `function_` itself;
+    /// what a named function is called with is kept then, where that names none.
+    private called_by_bound(mut &this, function_: &GenericFunction, parameter: TypeRef, argument: HirExpressionId) -> TypeRef {
         const is_closure: boolean = match (&this.owner.expression(argument).kind) {
             HirExpressionKind::Path(_)        => { false }
             HirExpressionKind::Lambda(lambda) => { if (!lambda.leaves_result()) { return TypeRef::invalid(); } true }
@@ -937,8 +947,37 @@ implement struct BodyChecker {
             if (bound.subject != parameter) { continue; }
             const said: TypeRef = if (is_closure) { this.signature_rules().function(bound.signature).return_type } else { bound.signature };
             if (!this.names_own(function_, said)) { return bound.signature; }
+            const is_taken: boolean = !this.signature_rules().function(bound.signature).param_types.iterate_references().any(
+                (taken: &TypeRef) -> boolean { return this.names_own(function_, *taken); });
+            if (!is_closure && is_taken) { this.called_with.push(CalledWith { argument: argument, signature: bound.signature }); }
         }
         return TypeRef::invalid();
+    }
+
+    /// The one of `signatures`, those of the functions that `argument` may mean,
+    /// that takes what its callee calls it with, whatever it gives; invalid where
+    /// the callee says nothing of that, or where not one alone does.
+    taken_by_callee(&this, argument: HirExpressionId, signatures: &[TypeRef]) -> TypeRef {
+        for (called in this.called_with.iterate_references()) {
+            if (called.argument != argument) { continue; }
+            mut taken: TypeRef = TypeRef::invalid();
+            for (signature in signatures.iterate_references()) {
+                if (!this.takes_the_same(*signature, called.signature) || *signature == taken) { continue; }
+                if (taken.is_valid()) { return TypeRef::invalid(); }
+                taken = *signature;
+            }
+            return taken;
+        }
+        return TypeRef::invalid();
+    }
+
+    /// Whether the functions of the types `one` and `other` take the same.
+    private takes_the_same(&this, one: TypeRef, other: TypeRef) -> boolean {
+        const first: FunctionType* = this.signature_rules().function(one);
+        const second: FunctionType* = this.signature_rules().function(other);
+        if (first == null || second == null || first.param_types.length() != second.param_types.length()) { return false; }
+        for (mut i: i64 = 0; i < first.param_types.length(); i++) { if (first.param_types[i] != second.param_types[i]) { return false; } }
+        return true;
     }
 
     /// The first bound of the where-clause of `function_` on `parameter` that
