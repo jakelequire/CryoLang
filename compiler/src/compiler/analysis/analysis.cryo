@@ -17,9 +17,9 @@ import compiler::ast::{
     NodeInPass, OptionalAnnotation, Pattern, PatternBinding, PatternKind, TypeAnnotation, WrittenName,
 };
 import compiler::hir::{ HirArrayLength, HirEnvironments, HirItem, HirItemKind, HirLowering, HirMemberCode, HirOwner, HirTypeId, HirTypeKind };
-import compiler::typeck::{ CompilationContext };
+import compiler::typeck::{ BodyChecker, CompilationContext };
 import compiler::modules::{ ModulePath };
-import compiler::types::{ FamilyOwner, OverloadId, TypeKind, TypeRef };
+import compiler::types::{ AssociatedType, FamilyOwner, HeadBound, OverloadId, TypeKind, TypeRef };
 import compiler::names::{ DefId, LangItem, Res, ResBase, ResSlot, SymbolID, SymbolStr };
 import compiler::resolver::{ Reading };
 import compiler::types;
@@ -388,6 +388,91 @@ type struct Analysis {
         const owner: TypeRef = this.method_owner(ty);
         if (!owner.is_valid()) { return []; }
         return this.ctx.decl_index.lookup_family_entries(FamilyOwner::Type(owner), name);
+    }
+
+    /// The methods and constants registered on the type a value of type `ty` is, each by
+    /// its definition: all that a type with no declaration of its own has, such as `i64`.
+    registered_on(&this, ty: TypeRef) -> [DefId] {
+        mut found: [DefId] = [];
+        const owner: TypeRef = this.method_owner(ty);
+        if (!owner.is_valid()) { return found; }
+        found.append(&this.ctx.declared.type_constants(this.ctx.decl_index.def_of(owner, this.ctx.type_arena)));
+        for (name in this.ctx.decl_index.method_names(owner).iter()) {
+            for (entry in this.ctx.decl_index.lookup_family_entries(FamilyOwner::Type(owner), name).iter()) {
+                const definition: DefId = this.ctx.decl_index.entry_definition(entry);
+                if (definition.is_valid() && !found.contains(&definition)) { found.push(definition); }
+            }
+        }
+        return found;
+    }
+
+    /// The types whose members a value of type `ty` has: its own, then what each reads as
+    /// through `Deref`.  A `string` has those of a `Str` too.
+    types_reached(&this, ty: TypeRef) -> [TypeRef] {
+        mut reached: [TypeRef] = [];
+        mut next: TypeRef = this.carrier(ty);
+        while (next.is_valid() && !reached.contains(&next) && reached.length() <= BodyChecker::MOST_READS) {
+            reached.push(next);
+            next = this.carrier(this.read_as(next));
+        }
+        return reached;
+    }
+
+    /// The type that a value of type `value` reads as through `Deref`, a `string` as a
+    /// `Str`; invalid where it reads as none.
+    private read_as(&this, value: TypeRef) -> TypeRef {
+        const text: DefId = this.ctx.declared.wellknown(LangItem::Str);
+        if (value == this.ctx.type_arena.get_string() && text.is_valid()) { return this.ctx.decl_index.type_of_def(text); }
+        const dereferences: DefId = this.ctx.declared.wellknown(LangItem::Deref);
+        if (!dereferences.is_valid() || this.has_only_bounds(value)) { return TypeRef::invalid(); }
+        return this.ctx.type_resolver.recorded_member(value, AssociatedType { declared_in: dereferences, slot: 0 }, &[]);
+    }
+
+    /// Whether a value of type `ty` has only what bounds give it: it is a type parameter,
+    /// or an associated type of one.
+    private has_only_bounds(&this, ty: TypeRef) -> boolean {
+        const kind: TypeKind = this.ctx.type_arena.kind_of(ty);
+        return kind == TypeKind::GenericParam || kind == TypeKind::AssocProjection;
+    }
+
+    /// The traits a value of type `ty` has: those it implements, where `ty` is what a
+    /// program can name, and those that `bounds` give it.
+    traits_of(&this, ty: TypeRef, bounds: &[HeadBound]) -> [DefId] {
+        const value: TypeRef = this.carrier(ty);
+        mut found: [DefId] = [];
+        if (!value.is_valid()) { return found; }
+        for (bound in bounds.iterate_references()) {
+            if (bound.subject == value) { this.add_trait(bound.definition, &found); }
+        }
+        if (this.has_only_bounds(value)) { return found; }
+        for (module_ in this.ctx.program.modules().iterate_references()) {
+            for (id in module_.items.iter()) {
+                const item: &HirItem = &this.ctx.program.owner(id).item;
+                match (&item.kind) {
+                    HirItemKind::Trait(declared) if (!declared.methods.is_empty() && this.ctx.traits().type_implements_trait(value, item.definition, 0)) => {
+                        this.add_trait(item.definition, &found);
+                    }
+                    _ => { }
+                }
+            }
+        }
+        return found;
+    }
+
+    /// The traits that the where-clauses bound the type parameter `parameter` by.
+    traits_bounding(&this, parameter: SymbolID) -> [DefId] {
+        mut found: [DefId] = [];
+        for (bound in this.ctx.program.bounds_of(parameter).iter()) {
+            this.add_trait(this.ctx.program.owner(bound.owner).item.bounds()[bound.bound].traits[bound.position].definition, &found);
+        }
+        return found;
+    }
+
+    /// Add `trait_` to `found`, and each trait it inherits.
+    private add_trait(&this, trait_: DefId, found: mut &[DefId]) -> void {
+        for (each in this.ctx.declared.trait_and_supertraits(trait_).iter()) {
+            if (!found.contains(&each)) { found.push(each); }
+        }
     }
 
     /// The type `ty` spelled in full, an array in it as `written` spells it.

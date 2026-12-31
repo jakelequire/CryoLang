@@ -1,0 +1,77 @@
+///! What a text means that is being typed in a function, which the analysis did not
+///! read.
+///!
+///! The text is lowered and checked as another body of the function, so the answer is
+///! the compiler's own: a type that a call infers, a closure's parameter and a local
+///! that was declared a moment ago are known in it as in any body.  What is wrong in
+///! the text, which is seldom whole, is not reported, and the program stays as it was
+///! analysed.
+
+namespace compiler::analysis::typed_text;
+
+import compiler::ast::{ DeclarationNode, FunctionDecl };
+import compiler::diag::{ CheckAround, SourceSpan };
+import compiler::hir::{ HirExpressionId, HirExpressionKind, HirOwner, OwnerId };
+import compiler::modules::{ ModulePath };
+import compiler::names::{ DefId };
+import compiler::resolver::{ ScopeID, ScopeKind, SourcePlace, ThisMeaning };
+import compiler::typeck::{ BodyChecker, CompilationContext, TypeckResults };
+import compiler::types::{ HeadBound, TypeRef };
+import std::core::option::{ Option };
+import std::core::str::{ Str };
+
+type struct TypedText {
+    ctx:     mut CompilationContext*;
+    owner:   OwnerId;
+    results: TypeckResults;
+
+    /// The name that stands in a text for the member whose name is typed next.
+    const MEMBER: string = "__typed_member";
+
+    /// `text`, statements that begin the body of `function_`; none where the analysis
+    /// has no such function.
+    static of(ctx: mut CompilationContext*, function_: DefId, text: string) -> Option<TypedText> {
+        const written: OwnerId = ctx.program.owner_of(ctx.defs.table_key(function_))?;
+        const inside: SourcePlace = TypedText::inside(ctx, function_)?;
+        const around: CheckAround = ctx.diagnostics.begin_check(true);
+        const stood_in: i64 = BodyChecker::enter_module_of(ctx, ctx.program.owner(written));
+        const id: OwnerId = ctx.pasting.typed(written, text, &inside);
+        const item: OwnerId = ctx.program.holder_of(written).unwrap_or(written);
+        const results: TypeckResults = BodyChecker::check_typed(ctx, &ctx.program, id, ctx.checked_bodies.scope_of(ctx, &ctx.program, item));
+        BodyChecker::return_to_module(ctx, stood_in);
+        ctx.diagnostics.end_check(around);
+        return Option::Some(TypedText { ctx: ctx, owner: id, results: results });
+    }
+
+    /// The type of the value whose member `MEMBER` stands for; invalid where the
+    /// compiler gave it none.
+    receiver(&this) -> TypeRef {
+        const owner: &HirOwner = this.ctx.program.owner(this.owner);
+        for (mut i: i64 = owner.expressions.length() - 1; i >= 0; i--) {
+            match (&owner.expressions[i].kind) {
+                HirExpressionKind::Member(object, named) if (this.ctx.resolve_str(named.name) == TypedText::MEMBER) => { return this.results.type_of(object); }
+                _                                                                                                   => { }
+            }
+        }
+        return TypeRef::invalid();
+    }
+
+    /// The bounds that hold in the function.
+    bounds(&this) -> &[HeadBound] { return &this.results.bounds; }
+
+    /// Where the body of `function_` has its names from: the scope of its parameters.
+    private static inside(ctx: CompilationContext*, function_: DefId) -> Option<SourcePlace> {
+        const declared: DeclarationNode* = DeclarationNode::callable_of(ctx.declared.declaration_of(function_));
+        const written: FunctionDecl* = DeclarationNode::fn_of(declared);
+        if (written == null || written.body == null) { return Option::None; }
+        const body: SourceSpan = written.body.span;
+        const index: i64 = ctx.module_graph.find_module_by_path(Str::new(body.file));
+        if (index < 0) { return Option::None; }
+        const module_: ModulePath = ctx.module_graph.modules[index].path();
+        mut scope: ScopeID = ctx.resolver.scope_at(module_, body.start_line, body.start_col);
+        while (scope.is_valid() && ctx.resolver.get_scope(scope).kind != ScopeKind::Function) { scope = ctx.resolver.get_scope(scope).parent_id; }
+        if (!scope.is_valid()) { return Option::None; }
+        const meaning: ThisMeaning = ctx.names.this_in.get(&ctx.defs.table_key(function_)).unwrap_or(ThisMeaning::nothing());
+        return Option::Some(SourcePlace { module: module_, scope: scope.id, this_means: meaning });
+    }
+}

@@ -1,0 +1,279 @@
+///! The code of a function up to the cursor, whole enough to be checked.
+///!
+///! What is typed is in the middle of a statement, with brackets that nothing closes
+///! yet.  The function's text up to the cursor is given what closes them, and the
+///! compiler checks it as another body of the function (`TypedText`); what stands
+///! after the cursor is left out, as nothing before it depends on it.
+///!
+///! The function is one of the analysis.  It is found by the line its body opens on,
+///! or by its name where that line was edited since.
+namespace lsp::handlers::typed_code;
+
+import std::core::option::{ Option };
+import std::core::str::{ Str };
+import std::collections::string::{ String };
+import std::collections::array::{ Array };
+
+import compiler::analysis::{ Analysis, TypedText };
+import compiler::ast::{ CodePass, DeclarationNode, FunctionDecl, NodeLocator, ProgramNode };
+import compiler::ast::node_arena;
+import compiler::diag::{ DiagnosticSink, SourceText };
+import compiler::lex::{ Lexer, SourceLocation, Token, TokenType };
+import compiler::names::{ DefId };
+import compiler::typeck::{ CompilationContext };
+import compiler::types::{ HeadBound, TypeRef };
+
+import lsp::handlers::symbols::{ Outline };
+import lsp::server::docs::{ Document };
+
+
+/// A type whose members the value before a `.` has, and the traits it has there.
+type struct ReachedType {
+    type_:  TypeRef;
+    traits: [DefId];
+
+    /// Those of a value of type `type_` where `bounds` hold, its own first.
+    static from(ctx: CompilationContext*, type_: TypeRef, bounds: &[HeadBound]) -> [ReachedType] {
+        const analysis: Analysis = Analysis::of(ctx);
+        mut found: [ReachedType] = [];
+        for (reached in analysis.types_reached(type_).iter()) { found.push(ReachedType { type_: reached, traits: analysis.traits_of(reached, bounds) }); }
+        return found;
+    }
+}
+
+type struct TypedCode {
+    ctx:      mut CompilationContext*;
+    module:   i64;
+    doc:      &Document;
+    text:     String;
+    /// The text as the analysis counts its lines and columns.
+    places:   SourceText;
+    tokens:   [Token];
+    /// The brackets that nothing closes, by their tokens, the outermost first.
+    open:     [i64];
+
+    /// The types whose members the value written before the `.` at byte `dot` of `doc` has,
+    /// a file of the module `module_`; none where it is in no function of the analysis, or the compiler
+    /// gave it no type.
+    static receiver_at(ctx: mut CompilationContext*, module_: i64, doc: &Document, dot: i64) -> [ReachedType] {
+        if (ctx == null || module_ < 0 || ctx.checked_program == null) { return []; }
+        const code: TypedCode = TypedCode::of(ctx, module_, doc, f"{doc.text.as_str().byte_substring(0, dot)}.{TypedText::MEMBER}");
+        const routed: boolean = node_arena::cryo_alloc_arena_is_active();
+        node_arena::cryo_alloc_arena_set_active(true);
+        const found: [ReachedType] = code.receiver();
+        node_arena::cryo_alloc_arena_set_active(routed);
+        return found;
+    }
+
+    private static of(ctx: mut CompilationContext*, module_: i64, doc: &Document, text: String) -> TypedCode {
+        const tokens: [Token] = TypedCode::read(text.as_str());
+        const open: [i64] = TypedCode::left_open(&tokens);
+        const places: SourceText = SourceText::of(text.clone());
+        return TypedCode { ctx: ctx, module: module_, doc: doc, text: text, places: places, tokens: tokens, open: open };
+    }
+
+    private static read(text: Str) -> [Token] {
+        mut unheard: DiagnosticSink = DiagnosticSink::new();
+        mut lexer: Lexer = Lexer::new("<typed>", String::with_null(text).into_raw(), &unheard);
+        return lexer.lex_for_parsing();
+    }
+
+    private static left_open(tokens: &[Token]) -> [i64] {
+        mut open: [i64] = [];
+        for (mut i: i64 = 0; i < tokens.length(); i++) {
+            match (tokens[i].kind) {
+                TokenType::LParen | TokenType::LSquare | TokenType::BangBracket | TokenType::LBrace => { open.push(i); }
+                TokenType::RParen | TokenType::RSquare | TokenType::RBrace                          => { open.pop(); }
+                _                                                                                   => { }
+            }
+        }
+        return open;
+    }
+
+    private receiver(&this) -> [ReachedType] {
+        for (mut i: i64 = 0; i < this.open.length(); i++) {
+            const brace: i64 = this.open[i];
+            if (this.tokens[brace].kind != TokenType::LBrace) { continue; }
+            const name: Str = match (TypedCode::function_named(&this.tokens, brace)) {
+                Option::Some(name) => { name }
+                Option::None       => { continue; }
+            };
+            const function_: DefId = this.function_at(brace, name);
+            if (!function_.is_valid()) { return []; }
+            const start: i64 = this.places.offset_of(this.tokens[brace].line as u32, this.tokens[brace].column as u32) + 1;
+            const body: String = f"{this.text.as_str().byte_substring(start, this.text.length())}{TypedCode::closing(this.text.as_str(), &this.places, &this.tokens, &this.open, i + 1, true).as_str()}";
+            return match (TypedText::of(this.ctx, function_, String::with_null(body.as_str()).into_raw())) {
+                Option::Some(typed) => { ReachedType::from(this.ctx, typed.receiver(), typed.bounds()) }
+                Option::None        => { [] }
+            };
+        }
+        return [];
+    }
+
+    // -- The function --
+
+    /// The name of the function whose body the brace at `brace` opens; none where it
+    /// opens anything else.
+    private static function_named(tokens: &[Token], brace: i64) -> Option<Str> {
+        mut at: i64 = brace;
+        while (at > 0 && tokens[at - 1].kind != TokenType::Semicolon && tokens[at - 1].kind != TokenType::LBrace && tokens[at - 1].kind != TokenType::RBrace) { at -= 1; }
+        while (at < brace) {
+            if (tokens[at].kind == TokenType::BangBracket) { at = TypedCode::after_brackets(tokens, at, brace); continue; }
+            if (tokens[at].kind == TokenType::LParen) { break; }
+            at += 1;
+        }
+        if (at >= brace) { return Option::None; }
+        at -= 1;
+        if (at >= 0 && tokens[at].kind == TokenType::RAngle) {
+            mut depth: i64 = 0;
+            while (at > 0) {
+                if (tokens[at].kind == TokenType::RAngle) { depth += 1; }
+                if (tokens[at].kind == TokenType::LAngle) { depth -= 1; }
+                at -= 1;
+                if (depth == 0) { break; }
+            }
+        }
+        if (at < 0) { return Option::None; }
+        return match (tokens[at].kind) {
+            TokenType::KwIf | TokenType::KwWhile | TokenType::KwFor | TokenType::KwMatch => { Option::None }
+            _ if (tokens[at].kind == TokenType::Identifier || tokens[at].kind.is_keyword()) => { Option::Some(Str::new(tokens[at].lexeme)) }
+            _                                                                             => { Option::None }
+        };
+    }
+
+    /// The token after those that the bracket at `at` and its other one hold.
+    private static after_brackets(tokens: &[Token], mut at: i64, end: i64) -> i64 {
+        mut depth: i64 = 0;
+        while (at < end) {
+            match (tokens[at].kind) {
+                TokenType::BangBracket | TokenType::LSquare => { depth += 1; }
+                TokenType::RSquare                          => { depth -= 1; }
+                _                                           => { }
+            }
+            at += 1;
+            if (depth == 0) { return at; }
+        }
+        return end;
+    }
+
+    /// The function `name` of the analysis whose body the brace at `brace` opens.
+    private function_at(&this, brace: i64, name: Str) -> DefId {
+        mut named: [DeclarationNode*] = [];
+        const program: ProgramNode* = this.ctx.module_graph.get_module_ast(this.module as u32);
+        if (program == null) { return DefId::invalid(); }
+        for (written in program.statements.iterate_references()) { this.functions_in(NodeLocator::unwrap_decl_stmt(*written).as_decl(), name, &named); }
+        const line: i64 = this.doc.snap_line_of((this.tokens[brace].line - 1) as u32);
+        mut nearest: DeclarationNode* = null;
+        mut apart: i64 = 0;
+        for (each in named.iter()) {
+            const body: FunctionDecl* = DeclarationNode::fn_of(each);
+            const starts: i64 = body.body.span.start_line as i64 - 1;
+            if (line >= 0 && starts == line) { return this.definition_of(each); }
+            // One that was edited is where it was, but for the lines around it.
+            const away: i64 = (starts - (this.tokens[brace].line - 1) as i64).abs();
+            if (nearest == null || away < apart) {
+                nearest = each;
+                apart = away;
+            }
+        }
+        return if (nearest == null) { DefId::invalid() } else { this.definition_of(nearest) };
+    }
+
+    private definition_of(&this, function_: DeclarationNode*) -> DefId { return Analysis::of(this.ctx).declared_def(function_); }
+
+    /// Add to `named` each function `name` with a body that `d` is or holds.
+    private functions_in(&this, d: DeclarationNode*, name: Str, named: mut &[DeclarationNode*]) -> void {
+        const declared: DeclarationNode* = DeclarationNode::callable_of(d);
+        const function_: FunctionDecl* = DeclarationNode::fn_of(declared);
+        if (function_ != null) {
+            if (function_.body != null && Str::new(function_.name.text(this.ctx.intern_table, CodePass::as_written())) == name) { named.push(declared); }
+            return;
+        }
+        for (member in Outline::members(d).iter()) { this.functions_in(member, name, named); }
+    }
+
+    // -- What closes the text --
+
+    /// What closes the brackets of `tokens` from the one at `from` of `open` on, the
+    /// innermost first, and the f-string that `text` ends in.  Where the outermost of
+    /// them stands among statements, `is_statement` says so.
+    private static closing(text: Str, places: &SourceText, tokens: &[Token], open: &[i64], from: i64, is_statement: boolean) -> String {
+        mut closers: String = TypedCode::closing_hole(text, places, tokens);
+        for (mut i: i64 = open.length() - 1; i >= from; i--) {
+            const at: i64 = open[i];
+            match (tokens[at].kind) {
+                TokenType::LParen => {
+                    const has_block: boolean = at > 0 && match (tokens[at - 1].kind) {
+                        TokenType::KwIf | TokenType::KwWhile | TokenType::KwFor | TokenType::KwMatch => { true }
+                        _                                                                             => { false }
+                    };
+                    closers.append(Str::new(if (has_block) { ") { }" } else { ")" }));
+                }
+                TokenType::LBrace => { closers.append(Str::new(if (TypedCode::holds_statements(tokens, at)) { "; }" } else { " }" })); }
+                _                 => { closers.append(Str::new("]")); }
+            }
+        }
+        if (is_statement) { closers.append(Str::new(";")); }
+        return closers;
+    }
+
+    /// Whether the brace at `at` opens statements, and not the arms of a `match` or the
+    /// fields of a literal.
+    private static holds_statements(tokens: &[Token], at: i64) -> boolean {
+        if (at == 0) { return true; }
+        match (tokens[at - 1].kind) {
+            TokenType::RParen                         => {
+                mut depth: i64 = 0;
+                mut i: i64 = at - 1;
+                while (i >= 0) {
+                    if (tokens[i].kind == TokenType::RParen) { depth += 1; }
+                    if (tokens[i].kind == TokenType::LParen) { depth -= 1; }
+                    if (depth == 0) { break; }
+                    i -= 1;
+                }
+                return i < 1 || tokens[i - 1].kind != TokenType::KwMatch;
+            }
+            TokenType::Identifier | TokenType::RAngle => { }
+            _                                         => { return true; }
+        }
+        // The name of a type is before it: of a literal's, or of what a closure returns.
+        for (mut i: i64 = at - 1; i >= 0; i--) {
+            match (tokens[i].kind) {
+                TokenType::Arrow => { return true; }
+                TokenType::Identifier | TokenType::ColonColon | TokenType::LAngle | TokenType::RAngle | TokenType::Comma | TokenType::Amp | TokenType::Star
+                | TokenType::LSquare | TokenType::RSquare => { }
+                _                => { return false; }
+            }
+        }
+        return false;
+    }
+
+    /// What closes the f-string that `text` ends in, and the code in its braces that is
+    /// typed; nothing where it ends in none.
+    private static closing_hole(text: Str, places: &SourceText, tokens: &[Token]) -> String {
+        // What the lexer read of a literal without an end is its last token but the end.
+        const last: i64 = tokens.length() - 2;
+        if (last < 0 || tokens[last].kind != TokenType::Unknown) { return String::new(); }
+        const start: i64 = places.offset_of(tokens[last].line as u32, tokens[last].column as u32);
+        if (start < 0 || !text.byte_substring(start, text.length()).starts_with(Str::new("f\""))) { return String::new(); }
+        const literal: string = String::with_null(text.byte_substring(start, text.length())).into_raw();
+        const length: i64 = literal.length();
+        mut depth: i64 = 0;
+        mut hole: i64 = 0;
+        mut at: i64 = 2;
+        while (at < length) {
+            const c: char = literal[at];
+            if (depth == 0 && at + 1 < length && (c == '\\' || ((c == '{' || c == '}') && literal[at + 1] == c))) { at += 2; continue; }
+            if (depth > 0 && (c == '"' || c == '\'')) { at = Lexer::end_of_literal(literal, at, length); continue; }
+            if (c == '{') {
+                depth += 1;
+                if (depth == 1) { hole = at + 1; }
+            } else if (c == '}' && depth > 0) { depth -= 1; }
+            at += 1;
+        }
+        if (depth == 0) { return String::new(); }
+        const code: Str = Str::new(literal).byte_substring(hole, length);
+        const inside: [Token] = TypedCode::read(code);
+        return f"{TypedCode::closing(code, &SourceText::of(String::from_str(code)), &inside, &TypedCode::left_open(&inside), 0, false).as_str()}}}\"";
+    }
+}

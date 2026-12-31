@@ -1,12 +1,13 @@
-///! Completion, from the last analysis and the line being typed.
+///! Completion, from the last analysis and what was typed since.
 ///!
 ///! The text before the cursor on its own line says what is being
 ///! completed: a member after `.` (`wb.get().`), a path after `::`
 ///! (`B::Item::`), a module path after `import`, or a bare name.  What was
 ///! written before the cursor is resolved through the doors, in the scope
 ///! the analysis has at the cursor; what can follow it is enumerated by
-///! identity (`members`).  No analysis runs for a completion: the line being
-///! typed is never compiled, only read.
+///! identity (`members`).  The value before a `.` is what the compiler says it
+///! is, which checks the function it is in up to the cursor (`typed_code`).  No
+///! analysis of the program runs for a completion.
 namespace lsp::handlers::completion;
 
 import std::core::option;
@@ -35,6 +36,7 @@ import lsp::handlers::identity::{ Asked, Locator };
 import lsp::handlers::members::{ Member, Members };
 import lsp::handlers::names::{ Names, Place };
 import lsp::handlers::signature_help::{ Offered, OpenCall, Signatures };
+import lsp::handlers::typed_code::{ ReachedType, TypedCode };
 import lsp::handlers::written_code::{ WrittenCode };
 import lsp::server::docs;
 import lsp::server::line_index::{ Columns };
@@ -67,6 +69,9 @@ public function handle_completion(docs: mut &docs::Docs, projects: mut &session:
             const line: str::Str = doc.line_text(asked.line);
             const end: i64 = Columns::wire_to_byte(line, asked.character, docs.utf8);
             const pos: docs::CompilerPos = docs.scope_pos(asked.uri, asked.line, asked.character);
+            c.document = Option::Some(doc);
+            c.line_start = doc.line_index.line_start(asked.line);
+            c.module_index = asked.module_idx;
             c.complete(line, end, pos);
         }
         Option::None => { c.keywords(); }
@@ -117,6 +122,10 @@ type struct Completer {
     /// attributes is offered; anywhere else they are offered in an import alone.
     in_attribute: boolean;
     in_import:    boolean;
+    /// The text the cursor is in, and the byte its line starts at.
+    document:     Option<&docs::Document> = Option::None;
+    line_start:   i64 = 0;
+    module_index: i64 = -1;
 
     static new(ctx: mut CompilationContext*, module_idx: i64) -> Completer {
         mut m: ModulePath = ModulePath::none();
@@ -288,11 +297,22 @@ type struct Completer {
 
     /// Members of the receiver written before the `.` at byte `dot`.
     member(mut &this, line: str::Str, dot: i64) -> void {
-        const ty: TypeRef = this.receiver_before(line, dot);
-        if (!ty.is_valid()) { return; }
+        const typed: [ReachedType] = match (this.document) {
+            Option::Some(document) => { TypedCode::receiver_at(this.ctx, this.module_index, document, this.line_start + dot) }
+            Option::None           => { [] }
+        };
+        // Outside a function, and where the text says too little, the line alone is read.
+        const reached: [ReachedType] = if (typed.is_empty()) { ReachedType::from(this.ctx, this.receiver_before(line, dot), &[]) } else { typed };
+        for (each in reached.iterate_references()) { this.members_of(each.type_, &each.traits); }
+    }
+
+    /// The members of a value of type `ty` that has `traits`.
+    private members_of(mut &this, ty: TypeRef, traits: &[DefId]) -> void {
         const d: DefId = Analysis::of(this.ctx).member_owner(ty);
         mut all: [Member] = Members::of_type(this.ctx, d);
         all.append(&Members::of_unnamed(this.ctx, ty));
+        all.append(&Members::of_definitions(this.ctx, &Analysis::of(this.ctx).registered_on(ty)));
+        all.append(&Members::of_traits(this.ctx, traits));
         this.elements(ty);
         for (mut i: i64 = 0; i < all.length(); i++) {
             if (Members::is_instance(&all[i]) && Members::reachable_from(this.ctx, d, &all[i], this.module)) {
@@ -538,7 +558,23 @@ type struct Completer {
                     }
                 }
             }
-            Place::Nothing => { }
+            Place::Nothing => { this.parameter_path(line.byte_substring(start, end)); }
+        }
+    }
+
+    /// What can follow `name`, a type parameter or a type the language has a word for.
+    private parameter_path(mut &this, name: str::Str) -> void {
+        if (this.ctx == null || !this.scope.is_valid()) { return; }
+        const written: SymbolStr = this.intern(name);
+        const bound: SymbolID = this.ctx.resolver.type_binding(written, this.scope);
+        const is_parameter: boolean = bound.is_valid() && this.ctx.resolver.get_symbol(bound).kind == SymbolKind::GenericParam;
+        const analysis: Analysis = Analysis::of(this.ctx);
+        const primitive: TypeRef = if (bound.is_valid()) { TypeRef::invalid() } else { this.ctx.type_resolver.resolve_primitive(written) };
+        const traits: [DefId] = if (is_parameter) { analysis.traits_bounding(bound) } else { analysis.traits_of(primitive, &[]) };
+        mut all: [Member] = Members::of_definitions(this.ctx, &analysis.registered_on(primitive));
+        all.append(&Members::of_traits(this.ctx, &traits));
+        for (member in all.iterate_references()) {
+            if (!Members::is_instance(member) && Members::reachable_from(this.ctx, DefId::invalid(), member, this.module)) { this.member_item(member); }
         }
     }
 
@@ -715,8 +751,11 @@ type struct Completer {
                 this.push(this.ctx.intern_table.shown(this.ctx.defs.leaf_of(d)), shown.text.as_str(),CK_CONSTANT);
             }
             Member::Added(d, is_static) => {
+                const name: string = this.ctx.intern_table.shown(this.ctx.defs.leaf_of(d));
+                // Two underscores mark what a module has for its own use.
+                if (str::Str::new(name).starts_with(str::Str::new("__")) && this.ctx.names.declaring_module(d) != this.module) { return; }
                 shown.def(d);
-                this.push(this.ctx.intern_table.shown(this.ctx.defs.leaf_of(d)), shown.text.as_str(), if (is_static) { CK_FUNCTION } else { CK_METHOD });
+                this.push(name, shown.text.as_str(), if (is_static) { CK_FUNCTION } else { CK_METHOD });
             }
         }
     }

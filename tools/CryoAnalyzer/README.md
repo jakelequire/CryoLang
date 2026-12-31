@@ -29,7 +29,8 @@ extension warns when the two differ.
 - **Rename** of locals, functions, types, fields, methods and modules. A
   trait's method is renamed in every implementation too, and a module's file
   and folder get the new name with it.
-- **Completion** of names, members and import paths, and **signature help**.
+- **Completion** of names, import paths and the members of any value, typed a
+  moment ago or not, and **signature help**.
 - **Inlay hints** for inferred types, **semantic highlighting**, and
   **document and workspace symbols**.
 - **Format Document**: the layout `cryo fmt` gives a file.
