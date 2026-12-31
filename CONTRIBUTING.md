@@ -12,7 +12,7 @@ section 25 of `docs/cryo.md` says what a 1.x release keeps stable.
 | `tools/CryoTool/` | The `cryo` tool: the commands that set up a project and fetch its dependencies, and the launcher of the compiler, `cryoc`. Built via `make cryo`. **Active.** |
 | `tools/CryoLSP/` | Language Server Protocol implementation. Built via `make lsp`. **Active.** |
 | `tools/CryoAnalyzer/` | VS Code extension front-end for `cryolsp`. Built and installed via `make install-lsp`. **Active.** |
-| `tools/editors/` | Cryo in editors other than VS Code: the Vim plugin, and how any editor uses `cryolsp`. **Active.** |
+| `tools/editors/` | Cryo in editors other than VS Code: the setups for Vim, Neovim, Helix and Emacs, and how any editor uses `cryolsp`. **Active.** |
 
 ## Building
 

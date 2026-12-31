@@ -294,8 +294,8 @@ together with the whole standard library, which takes about 300 megabytes for
 the first open project and 100 to 200 for each one after it, and about two
 gigabytes for a project as large as the compiler. See [its README](./tools/CryoAnalyzer/README.md).
 
-Other editors can use the same server. There is highlighting, indentation and
-`:make` for Vim, and what any other editor needs to know, in
+Other editors can use the same server. The setups for Vim, Neovim, Helix and
+Emacs, and what any other editor needs to know, are in
 [tools/editors](./tools/editors/README.md).
 
 ---
@@ -354,7 +354,7 @@ CryoLang/
 |   +-- CryoTool/         the `cryo` tool, which runs the compiler
 |   +-- CryoLSP/          the language server
 |   +-- CryoAnalyzer/     the VS Code extension
-|   +-- editors/          Cryo in other editors: Vim, and any client of the server
+|   +-- editors/          Cryo in Vim, Neovim, Helix, Emacs, and any client of the server
 |   +-- CryoGate/         the repository's test and release gates
 |   +-- CryoSmith/        a generator of random valid programs, and an interpreter
 |   +-- CryoDocCoverage/  the standard library's documentation check

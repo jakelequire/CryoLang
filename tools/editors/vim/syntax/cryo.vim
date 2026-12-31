@@ -27,6 +27,8 @@ syntax keyword cryoType        i8 i16 i32 i64 i128 u8 u16 u32 u64 u128 f32 f64
 syntax match cryoTypeName  "\<\u\w*\>"
 syntax match cryoConstant  "\<\u[A-Z0-9_]\{2,}\>"
 syntax match cryoCall      "\<[a-z_]\w*\ze\s*\%(::\s*<[^<>()]*>\s*\)\?("
+" A name everywhere but where it opens a block.
+syntax match cryoStatement "^\s*\zswith_allocator\ze\s*(.*)\s*{"
 syntax match cryoFunction  "\%(\<function\s\+\)\@<=\h\w*"
 " A word of the language after `::` or `.` is a name like any other.
 syntax match cryoMember    "\%(::\|\.\@1<!\.\)\s*\%(default\|from\|type\|module\|import\|namespace\|export\|where\|as\|in\|do\|loop\|match\|yield\|new\|delete\|with\|move\|struct\|enum\|trait\|union\|function\|macro\)\>"
@@ -51,10 +53,12 @@ syntax match cryoFloat  "\<\d[0-9_]*[eE][+-]\?\d\+\%(f32\|f64\)\?\>"
 
 " Texts and characters
 syntax match  cryoEscape contained "\\\%([nrtab0fv\\'"]\|x\x\{2}\|u{\x\+}\|\o\{1,3}\)"
-syntax match  cryoBrace  contained "{{\|}}"
 syntax region cryoString start=+"+ skip=+\\.+ end=+"+ contains=cryoEscape,@Spell
 syntax region cryoFormatted start=+\<f"+ skip=+\\.+ end=+"+ contains=cryoEscape,cryoBrace,cryoHole,@Spell
-syntax region cryoHole contained matchgroup=cryoHoleMark start="{" end="}" contains=TOP
+syntax region cryoHole contained matchgroup=cryoHoleMark start="{" end="}" contains=@cryoInHole
+syntax region cryoHoleBlock contained transparent start="{" end="}" contains=@cryoInHole
+syntax cluster cryoInHole contains=ALLBUT,cryoHole,cryoEscape,cryoBrace,cryoTodo,cryoAttributeList,@Spell
+syntax match  cryoBrace  contained "{{\|}}"
 syntax region cryoRawString start=+\<r\z(#*\)"+ end=+"\z1+ contains=@Spell
 syntax match  cryoCharacter "'\%([^'\\]\|\\\%([nrtab0fv\\'"]\|x\x\{2}\|u{\x\+}\|\o\{1,3}\)\)'" contains=cryoEscape
 
