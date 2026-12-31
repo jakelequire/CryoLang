@@ -437,7 +437,22 @@ No value has type `void`, so nothing that holds one is declared with it: a varia
 
 In performance-sensitive or cross-platform code, prefer the explicit-width forms (`i32`, `u64`, `f64`) so the layout is unambiguous. The shorthand aliases exist for ergonomics.
 
-`char` and `u8` classify ASCII with methods of the same names and meaning: `is_digit`, `is_alpha`, `is_hex_digit`, `is_whitespace`, `is_uppercase` (`A`-`Z`), `is_lowercase` (`a`-`z`), and the case folds `to_ascii_lowercase` and `to_ascii_uppercase`. A `char` outside ASCII, a non-ASCII letter among them, answers false to each test and folds to itself; so does a `u8` of 0x80 or above.
+A `char` answers what it is in any language: `is_alpha`, `is_alphanumeric`, `is_uppercase`, `is_lowercase` and `is_whitespace` are true of `é`, `Ж` and `語` as they are of `a`, by what the Unicode Character Database says of each. The same questions of ASCII alone are `is_ascii_alpha`, `is_ascii_alphanumeric`, `is_ascii_uppercase`, `is_ascii_lowercase` and `is_ascii_whitespace`, which is what a parser of a file format asks. `is_digit` (`0`-`9`) and `is_hex_digit` are of ASCII, and so are the case folds `to_ascii_lowercase` and `to_ascii_uppercase`, which leave every other `char` as it is.
+
+The other case of a letter may be more than one `char`, so a text is what has it: `to_uppercase` and `to_lowercase` give a new `String`.
+
+```cryo
+import std::fmt;
+
+function main() -> i32 {
+    fmt::println(f"{'é'.is_alpha()} {'é'.is_ascii_alpha()}");   // true false
+    fmt::println(f"{"straße".to_uppercase()}");                // STRASSE
+    fmt::println(f"{"ΟΔΟΣ".to_lowercase()}");                  // οδος
+    return 0;
+}
+```
+
+A `u8` is a byte and no letter of a language: its methods of these names answer for ASCII, and one of 0x80 or above answers false to each and folds to itself.
 
 `string` is a NUL-terminated raw byte pointer matching the C ABI. Inside the standard library, length-typed UTF-8 is modelled by [`Str`](#19-the-standard-library) (borrowed) and [`String`](#19-the-standard-library) (owned). At the FFI boundary, `Str::new` reads a `string` from C, and `String::with_null` makes a NUL-terminated copy whose `as_c_string` hands it to C. A program asks its questions of a `string`'s text with the methods of `Str`, called straight on it: `text.contains("::")` is `Str::new(text).contains("::")`. `Str`'s text methods (`contains`, `starts_with`, `ends_with`, `find`, `find_last`, `split`, `split_nonempty`, `split_once`, `split_once_from_end`, `strip_prefix`, `strip_suffix`, `replace`, `equals_case_insensitive`, `common_prefix_length`) take the text they search for as a `Str` by value, so a literal argument is converted where it is passed and a `String` is read as its view (section 16.1.1). What such a call gives is what `Str`'s method gives, so `text.trim()` is a `Str`, and `Str`'s `find`, `find_last`, `find_byte` and `find_last_byte` answer an `Option`. The text methods a `string` has of its own, which come first, are `length` and `eq`, the door for a NUL-terminated string from C, which may be removed after 1.0 (a number is read with `Str.parse::<T>()`, a path taken apart with `Path`); `a + b` on two `string`s is a fresh concatenation, through the method that claims the language item `string_append` (the standard library's internal `append` on `string`), bound where the `+` is written and never by its name: a program's own `append` is not it, and one on `string` taking the same parameters is refused as a second definition of the standard library's (`E0308`, [section 12.1](#121-inherent-implementation)). A `string`, a `Str` and a `String` compare with `==` and `!=` against each other, by their bytes and in either order (`view == "abc"`, `"abc" == owned`; [section 10.6](#106-operator-overloading)).
 
@@ -4438,6 +4453,22 @@ A discriminant's names mean what they mean where the enum is declared, as a cons
 
 An enum value is not an integer, and an integer is not an enum value: one passed for the other's parameter is refused (E0214). `as` converts a variant to its discriminant (`Access::Read as u32`).
 
+The other way round, an enum that lists `FromNumber` finds the variant a number stands for:
+
+```cryo
+import std::core::convert::{ FromNumber };
+
+type enum Opcode : u8 with [FromNumber] { Load = 1; Store = 2; Halt = 8; }
+
+function main() -> i32 {
+    const read: Option<Opcode> = Opcode::from_number(8);     // Some(Opcode::Halt)
+    const none: Option<Opcode> = Opcode::from_number(264);   // None, and not Halt
+    return if (read.is_some() && none.is_none()) { 0 } else { 1 };
+}
+```
+
+`from_number` takes an integer of any type and looks at all of it, so a number too large for the enum is no variant's. `8 as Opcode` checks nothing and is for a number already known to be one of the enum's.
+
 A base that is no integer type is refused where it is written (E0066): `: string`, `: f64`, and `: boolean` and `: char` too. Refused at the variant:
 
 - a discriminant that is not a compile-time integer - a float literal, a call, two that name each other (E0065);
@@ -5696,6 +5727,7 @@ Ten traits can be derived, and the six text-format traits through two of them (b
 | `Debug`   | `Point { x: 1, y: 2 }` through the formatter's `debug_struct`, a variant as `Segment(.., ..)` through `debug_tuple` and a variant without a payload as its name; `{x:#?}` writes the same members one per line. |
 | `Default` | A field with a written default takes it, every other field its type's `Default`. An enum cannot derive `Default`: which variant is the default is the type's own choice. |
 | `Described` | None: the trait's own methods look at the type while the program is compiled, and list its fields or its variants and hand out its fields by name ([section 10.9](#109-described-types)). It asks nothing of the fields' types or of a type parameter. |
+| `FromNumber` | `from_number(number)`, which gives the variant whose discriminant is `number`, and `None` where there is none ([section 9.1](#91-unit-enums)). For an enum whose variants carry nothing. |
 | `ToValue`  | A struct as a JSON object holding each field's `to_value()` under the field's name, in declaration order; an enum as the string naming its variant. |
 | `FromValue` | A struct from an object: each field from the member under its name through its type's `from_value`, a refusal there reported at that member (`at .limits.count: expected an i64, found a string`). Members the struct does not name are ignored. An absent member reads as whatever the field's type reads `null` as - an `Option` field is `None` - and a type that reads nothing from `null` refuses it as missing (`at .count: expected a value, found nothing`). An enum from the string naming one of its variants. |
 
@@ -5721,11 +5753,11 @@ type struct Server with [ToValue, FromValue] {
 
 `rename` names the member in both directions. `skip` leaves the field out of both: it is never written and is read as its type's `default()`. `default` reads an absent member as the type's `default()` instead of as `null`. `skip_none` leaves out of the written object a member whose value writes `null`, which `FromValue` then reads back as `null` reads. A `skip` or `default` field's type must have `Default`; a type parameter has only the `FromValue` bound the derived implementation places on it, so such a field of a parameter's type is refused.
 
-A generic type gets one implementation of each trait, which requires the trait of every type parameter (`Described` requires nothing of one) and keeps the type's own bounds: `Pair<T>` above derives `Eq` as `implement<T> trait Eq for Pair<T> where T: Eq, T: Display, T: Hash`. Apart from a JSON member's options there is no per-field control; a type that needs one field skipped or compared differently implements the trait by hand. `Copy` is never listed: whether a type is `Copy` is decided from its fields ([section 15.1](#151-the-copy-trait)). Since `f32` and `f64` have `Eq` and `Hash` but no `Ord`, a type with a float field derives `Eq` and `Hash` and is refused `Ord` at that field.
+A generic type gets one implementation of each trait, which requires the trait of every type parameter (`Described` and `FromNumber` require nothing of one) and keeps the type's own bounds: `Pair<T>` above derives `Eq` as `implement<T> trait Eq for Pair<T> where T: Eq, T: Display, T: Hash`. Apart from a JSON member's options there is no per-field control; a type that needs one field skipped or compared differently implements the trait by hand. `Copy` is never listed: whether a type is `Copy` is decided from its fields ([section 15.1](#151-the-copy-trait)). Since `f32` and `f64` have `Eq` and `Hash` but no `Ord`, a type with a float field derives `Eq` and `Hash` and is refused `Ord` at that field.
 
 The entry chooses what is generated by its spelling, `Eq` or `cmp::Eq`, which must name the standard library's trait where the type is declared: a module's own trait spelled `Eq` is refused, and so is a trait imported under another name (`import std::core::hash::{ Hash as H };` then `with [H]`). Everything the generated code calls - the traits' methods, `Ordering`, `Formatter` - is the standard library's own, whatever the module declares under those names.
 
-Each refusal is `E0318`, at the entry or the field it is about: an empty list, a trait listed twice, a trait that cannot be derived, a union, `Default` on an enum, `ToValue` or `FromValue` on an enum whose variants carry values, a type declared in a function body (the implementations are module items), a field or payload whose type lacks the trait ("`Wrapper` cannot derive `Hash`: field `inner` has type `Opaque`, which does not implement `Hash`"), and a `skip` or `default` field whose type lacks `Default`. A derived `Default` or `FromValue` (and so `FromJson`, `FromYaml`, `FromToml`) reaches each field's implementation through the impl-qualified path `(Trait for Type)::member`, which names a type as an implementation head does, so a field whose type is a fixed array, a pointer, a reference or a function type is refused too, and for `FromValue` one whose type is a tuple ("`Sized` cannot derive `Default`: field `a` has type `[i32; 4]`, which the derived code cannot name"); `[T]` is the array type and is named. An option `![json]` does not know is `E0152`, and the directive anywhere but on a field is `E0151`. `with` written after `where` is refused as out of order (`E0101`), and a trait both derived and implemented by hand is a conflicting implementation (`E0308`). A type whose declaration has a syntax error derives nothing: its own errors are the only ones reported. A `rename` key is the text its string literal stands for, quotes and backslashes included.
+Each refusal is `E0318`, at the entry or the field it is about: an empty list, a trait listed twice, a trait that cannot be derived, a union, `Default` on an enum, `ToValue`, `FromValue` or `FromNumber` on an enum whose variants carry values, `FromNumber` on a struct, a type declared in a function body (the implementations are module items), a field or payload whose type lacks the trait ("`Wrapper` cannot derive `Hash`: field `inner` has type `Opaque`, which does not implement `Hash`"), and a `skip` or `default` field whose type lacks `Default`. A derived `Default` or `FromValue` (and so `FromJson`, `FromYaml`, `FromToml`) reaches each field's implementation through the impl-qualified path `(Trait for Type)::member`, which names a type as an implementation head does, so a field whose type is a fixed array, a pointer, a reference or a function type is refused too, and for `FromValue` one whose type is a tuple ("`Sized` cannot derive `Default`: field `a` has type `[i32; 4]`, which the derived code cannot name"); `[T]` is the array type and is named. An option `![json]` does not know is `E0152`, and the directive anywhere but on a field is `E0151`. `with` written after `where` is refused as out of order (`E0101`), and a trait both derived and implemented by hand is a conflicting implementation (`E0308`). A type whose declaration has a syntax error derives nothing: its own errors are the only ones reported. A `rename` key is the text its string literal stands for, quotes and backslashes included.
 
 ### 10.9 Described Types
 

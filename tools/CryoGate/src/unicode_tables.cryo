@@ -1,0 +1,257 @@
+///! `cryogate unicode-tables <directory>`: write
+///! stdlib/core/unicode_tables.cryo, what `char` knows of the letters of every
+///! language, from the Unicode Character Database.
+///!
+///! `<directory>` holds three of its files as Unicode publishes them:
+///! `UnicodeData.txt`, `SpecialCasing.txt` and `DerivedCoreProperties.txt`.  A new
+///! version of Unicode is taken in by running this over that version's files.
+
+namespace cryogate::unicode_tables;
+
+import std::collections::array::{ Array };
+import std::collections::btree_map::{ BTreeMap };
+import std::collections::btree_set::{ BTreeSet };
+import std::collections::str::{ Str };
+import std::collections::string::{ String };
+import std::core::option::{ Option };
+import std::core::result::{ Result };
+import std::fmt;
+import std::fs::file::{ File };
+import std::fs::path::{ Path, PathBuf };
+
+/// The longest line written.
+const LINE_LENGTH: i64 = 110;
+
+/// Scalars `step` apart, each `distance` away from its other case.
+type struct CaseRun {
+    first:    u32;
+    last:     u32;
+    step:     u32;
+    distance: i64;
+}
+
+/// The writer of the tables.
+public type struct UnicodeTables {
+    /// What the files say, read so far.
+    private version:    String;
+    private properties: BTreeMap<String, BTreeSet<u32>>;
+    private numeric:    BTreeSet<u32>;
+    private uppercase:  BTreeMap<u32, u32>;
+    private lowercase:  BTreeMap<u32, u32>;
+    /// The scalars whose uppercase is more than one.
+    private expanded:   BTreeMap<u32, [u32]>;
+
+    /// Run `cryogate unicode-tables` with `arguments` from index `first`.
+    public static run(repository: Path, arguments: &Array<String>, first: i64) -> i32 {
+        if (arguments.length() != first + 1) {
+            fmt::eprintln("cryogate unicode-tables: usage: cryogate unicode-tables <directory>");
+            return 2;
+        }
+        const directory: Path = Path::from(arguments.get_reference(first).unwrap().as_str());
+        const target: PathBuf = repository.join(Str::new("stdlib/core/unicode_tables.cryo"));
+        const written: Result<String, String> = UnicodeTables::generate(directory);
+        const text: String = match (written) {
+            Result::Ok(text)    => { text }
+            Result::Err(reason) => { fmt::eprintln(f"cryogate unicode-tables: {reason.as_str()}"); return 1; }
+        };
+        match (File::write_text(target.as_path(), text.as_str())) {
+            Result::Ok(_)      => { fmt::println("cryogate unicode-tables: wrote stdlib/core/unicode_tables.cryo"); return 0; }
+            Result::Err(error) => { fmt::eprintln(f"cryogate unicode-tables: cannot write the tables: {error.describe()}"); return 1; }
+        }
+    }
+
+    private static generate(directory: Path) -> Result<String, String> {
+        mut tables: UnicodeTables = UnicodeTables {
+            version: String::new(), properties: BTreeMap::<String, BTreeSet<u32>>::new(), numeric: BTreeSet::<u32>::new(),
+            uppercase: BTreeMap::<u32, u32>::new(), lowercase: BTreeMap::<u32, u32>::new(), expanded: BTreeMap::<u32, [u32]>::new(),
+        };
+        tables.read_properties(directory, Str::new("DerivedCoreProperties.txt"))?;
+        tables.read_scalars(directory)?;
+        tables.read_expansions(directory)?;
+        return tables.text();
+    }
+
+    // ---- Reading ----
+
+    private static contents(directory: Path, name: Str) -> Result<String, String> {
+        return match (File::read_text(directory.join(name).as_path())) {
+            Result::Ok(text)   => { Result::Ok(text) }
+            Result::Err(error) => { Result::Err(f"cannot read {name}: {error.describe()}") }
+        };
+    }
+
+    private static scalar(text: Str) -> Result<u32, String> {
+        return match (u64::parse_radix(text.as_bytes(), 16)) {
+            Option::Some(value) => { Result::Ok(value as u32) }
+            Option::None        => { Result::Err(f"`{text}` is not a code point") }
+        };
+    }
+
+    /// The scalars that `text`, `0041` or `0041..005A`, stands for are put in
+    /// `scalars`.
+    private static add_range(text: Str, scalars: mut &BTreeSet<u32>) -> Result<(), String> {
+        const (low, high): (Str, Str) = match (text.split_once("..")) {
+            Option::Some(ends) => { (ends.first, ends.second) }
+            Option::None       => { (text, text) }
+        };
+        for (scalar in UnicodeTables::scalar(low)?..UnicodeTables::scalar(high)? + 1) { scalars.insert(scalar); }
+        return Result::Ok(());
+    }
+
+    /// Read `name`, whose lines are `0041..005A ; Uppercase # ...` and whose first
+    /// is `# DerivedCoreProperties-16.0.0.txt`.
+    private read_properties(mut &this, directory: Path, name: Str) -> Result<(), String> {
+        const text: String = UnicodeTables::contents(directory, name)?;
+        for (written in text.as_str().split("\n")) {
+            const line: Str = match (written.split_once("#")) { Option::Some(halves) => { halves.first.trim() } Option::None => { written.trim() } };
+            if (this.version.is_empty() && written.starts_with("# ")) {
+                match (written.trim().split_once("-")) {
+                    Option::Some(halves) => { this.version = String::from_str(halves.second.strip_suffix(".txt").unwrap_or(halves.second)); }
+                    Option::None         => { }
+                }
+            }
+            match (line.split_once(";")) {
+                Option::Some(halves) => {
+                    const property: String = String::from_str(halves.second.trim());
+                    if (!this.properties.contains_key(&property)) { this.properties.insert(property.clone(), BTreeSet::<u32>::new()); }
+                    UnicodeTables::add_range(halves.first.trim(), this.properties.get_mutable(&property).unwrap())?;
+                }
+                Option::None         => { }
+            }
+        }
+        return Result::Ok(());
+    }
+
+    /// Read the numbers of every script and the case pairs from `UnicodeData.txt`,
+    /// whose lines have fifteen fields.
+    private read_scalars(mut &this, directory: Path) -> Result<(), String> {
+        const text: String = UnicodeTables::contents(directory, Str::new("UnicodeData.txt"))?;
+        for (line in text.as_str().split("\n")) {
+            if (line.trim().is_empty()) { continue; }
+            mut fields: [Str] = [];
+            for (field in line.trim().split(";")) { fields.push(field); }
+            if (fields.length() < 15) { return Result::Err(f"UnicodeData.txt has the line `{line.trim()}`, which has not fifteen fields"); }
+            const scalar: u32 = UnicodeTables::scalar(fields[0])?;
+            if (fields[2].starts_with("N")) { this.numeric.insert(scalar); }
+            if (!fields[12].is_empty()) { this.uppercase.insert(scalar, UnicodeTables::scalar(fields[12])?); }
+            if (!fields[13].is_empty()) { this.lowercase.insert(scalar, UnicodeTables::scalar(fields[13])?); }
+        }
+        return Result::Ok(());
+    }
+
+    /// Read the uppercases of more than one scalar from `SpecialCasing.txt`, whose
+    /// lines are `<code>; <lower>; <title>; <upper>; (<condition>;)? # ...`.  Those
+    /// with a condition are for one language, or for the end of a word, which
+    /// `Str::to_lowercase` knows of.
+    private read_expansions(mut &this, directory: Path) -> Result<(), String> {
+        const text: String = UnicodeTables::contents(directory, Str::new("SpecialCasing.txt"))?;
+        for (written in text.as_str().split("\n")) {
+            const line: Str = match (written.split_once("#")) { Option::Some(halves) => { halves.first.trim() } Option::None => { written.trim() } };
+            mut fields: [Str] = [];
+            for (field in line.split(";")) { fields.push(field.trim()); }
+            if (fields.length() != 5 || !fields[4].is_empty()) { continue; }
+            mut parts: [u32] = [];
+            for (part in fields[3].split(" ")) { parts.push(UnicodeTables::scalar(part)?); }
+            if (parts.length() < 2) { continue; }
+            const scalar: u32 = UnicodeTables::scalar(fields[0])?;
+            this.uppercase.remove(&scalar);
+            this.expanded.insert(scalar, parts);
+        }
+        return Result::Ok(());
+    }
+
+    // ---- Writing ----
+
+    private text(&this) -> Result<String, String> {
+        mut out: String = f"///! What `char` knows of the letters of every language.  Written by\n///! `cryogate unicode-tables` from the Unicode Character Database, version\n///! {this.version}; not to be changed by hand.\n\nnamespace std::core::unicode_tables;\n\n";
+        out.append("/// Scalars `step` apart from `first` to `last`, each `distance` away from its\n/// other case.\n");
+        out.append("internal type struct CaseRun {\n    first:    u32;\n    last:     u32;\n    step:     u32;\n    distance: i32;\n}\n\n");
+        out.append("/// A scalar whose uppercase is more than one: the last is 0 where it is two.\n");
+        out.append("internal type struct CaseExpansion {\n    scalar: u32;\n    parts:  [u32; 3];\n}\n");
+        this.write_property(&out, Str::new("Alphabetic"), Str::new("ALPHABETIC"), Str::new("letters"))?;
+        this.write_property(&out, Str::new("Uppercase"), Str::new("UPPERCASE"), Str::new("uppercase letters"))?;
+        this.write_property(&out, Str::new("Lowercase"), Str::new("LOWERCASE"), Str::new("lowercase letters"))?;
+        this.write_property(&out, Str::new("Cased"), Str::new("CASED"), Str::new("letters that have a case"))?;
+        this.write_property(&out, Str::new("Case_Ignorable"), Str::new("CASE_IGNORABLE"), Str::new("marks that a word's end is looked for past"))?;
+        UnicodeTables::write_set(&out, &this.numeric, Str::new("NUMERIC"), Str::new("numbers"))?;
+        UnicodeTables::write_runs(&out, &this.uppercase, Str::new("TO_UPPERCASE"), Str::new("The scalars whose uppercase is another scalar."));
+        UnicodeTables::write_runs(&out, &this.lowercase, Str::new("TO_LOWERCASE"), Str::new("The scalars whose lowercase is another scalar."));
+        mut items: [String] = [];
+        for (entry in this.expanded.entries()) {
+            const parts: &[u32] = entry.second;
+            const last: u32 = if (parts.length() > 2) { parts[2] } else { 0 };
+            items.push(f"CaseExpansion {{ scalar: 0x{*entry.first:X}, parts: [0x{parts[0]:X}, 0x{parts[1]:X}, 0x{last:X}] }}");
+        }
+        UnicodeTables::write_table(&out, Str::new("UPPERCASE_EXPANSIONS"), Str::new("CaseExpansion"), Str::new("The scalars whose uppercase is more than one, in order."), &items);
+        return Result::Ok(out);
+    }
+
+    private write_property(&this, out: mut &String, property: Str, name: Str, what: Str) -> Result<(), String> {
+        return match (this.properties.get_reference(&String::from_str(property))) {
+            Option::Some(scalars) => { UnicodeTables::write_set(out, scalars, name, what) }
+            Option::None          => { Result::Err(f"the files name no scalar with the property `{property}`") }
+        };
+    }
+
+    /// Write `scalars` as a bit for each: `<name>_BLOCKS` says which four words of
+    /// `<name>_WORDS` hold those of each 256 scalars.
+    private static write_set(out: mut &String, scalars: &BTreeSet<u32>, name: Str, what: Str) -> Result<(), String> {
+        const last: u32 = match (scalars.last()) { Option::Some(scalar) => { *scalar } Option::None => { return Result::Err(f"there are no {what}"); } };
+        mut bits: [u64] = [0; (last as i64 / 256 + 1) * 4];
+        for (scalar in scalars.iter()) { bits[(scalar >> 6) as i64] |= (1 as u64) << (scalar & 63) as u64; }
+        mut blocks: [String] = [];
+        mut words: [u64] = [];
+        for (mut block: i64 = 0; block < bits.length(); block += 4) {
+            mut found: i64 = 0;
+            while (found < words.length() && !(words[found] == bits[block] && words[found + 1] == bits[block + 1]
+                    && words[found + 2] == bits[block + 2] && words[found + 3] == bits[block + 3])) { found += 4; }
+            if (found == words.length()) { for (word in 0..4) { words.push(bits[block + word]); } }
+            blocks.push(f"{found / 4}");
+        }
+        if (words.length() / 4 > 256) { return Result::Err(f"the {what} take more than 256 blocks, which a `u8` cannot number"); }
+        mut spelled: [String] = [];
+        for (word in words) { spelled.push(f"0x{word:X}"); }
+        UnicodeTables::write_table(out, f"{name}_BLOCKS".as_str(), Str::new("u8"), f"Where in `{name}_WORDS` each 256 scalars are, of the {what}.".as_str(), &blocks);
+        UnicodeTables::write_table(out, f"{name}_WORDS".as_str(), Str::new("u64"), f"A bit for each scalar, which says whether it is among the {what}.".as_str(), &spelled);
+        return Result::Ok(());
+    }
+
+    private static write_runs(out: mut &String, pairs: &BTreeMap<u32, u32>, name: Str, what: Str) -> void {
+        mut runs: [CaseRun] = [];
+        for (entry in pairs.entries()) {
+            const scalar: u32 = *entry.first;
+            const distance: i64 = *entry.second as i64 - scalar as i64;
+            const index: i64 = runs.length() - 1;
+            if (index >= 0 && runs[index].distance == distance) {
+                const step: u32 = scalar - runs[index].last;
+                if (step <= 2 && (step == runs[index].step || runs[index].first == runs[index].last)) {
+                    runs[index].last = scalar;
+                    runs[index].step = step;
+                    continue;
+                }
+            }
+            runs.push(CaseRun { first: scalar, last: scalar, step: 1, distance: distance });
+        }
+        mut items: [String] = [];
+        for (run in runs.iterate_references()) {
+            items.push(f"CaseRun {{ first: 0x{run.first:X}, last: 0x{run.last:X}, step: {run.step}, distance: {run.distance} }}");
+        }
+        UnicodeTables::write_table(out, name, Str::new("CaseRun"), f"{what}  In order.".as_str(), &items);
+    }
+
+    /// Write the constant `name`, a table of `items`, as many on a line as fit.
+    private static write_table(out: mut &String, name: Str, element: Str, what: Str, items: &[String]) -> void {
+        out.append(f"\n/// {what}\ninternal const {name}: [{element}; {items.length()}] = [\n".as_str());
+        mut line: String = String::from_str("   ");
+        for (item in items.iterate_references()) {
+            if (line.length() + item.length() + 2 > LINE_LENGTH) {
+                out.append(line.as_str());
+                out.append("\n");
+                line = String::from_str("   ");
+            }
+            line.append(f" {item.as_str()},".as_str());
+        }
+        out.append(line.as_str());
+        out.append("\n];\n");
+    }
+}
