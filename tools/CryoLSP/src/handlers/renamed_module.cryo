@@ -1,0 +1,250 @@
+///! The rename of a module: every path that names it or a module below it, in
+///! each file of the project, and the file or the folder it is written in.
+///!
+///! A module's name is a part of paths, and so more than its own file changes:
+///! `Drawing::Shapes` renamed to `Drawing::Figures` makes `Drawing::Figures::Round`
+///! of the module below it.  A file whose name is the module's moves with it,
+///! and so does the folder of the modules below.  Where either is spelled in
+///! lower case or in snake case, it stays so (`Spelling`).
+///!
+///! The project may have files that the analysis did not read, those of another
+///! of its programs or its tests; the paths in them change too.
+namespace lsp::handlers::renamed_module;
+
+import std::core::option::{ Option };
+import std::core::result::{ Result };
+import std::core::str::{ Str };
+import std::collections::string::{ String };
+import std::collections::array::{ Array };
+import std::encoding::value::{ Object, Value };
+import std::fs::directory::{ Directory, DirectoryEntries };
+import std::fs::path::{ Path, PathBuf };
+
+import compiler::diag::{ SourceSpan };
+import compiler::modules::{ ModuleGraph, ModuleInfo, ModuleOrigin, ModulePath, PackageLibrary };
+import compiler::names::{ SymbolStr };
+import compiler::typeck::{ CompilationContext };
+
+import lsp::handlers::module_paths::{ FileModules, PathLine, ReachedModule, Spelling, WrittenName };
+import lsp::handlers::names::{ Names, Place };
+import lsp::handlers::rename::{ Site };
+import lsp::protocol::conv::{ UriPath };
+
+
+/// A file or a folder that gets another name.
+type struct FileMove {
+    from: String;
+    to:   String;
+
+    to_json(&this) -> Value {
+        mut move_: Object = Object::new();
+        move_.put("kind", Value::String(String::from("rename")));
+        move_.put("oldUri", Value::String(UriPath::uri_string_from_fs_path(String::with_null(this.from.as_str()).into_raw())));
+        move_.put("newUri", Value::String(UriPath::uri_string_from_fs_path(String::with_null(this.to.as_str()).into_raw())));
+        return Value::Object(move_);
+    }
+}
+
+
+type struct RenamedModule {
+    ctx:   mut CompilationContext*;
+    /// The module's path in full, and its last name.
+    path:  String;
+    name:  String;
+    moves: [FileMove];
+    /// A `module` line names its file, which must get the new name then.
+    is_named_by_file: boolean;
+    /// A `namespace` line gives the module its name; without one its file does. The
+    /// analysis keeps a name for the module either way, so the line itself is looked for.
+    is_declared: boolean;
+    /// The places where the name stands alone or first, so that what else the file calls
+    /// by the new name would hide it.
+    heads: [SourceSpan];
+
+    static of(ctx: mut CompilationContext*, path: Str) -> RenamedModule {
+        const name: Str = path.split(Str::new("::")).last().unwrap_or(path);
+        return RenamedModule { ctx: ctx, path: String::from_str(path), name: String::from_str(name), moves: [], is_named_by_file: false, is_declared: false, heads: [] };
+    }
+
+    /// Whether `other` is the module's path or one below it.
+    private holds(&this, other: Str) -> boolean {
+        return match (other.strip_prefix(this.path.as_str())) {
+            Option::Some(rest) => { rest.is_empty() || rest.starts_with(Str::new("::")) }
+            Option::None       => { false }
+        };
+    }
+
+    private path_of(&this, info: &ModuleInfo) -> Str { return Str::new(this.ctx.intern_table.shown(info.path().decl_name())); }
+
+    /// The module itself among those of the analysis; null where the path only leads to
+    /// others.
+    private own_module(&this) -> ModuleInfo* {
+        for (mut i: i64 = 0; i < this.ctx.module_graph.modules.length(); i++) {
+            if (this.path_of(&this.ctx.module_graph.modules[i]) == this.path.as_str()) { return &this.ctx.module_graph.modules[i]; }
+        }
+        return null;
+    }
+
+    /// Why the module has no name to change, whatever the new one is.
+    refusal(&this) -> Option<String> {
+        for (info in this.ctx.module_graph.modules.iterate_references()) {
+            if (this.holds(this.path_of(info)) && info.origin != ModuleOrigin::Local) {
+                return Option::Some(f"`{this.path.as_str()}` is declared outside the project (the standard library, a dependency or a vendored module)");
+            }
+        }
+        const own: ModuleInfo* = this.own_module();
+        if (own == null) { return Option::None; }
+        const file: String = ModuleGraph::module_key(Str::new(own.file_path));
+        for (library in this.ctx.module_graph.package_roots.libraries.iterate_references()) {
+            if (ModuleGraph::module_key(library.file.as_path().as_str()) == file) {
+                return Option::Some(f"`{this.path.as_str()}` is the library itself: whatever depends on it imports it by this name");
+            }
+        }
+        return Option::None;
+    }
+
+    /// Why the module has no name to change, once `sites_in` has read the project's files.
+    refusal_of_start(&this) -> Option<String> {
+        const own: ModuleInfo* = this.own_module();
+        if (own == null || this.is_declared || !this.ctx.module_graph.package_roots.is_root_file(Str::new(own.file_path))) { return Option::None; }
+        return Option::Some(f"`{this.path.as_str()}` is the file the program starts from, which the project's `cryoconfig` names");
+    }
+
+    /// Each file that may name the module: the project's own of the analysis, and every
+    /// other below `folder`, the project's.
+    files(&this, folder: String) -> [String] {
+        mut found: [String] = [];
+        for (info in this.ctx.module_graph.modules.iterate_references()) {
+            if (info.origin == ModuleOrigin::Local) { found.push(String::from(info.file_path)); }
+        }
+        if (!folder.is_empty()) { this.unread_files(Path::from(folder.as_str()), &found); }
+        return found;
+    }
+
+    /// Add the source files below `folder` that the analysis did not read, but for those
+    /// of another project and those that a build wrote.
+    private unread_files(&this, folder: Path, found: mut &[String]) -> void {
+        const entries: DirectoryEntries = match (Directory::entries(folder)) {
+            Result::Ok(entries) => { entries }
+            Result::Err(_)      => { return; }
+        };
+        for (entry in entries) {
+            const path: Path = entry.path();
+            if (entry.is_directory()) {
+                const is_apart: boolean = entry.name().starts_with(Str::new(".")) || entry.name() == "build" || path.join(Str::new("cryoconfig")).as_path().is_file();
+                if (!is_apart) { this.unread_files(path, found); }
+            } else if (entry.name().ends_with(Str::new(".cryo")) && this.ctx.module_graph.find_module_by_path(path.as_str()) < 0) {
+                found.push(String::from_str(path.as_str()));
+            }
+        }
+    }
+
+    /// The places in `file`, whose text is `text`, that write the module's name.
+    sites_in(mut &this, file: Str, text: Str) -> [Site] {
+        const modules: FileModules = FileModules::of(this.ctx, String::with_null(file).into_raw(), text);
+        const depth: i64 = this.path.as_str().split(Str::new("::")).count();
+        mut found: [Site] = [];
+        for (path in modules.paths.iterate_references()) {
+            const reached: ReachedModule = match (modules.reached(path)) {
+                Option::Some(reached) => { reached }
+                Option::None          => { continue; }
+            };
+            if (!this.holds(reached.whole.as_str())) { continue; }
+            if (path.on == PathLine::Namespace && reached.whole.as_str() == this.path.as_str()) { this.is_declared = true; }
+            for (mut i: i64 = path.own; i < reached.to; i++) {
+                if (reached.depth_of(i) != depth || (i == 0 && reached.by_alias)) { continue; }
+                const name: WrittenName = path.names[i];
+                const span: SourceSpan = name.span(modules.file);
+                match (Spelling::of(Str::new(name.text), this.name.as_str())) {
+                    Option::Some(spelling) => { found.push(Site { span: span, module: modules.index, spelling: spelling }); }
+                    Option::None           => { continue; }
+                }
+                if (path.on == PathLine::Module) { this.is_named_by_file = true; }
+                const is_last: boolean = i == path.names.length() - 1;
+                if ((path.on == PathLine::Code && i == 0) || (path.on == PathLine::Import && is_last && path.alias == "")) { this.heads.push(span); }
+            }
+        }
+        return found;
+    }
+
+    /// Why the module cannot be called `new_name`, or nothing; then `moves` says which files
+    /// get another name.
+    check(mut &this, new_name: Str, sites: &[Site], moves_files: boolean) -> Option<String> {
+        const above: Str = this.path.as_str().byte_substring(0, this.path.length() - this.name.length());
+        const renamed: String = f"{above}{new_name}";
+        for (info in this.ctx.module_graph.modules.iterate_references()) {
+            if (this.path_of(info) == renamed.as_str()) { return Option::Some(f"there is a module `{renamed.as_str()}` already ({info.file_path})"); }
+        }
+        for (info in this.ctx.module_graph.indexed.iterate_references()) {
+            if (Str::new(this.ctx.intern_table.shown(info.path().decl_name())) == renamed.as_str()) {
+                return Option::Some(f"there is a module `{renamed.as_str()}` already ({info.file_path})");
+            }
+        }
+        const name: SymbolStr = this.ctx.intern_table.intern(new_name);
+        for (info in this.ctx.module_graph.modules.iterate_references()) {
+            if (f"{this.path_of(info)}::".as_str() == above && this.ctx.resolver.exports_named(info.path(), name).length() > 0) {
+                return Option::Some(f"`{this.path_of(info)}` already declares `{new_name}`");
+            }
+        }
+        for (head in this.heads.iter()) {
+            const index: i64 = this.ctx.module_graph.find_module_by_path(Str::new(head.file));
+            if (index < 0) { continue; }
+            match (Names::in_module(this.ctx, index, head.start_line, head.start_col).head_place(new_name)) {
+                Place::Nothing => { }
+                _              => {
+                    return Option::Some(f"`{new_name}` already names something where `{this.name.as_str()}` is used ({head.file}:{head.start_line})");
+                }
+            }
+        }
+        return this.plan_moves(new_name, moves_files);
+    }
+
+    /// Work out `moves`; why the files cannot move, or nothing.
+    private plan_moves(mut &this, new_name: Str, moves_files: boolean) -> Option<String> {
+        const own: ModuleInfo* = this.own_module();
+        if (own == null) { return Option::None; }
+        const file: Path = Path::from(own.file_path);
+        const folder: Path = file.parent().unwrap_or(Path::from("."));
+        const stem: Str = file.stem().unwrap_or(Str::new(""));
+        const is_root: boolean = this.ctx.module_graph.package_roots.is_root_file(Str::new(own.file_path));
+        mut moves: [FileMove] = [];
+        if (stem == "_module") {
+            this.add_move(&moves, folder, Str::new(""), new_name);
+        } else if (!is_root) {
+            this.add_move(&moves, file, Str::new(".cryo"), new_name);
+            const below: PathBuf = folder.join(stem);
+            if (below.as_path().is_directory()) { this.add_move(&moves, below.as_path(), Str::new(""), new_name); }
+        }
+        if (moves.is_empty()) { return Option::None; }
+        if (!moves_files) {
+            return if (this.is_named_by_file || !this.is_declared) { Option::Some(f"`{this.name.as_str()}` is found by the name of its file, and this editor cannot rename files for the server") } else { Option::None };
+        }
+        for (move_ in moves.iterate_references()) {
+            const is_same: boolean = ModuleGraph::module_key(move_.from.as_str()) == ModuleGraph::module_key(move_.to.as_str());
+            if (!is_same && Path::from(move_.to.as_str()).exists()) { return Option::Some(f"{move_.to.as_str()} exists already"); }
+            for (root in this.ctx.module_graph.package_roots.entry_points.iterate_references()) {
+                const start: String = ModuleGraph::module_key(root.as_path().as_str());
+                if (start.as_str().starts_with(f"{ModuleGraph::module_key(move_.from.as_str()).as_str()}/".as_str())) {
+                    return Option::Some(f"{move_.from.as_str()} would be renamed, and it holds {root.as_path().as_str()}, which the project's `cryoconfig` names");
+                }
+            }
+        }
+        this.moves = moves;
+        return Option::None;
+    }
+
+    /// Add to `moves` what gives `place`, a folder or a file that ends in `extension`, the new
+    /// name, where it has the module's.
+    private add_move(&this, moves: mut &[FileMove], place: Path, extension: Str, new_name: Str) -> void {
+        const written: Str = if (extension.is_empty()) { place.file_name() } else { place.stem() }.unwrap_or(Str::new(""));
+        match (Spelling::of(written, this.name.as_str())) {
+            Option::Some(spelling) => {
+                const renamed: String = f"{spelling.spell(new_name).as_str()}{extension}";
+                if (renamed.as_str() == place.file_name().unwrap_or(Str::new(""))) { return; }
+                const to: PathBuf = place.parent().unwrap_or(Path::from(".")).join(renamed.as_str());
+                moves.push(FileMove { from: String::from_str(place.as_str()), to: String::from_str(to.as_path().as_str()) });
+            }
+            Option::None           => { }
+        }
+    }
+}

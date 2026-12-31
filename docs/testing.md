@@ -1080,10 +1080,7 @@ Positions are named by markers, not by line and column:
   completion cursor sits (`wb./*^after_dot*/`).
 
 A check refers to a marker as `file@name`. A missing marker fails the run, so
-editing a fixture cannot quietly move a check onto another token. A comment
-between the segments of an import's path stops the import compiling, so a
-marker on an import's last segment is written after it, `import
-Probe::B/*^name*/;`. A reference may add `+N` columns
+editing a fixture cannot quietly move a check onto another token. A reference may add `+N` columns
 (`src/main.cryo@fstr+5`), for a position inside a string, where no comment
 can sit.
 
@@ -1092,6 +1089,7 @@ can sit.
 ```
 {
   "open":   ["src/main.cryo", ...],
+  "moves_files": false,      the editor cannot rename files; left out, it can
   "checks": [
     {"name": "...", "method": "definition", "at": "src/main.cryo@marker",
      "expect": "src/b.cryo@marker" | null},
@@ -1118,7 +1116,9 @@ can sit.
     {"name": "...", "method": "prepareRename", "at": "...",
      "expect": "src/main.cryo@marker", "placeholder": "name"},
     {"name": "...", "method": "rename", "at": "...", "new_name": "...",
-     "old": "name", "expect": ["src/main.cryo@marker", ...]},
+     "old": "name", "expect": ["src/main.cryo@marker", ...],
+     "also": [{"old": "...", "new_name": "...", "expect": [...]}, ...],
+     "moves": {"src/old.cryo": "src/new.cryo", ...}},
     {"name": "...", "method": "rename" | "prepareRename", "at": "...",
      "new_name": "...", "refused": "part of the reason"},
     {"name": "...", "method": "codeAction", "at": "...", "code": "W0001",
@@ -1137,6 +1137,9 @@ can sit.
 - A references, highlight or rename check compares the set of starts with the
   markers'; every rename edit must replace exactly `old`'s width with
   `new_name`, and a refusal passes only on an error reply holding `refused`.
+  `also` names the places that get another text, a `module` line in lower case
+  for one, and `moves` every file and folder that gets another name, which must
+  come after the edits.
 - A symbol check names a nested symbol by its path, `Parent/child`, and a
   document symbol check also fails on a symbol whose `selectionRange` is not
   inside its `range` (an editor refuses the whole answer otherwise).

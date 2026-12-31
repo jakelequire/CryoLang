@@ -3,10 +3,17 @@
 ///!
 ///! A rename is refused rather than done partly: for a target declared
 ///! outside the project (the standard library, a dependency, a vendored
-///! module), a module, a primitive, `this`, a method a trait declares or
-///! implements, a name that is not a plain identifier or is a keyword, a
-///! file the analysis read before its unsaved edits, and a new name the
-///! compiler's lookups already answer in a scope the rename reaches.
+///! module), a primitive, `this`, a name that is not a plain
+///! identifier or is a keyword, a file the analysis read before its unsaved
+///! edits, and a new name the compiler's lookups already answer in a scope
+///! the rename reaches.
+///!
+///! A trait's method has one name wherever it is written, so it is renamed in
+///! the trait, in every implementation and at every call together, from
+///! whichever of them the cursor is on (`TraitMember`).
+///!
+///! A module is renamed with every path that names it or one below it, and with
+///! its file (`renamed_module`).
 ///!
 ///! A use is rewritten where it spells the declared name: the last segment
 ///! of a path, or the whole name.  A use spelled otherwise reaches the
@@ -24,18 +31,20 @@ import std::encoding::value;
 
 import compiler::analysis::{ Analysis, Target };
 import compiler::typeck::{ CompilationContext };
-import compiler::ast::{ DeclarationNode, MethodDecl };
+import compiler::ast::{ DeclarationNode };
 import compiler::diag::{ SourceSpan };
 import compiler::lex::{ Lexer, SourceLocation, TokenType };
 import compiler::modules::{ ModuleOrigin, ModulePath };
 import compiler::names::{ DefId, DefKind, SymbolStr };
 import compiler::resolver::{ ScopeID };
 import compiler::types;
-import compiler::types::{ TypeRef };
+import compiler::types::{ FamilyOwner, OverloadId, TypeRef };
 import compiler::types::type_base;
 import compiler::utils::{ Keyword };
 
 import lsp::handlers::identity::{ Asked };
+import lsp::handlers::module_paths::{ ModuleAt, Spelling };
+import lsp::handlers::renamed_module::{ RenamedModule };
 import lsp::handlers::uses::{ Use, Uses };
 import lsp::server::docs;
 import lsp::server::line_index::{ Columns };
@@ -45,8 +54,10 @@ import lsp::protocol::conv;
 
 /// A use to rewrite, and the module it is written in.
 type struct Site {
-    span:   SourceSpan;
-    module: i64;
+    span:     SourceSpan;
+    module:   i64;
+    /// How a module's name is spelled there; every other name is as declared.
+    spelling: Spelling = Spelling::AsDeclared;
 }
 
 
@@ -59,11 +70,54 @@ type struct Source {
 }
 
 
+/// A method or a constant that the trait `declared_by` declares under `name`,
+/// with everything that implements it.
+type struct TraitMember {
+    declared_by: DefId;
+    name:        SymbolStr;
+
+    /// The trait's member that `target` is or implements, or nothing.
+    static of(ctx: CompilationContext*, target: &Target) -> Option<TraitMember> {
+        const member: DefId = target.def_id();
+        if (!member.is_valid() || ctx.defs.kind_of(member) != DefKind::Method) { return Option::None; }
+        const name: SymbolStr = ctx.defs.leaf_of(member).spelling();
+        const owner: DefId = ctx.defs.parent_of(member);
+        if (DeclarationNode::trait_of(ctx.declared.declaration_of(owner)) != null) {
+            return Option::Some(TraitMember { declared_by: owner, name: name });
+        }
+        const implemented: DefId = ctx.decl_index.entry_trait(ctx.decl_index.entry_of_def(member));
+        return if (implemented.is_valid()) { Option::Some(TraitMember { declared_by: implemented, name: name }) } else { Option::None };
+    }
+
+    /// Whether `target` is the trait's member or implements it.
+    includes(&this, ctx: CompilationContext*, target: &Target) -> boolean {
+        return match (TraitMember::of(ctx, target)) {
+            Option::Some(other) => { other.declared_by == this.declared_by && other.name == this.name }
+            Option::None        => { false }
+        };
+    }
+
+    /// The trait's member and everything that implements it.
+    definitions(&this, ctx: CompilationContext*) -> [DefId] {
+        mut found: [DefId] = [];
+        for (method in ctx.defs.of_kind(DefKind::Method).iter()) {
+            if (ctx.defs.leaf_of(method).spelling() == this.name && this.includes(ctx, &Target::Def(method))) { found.push(method); }
+        }
+        return found;
+    }
+}
+
+
 /// The rename at a position, worked out: the sites to rewrite, or why it is
 /// refused.
 type struct Renaming {
     ctx:     mut CompilationContext*;
     target:  Target;
+    /// The trait's member the target is or implements, whose every
+    /// implementation is renamed with it.
+    member:  Option<TraitMember>;
+    /// The module to rename, where it is one.
+    module:  Option<RenamedModule>;
     /// The name as its declaration writes it.
     old:     String;
     /// Where the name is written at the cursor.
@@ -82,11 +136,12 @@ type struct Renaming {
                           params: &value::Value) -> Renaming {
         const asked: Asked = Asked::from(docs, projects, params);
         mut r: Renaming = Renaming {
-            ctx: asked.ctx, target: asked.answer.target, old: String::new(),
+            ctx: asked.ctx, target: asked.answer.target, member: Option::None, module: Option::None, old: String::new(),
             at: asked.answer.span, sites: [], home: -1, refusal: String::new(), sources: [],
         };
         if (asked.ctx == null) {
             r.refusal = String::from_string("this file has no analysis yet");
+        } else if (r.names_module(docs, projects, &asked)) {
         } else if (asked.answer.target.is_nothing()) {
             r.refusal = String::from_string("nothing here can be renamed");
         } else if (asked.answer.receiver) {
@@ -106,16 +161,10 @@ type struct Renaming {
             Target::Prim(_) => { return "a primitive type is declared nowhere and cannot be renamed"; }
             Target::Def(d) => {
                 const kind: DefKind = this.ctx.defs.kind_of(d);
-                if (kind == DefKind::Module) {
-                    return "a module cannot be renamed: its name is written in its namespace declaration and the place of its file";
-                }
+                // Its own name is a name of a path, and so found before.
+                if (kind == DefKind::Module) { return "this is another name for a module; rename the module where its path is written"; }
                 if (kind == DefKind::Primitive || kind == DefKind::Instance) {
                     return "this name is declared nowhere in the project";
-                }
-                if (kind == DefKind::Method && this.trait_method(d)) {
-                    return if (DeclarationNode::is_constant_function(this.ctx.declared.declaration_of(d))) {
-                        "a constant a trait declares or implements cannot be renamed on its own"
-                    } else { "a method a trait declares or implements cannot be renamed on its own" };
                 }
                 return "";
             }
@@ -123,28 +172,88 @@ type struct Renaming {
         }
     }
 
-    /// Whether method `d` is declared by a trait or implements one.
-    trait_method(&this, d: DefId) -> boolean {
-        const owner: DeclarationNode* = this.ctx.declared.declaration_of(this.ctx.defs.parent_of(d));
-        if (owner != null && DeclarationNode::trait_of(owner) != null) { return true; }
-        const decl: DeclarationNode* = this.ctx.declared.declaration_of(d);
-        if (decl == null || DeclarationNode::method_of(decl) == null) { return false; }
-        const m_decl: DeclarationNode* = decl;
-        const m: MethodDecl* = DeclarationNode::method_of(m_decl);
-        return m.func != null && Analysis::of(this.ctx).trait_implemented_by(m.func).is_valid();
+    /// Whether a module's name is at the position; then what to rename is worked out.
+    names_module(mut &this, docs: &docs::Docs, projects: mut &session::Projects, asked: &Asked) -> boolean {
+        const named: ModuleAt = match (ModuleAt::at(this.ctx, asked.module_idx, asked.cursor.line, asked.cursor.col)) {
+            Option::Some(named) => { named }
+            Option::None        => { return false; }
+        };
+        this.at = named.span;
+        mut renamed: RenamedModule = RenamedModule::of(this.ctx, named.path.as_str());
+        this.old = renamed.name.clone();
+        const written: str::Str = str::Str::new(this.ctx.source_text(named.span));
+        if (Spelling::of(written, this.old.as_str()).is_none()) {
+            this.refusal = f"this is another name for `{named.path.as_str()}`; rename `{this.old.as_str()}` where it is declared";
+            return true;
+        }
+        match (renamed.refusal()) {
+            Option::Some(why) => { this.refusal = why; return true; }
+            Option::None      => { }
+        }
+        for (file in renamed.files(projects.folder_of(conv::UriPath::uri_to_fs_path(asked.uri).as_str())).iterate_references()) {
+            const source: Source* = this.source(docs, String::with_null(file.as_str()).into_raw());
+            if (source == null) { continue; }
+            for (site in renamed.sites_in(source.path.as_str(), source.text.as_str()).iter()) {
+                if (!this.has_site(site.span)) { this.sites.push(site); }
+            }
+        }
+        this.refusal = renamed.refusal_of_start().unwrap_or(String::new());
+        this.module = Option::Some(renamed);
+        return true;
+    }
+
+    /// Whether `target` is renamed with the target.
+    renames(&this, target: &Target) -> boolean {
+        return match (&this.member) {
+            Option::Some(member) => { member.includes(this.ctx, target) }
+            Option::None         => { Analysis::of(this.ctx).are_one(target, &this.target) }
+        };
+    }
+
+    /// Refuse a trait's member where the trait or an implementation is
+    /// written where the rename does not reach.
+    check_member(mut &this, member: &TraitMember) -> void {
+        const name: string = this.ctx.resolve_str(member.name);
+        const trait_name: string = this.ctx.intern_table.shown(this.ctx.defs.leaf_of(member.declared_by));
+        const home: i64 = this.ctx.module_graph.find_module_by_path(str::Str::new(this.ctx.defs.span_of(member.declared_by).file));
+        if (home < 0 || this.ctx.module_graph.modules[home].origin != ModuleOrigin::Local) {
+            this.refusal = f"`{name}` is declared by the trait `{trait_name}`, outside the project, and every type that implements the trait gives it that name";
+            return;
+        }
+        for (definition in member.definitions(this.ctx).iter()) {
+            const declared: DeclarationNode* = this.ctx.declared.declaration_of(definition);
+            if (declared == null || !declared.name_span.has_location()) { continue; }
+            if (!this.is_reached(declared.name_span)) {
+                this.refusal = f"the `{name}` that implements the trait `{trait_name}` at {declared.name_span.file}:{declared.name_span.start_line} is made by a macro, and its name is not written there";
+                return;
+            }
+        }
+    }
+
+    /// Whether a site is written at `span`.
+    is_reached(&this, span: SourceSpan) -> boolean {
+        return this.sites.any((site: &Site) -> boolean {
+            return site.span.start_line == span.start_line && site.span.end_col == span.end_col && site.span.file.eq(span.file);
+        });
     }
 
     /// Every use of the target, every one in a module of the project, and
     /// the name its declaration writes.
     collect(mut &this, docs: &docs::Docs) -> void {
+        this.member = TraitMember::of(this.ctx, &this.target);
         mut found: [Site] = [];
         mut decl: SourceSpan = SourceSpan::none();
         const n: u32 = this.ctx.module_graph.module_count();
         for (mut m: u32 = 0; m < n; m++) {
             const all: [Use] = Uses::in_module(this.ctx, m as i64);
             for (mut i: i64 = 0; i < all.length(); i++) {
-                if (!Analysis::of(this.ctx).are_one(&all[i].target, &this.target)) { continue; }
+                if (!this.renames(&all[i].target)) { continue; }
                 if (this.ctx.module_graph.modules[m as i64].origin != ModuleOrigin::Local) {
+                    match (&this.member) {
+                        Option::Some(member) => { this.check_member(&member); }
+                        Option::None         => { }
+                    }
+                    if (this.refused()) { return; }
                     this.refusal = String::from_string(
                         "this is declared outside the project (the standard library, a dependency or a vendored module)");
                     return;
@@ -153,7 +262,7 @@ type struct Renaming {
                     decl = all[i].span;
                     this.home = m as i64;
                 }
-                if (Renaming::is_shared(&all, i)) {
+                if (this.is_shared(&all, i)) {
                     this.refusal = f"line {all[i].span.start_line} of {all[i].span.file} names this together with others of its name, which keep it: rename each where it is declared, and name both there";
                     return;
                 }
@@ -180,16 +289,20 @@ type struct Renaming {
             if (s.start_line == 0 || this.has_site(s)) { continue; }
             this.sites.push(Site { span: s, module: found[i].module });
         }
+        match (&this.member) {
+            Option::Some(member) => { this.check_member(&member); }
+            Option::None         => { }
+        }
     }
 
     /// Whether the text of the use `at` of `all`, those of a module, names
     /// another definition too: an import's entry names each function or macro
     /// of its name.
-    static is_shared(all: &[Use], at: i64) -> boolean {
+    is_shared(&this, all: &[Use], at: i64) -> boolean {
         const span: SourceSpan = all[at].span;
         for (mut i: i64 = 0; i < all.length(); i++) {
             if (i == at || all[i].span.start_line != span.start_line || all[i].span.start_col != span.start_col) { continue; }
-            if (all[i].target.def_id().is_valid() && all[at].target.def_id().is_valid() && !all[i].target.same(&all[at].target)) { return true; }
+            if (all[i].target.def_id().is_valid() && all[at].target.def_id().is_valid() && !this.renames(&all[i].target)) { return true; }
         }
         return false;
     }
@@ -261,7 +374,7 @@ type struct Renaming {
     /// Refuse `new_name` when it is no identifier, is a keyword, or the
     /// compiler already answers it where the rename reaches; or when a file
     /// to rewrite has changed since the analysis read it.
-    check(mut &this, docs: &docs::Docs, new_name: str::Str) -> void {
+    check(mut &this, docs: &docs::Docs, new_name: str::Str, moves_files: boolean) -> void {
         if (!Renaming::is_identifier(new_name)) {
             this.refusal = f"`{new_name}` is not an identifier";
             return;
@@ -283,6 +396,13 @@ type struct Renaming {
             }
         }
         if (new_name == this.old.as_str()) { return; }
+        match (this.module.as_mutable_reference()) {
+            Option::Some(renamed) => {
+                this.refusal = renamed.check(new_name, &this.sites, moves_files).unwrap_or(String::new());
+                return;
+            }
+            Option::None         => { }
+        }
         const name: SymbolStr = this.ctx.intern_table.intern(raw);
         const clash: SourceSpan = this.collision(name);
         if (clash.start_line != 0) {
@@ -295,6 +415,10 @@ type struct Renaming {
     /// lookup that finds it, at every place the target is written, and a
     /// declaration of a module of its module's exports.
     collision(&this, name: SymbolStr) -> SourceSpan {
+        match (&this.member) {
+            Option::Some(member) => { return this.implementation_collision(&member, name); }
+            Option::None         => { }
+        }
         match (&this.target) {
             Target::Field(owner, _) => { return this.member_collision(owner, name); }
             Target::Variant(owner, _) => { return this.member_collision(owner, name); }
@@ -313,6 +437,22 @@ type struct Renaming {
             Target::TypeParam(_) => { return this.scope_collision(name, true); }
             _ => { return this.scope_collision(name, false); }
         }
+    }
+
+    /// Where a type that implements the trait's `member`, or the trait, already
+    /// has a member `name`, or `none()`.
+    implementation_collision(&this, member: &TraitMember, name: SymbolStr) -> SourceSpan {
+        for (definition in member.definitions(this.ctx).iter()) {
+            const entry: OverloadId = this.ctx.decl_index.entry_of_def(definition);
+            if (!entry.is_valid()) { continue; }
+            const owner: FamilyOwner = this.ctx.decl_index.entry_owner(entry);
+            const is_of_it: boolean = match (owner) {
+                FamilyOwner::Type(ty)                          => { Analysis::field_type(this.ctx, ty, name).is_valid() }
+                FamilyOwner::Def(d) | FamilyOwner::Template(d) => { this.member_collision(d, name).has_location() }
+            };
+            if (is_of_it || this.ctx.decl_index.lookup_family_entries(owner, name).length() > 0) { return this.ctx.declared.declaration_of(definition).name_span; }
+        }
+        return SourceSpan::none();
     }
 
     /// The first site where the scope's lookup answers `name`: the type
@@ -395,6 +535,8 @@ type struct Renaming {
     /// site, one list per file.
     edit_json(&this, docs: &docs::Docs, new_name: str::Str) -> value::Value {
         mut changes: value::Object = value::Object::new();
+        // The same in the order they are carried out, which files that move need.
+        mut ordered: Array<value::Value> = Array::<value::Value>::new();
         mut done: [i64] = [];
         for (mut i: i64 = 0; i < this.sites.length(); i++) {
             if (Renaming::listed(&done, i)) { continue; }
@@ -405,14 +547,38 @@ type struct Renaming {
                 done.push(j);
                 mut e: value::Object = value::Object::new();
                 e.put("range", docs.range_of_span(this.sites[j].span).to_json());
-                e.put("newText", value::Value::from(new_name));
+                e.put("newText", value::Value::String(this.sites[j].spelling.spell(new_name)));
                 edits.push(value::Value::Object(e));
             }
-            changes.insert(conv::UriPath::uri_string_from_fs_path(file), value::Value::Array(edits));
+            const uri: String = conv::UriPath::uri_string_from_fs_path(file);
+            if (this.moves_files()) {
+                mut document: value::Object = value::Object::new();
+                document.put("uri", value::Value::String(uri));
+                document.put("version", value::Value::Null);
+                mut change: value::Object = value::Object::new();
+                change.put("textDocument", value::Value::Object(document));
+                change.put("edits", value::Value::Array(edits));
+                ordered.push(value::Value::Object(change));
+            } else { changes.insert(uri, value::Value::Array(edits)); }
         }
         mut out: value::Object = value::Object::new();
+        match (&this.module) {
+            Option::Some(renamed) if (this.moves_files()) => {
+                for (move_ in renamed.moves.iterate_references()) { ordered.push(move_.to_json()); }
+                out.put("documentChanges", value::Value::Array(ordered));
+                return value::Value::Object(out);
+            }
+            _ => { }
+        }
         out.put("changes", value::Value::Object(changes));
         return value::Value::Object(out);
+    }
+
+    private moves_files(&this) -> boolean {
+        return match (&this.module) {
+            Option::Some(renamed) => { !renamed.moves.is_empty() }
+            Option::None         => { false }
+        };
     }
 
     static listed(done: &[i64], i: i64) -> boolean {

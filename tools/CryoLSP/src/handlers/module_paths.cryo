@@ -1,0 +1,388 @@
+///! Module paths as they are written: every `A::B` of a file, name by name,
+///! with the module each name stands for.
+///!
+///! The tree keeps a path as one text, and holds no file that the analysis did
+///! not read, so the paths are found among the file's tokens: in its
+///! `namespace`, `import`, `export` and `module` lines, in its code, and in the
+///! code an f-string holds.
+///!
+///! A path need not begin with a module's first name: `Shapes::area` names
+///! something in `Drawing::Shapes`.  Which module a path reaches is the
+///! compiler's answer; its names are then matched from the last one back.
+namespace lsp::handlers::module_paths;
+
+import std::core::option::{ Option };
+import std::core::str::{ Str };
+import std::collections::string::{ String };
+import std::collections::array::{ Array };
+
+import compiler::diag::{ DiagnosticSink, SourceSpan };
+import compiler::lex::{ Lexer, SourceLocation, Token, TokenType };
+import compiler::modules::{ ModuleGraph, ModuleInfo, ModuleLoader, ModulePath };
+import compiler::names::{ SymbolStr };
+import compiler::typeck::{ CompilationContext };
+
+import lsp::handlers::names::{ Names, Place };
+
+
+/// Where a path is written, which decides how it is read.
+type enum PathLine with [Eq] {
+    /// `namespace A::B;`
+    Namespace;
+    /// `import A::B;` or `export A::B;`, and the names in its braces.
+    Import;
+    /// `module b;`, which names a file beside the one it is in.
+    Module;
+    Code;
+}
+
+
+/// How a name is written where a module's name stands: a file, and what
+/// names it by its file, may write `TreeNode` as `treenode` or `tree_node`, and a
+/// `module` line may write `tree_node` as `TreeNode`.
+type enum Spelling with [Eq] {
+    AsDeclared;
+    SnakeCase;
+    LowerCase;
+    Capitals;
+}
+
+implement enum Spelling {
+    /// How `written` spells `name`, or nothing where it is another name.
+    static of(written: Str, name: Str) -> Option<Spelling> {
+        for (spelling in [Spelling::AsDeclared, Spelling::SnakeCase, Spelling::LowerCase, Spelling::Capitals]) {
+            if (spelling.spell(name).as_str() == written) { return Option::Some(spelling); }
+        }
+        return Option::None;
+    }
+
+    spell(&this, name: Str) -> String {
+        return match (&this) {
+            Spelling::AsDeclared => { String::from_str(name) }
+            Spelling::SnakeCase  => { ModuleLoader::to_snake_case(String::with_null(name).into_raw()) }
+            Spelling::LowerCase  => { name.to_ascii_lowercase() }
+            Spelling::Capitals   => {
+                mut text: String = String::new();
+                for (word in name.split(Str::new("_"))) {
+                    if (word.is_empty()) { continue; }
+                    text.append(word.byte_substring(0, 1).to_ascii_uppercase().as_str());
+                    text.append(word.byte_substring(1, word.length()));
+                }
+                text
+            }
+        };
+    }
+}
+
+
+/// One name of a written path.
+type struct WrittenName with [Clone] {
+    text:   string;
+    line:   u32;
+    column: u32;
+
+    span(&this, file: string) -> SourceSpan {
+        return SourceSpan::new(file, this.line, this.column, this.line, this.column + this.text.length() as u32);
+    }
+}
+
+
+/// A path as it is written.  One in an import's braces begins with the names
+/// before the braces, which are of the path that holds them: `own` counts them.
+type struct WrittenPath {
+    names: [WrittenName];
+    own:   i64;
+    on:    PathLine;
+    /// The name an import gives what the path names, or "".
+    alias: string;
+
+    text(&this, count: i64) -> String {
+        mut text: String = String::new();
+        for (mut i: i64 = 0; i < count; i++) {
+            if (i > 0) { text.append(Str::new("::")); }
+            text.append(Str::new(this.names[i].text));
+        }
+        return text;
+    }
+}
+
+
+/// Finds the paths of one file's text.
+type struct PathReader {
+    found: [WrittenPath];
+
+    /// Every path written in `text`.
+    static paths_in(text: Str) -> [WrittenPath] {
+        mut reader: PathReader = PathReader { found: [] };
+        reader.read(text, 1, 1);
+        return reader.found;
+    }
+
+    /// Read `text`, which begins at `line` and `column` of its file.
+    private read(mut &this, text: Str, line: u32, column: u32) -> void {
+        mut unheard: DiagnosticSink = DiagnosticSink::new();
+        mut lexer: Lexer = Lexer::new("<paths>", String::with_null(text).into_raw(), &unheard);
+        lexer.seed_location(line as int, column as int);
+        const tokens: [Token] = lexer.lex_for_parsing();
+        mut on: PathLine = PathLine::Code;
+        mut at: i64 = 0;
+        while (at < tokens.length()) {
+            match (tokens[at].kind) {
+                TokenType::KwNamespace                     => { on = PathLine::Namespace; }
+                TokenType::KwImport | TokenType::KwExport  => { on = PathLine::Import; }
+                TokenType::KwModule                        => { on = PathLine::Module; }
+                TokenType::Semicolon if (on != PathLine::Module || !PathReader::in_group(&tokens, at)) => { on = PathLine::Code; }
+                TokenType::RBrace if (on == PathLine::Module) => { on = PathLine::Code; }
+                TokenType::FStringLiteral                  => { this.read_holes(&tokens[at]); }
+                _ if (PathReader::starts_path(&tokens, at, on)) => {
+                    at = this.path_from(&tokens, at, on, &[]);
+                    continue;
+                }
+                _ => { }
+            }
+            at += 1;
+        }
+    }
+
+    /// Whether the token at `at` is inside the braces of `module { a; b; }`.
+    private static in_group(tokens: &[Token], at: i64) -> boolean {
+        for (mut i: i64 = at - 1; i >= 0; i--) {
+            if (tokens[i].kind == TokenType::LBrace) { return true; }
+            if (tokens[i].kind == TokenType::KwModule) { return false; }
+        }
+        return false;
+    }
+
+    private static is_name(token: &Token) -> boolean { return token.kind == TokenType::Identifier || token.kind.is_keyword(); }
+
+    /// Whether a path starts at `at`.  Code has one only where `::` follows.
+    private static starts_path(tokens: &[Token], at: i64, on: PathLine) -> boolean {
+        if (!PathReader::is_name(&tokens[at])) { return false; }
+        if (at > 0 && (tokens[at - 1].kind == TokenType::ColonColon || tokens[at - 1].kind == TokenType::Period)) { return false; }
+        if (on == PathLine::Code) { return at + 1 < tokens.length() && tokens[at + 1].kind == TokenType::ColonColon; }
+        return tokens[at].kind == TokenType::Identifier || tokens[at + 1].kind == TokenType::ColonColon || tokens[at + 1].kind == TokenType::Semicolon;
+    }
+
+    /// Keep the path that starts at `from`, after the names `before` that stand before
+    /// an import's braces; where the tokens go on after it.
+    private path_from(mut &this, tokens: &[Token], from: i64, on: PathLine, before: &[WrittenName]) -> i64 {
+        mut path: WrittenPath = WrittenPath { names: before.clone(), own: before.length(), on: on, alias: "" };
+        mut at: i64 = from;
+        loop {
+            const token: Token = tokens[at];
+            path.names.push(WrittenName { text: token.lexeme, line: token.line as u32, column: token.column as u32 });
+            at += 1;
+            if (at + 1 >= tokens.length() || tokens[at].kind != TokenType::ColonColon || !PathReader::is_name(&tokens[at + 1])) { break; }
+            at += 1;
+        }
+        if (tokens[at].kind == TokenType::KwAs && on == PathLine::Import && at + 1 < tokens.length()) {
+            path.alias = tokens[at + 1].lexeme;
+            at += 2;
+        }
+        const has_braces: boolean = on == PathLine::Import && before.is_empty() && at + 1 < tokens.length()
+            && tokens[at].kind == TokenType::ColonColon && tokens[at + 1].kind == TokenType::LBrace;
+        const names: [WrittenName] = path.names.clone();
+        this.found.push(path);
+        if (!has_braces) { return at; }
+        at += 2;
+        while (at < tokens.length() && tokens[at].kind != TokenType::RBrace && tokens[at].kind != TokenType::Semicolon) {
+            at = if (PathReader::is_name(&tokens[at])) { this.path_from(tokens, at, on, &names) } else { at + 1 };
+        }
+        return at;
+    }
+
+    /// Read the code in the braces of an f-string.
+    private read_holes(mut &this, literal: &Token) -> void {
+        const text: Str = Str::new(literal.lexeme);
+        const length: i64 = text.length();
+        mut place: SourceLocation = SourceLocation::new("<paths>", literal.line, literal.column + 2);
+        mut opened: Option<(i64, u32, u32)> = Option::None;
+        mut depth: i64 = 0;
+        mut at: i64 = 0;
+        while (at < length) {
+            const c: char = literal.lexeme[at];
+            mut next: i64 = at + 1;
+            if (depth == 0 && at + 1 < length && (c == '\\' || ((c == '{' || c == '}') && literal.lexeme[at + 1] == c))) {
+                next = at + 2;
+            } else if (depth > 0 && (c == '"' || c == '\'')) {
+                next = Lexer::end_of_literal(literal.lexeme, at, length);
+            } else if (c == '{') {
+                depth += 1;
+                if (depth == 1) { opened = Option::Some((at + 1, place.line as u32, place.column as u32 + 1)); }
+            } else if (c == '}' && depth > 0) {
+                depth -= 1;
+                match (opened) {
+                    Option::Some(hole) if (depth == 0) => { this.read(text.byte_substring(hole.0, at), hole.1, hole.2); }
+                    _                                  => { }
+                }
+            }
+            while (at < next) {
+                if (literal.lexeme[at] == '\n') { place.newline(); } else { place.increment_char(literal.lexeme[at]); }
+                at += 1;
+            }
+        }
+    }
+}
+
+
+/// Names of a written path, `names[from..to]`, that stand for the last names of
+/// `whole`, a module's path in full.
+type struct ReachedModule {
+    whole: String;
+    to:    i64;
+    /// The first name is one the file gave the module itself (`import A::B as C;`).
+    by_alias: boolean;
+
+    /// How many names of `whole` are written up to and with name `at` of the path; 0
+    /// or fewer where it stands for none.
+    depth_of(&this, at: i64) -> i64 {
+        return this.whole.as_str().split(Str::new("::")).collect::<Array<Str>>().length() - (this.to - at) + 1;
+    }
+}
+
+
+/// The modules that the paths of one file reach.
+type struct FileModules {
+    ctx:    mut CompilationContext*;
+    file:   string;
+    /// The file's index in the module graph, or -1 for one that the analysis did not read.
+    index:  i64;
+    paths:  [WrittenPath];
+
+    static of(ctx: mut CompilationContext*, file: string, text: Str) -> FileModules {
+        return FileModules {
+            ctx: ctx, file: file, index: ctx.module_graph.find_module_by_path(Str::new(file)), paths: PathReader::paths_in(text),
+        };
+    }
+
+    /// The module that the names of `path` lead to, with as many of them as do.
+    reached(&this, path: &WrittenPath) -> Option<ReachedModule> {
+        return if (this.index < 0) { this.reached_unread(path) } else { this.reached_read(path) };
+    }
+
+    private reached_read(&this, path: &WrittenPath) -> Option<ReachedModule> {
+        const graph: ModuleGraph* = this.ctx.module_graph;
+        const writer: ModulePath = graph.get_module(this.index).path();
+        const first: WrittenName = path.names[path.own];
+        match (path.on) {
+            PathLine::Namespace => {
+                return Option::Some(ReachedModule { whole: path.text(path.names.length()), to: path.names.length(), by_alias: false });
+            }
+            PathLine::Module => { return this.module_reached(graph.submodule_written_at(writer, first.line, first.column), path.names.length(), false); }
+            PathLine::Import => {
+                for (mut count: i64 = path.names.length(); count > path.own; count--) {
+                    const written: SymbolStr = this.ctx.intern_table.intern(path.text(count).as_str());
+                    const found: ModulePath = graph.module_of_written_path(written, Str::new(this.file), &graph.package_roots, this.ctx.intern_table);
+                    if (found.is_valid()) { return this.module_reached(found, count, false); }
+                }
+                return Option::None;
+            }
+            PathLine::Code => { }
+        }
+        const names: Names = Names::in_module(this.ctx, this.index, first.line, first.column);
+        const head: Place = names.head_place(Str::new(first.text));
+        match (head) {
+            Place::Type(_) => { return Option::None; }
+            _              => { }
+        }
+        const by_alias: boolean = match (head) {
+            Place::Module(m) => {
+                const alias: SymbolStr = graph.import_alias_of(writer, m);
+                !alias.is_empty() && this.ctx.resolve_str(alias) == first.text
+            }
+            _                => { false }
+        };
+        for (mut count: i64 = path.names.length(); count > 0; count--) {
+            const text: String = path.text(count);
+            match (names.place_of_path(text.as_str())) {
+                Place::Module(m) => { return this.module_reached(m, count, by_alias); }
+                _                => { }
+            }
+            const seen: ModulePath = graph.modules_written_as(text.as_str(), writer, ModulePath::none(), this.ctx.intern_table).found;
+            if (seen.is_valid()) { return this.module_reached(seen, count, by_alias); }
+        }
+        return Option::None;
+    }
+
+    private module_reached(&this, m: ModulePath, count: i64, by_alias: boolean) -> Option<ReachedModule> {
+        if (!m.is_valid()) { return Option::None; }
+        return Option::Some(ReachedModule { whole: String::from(this.ctx.intern_table.shown(m.decl_name())), to: count, by_alias: by_alias });
+    }
+
+    /// In a file that the analysis did not read, a path is read by the lines at its top:
+    /// one in code begins with a module that it imports or that is under its own.
+    private reached_unread(&this, path: &WrittenPath) -> Option<ReachedModule> {
+        const count: i64 = path.names.length();
+        const text: String = path.text(count);
+        const head: Str = Str::new(path.names[0].text);
+        match (path.on) {
+            PathLine::Namespace | PathLine::Import => { return Option::Some(ReachedModule { whole: text, to: count, by_alias: false }); }
+            PathLine::Module => { return Option::Some(ReachedModule { whole: f"{this.own_namespace().as_str()}::{text}", to: count, by_alias: false }); }
+            PathLine::Code => { }
+        }
+        for (line in this.paths.iterate_references()) {
+            if (line.on != PathLine::Import) { continue; }
+            const is_alias: boolean = line.alias != "";
+            const bound: Str = Str::new(if (is_alias) { line.alias } else { line.names[line.names.length() - 1].text });
+            if (bound != head) { continue; }
+            const imported: String = line.text(line.names.length());
+            return Option::Some(ReachedModule { whole: f"{imported.as_str()}{text.as_str().byte_substring(head.length(), text.length())}", to: count, by_alias: is_alias });
+        }
+        return Option::Some(ReachedModule { whole: text, to: count, by_alias: false });
+    }
+
+    /// The namespace the file declares, or an empty text.
+    private own_namespace(&this) -> String {
+        for (line in this.paths.iterate_references()) {
+            if (line.on == PathLine::Namespace) { return line.text(line.names.length()); }
+        }
+        return String::new();
+    }
+}
+
+
+/// The module that a name of a path at a position stands for.
+type struct ModuleAt {
+    /// The module's path in full; more modules may lie below it, and there may be no
+    /// file for it.
+    path: String;
+    span: SourceSpan;
+
+    /// The module's name at `line` and `column` of the module at `index`, compiler
+    /// coordinates; nothing where no name of a module's path stands there.
+    static at(ctx: mut CompilationContext*, index: i64, line: u32, column: u32) -> Option<ModuleAt> {
+        if (ctx == null || index < 0 || line == 0) { return Option::None; }
+        const file: string = ctx.module_graph.modules[index].file_path;
+        const text: Str = Str::new(ctx.file_text(file));
+        if (!ModuleAt::may_hold_path(text, line)) { return Option::None; }
+        const modules: FileModules = FileModules::of(ctx, file, text);
+        for (path in modules.paths.iterate_references()) {
+            for (mut i: i64 = path.own; i < path.names.length(); i++) {
+                const name: WrittenName = path.names[i];
+                if (name.line != line || column < name.column || column > name.column + name.text.length() as u32) { continue; }
+                const reached: ReachedModule = modules.reached(path)?;
+                const depth: i64 = reached.depth_of(i);
+                if (i >= reached.to || depth <= 0) { return Option::None; }
+                const whole: [Str] = reached.whole.as_str().split(Str::new("::")).collect();
+                mut named: String = String::new();
+                for (mut k: i64 = 0; k < depth; k++) {
+                    if (k > 0) { named.append(Str::new("::")); }
+                    named.append(whole[k]);
+                }
+                return Option::Some(ModuleAt { path: named, span: name.span(file) });
+            }
+        }
+        return Option::None;
+    }
+
+    /// Whether line `line` of `text` may write a path: it holds `::`, or a lone name as
+    /// `import a;` and a line of `module { a; }` do.
+    private static may_hold_path(text: Str, line: u32) -> boolean {
+        mut number: u32 = 1;
+        for (written in text.split(Str::new("\n"))) {
+            if (number == line) { return written.contains("::") || written.trim().split(Str::new(" ")).count() <= 3 && written.contains(";"); }
+            number += 1;
+        }
+        return false;
+    }
+}
