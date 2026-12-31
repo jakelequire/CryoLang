@@ -52,6 +52,7 @@ import std::sys;
 /// import.
 public type struct NativeHeap {
     /// A handle to the process's mmap-backed heap. Holds no state.
+    ![pure]
     public static new() -> NativeHeap {
         return NativeHeap { };
     }
@@ -201,8 +202,8 @@ private function unlock() -> void {
 /// inside the heap (panic's formatting could allocate and re-enter). The
 /// explicit flush matters: `abort` does not flush stdio, and an unflushed
 /// diagnostic is indistinguishable from a mystery SIGABRT.
-private function die(msg: u8*) -> void {
-    libc::printf("native_heap: %s\n", msg);
+private function die(message: u8*) -> void {
+    libc::printf("native_heap: %s\n", message);
     libc::fflush(null);
     libc::abort();
 }
@@ -238,8 +239,8 @@ private function os_map_aligned(size: u64) -> mut u8* {
 }
 
 ![target(unix)]
-private function os_unmap(ptr: mut void*, size: u64) -> void {
-    sys::munmap(ptr, size);
+private function os_unmap(pointer: mut void*, size: u64) -> void {
+    sys::munmap(pointer, size);
 }
 
 ![target(windows)]
@@ -267,9 +268,9 @@ private function os_map_aligned(size: u64) -> mut u8* {
 }
 
 ![target(windows)]
-private function os_unmap(ptr: mut void*, size: u64) -> void {
+private function os_unmap(pointer: mut void*, size: u64) -> void {
     // MEM_RELEASE frees the whole reservation; dwSize must be 0.
-    syscall::VirtualFree(ptr, 0, syscall::MEM_RELEASE);
+    syscall::VirtualFree(pointer, 0, syscall::MEM_RELEASE);
 }
 
 // Size classes
@@ -279,6 +280,7 @@ private function os_unmap(ptr: mut void*, size: u64) -> void {
 /// Classes 8..39: for each doubling (P = 128 << d, d in 0..7), four
 /// quarter-step classes P + q*(P/4) for q in 1..4 — bounded ~25% internal
 /// fragmentation with a compact class table.
+![pure]
 private function class_index(size: u64) -> i64 {
     if (size <= 128) {
         const rs: u64 = (size + GRAN - 1) & ~(GRAN - 1);
@@ -298,12 +300,13 @@ private function class_index(size: u64) -> i64 {
 }
 
 /// The block size a class serves (inverse of `class_index`).
-private function class_size(idx: i64) -> u64 {
-    if (idx < 8) {
-        return ((idx + 1) as u64) * GRAN;
+![pure]
+private function class_size(index: i64) -> u64 {
+    if (index < 8) {
+        return ((index + 1) as u64) * GRAN;
     }
-    const d: i64 = (idx - 8) / 4;
-    const q: u64 = (((idx - 8) % 4) as u64) + 1;
+    const d: i64 = (index - 8) / 4;
+    const q: u64 = (((index - 8) % 4) as u64) + 1;
     mut p: u64 = 128;
     for (mut i: i64 = 0; i < d; i++) {
         p = p * 2;
@@ -325,15 +328,15 @@ private function class_heads() -> mut (mut SegmentHeader*)* {
     return g_heads;
 }
 
-/// Map and initialize a fresh small segment for `idx`, linked at the front
+/// Map and initialize a fresh small segment for `index`, linked at the front
 /// of its class list. Returns null on OOM.
-private function new_segment(idx: i64) -> mut SegmentHeader* {
+private function new_segment(index: i64) -> mut SegmentHeader* {
     const base: mut u8* = os_map_aligned(SEGMENT_SIZE);
     if (base == null) { return null; }
     const seg: mut SegmentHeader* = base as mut SegmentHeader*;
     seg.magic = MAGIC_SMALL;
-    seg.class_idx = idx;
-    seg.block_size = class_size(idx);
+    seg.class_idx = index;
+    seg.block_size = class_size(index);
     seg.map_size = SEGMENT_SIZE;
     seg.payload_off = DATA_OFF;
     seg.used = 0;
@@ -341,15 +344,16 @@ private function new_segment(idx: i64) -> mut SegmentHeader* {
     seg.free_head = null;
     seg.prev = null;
     const hs: mut (mut SegmentHeader*)* = class_heads();
-    const old: mut SegmentHeader* = hs[idx];
+    const old: mut SegmentHeader* = hs[index];
     seg.next = old;
     if (old != null) { old.prev = seg; }
-    hs[idx] = seg;
+    hs[index] = seg;
     return seg;
 }
 
 /// Take one block from `seg` (free list first, then the bump frontier).
 /// Returns null when the segment is full.
+![pure]
 private function take_block(seg: mut SegmentHeader*) -> mut void* {
     if (seg.free_head != null) {
         const block: mut u8* = seg.free_head;
@@ -378,19 +382,20 @@ private function unlink_segment(seg: SegmentHeader*) -> void {
     }
 }
 
-/// Round `n` up to whole pages.
-private function page_round(n: u64) -> u64 {
-    return (n + PAGE - 1) & ~(PAGE - 1);
+/// Round `size` up to whole pages.
+![pure]
+private function page_round(size: u64) -> u64 {
+    return (size + PAGE - 1) & ~(PAGE - 1);
 }
 
 // Public surface (consumed by alloc::allocator's native_alloc backend arms
 // and by the stdlib test suite)
 
-/// Allocate `size` bytes aligned to `align` (a non-zero power of two).
+/// Allocate `size` bytes aligned to `alignment` (a non-zero power of two).
 /// Returns null on OOM or when `size` is 0.
-internal function allocate(size: u64, align: u64) -> mut void* {
+internal function allocate(size: u64, alignment: u64) -> mut void* {
     if (size == 0) { return null; }
-    if (align <= GRAN && size <= SMALL_MAX) {
+    if (alignment <= GRAN && size <= SMALL_MAX) {
         const idx: i64 = class_index(size);
         lock();
         // First-fit walk of the class list. A hit that isn't already the
@@ -422,20 +427,20 @@ internal function allocate(size: u64, align: u64) -> mut void* {
         unlock();
         return block;
     }
-    return large_alloc(size, align);
+    return large_alloc(size, alignment);
 }
 
 /// Dedicated aligned mapping for a large or over-aligned request.
-private function large_alloc(size: u64, align: u64) -> mut void* {
-    if (align >= SEGMENT_SIZE) {
-        // The payload sits `max(page, align)` past the header; at
-        // `align >= SEGMENT_SIZE` the mask in `owning_segment` would land
+private function large_alloc(size: u64, alignment: u64) -> mut void* {
+    if (alignment >= SEGMENT_SIZE) {
+        // The payload sits `max(page, alignment)` past the header; at
+        // `alignment >= SEGMENT_SIZE` the mask in `owning_segment` would land
         // on the boundary AT the payload instead of our header. No real
         // type is 4-MiB-aligned; treat it as a caller bug.
         die("unsupported alignment (>= segment size)" as u8*);
     }
     mut off: u64 = DATA_OFF;
-    if (align > off) { off = align; }
+    if (alignment > off) { off = alignment; }
     const map_size: u64 = page_round(off + size);
     const base: mut u8* = os_map_aligned(map_size);
     if (base == null) { return null; }
@@ -453,28 +458,28 @@ private function large_alloc(size: u64, align: u64) -> mut void* {
     return ((base as u64) + off) as mut void*;
 }
 
-/// Recover the segment header owning `ptr`, aborting on a foreign pointer.
-private function owning_segment(ptr: void*, who: u8*) -> mut SegmentHeader* {
-    const seg: mut SegmentHeader* = ((ptr as u64) & ~(SEGMENT_SIZE - 1)) as mut SegmentHeader*;
+/// Recover the segment header owning `pointer`, aborting on a foreign pointer.
+private function owning_segment(pointer: void*, who: u8*) -> mut SegmentHeader* {
+    const seg: mut SegmentHeader* = ((pointer as u64) & ~(SEGMENT_SIZE - 1)) as mut SegmentHeader*;
     if (seg.magic != MAGIC_SMALL && seg.magic != MAGIC_LARGE) {
         libc::printf("native_heap: %s: foreign or corrupt pointer %p\n",
-                           who, ptr);
+                           who, pointer);
         libc::fflush(null);
         libc::abort();
     }
     return seg;
 }
 
-/// Return `ptr` (from `allocate`) to the heap. Null is a no-op.
-internal function free(ptr: mut void*) -> void {
-    if (ptr == null) { return; }
-    const seg: mut SegmentHeader* = owning_segment(ptr, "free" as u8*);
+/// Return `pointer` (from `allocate`) to the heap. Null is a no-op.
+internal function free(pointer: mut void*) -> void {
+    if (pointer == null) { return; }
+    const seg: mut SegmentHeader* = owning_segment(pointer, "free" as u8*);
     if (seg.magic == MAGIC_LARGE) {
         os_unmap(seg, seg.map_size);
         return;
     }
     lock();
-    const block: mut u8* = ptr as mut u8*;
+    const block: mut u8* = pointer as mut u8*;
     *(block as mut (mut u8*)*) = seg.free_head;
     seg.free_head = block;
     seg.used = seg.used - 1;
@@ -490,28 +495,28 @@ internal function free(ptr: mut void*) -> void {
     unlock();
 }
 
-/// Resize `ptr` to `new_size`/`align`. Returns the (possibly moved) block,
-/// or null on OOM (in which case `ptr` remains valid). `old_size` is the
+/// Resize `pointer` to `new_size`/`alignment`. Returns the (possibly moved) block,
+/// or null on OOM (in which case `pointer` remains valid). `old_size` is the
 /// caller's bookkeeping of the live byte count; the copy is clamped to the
 /// block's actual capacity as a defense against stale bookkeeping.
-internal function realloc(ptr: mut void*, old_size: u64,
-                             new_size: u64, align: u64) -> mut void* {
-    if (ptr == null) { return allocate(new_size, align); }
+internal function realloc(pointer: mut void*, old_size: u64,
+                             new_size: u64, alignment: u64) -> mut void* {
+    if (pointer == null) { return allocate(new_size, alignment); }
     if (new_size == 0) { return null; }
-    const seg: SegmentHeader* = owning_segment(ptr, "realloc" as u8*);
+    const seg: SegmentHeader* = owning_segment(pointer, "realloc" as u8*);
     // In-place: the existing block already holds `new_size` at a
     // satisfiable alignment. (Small blocks are GRAN-aligned; a large
     // payload sits at `payload_off`, aligned to its original request.)
-    const off_ok: boolean = (((ptr as u64) & (align - 1)) == 0);
+    const off_ok: boolean = (((pointer as u64) & (alignment - 1)) == 0);
     if (new_size <= seg.block_size && off_ok) {
-        return ptr;
+        return pointer;
     }
-    const np: mut void* = allocate(new_size, align);
+    const np: mut void* = allocate(new_size, alignment);
     if (np == null) { return null; }
     mut copy: u64 = old_size;
     if (new_size < copy) { copy = new_size; }
     if (seg.block_size < copy) { copy = seg.block_size; }
-    libc::memcpy(np, ptr, copy);
-    free(ptr);
+    libc::memcpy(np, pointer, copy);
+    free(pointer);
     return np;
 }

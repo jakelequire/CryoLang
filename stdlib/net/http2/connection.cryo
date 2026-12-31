@@ -155,23 +155,23 @@ public type struct Http2Connection<S, C = HpackCodec> where C: HeaderCodec {
     private conn_send_window:      i64;
     private stream_send_window:    i64;
 
-    /// New client-side connection taking ownership of `conn`, coding its
+    /// New client-side connection taking ownership of `connection`, coding its
     /// header blocks with HPACK. Call `handshake_client` before issuing
     /// requests.
-    public static new_client(conn: BufferedStream<S>) -> Http2Connection<S> {
+    public static new_client(connection: BufferedStream<S>) -> Http2Connection<S> {
         return Http2Connection::<S>::new_client_with_codec(
-            conn, HpackCodec::new(LOCAL_HEADER_TABLE_SIZE as i64));
+            connection, HpackCodec::new(LOCAL_HEADER_TABLE_SIZE as i64));
     }
 
-    /// New client-side connection taking ownership of `conn`, coding its
+    /// New client-side connection taking ownership of `connection`, coding its
     /// header blocks with `codec`.
-    public static new_client_with_codec(conn: BufferedStream<S>, codec: C) -> Http2Connection<S, C> {
+    public static new_client_with_codec(connection: BufferedStream<S>, codec: C) -> Http2Connection<S, C> {
         // A server never accepts pushed streams, so its SETTINGS_ENABLE_PUSH
         // starts at 0 and a SETTINGS frame that sets it is refused.
         mut server_settings: Settings = Settings::defaults();
         server_settings.enable_push = 0;
         return Http2Connection::<S, C> {
-            conn:                  conn,
+            conn:                  connection,
             codec:                 codec,
             is_client:             true,
             next_stream_id:        1,
@@ -186,16 +186,16 @@ public type struct Http2Connection<S, C = HpackCodec> where C: HeaderCodec {
 
     /// New server-side connection over an accepted, already-buffered
     /// transport, coding its header blocks with HPACK.
-    public static new_server(conn: BufferedStream<S>) -> Http2Connection<S> {
+    public static new_server(connection: BufferedStream<S>) -> Http2Connection<S> {
         return Http2Connection::<S>::new_server_with_codec(
-            conn, HpackCodec::new(LOCAL_HEADER_TABLE_SIZE as i64));
+            connection, HpackCodec::new(LOCAL_HEADER_TABLE_SIZE as i64));
     }
 
     /// New server-side connection over an accepted, already-buffered
     /// transport, coding its header blocks with `codec`.
-    public static new_server_with_codec(conn: BufferedStream<S>, codec: C) -> Http2Connection<S, C> {
+    public static new_server_with_codec(connection: BufferedStream<S>, codec: C) -> Http2Connection<S, C> {
         return Http2Connection::<S, C> {
-            conn:                  conn,
+            conn:                  connection,
             codec:                 codec,
             is_client:             false,
             next_stream_id:        2,
@@ -527,14 +527,14 @@ public type struct Http2Connection<S, C = HpackCodec> where C: HeaderCodec {
     }
 
     /// Queue the WINDOW_UPDATEs that replenish our receive windows after
-    /// consuming `n` octets of DATA. Synchronous; the caller flushes.
-    private queue_ack_data(mut &this, stream_id: u32, n: i64) -> Result<(), IoError> {
-        if (n == 0) { return Result::Ok(()); }
+    /// consuming `count` octets of DATA. Synchronous; the caller flushes.
+    private queue_ack_data(mut &this, stream_id: u32, count: i64) -> Result<(), IoError> {
+        if (count == 0) { return Result::Ok(()); }
         // One 31-bit increment (reserved top bit clear) serves both the
         // connection's window and the stream's.
         mut increment: Array<u8> = Array::<u8>::with_capacity(4);
         mut payload: ByteWriter = ByteWriter::new(&increment);
-        payload.write_big_endian::<u32>((n as u32) & 0x7fffffff);
+        payload.write_big_endian::<u32>((count as u32) & 0x7fffffff);
         this.conn.queue_http2_frame(frame::FRAME_WINDOW_UPDATE, 0, 0,
                                  increment.as_slice())?;
         return this.conn.queue_http2_frame(frame::FRAME_WINDOW_UPDATE, 0, stream_id,
@@ -545,10 +545,10 @@ public type struct Http2Connection<S, C = HpackCodec> where C: HeaderCodec {
 
     /// Issue one request and read its response. `scheme` is "http" (h2c)
     /// or "https" (h2); `authority` becomes the `:authority` pseudo-
-    /// header. Consumes `req`.
-    public async request(mut &this, req: Request, scheme: Str, authority: Str) -> Result<Response, IoError>
+    /// header. Consumes `request`.
+    public async request(mut &this, request: Request, scheme: Str, authority: Str) -> Result<Response, IoError>
     where S: AsyncTransport {
-        mut request_local: Request = req;
+        mut request_local: Request = request;
         const sid: u32 = this.next_stream_id;
         this.next_stream_id = this.next_stream_id + 2;
         this.open_send_stream(sid);
@@ -597,9 +597,9 @@ public type struct Http2Connection<S, C = HpackCodec> where C: HeaderCodec {
         this.stream_send_window = this.remote_settings.initial_window_size as i64;
     }
 
-    /// Read frames until the response on `sid` completes, assembling its header
+    /// Read frames until the response on `stream_id` completes, assembling its header
     /// block and body.
-    private async read_response(mut &this, sid: u32) -> Result<Response, IoError>
+    private async read_response(mut &this, stream_id: u32) -> Result<Response, IoError>
     where S: AsyncTransport {
         mut block: Array<u8> = Array::<u8>::new();
         mut body: Array<u8> = Array::<u8>::new();
@@ -633,24 +633,24 @@ public type struct Http2Connection<S, C = HpackCodec> where C: HeaderCodec {
                 continue;
             }
 
-            if (fr.ftype == frame::FRAME_RST_STREAM && fr.stream_id == sid) {
+            if (fr.ftype == frame::FRAME_RST_STREAM && fr.stream_id == stream_id) {
                 mem::drop(fr);
                 return Result::Err(IoError::new(IoErrorKind::ConnectionReset, 0));
-            } else if (fr.ftype == frame::FRAME_HEADERS && fr.stream_id == sid) {
+            } else if (fr.ftype == frame::FRAME_HEADERS && fr.stream_id == stream_id) {
                 block.append(header_fragment(&fr));
                 if (fr.has_flag(frame::FLAG_END_HEADERS)) { headers_done = true; }
                 if (fr.has_flag(frame::FLAG_END_STREAM))  { stream_done = true; }
                 mem::drop(fr);
-            } else if (fr.ftype == frame::FRAME_CONTINUATION && fr.stream_id == sid) {
+            } else if (fr.ftype == frame::FRAME_CONTINUATION && fr.stream_id == stream_id) {
                 block.append(fr.payload.as_slice());
                 if (fr.has_flag(frame::FLAG_END_HEADERS)) { headers_done = true; }
                 mem::drop(fr);
-            } else if (fr.ftype == frame::FRAME_DATA && fr.stream_id == sid) {
+            } else if (fr.ftype == frame::FRAME_DATA && fr.stream_id == stream_id) {
                 body.append(data_fragment(&fr));
                 const consumed: i64 = fr.payload.length();
                 const end: boolean = fr.has_flag(frame::FLAG_END_STREAM);
                 mem::drop(fr);
-                this.queue_ack_data(sid, consumed)?;
+                this.queue_ack_data(stream_id, consumed)?;
                 (await this.conn.flush())?;
                 if (end) { stream_done = true; }
             } else {
@@ -816,13 +816,12 @@ public type struct Http2Connection<S, C = HpackCodec> where C: HeaderCodec {
         }
     }
 
-    /// Send a response on `sid`. Consumes `resp`.
-    public async send_response(mut &this, sid: u32, resp: Response) -> Result<(), IoError>
+    /// Send a response on `stream_id`. Consumes `response`.
+    public async send_response(mut &this, stream_id: u32, mut response: Response) -> Result<(), IoError>
     where S: AsyncTransport {
-        mut response: Response = resp;
         // `read_request` opened the stream it returned; a stream named
         // here that it did not return opens now.
-        if (this.send_stream != Option::Some(sid)) { this.open_send_stream(sid); }
+        if (this.send_stream != Option::Some(stream_id)) { this.open_send_stream(stream_id); }
 
         mut block: Array<u8> = Array::<u8>::new();
         this.encode_response_headers(&block, &response);
@@ -835,14 +834,14 @@ public type struct Http2Connection<S, C = HpackCodec> where C: HeaderCodec {
         mem::drop(response);
 
         const queued: Result<(), IoError> =
-            this.queue_header_block(sid, block.as_slice(), !has_body);
+            this.queue_header_block(stream_id, block.as_slice(), !has_body);
         mem::drop(block);
         if (queued.is_err()) {
             this.send_stream = Option::None;
             return queued;
         }
 
-        const sent: Result<(), IoError> = await this.send_body(sid, body_bytes, has_body);
+        const sent: Result<(), IoError> = await this.send_body(stream_id, body_bytes, has_body);
         this.send_stream = Option::None;
         return sent;
     }
@@ -857,30 +856,30 @@ public type struct Http2Connection<S, C = HpackCodec> where C: HeaderCodec {
 
     // ---- header (de)serialization ----------------------------------------
 
-    private encode_request_headers(mut &this, out: mut &Array<u8>, req: &Request,
+    private encode_request_headers(mut &this, output: mut &Array<u8>, request: &Request,
                            scheme: Str, authority: Str) -> void {
-        this.codec.encode_field(out, Str::new(":method"), req.method.as_str(), false);
-        this.codec.encode_field(out, Str::new(":scheme"), scheme, false);
-        this.codec.encode_field(out, Str::new(":path"), req.path.as_str(), false);
-        this.codec.encode_field(out, Str::new(":authority"), authority, false);
-        this.encode_regular_headers(out, &req.headers);
+        this.codec.encode_field(output, Str::new(":method"), request.method.as_str(), false);
+        this.codec.encode_field(output, Str::new(":scheme"), scheme, false);
+        this.codec.encode_field(output, Str::new(":path"), request.path.as_str(), false);
+        this.codec.encode_field(output, Str::new(":authority"), authority, false);
+        this.encode_regular_headers(output, &request.headers);
     }
 
-    private encode_response_headers(mut &this, out: mut &Array<u8>, resp: &Response) -> void {
+    private encode_response_headers(mut &this, output: mut &Array<u8>, response: &Response) -> void {
         mut status: Array<u8> = Array::<u8>::new();
-        status.write(f"{resp.status}").expect("http2: allocation failed encoding :status");
-        this.codec.encode_field(out, Str::new(":status"), Str::from_raw(status.as_pointer(), status.length()), false);
-        this.encode_regular_headers(out, &resp.headers);
+        status.write(f"{response.status}").expect("http2: allocation failed encoding :status");
+        this.codec.encode_field(output, Str::new(":status"), Str::from_raw(status.as_pointer(), status.length()), false);
+        this.encode_regular_headers(output, &response.headers);
     }
 
     /// Emit every stored header except the HTTP/1-only connection-
     /// specific fields that are forbidden in HTTP/2 (RFC 7540 section 8.1.2.2),
     /// a credential as sensitive.
-    private encode_regular_headers(mut &this, out: mut &Array<u8>, h: &Headers) -> void {
+    private encode_regular_headers(mut &this, output: mut &Array<u8>, h: &Headers) -> void {
         for (entry in h.entries()) {
             const name: Str = entry.first.as_str();
             if (!is_skippable(name)) {
-                this.codec.encode_field(out, name, entry.second.as_str(), is_credential(name));
+                this.codec.encode_field(output, name, entry.second.as_str(), is_credential(name));
             }
         }
     }

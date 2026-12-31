@@ -145,33 +145,33 @@ private type struct ReactorTable {
     private timers:    mut Timer*;                // deadline-sorted chain; head is the earliest
     private timer_seq: u64;                   // last id handed out (0 means "nothing armed")
 
-    /// The registration for `fd`, or null.
-    private find(&this, fd: i32) -> mut Registration* {
-        mut r: mut Registration* = this.buckets[fd & (REG_BUCKETS - 1)];
+    /// The registration for `file_descriptor`, or null.
+    private find(&this, file_descriptor: i32) -> mut Registration* {
+        mut r: mut Registration* = this.buckets[file_descriptor & (REG_BUCKETS - 1)];
         while (r != null) {
-            if (r.fd == fd) { return r; }
+            if (r.fd == file_descriptor) { return r; }
             r = r.next;
         }
         return null;
     }
 
-    /// Create an empty (nothing armed) registration for `fd` and link it into
+    /// Create an empty (nothing armed) registration for `file_descriptor` and link it into
     /// its bucket. The caller has checked there is none.
-    private insert(mut &this, fd: i32) -> mut Registration* {
+    private insert(mut &this, file_descriptor: i32) -> mut Registration* {
         mut alloc: GlobalAllocator = GlobalAllocator::new();
         mut reg: mut Registration* = null;
         match (alloc.allocate(Layout::of::<Registration>())) {
             Result::Ok(raw) => { reg = raw.cast::<Registration>().as_pointer(); }
             Result::Err(_)  => { panic("Reactor::register: registration allocation failed", intrinsics::location()); }
         }
-        reg.fd            = fd;
+        reg.fd            = file_descriptor;
         reg.interest      = 0;
         reg.read_waker    = Waker::noop();
         reg.write_waker   = Waker::noop();
         reg.next          = null;
         reg.backend_added = false;
         reg.os_state      = null;
-        const b: i32 = fd & (REG_BUCKETS - 1);
+        const b: i32 = file_descriptor & (REG_BUCKETS - 1);
         reg.next = this.buckets[b];
         this.buckets[b] = reg;
         return reg;
@@ -329,14 +329,14 @@ internal:
         return rt;
     }
 
-    /// Arm `fd` for one wake in `direction` (exactly one INTEREST_* bit) and
-    /// store `w` as the waker to fire. Replaces any waker already stored for
+    /// Arm `file_descriptor` for one wake in `direction` (exactly one INTEREST_* bit) and
+    /// store `waker` as the waker to fire. Replaces any waker already stored for
     /// that direction (a re-registering future supersedes its own earlier one).
     ///
     /// The caller must have attempted its syscall and seen "would block" first:
     /// arming is level-triggered, so a descriptor that became ready in between
     /// fires immediately rather than being missed.
-    register(mut &this, fd: i32, direction: u32, w: Waker) -> void {
+    register(mut &this, file_descriptor: i32, direction: u32, waker: Waker) -> void {
         // Wakers displaced below are parked in these and released after the
         // unlock: `replaced` is a previous registration this one supersedes,
         // `failed` is this one handed straight back when the OS refuses.
@@ -344,10 +344,10 @@ internal:
         mut failed:   Waker = Waker::noop();
         mut held: MutexGuard<ReactorTable, GlobalAllocator> = this.table.lock();
         const table: mut ReactorTable* = held.as_mutable_pointer();
-        mut reg: mut Registration* = table.find(fd);
-        if (reg == null) { reg = table.insert(fd); }
-        if ((direction & INTEREST_READ) != 0) { replaced = Waker::replace(&reg.read_waker, w); }
-        else                                     { replaced = Waker::replace(&reg.write_waker, w); }
+        mut reg: mut Registration* = table.find(file_descriptor);
+        if (reg == null) { reg = table.insert(file_descriptor); }
+        if ((direction & INTEREST_READ) != 0) { replaced = Waker::replace(&reg.read_waker, waker); }
+        else                                     { replaced = Waker::replace(&reg.write_waker, waker); }
         reg.interest = reg.interest | direction;
         // A descriptor the OS refuses to watch (closed, or not pollable) would
         // park its future forever. Take the waker straight back out and fire it
@@ -364,7 +364,7 @@ internal:
         // `replaced` and `failed` drop here, outside the lock.
     }
 
-    /// Disarm one direction on `fd`, releasing the waker stored for it. Called
+    /// Disarm one direction on `file_descriptor`, releasing the waker stored for it. Called
     /// by an I/O future that is dropped while parked, so cancelling one half of
     /// a socket leaves a future waiting on the other half untouched.
     ///
@@ -374,11 +374,11 @@ internal:
     /// a descriptor that is still armed is not harmless: on Linux the reactor
     /// thread may be looking at it at that moment, and the socket then stays
     /// open until that thread's wait ends, so the peer is not told of the close.
-    cancel(mut &this, fd: i32, direction: u32) -> void {
+    cancel(mut &this, file_descriptor: i32, direction: u32) -> void {
         mut taken: Waker = Waker::noop();
         mut held: MutexGuard<ReactorTable, GlobalAllocator> = this.table.lock();
         const table: mut ReactorTable* = held.as_mutable_pointer();
-        const reg: mut Registration* = table.find(fd);
+        const reg: mut Registration* = table.find(file_descriptor);
         if (reg != null && (reg.interest & direction) != 0) {
             if ((direction & INTEREST_READ) != 0) { taken = Waker::take(&reg.read_waker); }
             else                                     { taken = Waker::take(&reg.write_waker); }
@@ -411,7 +411,7 @@ internal:
         this.fire_expired(Instant::now().as_nanoseconds());
     }
 
-    /// Arm a one-shot timer firing `w` at `deadline` (monotonic nanoseconds, the
+    /// Arm a one-shot timer firing `waker` at `deadline` (monotonic nanoseconds, the
     /// scale `Instant::as_nanoseconds` reports) and return the id that disarms it.
     ///
     /// Ids start at 1 and are never reused, so a stale id — one whose timer has
@@ -421,7 +421,7 @@ internal:
     /// Kicks the reactor when the new timer becomes the earliest: the thread may
     /// already be waiting on a bound computed from a later deadline, or on no
     /// bound at all, and nothing else would break that wait in time.
-    register_timer(mut &this, deadline: i64, w: Waker) -> u64 {
+    register_timer(mut &this, deadline: i64, waker: Waker) -> u64 {
         mut alloc: GlobalAllocator = GlobalAllocator::new();
         mut t: mut Timer* = null;
         match (alloc.allocate(Layout::of::<Timer>())) {
@@ -429,7 +429,7 @@ internal:
             Result::Err(_)  => { panic("Reactor::register_timer: allocation failed", intrinsics::location()); }
         }
         t.deadline = deadline;
-        t.waker    = w;
+        t.waker    = waker;
         t.next     = null;
         mut held: MutexGuard<ReactorTable, GlobalAllocator> = this.table.lock();
         const table: mut ReactorTable* = held.as_mutable_pointer();
@@ -536,12 +536,12 @@ internal:
     /// window where a worker can be blocked behind the reactor, the better.
     /// An event for an unknown descriptor is dropped: it named a registration
     /// that was cancelled while the event was in flight.
-    private dispatch(mut &this, fd: i32, ready: u32) -> void {
+    private dispatch(mut &this, file_descriptor: i32, ready: u32) -> void {
         mut wr: Waker = Waker::noop();
         mut ww: Waker = Waker::noop();
         mut held: MutexGuard<ReactorTable, GlobalAllocator> = this.table.lock();
         const table: mut ReactorTable* = held.as_mutable_pointer();
-        const reg: mut Registration* = table.find(fd);
+        const reg: mut Registration* = table.find(file_descriptor);
         if (reg != null) {
             if ((ready & reg.interest & INTEREST_READ) != 0) {
                 wr = Waker::take(&reg.read_waker);
@@ -608,16 +608,16 @@ internal:
     /// Nothing armed.
     static nowhere() -> Parked { return Parked { reactor: null, fd: -1, direction: 0 }; }
 
-    /// Arm `fd` for one wake of `cx`'s task in `direction`, in place of what
+    /// Arm `file_descriptor` for one wake of `context`'s task in `direction`, in place of what
     /// was armed before. The caller has attempted its call and seen "would
     /// block", as `Reactor.register` asks. Panics on a thread with no reactor.
-    wait_for(mut &this, fd: i32, direction: u32, cx: Context*) -> void {
+    wait_for(mut &this, file_descriptor: i32, direction: u32, context: Context*) -> void {
         // The same direction again replaces its own waker in the reactor.
-        if (this.fd != fd || this.direction != direction) { this.release(); }
+        if (this.fd != file_descriptor || this.direction != direction) { this.release(); }
         this.reactor   = Reactor::require();
-        this.fd        = fd;
+        this.fd        = file_descriptor;
         this.direction = direction;
-        this.reactor.register(fd, direction, cx.waker());
+        this.reactor.register(file_descriptor, direction, context.waker());
     }
 
     /// Disarm what is armed, if anything still is. A registration that has
@@ -651,9 +651,9 @@ implement trait Drop for struct Parked {
 /// descriptor number, so both of its halves are written as u32s — a u64 store
 /// at offset 4 would be misaligned.
 ![target(unix)]
-private function epoll_event_pack(slot: u8*, events: u32, fd: u32) -> void {
+private function epoll_event_pack(slot: u8*, events: u32, file_descriptor: u32) -> void {
     *(slot as mut u32*)       = events;
-    *((slot + 4) as mut u32*) = fd;
+    *((slot + 4) as mut u32*) = file_descriptor;
     *((slot + 8) as mut u32*) = 0;
 }
 
@@ -735,9 +735,9 @@ private function rt_kick(rt: Reactor*) -> void {
 /// error all report zero — the caller simply waits again.
 ![target(unix)]
 private function rt_wait(rt: Reactor*, out_fds: mut i32*, out_ready: mut u32*,
-                         max: i32, timeout_ms: i32) -> i32 {
+                         maximum: i32, timeout_ms: i32) -> i32 {
     mut buf: [u8; 768] = [0; 768];   // RT_MAX_EVENTS * sizeof(struct epoll_event)
-    mut cap: i32 = max;
+    mut cap: i32 = maximum;
     if (cap > RT_MAX_EVENTS) { cap = RT_MAX_EVENTS; }
     const n: i32 = libc::epoll_wait(rt.poll_h as i32, &buf[0], cap, timeout_ms);
     if (n <= 0) { return 0; }
@@ -810,39 +810,39 @@ private type struct AfdOp {
 
 /// The op's OVERLAPPED / IO_STATUS_BLOCK bytes.
 ![target(windows)]
-private function afd_ovl(op: mut AfdOp*) -> mut u8* { return &op.ovl[0] as mut u8*; }
+private function afd_ovl(operation: mut AfdOp*) -> mut u8* { return &operation.ovl[0] as mut u8*; }
 
 /// The op's AFD_POLL_INFO bytes.
 ![target(windows)]
-private function afd_info(op: mut AfdOp*) -> mut u8* { return &op.info[0] as mut u8*; }
+private function afd_info(operation: mut AfdOp*) -> mut u8* { return &operation.info[0] as mut u8*; }
 
-/// Write the UTF-16 device path `\Device\Afd\Cryo` into `out` and return its
+/// Write the UTF-16 device path `\Device\Afd\Cryo` into `output` and return its
 /// length in characters. Written out character by character because Cryo string
 /// literals are UTF-8 and the NT object manager takes UTF-16.
 ![target(windows)]
-private function afd_device_path(out: mut u16*) -> u32 {
+private function afd_device_path(output: mut u16*) -> u32 {
     const ascii: string = "\\Device\\Afd\\Cryo";
     mut i: u32 = 0;
     while (ascii[i as u64] != 0u8) {
-        out[i as i64] = ascii[i as u64] as u16;
+        output[i as i64] = ascii[i as u64] as u16;
         i = i + 1;
     }
     return i;
 }
 
-/// The base socket underneath `fd`. A layered service provider can wrap a
+/// The base socket underneath `file_descriptor`. A layered service provider can wrap a
 /// socket, and AFD has to be pointed at the real handle beneath. Falls back to
 /// the socket itself when the query is unsupported, which is the common case for
 /// a plain Winsock socket.
 ![target(windows)]
-private function afd_base_socket(fd: i32) -> u64 {
+private function afd_base_socket(file_descriptor: i32) -> u64 {
     mut base:  u64 = 0;
     mut bytes: u32 = 0;
-    if (syscall::WSAIoctl(fd as u64, syscall::SIO_BASE_HANDLE, null, 0,
+    if (syscall::WSAIoctl(file_descriptor as u64, syscall::SIO_BASE_HANDLE, null, 0,
                           &base as mut u8*, 8, &bytes, null, null) == 0) {
         return base;
     }
-    return fd as u64;
+    return file_descriptor as u64;
 }
 
 ![target(windows)]
@@ -927,9 +927,9 @@ private function rt_backend_close(rt: mut Reactor*) -> void {
 }
 
 ![target(windows)]
-private function afd_op_free(op: mut AfdOp*) -> void {
+private function afd_op_free(operation: mut AfdOp*) -> void {
     mut alloc: GlobalAllocator = GlobalAllocator::new();
-    alloc.deallocate(NonNull::new(op as mut u8*), Layout::of::<AfdOp>());
+    alloc.deallocate(NonNull::new(operation as mut u8*), Layout::of::<AfdOp>());
 }
 
 /// Arm `reg` by issuing one AFD poll for its current interest. Any poll already
@@ -1009,10 +1009,10 @@ private function rt_kick(rt: Reactor*) -> void {
 
 ![target(windows)]
 private function rt_wait(rt: Reactor*, out_fds: mut i32*, out_ready: mut u32*,
-                         max: i32, timeout_ms: i32) -> i32 {
+                         maximum: i32, timeout_ms: i32) -> i32 {
     if (rt.poll_h < 0) { return 0; }
     mut entries: [u8; 2048] = [0; 2048];   // RT_MAX_EVENTS * SIZEOF_OVERLAPPED_ENTRY
-    mut cap: i32 = max;
+    mut cap: i32 = maximum;
     if (cap > RT_MAX_EVENTS) { cap = RT_MAX_EVENTS; }
     // A negative timeout means "wait indefinitely", which Win32 spells INFINITE.
     mut ms: u32 = 0xFFFFFFFF;

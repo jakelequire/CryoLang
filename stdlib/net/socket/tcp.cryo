@@ -88,8 +88,8 @@ import std::future::reactor::{ INTEREST_READ, INTEREST_WRITE, Parked };
 
 // Open a TCP socket of the family matching `addr` (AF_INET vs AF_INET6).
 // Lives here, not in `net::sys`, so `sys` stays free of net::address::ip imports.
-private function tcp_socket_for(addr: &SocketAddress) -> i32 {
-    match (addr.ip) {
+private function tcp_socket_for(address: &SocketAddress) -> i32 {
+    match (address.ip) {
         IpAddress::V4(_) => { return sys::os_socket_tcp(); }
         IpAddress::V6(_) => { return sys::os_socket_tcp6(); }
     }
@@ -110,8 +110,8 @@ public type struct TcpStream {
     /// `drop` will close it. Adopts a socket made or inherited outside the
     /// library; call `set_nonblocking(true)` on it before awaiting its
     /// methods. A negative descriptor makes a closed placeholder.
-    public static from_file_descriptor(sock: i32) -> TcpStream {
-        return TcpStream { fd: sock };
+    public static from_file_descriptor(file_descriptor: i32) -> TcpStream {
+        return TcpStream { fd: file_descriptor };
     }
 
     /// Borrow the underlying file descriptor without transferring
@@ -136,8 +136,8 @@ public type struct TcpStream {
     /// `WouldBlock` instead of sleeping the calling thread. Required before
     /// this stream's methods are awaited — a blocking socket would stall an
     /// executor's whole worker thread inside the syscall.
-    public set_nonblocking(mut &this, on: boolean) -> Result<(), IoError> {
-        if (sys::os_set_nonblocking(this.fd, on) < 0) {
+    public set_nonblocking(mut &this, enabled: boolean) -> Result<(), IoError> {
+        if (sys::os_set_nonblocking(this.fd, enabled) < 0) {
             return Result::Err(sys::last_io_error());
         }
         return Result::Ok(());
@@ -313,8 +313,8 @@ public type struct TcpListener {
     /// Wrap a raw listening descriptor. The caller transfers ownership;
     /// `drop` closes it. Call `set_nonblocking(true)` on an adopted listener
     /// before awaiting `accept`.
-    public static from_file_descriptor(sock: i32) -> TcpListener {
-        return TcpListener { fd: sock };
+    public static from_file_descriptor(file_descriptor: i32) -> TcpListener {
+        return TcpListener { fd: file_descriptor };
     }
 
     /// Borrow the underlying descriptor without transferring ownership.
@@ -325,8 +325,8 @@ public type struct TcpListener {
     /// Put the listener in non-blocking mode, where `accept` returns
     /// `WouldBlock` instead of sleeping the calling thread. Required before
     /// `accept` is awaited.
-    public set_nonblocking(mut &this, on: boolean) -> Result<(), IoError> {
-        if (sys::os_set_nonblocking(this.fd, on) < 0) {
+    public set_nonblocking(mut &this, enabled: boolean) -> Result<(), IoError> {
+        if (sys::os_set_nonblocking(this.fd, enabled) < 0) {
             return Result::Err(sys::last_io_error());
         }
         return Result::Ok(());
@@ -442,14 +442,14 @@ internal type struct TcpRead {
     private stream: TcpStream;
     private buf:    Array<u8>;
 
-    /// Begin a read on `stream`, filling `buf` — both owned by this future until
+    /// Begin a read on `stream`, filling `buffer` — both owned by this future until
     /// it completes.
     ///
-    /// It reads up to `buf.length()` bytes. An array exposes only `[0, length)`,
+    /// It reads up to `buffer.length()` bytes. An array exposes only `[0, length)`,
     /// so a buffer from `with_capacity` alone has nothing to read into: size it
     /// with `resize(n, 0)`.
-    public static start(stream: TcpStream, buf: Array<u8>) -> TcpRead {
-        return TcpRead { stream: stream, buf: buf, parked: Parked::nowhere() };
+    public static start(stream: TcpStream, buffer: Array<u8>) -> TcpRead {
+        return TcpRead { stream: stream, buf: buffer, parked: Parked::nowhere() };
     }
 
     /// Move the socket and the buffer out, leaving harmless placeholders, and
@@ -474,7 +474,7 @@ internal type struct TcpRead {
 implement trait Future for struct TcpRead {
     type Output = TcpIo;
 
-    poll(mut &this, cx: Context*) -> Poll<TcpIo> {
+    poll(mut &this, context: Context*) -> Poll<TcpIo> {
         const fd: i32 = this.stream.raw_file_descriptor();
         match (sys::socket_read(fd, this.buf.as_mutable_pointer(), this.buf.length())) {
             Result::Ok(n)  => { return this.finish(n, Result::Ok(n)); }
@@ -484,7 +484,7 @@ implement trait Future for struct TcpRead {
                         // Registering AFTER the failed attempt is what makes the
                         // race safe: readiness that arrived in between is still
                         // reported, because the reactor arms level-triggered.
-                        this.parked.wait_for(fd, INTEREST_READ, cx);
+                        this.parked.wait_for(fd, INTEREST_READ, context);
                         return Poll::Pending;
                     }
                     _ => { return this.finish(0, Result::Err(e)); }
@@ -505,10 +505,10 @@ internal type struct TcpWrite {
     private stream: TcpStream;
     private buf:    Array<u8>;
 
-    /// Begin a write of every byte in `buf` on `stream` — both owned by this
+    /// Begin a write of every byte in `buffer` on `stream` — both owned by this
     /// future until it completes.
-    public static start(stream: TcpStream, buf: Array<u8>) -> TcpWrite {
-        return TcpWrite { stream: stream, buf: buf, parked: Parked::nowhere() };
+    public static start(stream: TcpStream, buffer: Array<u8>) -> TcpWrite {
+        return TcpWrite { stream: stream, buf: buffer, parked: Parked::nowhere() };
     }
 
     private finish(mut &this, result: Result<i64, IoError>) -> Poll<TcpIo> {
@@ -524,14 +524,14 @@ internal type struct TcpWrite {
 implement trait Future for struct TcpWrite {
     type Output = TcpIo;
 
-    poll(mut &this, cx: Context*) -> Poll<TcpIo> {
+    poll(mut &this, context: Context*) -> Poll<TcpIo> {
         const fd: i32 = this.stream.raw_file_descriptor();
         match (sys::socket_write(fd, this.buf.as_pointer(), this.buf.length())) {
             Result::Ok(n)  => { return this.finish(Result::Ok(n)); }
             Result::Err(e) => {
                 match (e.kind) {
                     IoErrorKind::WouldBlock => {
-                        this.parked.wait_for(fd, INTEREST_WRITE, cx);
+                        this.parked.wait_for(fd, INTEREST_WRITE, context);
                         return Poll::Pending;
                     }
                     _ => { return this.finish(Result::Err(e)); }
@@ -566,7 +566,7 @@ internal type struct TcpAccept {
 implement trait Future for struct TcpAccept {
     type Output = TcpAccepted;
 
-    poll(mut &this, cx: Context*) -> Poll<TcpAccepted> {
+    poll(mut &this, context: Context*) -> Poll<TcpAccepted> {
         const fd: i32 = this.listener.raw_file_descriptor();
         mut addr_buf: [u8; 28] = [0; 28];
         mut addrlen:  u32    = 28;
@@ -585,7 +585,7 @@ implement trait Future for struct TcpAccept {
             match (e.kind) {
                 IoErrorKind::Interrupted => { }   // retry immediately
                 IoErrorKind::WouldBlock  => {
-                    this.parked.wait_for(fd, INTEREST_READ, cx);
+                    this.parked.wait_for(fd, INTEREST_READ, context);
                     return Poll::Pending;
                 }
                 _ => { return this.finish(Result::Err(e)); }
@@ -646,7 +646,7 @@ internal type struct TcpConnect {
 implement trait Future for struct TcpConnect {
     type Output = Result<TcpStream, IoError>;
 
-    poll(mut &this, cx: Context*) -> Poll<Result<TcpStream, IoError>> {
+    poll(mut &this, context: Context*) -> Poll<Result<TcpStream, IoError>> {
         if (this.fd < 0) {
             // The failure that left no socket is handed out once; a poll
             // after the future finished has no socket and no error left.
@@ -662,7 +662,7 @@ implement trait Future for struct TcpConnect {
         match (sys::os_connect_status(this.fd, &this.addr[0], this.addrlen)) {
             ConnectStatus::Connected => { return this.succeed(); }
             ConnectStatus::Pending   => {
-                this.parked.wait_for(this.fd, INTEREST_WRITE, cx);
+                this.parked.wait_for(this.fd, INTEREST_WRITE, context);
                 return Poll::Pending;
             }
             ConnectStatus::Failed(e) => {
@@ -702,11 +702,11 @@ implement trait Drop for struct TcpConnect {
 /// The consequence, and it is deliberate: while an operation is in flight the
 /// future owns the socket, so dropping that future closes the connection.
 implement trait AsyncTransport for struct TcpStream {
-    async read_into(mut &this, buf: Array<u8>) -> Transfer {
+    async read_into(mut &this, buffer: Array<u8>) -> Transfer {
         mut s: TcpStream = TcpStream::from_file_descriptor(-1);
         mem::swap::<TcpStream>(&s, &this);
 
-        mut io: TcpIo = await TcpRead::start(s, buf);
+        mut io: TcpIo = await TcpRead::start(s, buffer);
 
         // Put the socket back before anything else: every exit below must leave
         // the receiver holding its real socket rather than the placeholder.
@@ -716,11 +716,11 @@ implement trait AsyncTransport for struct TcpStream {
         return Transfer { buf: io.take_buffer(), result: io.outcome() };
     }
 
-    async write_from(mut &this, buf: Array<u8>) -> Transfer {
+    async write_from(mut &this, buffer: Array<u8>) -> Transfer {
         mut s: TcpStream = TcpStream::from_file_descriptor(-1);
         mem::swap::<TcpStream>(&s, &this);
 
-        mut io: TcpIo = await TcpWrite::start(s, buf);
+        mut io: TcpIo = await TcpWrite::start(s, buffer);
 
         mut spare: TcpStream = io.take_stream();
         mem::swap::<TcpStream>(&spare, &this);
