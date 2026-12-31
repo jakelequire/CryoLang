@@ -1,0 +1,70 @@
+///! What a handler gives: a response, or a future of one.
+///!
+///! A handler that has its response at once is a plain function or closure, and
+///! one that waits for something first is an `async function`, or a closure that
+///! gives its future. `Router`, `HttpServer` and `Http2Server` take both, and keep
+///! what either gives as an `Answer`, which is awaited.
+
+namespace std::net::http::answer;
+
+import std::core::marker::{ Send };
+import std::core::mem;
+import std::alloc::box::{ Box };
+import std::future::poll::{ Poll };
+import std::future::traits::{ Future };
+import std::future::waker::{ Context };
+import std::net::http::response::{ Response };
+import std::core::intrinsics;
+
+/// What `Answer` waits for.
+private type enum AnswerState {
+    Ready(Response);
+    Later(Box<virtual Future<Response> where Send>);
+    /// The response has been given.
+    Given;
+}
+
+/// The response of a request, there already or still to come. Await it.
+public type struct Answer {
+    private state: AnswerState;
+
+    /// The answer that is `response`. It is kept as it is, with nothing allocated.
+    public static of(response: Response) -> Answer { return Answer { state: AnswerState::Ready(response) }; }
+
+    /// The answer that `work` gives.
+    public static later<F>(work: F) -> Answer
+    where F: Future<Response> + Send {
+        return Answer { state: AnswerState::Later(Box::new(work)) };
+    }
+}
+
+implement trait Future for struct Answer {
+    type Output = Response;
+
+    poll(mut &this, context: Context*) -> Poll<Response> {
+        // A future is polled where it is, and a response is moved out.
+        match (&this.state) {
+            AnswerState::Later(work) => { return work.poll(context); }
+            _                        => { }
+        }
+        return match (mem::replace(&this.state, AnswerState::Given)) {
+            AnswerState::Ready(response) => { Poll::Ready(response) }
+            _                            => { panic("Answer polled after it was ready", intrinsics::location()) }
+        };
+    }
+}
+
+/// What a handler may give: a `Response`, a future of one, and any type of a
+/// program's own that says here how it is answered.
+public type trait IntoAnswer {
+    into_answer(this) -> Answer;
+}
+
+implement trait IntoAnswer for struct Response {
+    into_answer(this) -> Answer { return Answer::of(this); }
+}
+
+implement<R> trait IntoAnswer for R
+where R: Future<Response> + Send {
+    into_answer(this) -> Answer { return Answer::later(this); }
+}

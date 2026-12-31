@@ -76,6 +76,7 @@ import std::collections::str::{ Str };
 import std::collections::string::{ String };
 import std::net::address::socket_address::{ SocketAddress };
 import std::net::socket::tcp::{ TcpAccept, TcpAccepted, TcpListener, TcpStream };
+import std::net::http::answer::{ Answer, IntoAnswer };
 import std::net::http::request;
 import std::net::http::request::{ Request };
 import std::net::http::response::{ Response };
@@ -125,14 +126,15 @@ public type struct HttpServer {
     private service:  ConnectionService;
 
     /// Build a server with one handler, a function or a closure that owns
-    /// what it uses. The handler receives every request and must produce a
-    /// `Response`; all routing logic lives inside the handler.
-    public static new<F>(address: SocketAddress, handler: F) -> HttpServer
-    where F: (Request) -> Response + Send + Sync {
+    /// what it uses. The handler receives every request and gives a `Response`,
+    /// or waits for something first, as an `async function` does; all routing
+    /// logic lives inside the handler.
+    public static new<F, R>(address: SocketAddress, handler: F) -> HttpServer
+    where F: (Request) -> R + Send + Sync, R: IntoAnswer {
         return HttpServer {
             addr:     address,
             on_ready: Option::None,
-            service:  ConnectionService::new(Option::Some(Arc::new(Box::new(handler))), null)
+            service:  ConnectionService::new(Option::Some(Arc::new(Router::answering(handler))), null)
         };
     }
 
@@ -274,7 +276,7 @@ public type struct HttpServer {
 /// exchange, so the exchange owns everything it reads.
 private type struct ConnectionService {
     /// Set when built with `new`. `None` when using a Router.
-    handler:      Option<Arc<Box<virtual (Request) -> Response where Send + Sync>>>;
+    handler:      Option<Arc<Box<virtual (Request) -> Answer where Send + Sync>>>;
     /// Non-null when built with `with_router`. Takes priority over `handler`.
     /// Owned by the caller; the Router must outlive the server.
     router:       Router*;
@@ -289,7 +291,7 @@ private type struct ConnectionService {
 
     /// A service calling `handler`, or `router` when it is not null, with
     /// the default timeouts and body limit.
-    static new(handler: Option<Arc<Box<virtual (Request) -> Response where Send + Sync>>>, router: Router*) -> ConnectionService {
+    static new(handler: Option<Arc<Box<virtual (Request) -> Answer where Send + Sync>>>, router: Router*) -> ConnectionService {
         return ConnectionService {
             handler:      handler,
             router:       router,
@@ -308,12 +310,12 @@ private type struct ConnectionService {
 
     /// Route `request` to the router (if set) or the raw handler.
     /// Consumes the request regardless of which path is taken.
-    dispatch(&this, request: Request) -> Response {
+    async dispatch(&this, request: Request) -> Response {
         if (this.router != null) {
-            return this.router.dispatch(request);
+            return await this.router.dispatch(request);
         }
         match (&this.handler) {
-            Option::Some(h) => { return h(request); }
+            Option::Some(h) => { return await h(request); }
             Option::None    => {
                 mut _unhandled_request: Request = request;
                 return Response::text(
@@ -374,7 +376,7 @@ private type struct ConnectionService {
                 Result::Ok(Option::Some(req)) => {
                     mut request_local: Request = req;
                     const keep_alive: boolean = should_keep_alive(&request_local, served);
-                    mut response: Response = service.dispatch(request_local);
+                    mut response: Response = await service.dispatch(request_local);
                     if (!keep_alive) {
                         response.headers.insert(
                             Str::new("Connection"),
