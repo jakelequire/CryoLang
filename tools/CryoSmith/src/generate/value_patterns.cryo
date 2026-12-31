@@ -1,0 +1,231 @@
+///! `match` over an integer, a character or a `boolean`, as an expression and
+///! as a statement (`value-patterns`).
+///!
+///! An arm has one to three alternatives, a number or a range each,
+///! `0 | 5..=9`, or binds the value to a name; a quarter of the arms with
+///! alternatives and every name that is not last has a condition after it,
+///! `b0 if (b0 > 3)`.  Arms may overlap: the first that fits runs, which is
+///! what the program's result depends on.  The last arm is `_` or a name, or
+///! the arms are ranges that cover the type between them and there is none:
+///! a `match` is exhaustive by its values, not only by a `_`.  A `boolean`'s
+///! arms are always `true` and `false`.  With `casts` a `u8` is sometimes
+///! matched as a character.
+///!
+///! What is matched is mostly masked to a few low bits, `(v0 & 15)`, and the
+///! patterns' numbers are mostly small, so that different trips of a loop
+///! and different calls take different arms.  An arm's binding reaches the
+///! hash as one of an enum's does (`enums`).
+
+namespace cryosmith::generate::value_patterns;
+
+import std::collections::array::{ Array };
+
+import cryosmith::configuration::{ Feature };
+import cryosmith::generate::enums::{ CONDITION_CHANCE };
+import cryosmith::generate::generator::{ Generator };
+import cryosmith::guarantees::{ Exhaustiveness };
+import cryosmith::model::{ ExpressionKind, MatchArm, PatternElement, StatementKind, ValueType };
+import cryosmith::typing::{ TypeChoice };
+
+/// How often, in a hundred, an expression is a `match` over a value.
+internal const VALUE_MATCH_CHANCE: i64 = 5;
+
+/// How often, in a hundred, a `match` statement is over a value where the
+/// program has an enum or a struct to match on.
+internal const VALUE_STATEMENT_CHANCE: i64 = 45;
+
+/// The most arms before the last one.
+const MOST_TESTING_ARMS: i64 = 4;
+
+/// The most alternatives of one arm.
+const MOST_ALTERNATIVES: i64 = 3;
+
+/// The mask of a value matched on: a few more values than the patterns'
+/// small numbers reach.
+const SUBJECT_MASK: u64 = 31;
+
+/// One arm before its body is made.
+type struct ValueArm {
+    /// Its alternatives, places among the program's pattern elements; none
+    /// for a name and for `_`.
+    elements: Array<i64>;
+    /// Whether it binds the value to a name.
+    is_named: boolean;
+    /// Whether it has a condition after its pattern.
+    is_guarded: boolean;
+}
+
+implement struct ValueArm {
+    /// `_`.
+    static rest() -> ValueArm { return ValueArm { elements: [], is_named: false, is_guarded: false }; }
+
+    /// The arm of the one element `element`.
+    static of(element: i64) -> ValueArm { return ValueArm { elements: [element], is_named: false, is_guarded: false }; }
+}
+
+implement struct Generator {
+    /// `match (v) { 0 | 5..=9 => { .. } .. }` over an integer or a `boolean`:
+    /// an expression of `wanted`, or for `void` a statement.
+    internal value_match(mut &this, wanted: ValueType, depth: i64) -> i64 {
+        const is_statement: boolean = wanted == ValueType::Void;
+        const features = this.options.features;
+        const subject: i64 = this.value_subject(depth);
+        const matched: ValueType = this.program.expression_at(subject).value_type;
+        const by_letters: boolean = matched == ValueType::U8 && features.has(Feature::Casts) && this.random.chance(50);
+        const in_condition: boolean = !by_letters && features.has(Feature::PatternConditions)
+            && features.has(if (is_statement) { Feature::Branches } else { Feature::IfExpressions }) && this.random.chance(CONDITION_CHANCE);
+        const planned: Array<ValueArm> = if (in_condition) { [this.condition_arm(matched), ValueArm::rest()] } else { this.value_arms(matched, by_letters) };
+        mut arms: Array<MatchArm> = [];
+        for (position in 0..planned.length()) {
+            const arm: &ValueArm = &planned[position];
+            const scope: i64 = this.environment.mark();
+            mut bindings: Array<i64> = [];
+            mut elements: Array<i64> = arm.elements.clone();
+            if (arm.is_named) {
+                const binding: i64 = this.environment.declare_binding(&this.program, matched);
+                bindings.push(binding);
+                elements.push(this.program.pattern_element(PatternElement::Binding(binding)));
+            }
+            const guard: i64 = if (in_condition && position == 0 || arm.is_guarded) { this.arm_guard(in_condition, elements.length(), depth) } else { -1 };
+            const made: (i64, i64) = if (is_statement) { (-1, this.block_observing(&bindings)) } else { this.arm_value(wanted, depth, position, &bindings) };
+            this.environment.leave(scope);
+            arms.push(MatchArm {
+                pattern: if (elements.is_empty()) { Exhaustiveness::wildcard() } else { 0 },
+                first_element: this.program.list_run(&elements), element_count: elements.length(),
+                observations: made.0, body: made.1, subject_assignment: -1,
+                in_condition: in_condition && position == 0, guard: guard,
+            });
+        }
+        const first: i64 = this.program.arm_run(&arms);
+        if (is_statement) { return this.program.statement(StatementKind::Match(subject, first, arms.length())); }
+        return this.node(ExpressionKind::Match(subject, first, arms.length()), wanted);
+    }
+
+    /// The guard of an arm of `alternatives` patterns, or what follows them
+    /// in a condition: a value of several of them has it run for each until
+    /// it holds, as a loop's body is.
+    private arm_guard(mut &this, in_condition: boolean, alternatives: i64, depth: i64) -> i64 {
+        if (alternatives < 2) { return if (in_condition) { this.pattern_guard() } else { this.boolean_expression(depth, true) }; }
+        const outer: u64 = this.budget.enter_loop(alternatives);
+        this.environment.enter_loop();
+        const guard: i64 = if (in_condition) { this.pattern_guard() } else { this.boolean_expression(depth, true) };
+        this.environment.leave_loop();
+        this.budget.leave_loop(outer);
+        return guard;
+    }
+
+    /// The value matched on: an integer, mostly masked, or a `boolean`.
+    private value_subject(mut &this, depth: i64) -> i64 {
+        if (this.random.chance(12)) { return this.boolean_expression(depth, true); }
+        const matched: ValueType = TypeChoice::integer(&this.random);
+        const value: i64 = this.expression(matched, depth, true);
+        if (!this.options.features.has(Feature::Bitwise) || !this.random.chance(65)) { return value; }
+        return this.masked(value, SUBJECT_MASK, matched);
+    }
+
+    /// The arms of a `match` over the type `matched`, which cover it.
+    private value_arms(mut &this, matched: ValueType, by_letters: boolean) -> Array<ValueArm> {
+        if (matched == ValueType::Boolean) { return this.boolean_arms(); }
+        if (!by_letters && this.random.chance(25)) { return this.covering_arms(matched); }
+        mut arms: Array<ValueArm> = [];
+        const count: i64 = 1 + this.random.below(MOST_TESTING_ARMS);
+        while (arms.length() < count) {
+            if (!by_letters && this.random.chance(20)) {
+                arms.push(ValueArm { elements: [], is_named: true, is_guarded: true });
+            } else {
+                arms.push(this.testing_arm(matched, by_letters));
+            }
+        }
+        arms.push(ValueArm { elements: [], is_named: !by_letters && this.random.chance(40), is_guarded: false });
+        return arms;
+    }
+
+    /// `true` and `false` in either order, the first of them sometimes twice,
+    /// under a condition and then without one.
+    private boolean_arms(mut &this) -> Array<ValueArm> {
+        const first: boolean = this.random.chance(50);
+        mut arms: Array<ValueArm> = [];
+        if (this.random.chance(50)) {
+            arms.push(ValueArm { elements: [this.program.pattern_element(PatternElement::Boolean(first))], is_named: false, is_guarded: true });
+        }
+        for (tested in [first, !first]) { arms.push(ValueArm::of(this.program.pattern_element(PatternElement::Boolean(tested)))); }
+        return arms;
+    }
+
+    /// Two or three ranges that cover the integer type `matched` between
+    /// them, from its smallest value up or from its largest down.
+    private covering_arms(mut &this, matched: ValueType) -> Array<ValueArm> {
+        const last: u64 = matched.last_rank();
+        mut arms: Array<ValueArm> = [];
+        mut low: u64 = 0;
+        for (_ in 0..2) {
+            const high: u64 = this.drawn_rank(matched);
+            if (high < low || high == last) { continue; }
+            arms.push(ValueArm::of(this.program.pattern_element(PatternElement::Span(matched, low, high))));
+            low = high + 1;
+        }
+        arms.push(ValueArm::of(this.program.pattern_element(PatternElement::Span(matched, low, last))));
+        if (this.random.chance(50)) { arms.reverse(); }
+        return arms;
+    }
+
+    /// The arm of a condition, whose alternatives leave some value out: only
+    /// the last of them where they do not.
+    private condition_arm(mut &this, matched: ValueType) -> ValueArm {
+        const drawn: ValueArm = this.testing_arm(matched, false);
+        if (matched == ValueType::Boolean) { return drawn; }
+        mut ranges: Array<(u64, u64)> = [];
+        for (element in drawn.elements.iter()) {
+            match (this.program.pattern_element_at(element)) {
+                PatternElement::Number(_, rank)    => { ranges.push((rank, rank)); }
+                PatternElement::Span(_, low, high) => { ranges.push((low, high)); }
+                _                                  => { }
+            }
+        }
+        if (!Exhaustiveness::covers(&ranges, matched.last_rank())) { return drawn; }
+        return ValueArm::of(this.program.pattern_element(PatternElement::Number(matched, matched.zero_rank())));
+    }
+
+    /// An arm of one to three alternatives, a quarter of the time with a
+    /// condition after them.
+    private testing_arm(mut &this, matched: ValueType, by_letters: boolean) -> ValueArm {
+        if (matched == ValueType::Boolean) { return ValueArm::of(this.program.pattern_element(PatternElement::Boolean(this.random.chance(50)))); }
+        mut elements: Array<i64> = [];
+        const count: i64 = 1 + this.random.below(MOST_ALTERNATIVES);
+        while (elements.length() < count) {
+            elements.push(this.program.pattern_element(if (by_letters) { this.letter_element() } else { this.number_element(matched) }));
+        }
+        return ValueArm { elements: elements, is_named: false, is_guarded: this.random.chance(25) };
+    }
+
+    /// `7`, or `3..=7`.
+    internal number_element(mut &this, matched: ValueType) -> PatternElement {
+        const one: u64 = this.drawn_rank(matched);
+        if (this.random.chance(50)) { return PatternElement::Number(matched, one); }
+        const other: u64 = this.drawn_rank(matched);
+        return if (one == other) { PatternElement::Number(matched, one) }
+            else if (one < other) { PatternElement::Span(matched, one, other) }
+            else { PatternElement::Span(matched, other, one) };
+    }
+
+    /// `'q'`, or `'a'..='f'`.
+    private letter_element(mut &this) -> PatternElement {
+        const start: u64 = match (this.random.below(3)) { 0 => { 'a' as u64 } 1 => { 'A' as u64 } _ => { '0' as u64 } };
+        const one: u64 = start + this.random.below(10) as u64;
+        if (this.random.chance(40)) { return PatternElement::Letter(one); }
+        return PatternElement::LetterSpan(start, one);
+    }
+
+    /// The rank of a value of the integer type `matched`: mostly a small
+    /// number, or one just below 0, the smallest, the largest, or any.
+    private drawn_rank(mut &this, matched: ValueType) -> u64 {
+        const zero: u64 = matched.zero_rank();
+        return match (this.random.below(10)) {
+            0                       => { 0 }
+            1                       => { matched.last_rank() }
+            2                       => { this.random.bits() & matched.last_rank() }
+            3 if (zero > 0)         => { zero - 1 - this.random.below(8) as u64 }
+            _                       => { zero + this.random.below(SUBJECT_MASK as i64) as u64 }
+        };
+    }
+}

@@ -1,0 +1,358 @@
+///! A program written as several modules (`--modules`): its declarations
+///! spread over files that import what they use from one another.
+///!
+///! It is the usual program: the same declarations, each printed once and
+///! word for word, but for the names one module writes by another's path.
+///! Every declaration starts at the margin, so they are told apart in the
+///! printed text, and whatever else the program is written with - probes,
+///! macros, its work done while it is compiled - is spread too.
+///!
+///! Nothing keeps a declaration near what it uses: modules import from each
+///! other in circles, and from the entry file, a trait is implemented in a
+///! module that declares neither it nor the type, and a type's own block is
+///! in another module than the type.
+
+namespace cryosmith::emit::modules;
+
+import std::collections::array::{ Array };
+import std::collections::hashmap::{ HashMap };
+import std::collections::str::{ Str };
+import std::collections::string::{ String };
+
+import cryosmith::random::{ RandomStream };
+
+/// One file of a program.
+public type struct ProgramFile {
+    /// Where it is below the directory of the program's modules,
+    /// `part0/part1.cryo`; empty for the entry file, which is beside it.
+    public path: String;
+    /// What it holds.
+    public text: String;
+}
+
+/// One declaration.
+type struct Declaration {
+    /// What it declares; empty for an implementation, which no other names.
+    name: String;
+    /// Its text, with no line end after it.
+    text: String;
+    /// The module it is in.
+    module_index: i64;
+
+    /// Whether it is a function with a parameter of a function type: an
+    /// arrow in its first line before its own.
+    takes_function(&this) -> boolean {
+        const text: Str = this.text.as_str();
+        return text.starts_with("function ") && text.split("\n").next().unwrap().split(") -> ").count() > 2;
+    }
+}
+
+/// A name in a declaration's text, and where it starts.
+type struct NameUse {
+    name:  String;
+    start: i64;
+}
+
+/// How one module names what it uses of another.
+type enum ImportForm {
+    /// `import Main::part0::{ h1, S0 };`
+    Named;
+    /// `import Main::part0::*;`
+    Everything;
+    /// `import Main::every::{ h1, S0 };`, from the module that exports what
+    /// every other declares.
+    Exported;
+    /// `import Main::part0;`, and `part0::h1` where it is used.
+    ByPath;
+    /// `import Main::part0 as other0;`, and `other0::h1` where it is used.
+    Renamed;
+}
+
+/// A program's declarations and the modules they are spread over.
+public type struct Modules {
+    private stream: RandomStream;
+    /// The comment before the program's namespace.
+    private header: String;
+    /// The name each import from the standard library brings, `Array` or
+    /// `fmt`, and its line.
+    private libraries: Array<(String, String)>;
+    private declarations: Array<Declaration>;
+    /// The position in `declarations` of each name, the first of an overload
+    /// set.
+    private positions: HashMap<String, i64>;
+    /// Each module's namespace: `Main`, the entry file's, first.
+    private namespaces: Array<String>;
+    /// Whether a module imports from the one that exports every other.
+    private exports: boolean;
+
+    /// The files of `text`, a program of `seed` printed as one: the entry
+    /// file first.
+    public static files(text: Str, seed: u64) -> Array<ProgramFile> {
+        mut modules: Modules = Modules {
+            stream: RandomStream::for_modules(seed), header: String::new(), libraries: [], declarations: [], positions: HashMap::new(),
+            namespaces: [String::from("Main")], exports: false,
+        };
+        modules.read(text);
+        modules.spread();
+        mut files: Array<ProgramFile> = [];
+        for (index in 0..modules.namespaces.length()) {
+            if (index > 0 && !modules.is_used(index)) { continue; }
+            files.push(ProgramFile { path: modules.path_of(index), text: modules.file(index) });
+        }
+        if (modules.exports) { files.push(ProgramFile { path: String::from("every.cryo"), text: modules.exporting() }); }
+        return files;
+    }
+
+    /// Read `text` into its header, its imports and its declarations.
+    private read(mut &this, text: Str) -> void {
+        mut is_open: boolean = false;
+        for (line in text.split("\n")) {
+            const is_start: boolean = !line.is_empty() && !line.starts_with(" ") && !line.starts_with("}");
+            if (line.starts_with("//") || line.starts_with("namespace ")) {
+                if (line.starts_with("//")) { this.header.append(f"{line}\n"); }
+                continue;
+            }
+            match (line.strip_prefix("import ")) {
+                Option::Some(imported) => {
+                    this.libraries.push((String::from(Modules::first_name(imported.split("::").last().unwrap().replace("{ ", "").as_str())), String::from(line)));
+                    continue;
+                }
+                Option::None => { }
+            }
+            if (is_start) {
+                const name: String = Modules::declared_by(line);
+                if (!name.is_empty() && !this.positions.contains_key(&name)) { this.positions.insert(name.clone(), this.declarations.length()); }
+                this.declarations.push(Declaration { name: name, text: String::from(line), module_index: 0 });
+                is_open = true;
+            } else if (is_open) {
+                this.declarations[this.declarations.length() - 1].text.append(f"\n{line}");
+            }
+        }
+        for (index in 0..this.declarations.length()) {
+            this.declarations[index].text = String::from(this.declarations[index].text.as_str().trim_end());
+        }
+    }
+
+    /// The name that the declaration opened by `line` declares; empty for
+    /// an implementation.
+    private static declared_by(line: Str) -> String {
+        for (keyword in ["type enum ", "type struct ", "type trait ", "function ", "macro ", "mut "]) {
+            match (line.strip_prefix(keyword)) {
+                Option::Some(rest) => { return String::from(Modules::first_name(rest)); }
+                Option::None       => { }
+            }
+        }
+        return String::new();
+    }
+
+    /// The name `text` starts with.
+    private static first_name(text: Str) -> Str {
+        mut end: i64 = 0;
+        const bytes: &Slice<u8> = text.as_bytes();
+        while (end < bytes.length() && Modules::is_of_name(bytes[end])) { end++; }
+        return text.byte_substring(0, end);
+    }
+
+    private static is_of_name(byte: u8) -> boolean {
+        return match (byte as char) { 'a'..='z' | 'A'..='Z' | '0'..='9' | '_' => { true } _ => { false } };
+    }
+
+    /// Draw two to six modules beside the entry file, some below another,
+    /// and the module each declaration but `main` is in.
+    private spread(mut &this) -> void {
+        const count: i64 = 2 + this.stream.below(5);
+        for (index in 0..count) {
+            const above: String = if (index > 0 && this.stream.chance(30)) { this.namespaces[1 + this.stream.below(index)].clone() } else { String::from("Main") };
+            this.namespaces.push(f"{above}::part{index}");
+        }
+        for (index in 0..this.declarations.length()) {
+            if (this.declarations[index].name != "main") { this.declarations[index].module_index = this.stream.below(count + 1); }
+        }
+        this.keep_together();
+    }
+
+    /// Bring into one module what cannot be apart: the functions of one
+    /// name, which overload each other in a module only, and a function with
+    /// a parameter of a function type and what calls it, since a closure that
+    /// captures may be given to one of its own module only (E0458).
+    private keep_together(mut &this) -> void {
+        // The declarations that share a module, by the first of them.
+        mut together: Array<i64> = (0..this.declarations.length()).collect();
+        mut take_functions: Array<String> = [];
+        for (index in 0..this.declarations.length()) {
+            const declared: &Declaration = &this.declarations[index];
+            Modules::join(&together, this.positions.get(&declared.name).unwrap_or(index), index);
+            if (declared.takes_function()) { take_functions.push(declared.name.clone()); }
+        }
+        for (caller in 0..this.declarations.length()) {
+            for (named in Modules::names_in(this.declarations[caller].text.as_str()).iterate_references()) {
+                if (take_functions.contains(&named.name)) { Modules::join(&together, caller, this.positions.get(&named.name).unwrap()); }
+            }
+        }
+        const entry: i64 = together[this.positions.get(&String::from("main")).unwrap()];
+        for (index in 0..together.length()) {
+            this.declarations[index].module_index = if (together[index] == entry) { 0 } else { this.declarations[together[index]].module_index };
+        }
+    }
+
+    /// Put everything that shares a module with `other` with `one` too.
+    private static join(together: mut &Array<i64>, one: i64, other: i64) -> void {
+        const kept: i64 = together[one];
+        const joined: i64 = together[other];
+        for (index in 0..together.length()) { if (together[index] == joined) { together[index] = kept; } }
+    }
+
+    /// Whether module `index` declares anything.
+    private is_used(&this, index: i64) -> boolean { return this.declarations.iterate_references().any((declared: &Declaration) -> boolean { return declared.module_index == index; }); }
+
+    /// Where module `index`'s file is, below the program's directory.
+    private path_of(&this, index: i64) -> String {
+        if (index == 0) { return String::new(); }
+        return f"{this.namespaces[index].as_str().strip_prefix("Main::").unwrap().replace("::", "/")}.cryo";
+    }
+
+    /// The text of module `index`.
+    private file(mut &this, index: i64) -> String {
+        mut used: Array<Array<String>> = [];
+        mut bare: Array<Array<String>> = [];
+        mut forms: Array<ImportForm> = [];
+        for (_ in 0..this.namespaces.length()) {
+            used.push([]);
+            bare.push([]);
+            forms.push(this.drawn_form());
+        }
+        mut libraries: Array<boolean> = [false; this.libraries.length()];
+        mut body: String = String::new();
+        for (position in 0..this.declarations.length()) {
+            if (this.declarations[position].module_index != index) { continue; }
+            body.append("\n");
+            const text: String = this.declarations[position].text.clone();
+            body.append(this.written(text.as_str(), index, &forms, &used, &bare, &libraries).as_str());
+            body.append("\n");
+        }
+        mut text: String = if (index == 0) { this.header.clone() } else { String::new() };
+        if (!text.is_empty()) { text.append("\n"); }
+        text.append(f"namespace {this.namespaces[index]};\n");
+        mut imports: String = String::new();
+        for (library in 0..libraries.length()) {
+            if (libraries[library]) { imports.append(f"{this.libraries[library].1}\n"); }
+        }
+        for (other in 0..this.namespaces.length()) {
+            // The entry file imports every other, so each is of the program.
+            if (other == index || (used[other].is_empty() && (index > 0 || !this.is_used(other)))) { continue; }
+            imports.append(this.import_of(other, if (used[other].is_empty()) { ImportForm::ByPath } else { forms[other] }, &used[other], &bare[other]).as_str());
+        }
+        if (!imports.is_empty()) { text.append(f"\n{imports}"); }
+        text.append(body.as_str());
+        return text;
+    }
+
+    private drawn_form(mut &this) -> ImportForm {
+        return match (this.stream.below(8)) {
+            0 => { ImportForm::Everything }
+            1 => { ImportForm::Exported }
+            2 => { ImportForm::ByPath }
+            3 => { ImportForm::Renamed }
+            _ => { ImportForm::Named }
+        };
+    }
+
+    /// The lines that import `names` from module `other` in `form`, those
+    /// of `bare` by name whatever it is.
+    private import_of(mut &this, other: i64, form: ImportForm, names: &Array<String>, bare: &Array<String>) -> String {
+        const namespace_: &String = &this.namespaces[other];
+        const listed: String = Modules::listed(names);
+        return match (form) {
+            ImportForm::Named      => { f"import {namespace_}::{listed};\n" }
+            ImportForm::Everything => { f"import {namespace_}::*;\n" }
+            ImportForm::Exported   => {
+                this.exports = true;
+                f"import Main::every::{listed};\n"
+            }
+            ImportForm::ByPath     => { if (bare.is_empty()) { f"import {namespace_};\n" } else { f"import {namespace_}::{Modules::listed(bare)};\n" } }
+            ImportForm::Renamed    => {
+                const by_name: String = if (bare.is_empty()) { String::new() } else { f"import {namespace_}::{Modules::listed(bare)};\n" };
+                f"import {namespace_} as other{other};\n{by_name}"
+            }
+        };
+    }
+
+    /// `{ h1, S0 }`.
+    private static listed(names: &Array<String>) -> String {
+        mut text: String = String::from("{ ");
+        for (index in 0..names.length()) {
+            if (index > 0) { text.append(", "); }
+            text.append(names[index].as_str());
+        }
+        text.append(" }");
+        return text;
+    }
+
+    /// `text`, a declaration of module `index`, as that module writes it:
+    /// what it names of a module whose form is by path has the path before
+    /// it.  What it uses of each module is added to `used`, and of the
+    /// standard library to `libraries`.
+    ///
+    /// The line of an implementation names its trait and its type bare, and
+    /// a name that the declaration gives a variable too may be the variable:
+    /// these are added to `bare`, and imported by name whatever the form.
+    private written(&this, text: Str, index: i64, forms: &Array<ImportForm>, used: mut &Array<Array<String>>, bare: mut &Array<Array<String>>,
+                    libraries: mut &Array<boolean>) -> String {
+        const head: i64 = if (text.starts_with("implement ")) { text.find("\n").unwrap_or(text.length()) } else { 0 };
+        mut written: String = String::new();
+        mut copied: i64 = 0;
+        for (named in Modules::names_in(text).iterate_references()) {
+            for (library in 0..this.libraries.length()) { if (this.libraries[library].0 == named.name) { libraries[library] = true; } }
+            const other: i64 = match (this.positions.get(&named.name)) {
+                Option::Some(position) => { this.declarations[position].module_index }
+                Option::None           => { continue; }
+            };
+            if (other == index) { continue; }
+            const path: String = match (forms[other]) {
+                ImportForm::ByPath  => { String::from(this.namespaces[other].as_str().split("::").last().unwrap()) }
+                ImportForm::Renamed => { f"other{other}" }
+                _                   => { String::new() }
+            };
+            if (!used[other].contains(&named.name)) { used[other].push(named.name.clone()); }
+            if (path.is_empty()) { continue; }
+            if (named.start < head || text.contains(f"const {named.name}: ".as_str()) || text.contains(f" mut {named.name}: ".as_str())) {
+                if (!bare[other].contains(&named.name)) { bare[other].push(named.name.clone()); }
+                continue;
+            }
+            written.append(text.byte_substring(copied, named.start));
+            written.append(f"{path}::");
+            copied = named.start;
+        }
+        written.append(text.byte_substring(copied, text.length()));
+        return written;
+    }
+
+    /// The names in `text` that may be a declaration's: neither a field nor
+    /// a method, nor what a type or a module holds.
+    private static names_in(text: Str) -> Array<NameUse> {
+        const bytes: &Slice<u8> = text.as_bytes();
+        mut names: Array<NameUse> = [];
+        mut at: i64 = 0;
+        while (at < bytes.length()) {
+            if (!Modules::is_of_name(bytes[at])) { at++; continue; }
+            const start: i64 = at;
+            while (at < bytes.length() && Modules::is_of_name(bytes[at])) { at++; }
+            if (start > 0 && (bytes[start - 1] == ('.' as u8) || bytes[start - 1] == (':' as u8))) { continue; }
+            names.push(NameUse { name: String::from(text.byte_substring(start, at)), start: start });
+        }
+        return names;
+    }
+
+    /// The module that exports what every other but the entry file declares.
+    private exporting(&this) -> String {
+        mut text: String = String::from("namespace Main::every;\n\n");
+        for (index in 0..this.namespaces.length()) {
+            mut names: Array<String> = [];
+            for (declared in this.declarations.iterate_references()) {
+                if (declared.module_index == index && !declared.name.is_empty() && declared.name != "main" && !names.contains(&declared.name)) { names.push(declared.name.clone()); }
+            }
+            if (!names.is_empty()) { text.append(f"export {this.namespaces[index]}::{Modules::listed(&names)};\n"); }
+        }
+        return text;
+    }
+}

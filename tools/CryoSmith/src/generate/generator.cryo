@@ -14,6 +14,8 @@ namespace cryosmith::generate::generator;
 import std::collections::array::{ Array };
 
 import cryosmith::configuration::{ Feature, GenerationOptions, WeightSite };
+import cryosmith::generate::recursion::{ Recursion };
+import cryosmith::generate::value_patterns::{ VALUE_MATCH_CHANCE };
 import cryosmith::guarantees::{ CostBudget };
 import cryosmith::model::{ ExpressionKind, Genericity, Program, Receiver, ValueType };
 import cryosmith::random::{ RandomStream };
@@ -64,6 +66,8 @@ public type struct Generator {
     /// argument of which moves, so a temporary of it is live: no call that
     /// writes a closure is made there (DESIGN.md, "Kept off").
     internal owned_argument_live: boolean;
+    /// The recursion the function being generated takes part in.
+    internal recursion: Recursion;
 
     /// The program `options` describe.
     public static generate(options: GenerationOptions) -> Program {
@@ -72,8 +76,10 @@ public type struct Generator {
             environment: Environment::new(), budget: CostBudget::for_function(false), loop_depth: 0, block_depth: 0, block_start: 0,
             statements_left: 0, in_main: false, returns: ValueType::I32, genericity: Genericity::Concrete,
             joining_set: -1, returning_reference: false, making_arm_value: false, nested_reads: 0, owned_argument_live: false,
+            recursion: Recursion::none(),
         };
         if (options.features.has(Feature::Enums)) { generator.declare_enumerations(); }
+        if (options.features.has(Feature::Tuples) && options.features.has(Feature::Structs)) { generator.declare_tuples(); }
         if (options.features.has(Feature::Structs)) { generator.declare_structures(); }
         if (options.features.has(Feature::GenericStructs)) { generator.declare_generic_structures(); }
         if (options.features.has(Feature::Generics)) { generator.declare_generics(); }
@@ -82,7 +88,7 @@ public type struct Generator {
         const count: i64 = options.function_count();
         mut number: i64 = 0;
         while (number < count) {
-            generator.define(number, ValueType::Void, Receiver::Free);
+            if (!generator.define_recursion(number)) { generator.define(number, ValueType::Void, Receiver::Free); }
             number = number + 1;
         }
         generator.define(count, ValueType::Void, Receiver::Free);
@@ -99,6 +105,9 @@ public type struct Generator {
     /// or enum value is sometimes a `match` expression, whose arms read a
     /// name, so it may stand as an operand, a receiver, an arm or a subject.
     internal expression(mut &this, wanted: ValueType, depth: i64, reads_name: boolean) -> i64 {
+        if (this.options.features.has(Feature::ValuePatterns) && wanted.is_matchable() && depth > 0 && this.random.chance(VALUE_MATCH_CHANCE)) {
+            return this.value_match(wanted, depth - 1);
+        }
         if (this.has_matched_types() && wanted.is_matchable() && depth > 0 && this.chance(WeightSite::Expression, 0, 8)) {
             return this.match_expression(wanted, depth - 1);
         }
@@ -120,9 +129,15 @@ public type struct Generator {
             const objects: Array<i64> = this.object_calls(wanted);
             if (objects.length() > 0 && this.chance(WeightSite::Expression, 4, 25)) { return this.object_call(&objects, depth - 1); }
         }
+        if (depth > 0 && this.is_recursive()) {
+            const value: i64 = this.recursive_value(wanted, depth - 1);
+            if (value >= 0) { return value; }
+        }
         match (wanted) {
             ValueType::Function(_) => { return this.function_value(wanted, false); }
             ValueType::Boolean   => { return this.boolean_expression(depth, reads_name); }
+            ValueType::F32       => { return this.float_expression(wanted, depth, reads_name); }
+            ValueType::F64       => { return this.float_expression(wanted, depth, reads_name); }
             ValueType::Record(_) => { return this.record_expression(wanted, depth); }
             ValueType::Enumeration(_) => { return this.enumeration_expression(wanted, depth); }
             ValueType::TypeParameter => { return this.type_parameter_expression(depth); }
@@ -147,7 +162,7 @@ public type struct Generator {
         if (this.has_matched_types() && wanted.is_matchable() && depth > 0 && this.chance(WeightSite::Expression, 5, 12)) {
             return this.match_expression(wanted, depth - 1);
         }
-        if (this.options.features.has(Feature::Widening) && wanted.is_integer() && this.chance(WeightSite::Expression, 6, 15)) {
+        if (this.options.features.has(Feature::Widening) && (wanted.is_integer() || wanted.is_float()) && this.chance(WeightSite::Expression, 6, 15)) {
             const narrower: Array<ValueType> = TypeChoice::narrower(wanted);
             if (narrower.length() > 0) {
                 const source: ValueType = narrower.get(this.random.below(narrower.length())).unwrap();

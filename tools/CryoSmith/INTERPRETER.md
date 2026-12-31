@@ -532,7 +532,7 @@ Every program CryoSmith writes at its default options and at `--swarm` runs.
 ## 9. The corpus check's comparisons
 
 `cryogate corpus-check --interpret` adds the interpreter to the comparison
-as four configurations on the runner it shares with `smith-diff` (CryoGate's
+as six configurations on the runner it shares with `smith-diff` (CryoGate's
 `smith/run/programs.cryo`): each seed is built at `-O0` and `-O2` as before
 and also run with `cryo interpret --mir-phase=built` and with `cryo interpret
 --mir-phase=optimized`, the two ends of what the compiler does to MIR. A
@@ -543,11 +543,15 @@ came to. This is the check of the rule that a function gives the same value
 while compiling as in the program. The fourth interprets nothing and is
 asked for with the rest: the program written once more with `--macros`, built
 at `-O0` and run. What its calls expand to is the usual program, so it checks
-the expansion as the third checks the interpreter. The
+the expansion as the third checks the interpreter. The fifth builds what
+`cryo expand` prints of that program, at `-O0`. The sixth is the program
+written once more with `--modules`, over several files that import from one
+another, built at `-O2` and run: it checks what a compiler does across
+modules, from finding a name to optimizing a call. The
 builds are judged first, exactly as without `--interpret`; a seed whose
-builds pass then passes when each of the four prints the same line and
+builds pass then passes when each of the six prints the same line and
 exits 0, and the releases agree (below). `smith-diff --interpret` puts the
-same four among its others, `cryo interpret` with a step limit and the builds
+same six among its others, `cryo interpret` with a step limit and the builds
 with their time limit, since a program that does not end is a finding there, and its verdict leaves a not-covered configuration
 out of the comparison.
 
@@ -562,10 +566,12 @@ differs. The interpretations run with `--fixed-random`, so they never vary;
 a build that walks a hash map releases in an order of its own each time, so
 where it writes the same lines as the interpretations in another order it is
 run up to twenty times more, and its order is judged only if every run keeps
-it. The build with macros is compared the same way, its trace and theirs
-with every function entered left unnamed: a line of source and a closure's
-number are of the program's text, which macros change. The option is an instrument for work on the compiler, left out of the
-command line's help.
+it. The builds with macros, expanded and over several modules are compared the
+same way, their traces and the interpretations' with every function entered
+left unnamed and every type named without its module: a line of source, a
+closure's number and the module a type is in are of the program's text,
+which these change. The option is an instrument for work on the compiler,
+left out of the command line's help.
 
 **The pinned releases.** Three runs that agree may all follow one release
 that MIR was built with in the wrong place. A pinned corpus therefore holds,

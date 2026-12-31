@@ -13,10 +13,11 @@ import std::env::arguments::{ ArgumentParser, ParsedArguments };
 import std::fmt;
 import std::fs::directory::{ Directory };
 import std::fs::file::{ File };
-import std::fs::path::{ PathBuf };
+import std::fs::path::{ Path, PathBuf };
+import std::io::error::{ IoError };
 
 import cryosmith::configuration::{ Feature, FeatureSet, GENERATOR_VERSION, GenerationArguments, GenerationOptions };
-import cryosmith::emit::{ Printer };
+import cryosmith::emit::{ Modules, Printer };
 import cryosmith::generate::{ Generator };
 import cryosmith::measure::{ Constructs, Survey };
 import cryosmith::model::{ Omission, Program };
@@ -85,6 +86,8 @@ public type struct Cli {
             "--probe-blocks (count the blocks entered, on the error stream),\n"
             "--compile-time (the program does its work while it is compiled),\n"
             "--macros (pieces of the program are written as macros and their calls),\n"
+            "--modules (the program is spread over several modules: FILE without its\n"
+            "extension, or DIR/smith-<seed>, is the directory of all but the entry),\n"
             "--omissions FILE (paths a reducer takes out, in order), --mutation M\n"
             "(mutation M of the program, a near-valid one for the crash fuzzer)\n\n"
             "exit codes: 0 done, 1 a file could not be written or the self-test failed,\n"
@@ -163,13 +166,34 @@ public type struct Cli {
         };
         match (parsed.value(Str::new("out"))) {
             Option::Some(path) => {
-                match (File::write_text(PathBuf::from(path).as_path(), text.as_str())) {
+                match (Cli::write(PathBuf::from(path).as_path(), text.as_str(), &options)) {
                     Result::Ok(_)       => { return 0; }
-                    Result::Err(reason) => { fmt::eprintln(f"cryosmith: cannot write {path}: {reason}"); return 1; }
+                    Result::Err(reason) => { fmt::eprintln(f"cryosmith: {reason}"); return 1; }
                 }
             }
-            Option::None => { fmt::print(text.as_str()); return 0; }
+            Option::None => {
+                if (options.modules) { fmt::eprintln("cryosmith generate: --modules writes several files, so it needs --out"); return 2; }
+                fmt::print(text.as_str());
+                return 0;
+            }
         }
+    }
+
+    /// Write `text`, the program of `options`, to `path`, and what of it is
+    /// in other modules into the directory of its name; why it could not be.
+    private static write(path: Path, text: Str, options: &GenerationOptions) -> Result<(), String> {
+        if (!options.modules) { return File::write_text(path, text).map_err((error: IoError) -> String { return f"cannot write {path}: {error}"; }); }
+        const directory: PathBuf = path.with_extension("");
+        // A module of another program there would be one of this.
+        if (directory.as_path().is_directory()) {
+            Directory::remove_all(directory.as_path()).map_err((error: IoError) -> String { return f"cannot remove {directory}: {error}"; })?;
+        }
+        for (file in Modules::files(text, options.seed).iterate_references()) {
+            const place: PathBuf = if (file.path.is_empty()) { PathBuf::from(path.as_str()) } else { directory.as_path().join(file.path.as_str()) };
+            Directory::create_all(place.as_path().parent().unwrap()).map_err((error: IoError) -> String { return f"cannot create the directory of {place}: {error}"; })?;
+            File::write_text(place.as_path(), file.text.as_str()).map_err((error: IoError) -> String { return f"cannot write {place}: {error}"; })?;
+        }
+        return Result::Ok(());
     }
 
     /// `batch`: `DIR/smith-<seed>.cryo` for consecutive seeds, each path
@@ -217,9 +241,9 @@ public type struct Cli {
                 Result::Ok(mutated) => { mutated }
                 Result::Err(reason) => { fmt::eprintln(f"cryosmith batch: seed {seed}: {reason.as_str()}"); return 2; }
             };
-            match (File::write_text(path.as_path(), mutated.text.as_str())) {
+            match (Cli::write(path.as_path(), mutated.text.as_str(), &options)) {
                 Result::Ok(_)       => { fmt::println(f"{path.as_path().as_str()}"); }
-                Result::Err(reason) => { fmt::eprintln(f"cryosmith: cannot write {path.as_path().as_str()}: {reason}"); return 1; }
+                Result::Err(reason) => { fmt::eprintln(f"cryosmith: {reason}"); return 1; }
             }
             // The mark lives beside the program, not in it, so a marked
             // program is the same text as an unmarked one; a mark left by

@@ -28,7 +28,7 @@ generated as text.
   literal's entries). A node names its children by index. A block is a chain
   of statements, each naming the next (`-1` ends the chain), so no node owns
   another and the whole model is plain data.
-- **Types** are the eight integer types, `boolean`, `void` (what a method
+- **Types** are the eight integer types, `f32` and `f64`, `boolean`, `void` (what a method
   that writes its receiver returns), a generated struct or enum, named by
   its index, and a generic function's type parameter `T`.
 - **Expression nodes** carry their type and one of: an integer or boolean
@@ -60,6 +60,8 @@ generated as text.
   generic struct's with `T` replaced, so every form that makes, reads,
   writes or observes a struct serves an instance unchanged. A type's name
   is the program's to spell, since an instance's names its argument.
+  A **tuple type** is held as a struct too, one that is declared nowhere and
+  whose fields are `0`, `1` and `2`.
 - **Functions** are free functions `h<N>`, generic functions `g<N><T>`,
   `main`, and a struct's or generic struct's methods `m<N>`: static, or
   taking `&this` or `mut &this`. Functions of one owner and number are
@@ -839,6 +841,45 @@ array local. A `for` walks a variable, so an array reached through a field
 is copied to a `const` local and walked there, and one a call returns is
 bound to a local first.
 
+**Floats.** With `floats`, `f32` and `f64` are value types beside the
+integers: locals, fields, parameters, returns, elements, payloads, type
+arguments. An expression of one is a literal (`14.0`), an integer
+converted, a value of its type, `+`, `-` or `*` of two, a sum scaled down
+and up again (`((v / 8.0) + (-752.0)) * 8.0`), a negation, an `if`, or a call;
+two are compared by every comparison operator. Every result is brought
+back under a bound by `%`, so that every value is exact (section 3.4). A
+float is observed as the integer it equals.
+
+**Recursion.** With `recursion` (and `calls`, `shifts`), a quarter of the
+free functions call themselves, and some of those come as a pair that call
+each other. The last parameter is the counter, any integer: a call is made
+only under `(p1 & 7) > 0` and passes `((p1 & 7) >> 1)` on. What a call returns
+is used as any call's is (section 3.3).
+
+**Patterns over values.** With `value-patterns`, a `match` is over an integer
+or a `boolean` too, as an expression and as a statement, and with
+`pattern-conditions` in a condition. An arm has one to three alternatives,
+each a number or a range, `0 | 5..=9 => { .. }`, or a name for the value,
+some with a condition after them, `b0 if (b0 > 3) => { .. }`. Arms may
+overlap, and the first that fits is what the program's result depends on.
+The last arm is `_` or a name, or there is neither and the arms' ranges
+cover every value of the type between them. A `u8` is
+sometimes matched as a character, `'a'..='f'`. What is matched is mostly
+masked to a few low bits, so that one program takes several arms.
+
+**Tuples.** With `tuples` (and `structs`), a program has one to three tuple
+types of two or three parts, a scalar, a declared enum or an earlier tuple
+each, drawn from a stream of their own. A tuple stands wherever a struct's
+value may, and its patterns take it apart as a struct's do. Two are
+compared whole: by `==` and `!=` where every part has them, by the order
+operators where every part is an integer. Every part of a literal reads a
+name, so the literal has the type it is written for.
+
+**f-strings.** With `interpolation` (and `strings`), a `String` is built from
+an f-string of one to three values, or has one appended: integers,
+`boolean`s and other `String`s, between letters and escaped braces, some
+with a width or a base, `f"{v0:>9}ab{{{v1:08}"`.
+
 **Kept off.** A shape the generator keeps off because of a compiler or
 standard library bug is listed here with the bug file that records it,
 and is lifted, with a new generator version, when the fix lands.
@@ -946,10 +987,16 @@ both, because no plain `+`, `-`, `*` or negation can overflow:
   (`guarantees/exhaustiveness.cryo`) or an arm's pattern nests a variant
   pattern, which leaves the rest of its variant to `_`
   (`Program::elements_refutable`): no variant is uncovered, no arm
-  follows `_`, and no variant has two arms. An arm over a struct is the
+  follows `_`, and no variant has two arms. A `match` over an integer ends
+  in `_`, a name without a condition, or ranges that leave no value of the
+  type out, and one over a `boolean` has both values. An arm over a struct is the
   last when every value fits it, and is followed by another or by `_`
   when some value does not. A condition's pattern is one that some value
   does not fit, since the compiler refuses another (`E0408`).
+- **A condition after several alternatives may run for each of them**, until
+  one holds: a value can fit more than one. What it does is charged as a
+  loop's body is, once per alternative, and nothing declared before it is
+  moved in it. The move audit holds it to that.
 - **Overload resolution is certain.** A call of an overloaded name
   selects the member its arguments fit, and no implicit conversion makes
   one fit: a narrower integer is not widened, and a literal where the
@@ -989,11 +1036,17 @@ both, because no plain `+`, `-`, `*` or negation can overflow:
   `for (mut n0: u16 = 0; n0 < 4; n0 = n0 + 1)`, `while (n1 < 3) { n1 = n1 + 1; ... }`
   (the increment comes first, so a `continue` cannot skip it) and
   `for (n2 in 0..5)`. Loops nest at most three deep.
-- **No recursion.** Functions are generated in one order - every struct's
+- **Calls go one way**, but for a recursive function's own. Functions are generated in one order - every struct's
   methods, then every generic struct's, then `g0`, `g1`, ..., then the
   traits' implementations, then their default bodies in the order of their
   methods, then `k0`, `k1`, ..., then `h0`, `h1`, ..., then `main` - and
   each calls only functions generated before it: the call graph is acyclic.
+  A function that calls itself, or its partner in a pair, halves its counter
+  with every call, from 7 at most, so the calls end three deep whatever it
+  is given. An activation makes at most two of them, each trip of a loop
+  around one counted, which is fifteen activations in all: the body's budget
+  is a fifteenth of a helper's, and a call from outside is charged for all
+  fifteen.
   A call through a bound or an object runs an implementation or a default
   body, all generated before any function making such a call, except a
   default body's call on `this`, which names only a method declared before
@@ -1027,6 +1080,16 @@ both, because no plain `+`, `-`, `*` or negation can overflow:
   where a plain exclusive-or of the two would cancel them. An integer is
   folded as `(e as u64)`; a boolean as `1` or `2`. `observed` is read as a
   value only where no other name of the wanted type is in scope.
+- **Every float is exact.** Its value is a whole number below `2^12` for an
+  `f32` and `2^26` for an `f64` in magnitude, half of what the type's
+  significand holds. A sum or a difference is then below twice the bound, a
+  product below its square, and a sum of a value divided by 2, 4 or 8 needs
+  three bits below the point: each is held exactly, and so is the `%` that
+  brings it back under the bound. No value is infinite or not a number, and
+  none depends on how a result is rounded or on whether two operations are
+  done in one (`guarantees/exactness.cryo`). An integer is brought under the
+  bound before it is converted, and a float is converted only to a signed
+  type of 32 bits or more, which holds it.
 - A struct is observed field by field, nested structs through their own
   fields (`v2.f1.f0`); a struct a call returns is bound to a local first, so
   the call runs once.
@@ -1161,12 +1224,10 @@ every feature of the current stage; `no-<name>` removes one.
 | 9 | `checksums`: a `checksum` method on every declared struct, declared enum and owned struct, and identity checks comparing a value's checksum before and after a copy, a move, a call, a return, a generic function, a capture, its formula written out, or a container's round trip (section 2); `enum-fields`: struct fields holding a declared enum; `aggregate-elements`: fixed arrays, dynamic arrays and maps of declared structs and enums, their elements read, written, pushed, popped, looked up and observed through their fields or their checksum; `aggregate-values`: fixed arrays of integers as struct fields, array elements, free functions' parameters and return values |
 | 10 | `struct-patterns`: `match` over structs, their fields bound, tested, taken apart or left out (section 2); `pattern-conditions`: a pattern in the condition of an `if`, of an `if` that gives a value and of a `while`, half of them with a plain condition after it |
 
-Later stages wait until after 1.0: exact floats, recursion bounded by
-fuel, more control flow and patterns (`loop`, guards, range patterns),
-`char`s, tuples and f-strings, programs printed across several modules,
-and the rest of the audit's medium items (a live-object counter, more
-build configurations in the farm, a per-function checksum trace). The
-interpreter already computes `f32` and `f64`.
+| 11 | `floats`: exact `f32` and `f64` values (section 2); `recursion`: free functions that call themselves or each other, bounded by a counter; `value-patterns`: `match` over integers, characters and `boolean`s, with alternatives, ranges, names and conditions; `tuples`: tuples of copied values wherever a struct may be, compared whole; `interpolation`: f-strings that build a `String` or are appended to one |
+
+Later stages: `loop`, `char` values, a live-object counter, more build
+configurations in the farm, and a per-function checksum trace.
 
 Section 9 places each stage among the rest of the work, the tools that
 run what the stages generate.
@@ -1189,10 +1250,10 @@ Generation options: `--features LIST` (default `default`), `--functions N`
 (helper functions; default chosen from the seed, 2 to 6), `--size N` (the
 statement budget of one function, default 24), `--no-header`,
 `--plant NAME` (section 7), `--swarm`, `--probe-blocks`,
-`--compile-time` and `--macros` (below).
+`--compile-time`, `--macros` and `--modules` (below).
 
 - `generate` writes one program to `--out`, or to standard output without
-  one.
+  one. With `--modules` it needs `--out`.
 - `batch` writes `DIR/smith-<seed>.cryo` for `K` consecutive seeds and prints
   each path on its own line.
 - `features` prints every feature, its stage and whether `default` holds it;
@@ -1271,10 +1332,29 @@ statement budget of one function, default 24), `--no-header`,
   a value to be released, which would be released at the macro's end, and
   literals alone, which take their type from where they stand. CryoGate's
   `--interpret` builds it (INTERPRETER.md, section 9).
+- **`--modules`** writes the program over several modules
+  (`emit/modules.cryo`): the entry file at the path given and two to six
+  others in the directory of its name, `smith-7.cryo` and
+  `smith-7/part0.cryo`, some of them below another. The declarations are
+  the usual program's word for word, each drawn into some module, the entry
+  file among them, and nothing keeps one near what it uses. So modules
+  import from one another in circles and from the entry file, a trait is
+  implemented in a module that declares neither it nor the type, and a
+  type's own block is in another module than the type. What a module uses of
+  another it imports by name, with `::*`, through a third module that exports
+  it, under another name, or not at all, writing its path where it stands.
+  Three things stay together because the language asks for it: the members
+  of an overload set, a function that takes a closure and the functions that
+  give it one, and `main` and the entry file. A name that an `implement`
+  line writes, or that a function also declares as a local, is imported by
+  name. It works on the printed text, so what else the program is
+  written with, `--macros` or `--compile-time`, is spread too, and the line
+  must be the usual program's. CryoGate's `--interpret` builds it
+  (INTERPRETER.md, section 9).
 - **`measure`** generates `K` seeds' programs and reports how varied they
   are, read from each program's model: the constructs it uses (every
   expression kind, every statement kind with a loop counted by its shape,
-  and the items declared, 78 in all), the median, 5th percentile and
+  and the items declared, 89 in all), the median, 5th percentile and
   minimum over every pair of the cosine similarity of their construct
   counts and of their statement kinds alone, how many `match` subjects are
   a variant written in place, and the line counts. It counts the model,
@@ -1453,6 +1533,12 @@ statement budget of one function, default 24), `--no-header`,
   macro is numbered in order, defined once and called; and between them the
   40 hold every way a macro is given something, a `#return`, a macro called
   in a macro, and macros that declare a name their program does.
+- **The module audit** writes 40 programs with `--modules`: each gives the
+  same files twice, has two modules or more beside the entry file, which
+  holds `main`, and holds exactly the usual program's lines, its imports,
+  exports and namespaces and the paths before names left out; and between
+  them the 40 import in every form, from the entry file too, and have a
+  module below another.
 - **The swarm audit** generates seeds 1 to 40 as swarm programs: each is
   the same text twice, names the switch in its header, and is generated
   again from the options its header writes out; without the switch the
@@ -1486,9 +1572,9 @@ layers, lowest first:
 | `random/` | `RandomStream`: every draw, and the seed of each part's stream (section 3.5) |
 | `configuration/` | `Feature` and `FeatureSet`, `GenerationOptions`, `Plant`, `GENERATOR_VERSION`, and `GenerationArguments`, the options as a command line spells them |
 | `typing/` | `Environment`, the names in scope and what each allows (section 3.2), and `TypeChoice`, drawing a type |
-| `guarantees/` | each rule of section 3 stated once: `ArithmeticGuard`'s masks (3.1), `CostBudget` and the loop limits (3.3), `Observation`'s hash and output line (3.4), `Overloading`'s distinct signatures, `Exhaustiveness`'s arms and `Capture`'s captured values (3.2) |
-| `generate/` | `Generator`: the struct and its entry point in `generator.cryo`, and one file per stage's forms - `functions`, `control_flow`, `scalars`, `observations`, `structs`, `constants`, `generics`, `generic_structures`, `inference`, `generic_methods`, `overloads`, `enums`, `closures`, `function_values`, `traits`, `moves`, `references`, `drops`, `holders`, `groups`, `arrays`, `texts`, `dynamic_arrays`, `maps` |
-| `emit/` | `Printer`: the header, the prelude, items, statements and expressions as text |
+| `guarantees/` | each rule of section 3 stated once: `ArithmeticGuard`'s masks (3.1), `CostBudget` and the loop limits (3.3), `Observation`'s hash and output line (3.4), `Overloading`'s distinct signatures, `Exhaustiveness`'s arms and `Capture`'s captured values (3.2), and `Exactness`'s bound on floats (3.4) |
+| `generate/` | `Generator`: the struct and its entry point in `generator.cryo`, and one file per stage's forms - `functions`, `control_flow`, `scalars`, `observations`, `structs`, `constants`, `generics`, `generic_structures`, `inference`, `generic_methods`, `overloads`, `enums`, `closures`, `function_values`, `traits`, `moves`, `references`, `drops`, `holders`, `groups`, `arrays`, `texts`, `dynamic_arrays`, `maps`, `floats`, `recursion`, `value_patterns`, `tuples` |
+| `emit/` | `Printer`: the header, the prelude, items, statements and expressions as text; `Modules`, that text over several files |
 | `measure/` | `Constructs`, a program's construct counts and the similarity of two programs' counts; `Survey`, a seed range measured together (`cryosmith measure`) |
 | `selftest/` | `SelfTest` and the static audit (section 7) |
 | `cli/` | `Cli`: the commands, the usage text, the exit codes |
@@ -1502,7 +1588,8 @@ layers, lowest first:
   `configuration` imports `random`; `typing` imports `model`, `random` and
   `configuration`; `guarantees` imports `model` alone; `generate` imports
   the five layers above it; `emit` imports `model`, `configuration` and
-  `guarantees`, and never reads a random stream; `measure` imports
+  `guarantees`, and `random` only to draw how a program is written, never
+  what it is; `measure` imports
   `model` alone; `selftest` imports `generate`, `emit`, `measure` and
   what those export; `cli` imports any layer, and no layer imports `cli`.
 - Another layer is imported through its aggregator
