@@ -647,7 +647,8 @@ line (`rebuild=1`).
 
 A project can also drive the compiler itself, for a test of what `cryo`
 writes rather than what the program does. `environment` sets variables for
-that one command (`"NAME=value"` entries), `arguments` adds to its command
+that one command (`"NAME=value"` entries; `CRYO_STDLIB` is the standard library
+the project is built with, unless one says otherwise), `arguments` adds to its command
 line after the outcome's own verb, and the compiler's stdout and stderr are
 kept apart, so `expect` can say which stream a line belongs on:
 
@@ -734,7 +735,8 @@ writes its
 fixture's own commits included, so one fixture package can depend on
 another), and sets `CRYO_HOME` to a cache of the copy's own. A step then
 fetches (`["fetch"]`) before the outcome builds. Such a project
-`requires: ["git"]`, which holds when `git` is on `PATH`:
+`requires: ["git"]`, which holds when `git` is on `PATH` (`"gdb"` is
+the same for a project that starts that debugger):
 
 ```json
 {

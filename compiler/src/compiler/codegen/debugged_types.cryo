@@ -1,0 +1,286 @@
+/// What a debugger knows the program's types as, so that it shows the value of
+/// a variable by its parts.
+///
+/// A type is described in full where a variable is of it, or of a pointer or a
+/// reference to it.  What a field only points to is named and no more: a
+/// debugger finds the description by that name, which the module whose code
+/// works on such values has.  So a module describes what it uses and not all
+/// that can be reached from there.
+
+namespace compiler::codegen::debugged_types;
+
+import compiler::codegen::{ llvm, LModule, TypeMapper };
+import compiler::typeck::{ CompilationContext };
+import compiler::types::{ EnumType, EnumVariantInfo, IntegerKind, ProgramNames, StructType, TupleType, Type, TypeArena, TypeKind, TypeRef };
+import std::collections::hashmap::{ HashMap };
+import std::collections::string::{ String };
+
+/// How the bits of a value are read, as DWARF numbers it.
+type enum DebuggedEncoding: u32 {
+    Boolean           = 0x02;
+    Float             = 0x04;
+    Signed            = 0x05;
+    Unsigned          = 0x07;
+    UnsignedCharacter = 0x08;
+    Unicode           = 0x10;
+}
+
+type struct DebuggedTypes {
+    private ctx:         CompilationContext*;
+    private llvm_module: LModule*;
+    private mapper:      mut TypeMapper*;
+    private builder:     mut void*;
+    /// The file of the module, which every type is said to be of.
+    private file:        mut void*;
+    /// Those described in full, by the type; null while one is.
+    private known:       HashMap<u64, mut void*>;
+    /// Those only named.
+    private named:       HashMap<u64, mut void*>;
+
+    /// With `builder` null, which a build without debug information has, it is
+    /// never asked.
+    static new(ctx: CompilationContext*, llvm_module: LModule*, mapper: mut TypeMapper*, builder: mut void*, file: mut void*) -> DebuggedTypes {
+        return DebuggedTypes {
+            ctx: ctx, llvm_module: llvm_module, mapper: mapper, builder: builder, file: file, known: HashMap::<u64, mut void*>::new(), named: HashMap::<u64, mut void*>::new(),
+        };
+    }
+
+    /// What a debugger knows a variable of type `held` to be; null where there
+    /// is nothing of it to show.  LLVM is not told how large a reference is, so it
+    /// loses one it moves: where `stays_in_place` is false it is told of a pointer.
+    of(mut &this, held: TypeRef, stays_in_place: boolean) -> mut void* {
+        const t: Type* = this.ctx.type_arena.lookup(this.ctx.type_arena.concrete(held));
+        if (!stays_in_place && t != null && t.kind == TypeKind::Reference && !t.as_reference().wide) { return this.pointer_to(this.described(t.as_reference().referent, false), ""); }
+        return this.described(held, true);
+    }
+
+    /// `held` described, and what it leads to by an address in full only where
+    /// `follows` says so.
+    private described(mut &this, held: TypeRef, follows: boolean) -> mut void* {
+        const concrete: TypeRef = this.ctx.type_arena.concrete(held);
+        const t: Type* = this.ctx.type_arena.lookup(concrete);
+        if (t == null) { return null; }
+        return match (t.kind) {
+            TypeKind::Volatile                      => { this.described(t.as_volatile().held, follows) }
+            TypeKind::Reference if (t.as_reference().wide) => { this.described(t.as_reference().referent, follows) }
+            TypeKind::Reference                     => { this.address_of(concrete, t.as_reference().referent, true, follows) }
+            TypeKind::Pointer                       => { this.address_of(concrete, t.as_pointer().pointee, false, follows) }
+            TypeKind::Struct | TypeKind::Enum | TypeKind::Tuple | TypeKind::Optional | TypeKind::Object | TypeKind::Array => { this.whole(concrete, t) }
+            _                                       => { this.plain(concrete, t) }
+        };
+    }
+
+    // ---- What has no parts ----
+
+    private plain(mut &this, held: TypeRef, t: Type*) -> mut void* {
+        const known: Option<mut void*> = this.known.get(&held.key());
+        if (known.is_some()) { return known.unwrap(); }
+        const made: mut void* = match (t.kind) {
+            TypeKind::Bool     => { this.basic(held, 8, DebuggedEncoding::Boolean) }
+            TypeKind::Int      => { this.basic(held, t.int_kind().bit_width() as u64, if (t.int_kind().is_signed()) { DebuggedEncoding::Signed } else { DebuggedEncoding::Unsigned }) }
+            TypeKind::Float    => { this.basic(held, t.size_bytes() * 8, DebuggedEncoding::Float) }
+            TypeKind::Char     => {
+                // A debugger shows the letter of a type of this name alone.
+                const letter: mut void* = this.basic_named("char32_t", 32, DebuggedEncoding::Unicode);
+                llvm::LLVMDIBuilderCreateTypedef(this.builder, letter, "char", 4, this.file, 0, null, 0)
+            }
+            TypeKind::String   => { this.pointer_to(this.basic_named("byte of text", 8, DebuggedEncoding::UnsignedCharacter), this.name_of(held)) }
+            TypeKind::Function => { this.pointer_to(llvm::LLVMDIBuilderCreateSubroutineType(this.builder, this.file, null, 0, 0), this.name_of(held)) }
+            TypeKind::Code | TypeKind::VaList => { this.basic(held, 64, DebuggedEncoding::Unsigned) }
+            _                  => { null }
+        };
+        this.known.insert(held.key(), made);
+        return made;
+    }
+
+    private basic(&this, held: TypeRef, bits: u64, encoding: DebuggedEncoding) -> mut void* { return this.basic_named(this.name_of(held), bits, encoding); }
+
+    private basic_named(&this, name: string, bits: u64, encoding: DebuggedEncoding) -> mut void* {
+        return llvm::LLVMDIBuilderCreateBasicType(this.builder, name, name.length() as u64, bits, encoding as u32, 0);
+    }
+
+    private name_of(&this, held: TypeRef) -> string { return this.names().type_name(held); }
+
+    private names(&this) -> ProgramNames { return ProgramNames { ctx: this.ctx }; }
+
+    // ---- Addresses ----
+
+    private pointer_to(&this, held: mut void*, name: string) -> mut void* {
+        return llvm::LLVMDIBuilderCreatePointerType(this.builder, held, 64, 0, 0, name, name.length() as u64);
+    }
+
+    /// What `held`, the address of a value of type `target`, is.  A debugger
+    /// goes through a reference by itself.
+    private address_of(mut &this, held: TypeRef, target: TypeRef, is_reference: boolean, follows: boolean) -> mut void* {
+        const REFERENCE: u32 = 0x10;
+        const t: Type* = this.ctx.type_arena.lookup(this.ctx.type_arena.concrete(target));
+        // What an address of an address leads to is described with it.
+        const goes_on: boolean = t != null && (t.kind == TypeKind::Pointer || t.kind == TypeKind::Reference);
+        const led_to: mut void* = if (follows) { this.described(target, goes_on) } else { this.only_named(target) };
+        if (is_reference && led_to != null) { return llvm::LLVMDIBuilderCreateReferenceType(this.builder, REFERENCE, led_to); }
+        return this.pointer_to(led_to, "");
+    }
+
+    /// `held` by its name, where it has parts of its own and is not described.
+    private only_named(mut &this, held: TypeRef) -> mut void* {
+        const concrete: TypeRef = this.ctx.type_arena.concrete(held);
+        const t: Type* = this.ctx.type_arena.lookup(concrete);
+        if (t == null) { return null; }
+        match (t.kind) {
+            TypeKind::Struct => { }
+            TypeKind::Enum if (!t.as_enum().lowers_to_its_tag()) => { }
+            _ => { return this.described(concrete, false); }
+        }
+        const known: Option<mut void*> = this.known.get(&concrete.key());
+        if (known.is_some() && known.unwrap() != null) { return known.unwrap(); }
+        const before: Option<mut void*> = this.named.get(&concrete.key());
+        if (before.is_some()) { return before.unwrap(); }
+        const name: string = this.name_of(concrete);
+        const made: mut void* = llvm::LLVMDIBuilderCreateForwardDecl(this.builder, if (this.is_union(t)) { DebuggedTypes::UNION } else { DebuggedTypes::STRUCT },
+            name, name.length() as u64, null, this.file, 0, 0, 0, 0, "", 0);
+        this.named.insert(concrete.key(), made);
+        return made;
+    }
+
+    private const STRUCT: u32 = 0x13;
+    private const UNION:  u32 = 0x17;
+
+    private is_union(&this, t: Type*) -> boolean { return t.kind == TypeKind::Struct && t.as_struct().is_union; }
+
+    // ---- What has parts ----
+
+    /// `held` with its parts.  One that holds itself, which it can only by an
+    /// address, is named there.
+    private whole(mut &this, held: TypeRef, t: Type*) -> mut void* {
+        const known: Option<mut void*> = this.known.get(&held.key());
+        if (known.is_some()) { return if (known.unwrap() == null) { this.only_named(held) } else { known.unwrap() }; }
+        this.known.insert(held.key(), null);
+        const made: mut void* = match (t.kind) {
+            TypeKind::Struct   => { this.structure(held, t.as_struct()) }
+            TypeKind::Enum     => { this.enumeration(held, t.as_enum()) }
+            TypeKind::Tuple    => { this.tuple(held, t.as_tuple()) }
+            TypeKind::Optional => {
+                const wrapped: TypeRef = t.as_optional().wrapped;
+                const parts: [mut void*] = [this.part("value", wrapped, 0), this.part("has_value", this.ctx.type_arena.get_bool(), this.ctx.type_arena.lookup(this.ctx.type_arena.concrete(wrapped)).size_bytes())];
+                this.struct_of(this.name_of(held), t.size_bytes(), &parts, false)
+            }
+            TypeKind::Object   => {
+                const address: mut void* = this.pointer_to(null, "");
+                const parts: [mut void*] = [this.member("value", address, 8, 0), this.member("methods", address, 8, 8)];
+                this.struct_of(this.name_of(held), 16, &parts, false)
+            }
+            _                  => { this.array(t) }
+        };
+        this.known.insert(held.key(), made);
+        return made;
+    }
+
+    private array(mut &this, t: Type*) -> mut void* {
+        const element: mut void* = this.described(t.as_array().element, false);
+        if (element == null) { return null; }
+        const lengths: [mut void*] = [llvm::LLVMDIBuilderGetOrCreateSubrange(this.builder, 0, t.as_array().size as i64)];
+        return llvm::LLVMDIBuilderCreateArrayType(this.builder, t.size_bytes() * 8, 0, element, lengths.as_pointer() as mut void*, 1);
+    }
+
+    private structure(mut &this, held: TypeRef, declared: StructType*) -> mut void* {
+        // A collection is what its elements are, so those are described.
+        const follows: boolean = this.ctx.type_arena.inst_generic_base(held).is_valid();
+        const names: ProgramNames = this.names();
+        mut parts: [mut void*] = [];
+        for (mut i: i64 = 0; i < declared.fields.length(); i++) {
+            const field: TypeRef = declared.fields[i].field_type;
+            const described: mut void* = this.described(field, follows);
+            if (described == null) { continue; }
+            const spelled: String = names.field(held, i);
+            parts.push(this.member(spelled.as_c_string() as string, described, this.size_of(field), if (declared.is_union) { 0 } else { declared.fields[i].offset }));
+        }
+        return this.struct_of(this.name_of(held), declared.computed_size, &parts, declared.is_union);
+    }
+
+    private tuple(mut &this, held: TypeRef, declared: TupleType*) -> mut void* {
+        mut parts: [mut void*] = [];
+        for (mut i: i64 = 0; i < declared.elements.length(); i++) {
+            const at: u64 = this.llvm_module.offset_of_element(this.mapper.map_type(held), i as u32);
+            const position: String = f"_{i}";
+            const part: mut void* = this.part(position.as_c_string() as string, declared.elements[i], at);
+            if (part != null) { parts.push(part); }
+        }
+        return this.struct_of(this.name_of(held), declared.computed_size, &parts, false);
+    }
+
+    /// An enum whose variants hold nothing is a number with names.  Any other is
+    /// which `variant` it is, and what each that holds something holds, by the
+    /// variant's name.
+    private enumeration(mut &this, held: TypeRef, declared: EnumType*) -> mut void* {
+        const name: string = this.name_of(held);
+        if (declared.lowers_to_its_tag()) { return this.variants(held, declared, name, this.size_of(held)); }
+        const starts_at: u64 = this.llvm_module.offset_of_element(this.mapper.map_type(held), 1);
+        const names: ProgramNames = this.names();
+        mut held_by: [mut void*] = [];
+        mut largest: u64 = 0;
+        for (mut i: i64 = 0; i < declared.variants.length(); i++) {
+            const variant: &EnumVariantInfo = &declared.variants[i];
+            if (!variant.has_payload()) { continue; }
+            mut size: u64 = 0;
+            const offsets: [u64] = this.ctx.type_arena.variant_payload_layout(variant, &size, null);
+            const spelled: string = names.variant(held, i);
+            if (size > largest) { largest = size; }
+            if (variant.payload_types.length() == 1) {
+                const part: mut void* = this.part(spelled, variant.payload_types[0], 0);
+                if (part != null) { held_by.push(part); }
+                continue;
+            }
+            mut parts: [mut void*] = [];
+            for (mut p: i64 = 0; p < variant.payload_types.length(); p++) {
+                const position: String = f"_{p}";
+                const part: mut void* = this.part(position.as_c_string() as string, variant.payload_types[p], offsets[p]);
+                if (part != null) { parts.push(part); }
+            }
+            const path: String = f"{name}::{spelled}";
+            held_by.push(this.member(spelled, this.struct_of(path.as_c_string() as string, size, &parts, false), size, 0));
+        }
+        const chosen: String = f"{name}::variant";
+        const parts: [mut void*] = [
+            this.member("variant", this.variants(held, declared, chosen.as_c_string() as string, 4), 4, 0),
+            this.member("", this.struct_of("", largest, &held_by, true), largest, starts_at),
+        ];
+        return this.struct_of(name, declared.computed_size, &parts, false);
+    }
+
+    /// The names of the variants of `held`, whose number is `size` bytes.
+    private variants(&this, held: TypeRef, declared: EnumType*, name: string, size: u64) -> mut void* {
+        const names: ProgramNames = this.names();
+        const number: TypeRef = if (declared.lowers_to_its_tag() && declared.discriminant_type.is_valid()) { declared.discriminant_type } else { this.ctx.type_arena.get_i32() };
+        const kind: IntegerKind = this.ctx.type_arena.lookup(this.ctx.type_arena.concrete(number)).int_kind();
+        mut listed: [mut void*] = [];
+        for (mut i: i64 = 0; i < declared.variants.length(); i++) {
+            const spelled: string = names.variant(held, i);
+            listed.push(llvm::LLVMDIBuilderCreateEnumerator(this.builder, spelled, spelled.length() as u64, declared.variants[i].tag_value as i64, if (kind.is_signed()) { 0 } else { 1 }));
+        }
+        const counted_in: mut void* = this.basic(number, size * 8, if (kind.is_signed()) { DebuggedEncoding::Signed } else { DebuggedEncoding::Unsigned });
+        return llvm::LLVMDIBuilderCreateEnumerationType(this.builder, null, name, name.length() as u64, this.file, 0, size * 8, 0, listed.as_pointer() as mut void*,
+            listed.length() as u32, counted_in);
+    }
+
+    private size_of(&this, held: TypeRef) -> u64 { return this.ctx.type_arena.lookup(this.ctx.type_arena.concrete(held)).size_bytes(); }
+
+    /// The part `name` of type `held` at `offset`; null where there is nothing
+    /// of it to show.
+    private part(mut &this, name: string, held: TypeRef, offset: u64) -> mut void* {
+        const described: mut void* = this.described(held, false);
+        return if (described == null) { null } else { this.member(name, described, this.size_of(held), offset) };
+    }
+
+    private member(&this, name: string, held: mut void*, size: u64, offset: u64) -> mut void* {
+        return llvm::LLVMDIBuilderCreateMemberType(this.builder, null, name, name.length() as u64, this.file, 0, size * 8, 0, offset * 8, 0, held);
+    }
+
+    private struct_of(&this, name: string, size: u64, parts: &[mut void*], is_union: boolean) -> mut void* {
+        const elements: mut void* = parts.as_pointer() as mut void*;
+        const count: u32 = parts.length() as u32;
+        if (is_union) {
+            return llvm::LLVMDIBuilderCreateUnionType(this.builder, null, name, name.length() as u64, this.file, 0, size * 8, 0, 0, elements, count, 0, "", 0);
+        }
+        return llvm::LLVMDIBuilderCreateStructType(this.builder, null, name, name.length() as u64, this.file, 0, size * 8, 0, 0, null, elements, count, 0, null, "", 0);
+    }
+}

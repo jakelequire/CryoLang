@@ -754,6 +754,85 @@ LLVMMetadataRef LLVMDIBuilderCreateBasicType(LLVMDIBuilderRef Builder,
     const char *Name, size_t NameLen, uint64_t SizeInBits,
     unsigned Encoding, int Flags);
 
+LLVMMetadataRef LLVMDIBuilderCreatePointerType(LLVMDIBuilderRef Builder,
+    LLVMMetadataRef PointeeTy, uint64_t SizeInBits, uint32_t AlignInBits,
+    unsigned AddressSpace, const char *Name, size_t NameLen);
+
+LLVMMetadataRef LLVMDIBuilderCreateReferenceType(LLVMDIBuilderRef Builder,
+    unsigned Tag, LLVMMetadataRef Type);
+
+LLVMMetadataRef LLVMDIBuilderCreateForwardDecl(LLVMDIBuilderRef Builder,
+    unsigned Tag, const char *Name, size_t NameLen, LLVMMetadataRef Scope,
+    LLVMMetadataRef File, unsigned Line, unsigned RuntimeLang,
+    uint64_t SizeInBits, uint32_t AlignInBits, const char *UniqueIdentifier,
+    size_t UniqueIdentifierLen);
+
+LLVMMetadataRef LLVMDIBuilderCreateStructType(LLVMDIBuilderRef Builder,
+    LLVMMetadataRef Scope, const char *Name, size_t NameLen,
+    LLVMMetadataRef File, unsigned LineNumber, uint64_t SizeInBits,
+    uint32_t AlignInBits, int Flags, LLVMMetadataRef DerivedFrom,
+    LLVMMetadataRef *Elements, unsigned NumElements, unsigned RunTimeLang,
+    LLVMMetadataRef VTableHolder, const char *UniqueId, size_t UniqueIdLen);
+
+LLVMMetadataRef LLVMDIBuilderCreateUnionType(LLVMDIBuilderRef Builder,
+    LLVMMetadataRef Scope, const char *Name, size_t NameLen,
+    LLVMMetadataRef File, unsigned LineNumber, uint64_t SizeInBits,
+    uint32_t AlignInBits, int Flags, LLVMMetadataRef *Elements,
+    unsigned NumElements, unsigned RunTimeLang, const char *UniqueId,
+    size_t UniqueIdLen);
+
+LLVMMetadataRef LLVMDIBuilderCreateMemberType(LLVMDIBuilderRef Builder,
+    LLVMMetadataRef Scope, const char *Name, size_t NameLen,
+    LLVMMetadataRef File, unsigned LineNo, uint64_t SizeInBits,
+    uint32_t AlignInBits, uint64_t OffsetInBits, int Flags,
+    LLVMMetadataRef Ty);
+
+LLVMMetadataRef LLVMDIBuilderCreateEnumerator(LLVMDIBuilderRef Builder,
+    const char *Name, size_t NameLen, int64_t Value, LLVMBool IsUnsigned);
+
+LLVMMetadataRef LLVMDIBuilderCreateEnumerationType(LLVMDIBuilderRef Builder,
+    LLVMMetadataRef Scope, const char *Name, size_t NameLen,
+    LLVMMetadataRef File, unsigned LineNumber, uint64_t SizeInBits,
+    uint32_t AlignInBits, LLVMMetadataRef *Elements, unsigned NumElements,
+    LLVMMetadataRef ClassTy);
+
+LLVMMetadataRef LLVMDIBuilderGetOrCreateSubrange(LLVMDIBuilderRef Builder,
+    int64_t LowerBound, int64_t Count);
+
+LLVMMetadataRef LLVMDIBuilderCreateArrayType(LLVMDIBuilderRef Builder,
+    uint64_t Size, uint32_t AlignInBits, LLVMMetadataRef Ty,
+    LLVMMetadataRef *Subscripts, unsigned NumSubscripts);
+
+LLVMMetadataRef LLVMDIBuilderCreateExpression(LLVMDIBuilderRef Builder,
+    uint64_t *Addr, size_t Length);
+
+LLVMMetadataRef LLVMDIBuilderCreateAutoVariable(LLVMDIBuilderRef Builder,
+    LLVMMetadataRef Scope, const char *Name, size_t NameLen,
+    LLVMMetadataRef File, unsigned LineNo, LLVMMetadataRef Ty,
+    LLVMBool AlwaysPreserve, int Flags, uint32_t AlignInBits);
+
+LLVMMetadataRef LLVMDIBuilderCreateParameterVariable(LLVMDIBuilderRef Builder,
+    LLVMMetadataRef Scope, const char *Name, size_t NameLen, unsigned ArgNo,
+    LLVMMetadataRef File, unsigned LineNo, LLVMMetadataRef Ty,
+    LLVMBool AlwaysPreserve, int Flags);
+
+void *LLVMDIBuilderInsertDeclareRecordAtEnd(LLVMDIBuilderRef Builder,
+    LLVMValueRef Storage, LLVMMetadataRef VarInfo, LLVMMetadataRef Expr,
+    LLVMMetadataRef DebugLoc, LLVMBasicBlockRef Block);
+
+void *LLVMDIBuilderInsertDbgValueRecordAtEnd(LLVMDIBuilderRef Builder,
+    LLVMValueRef Val, LLVMMetadataRef VarInfo, LLVMMetadataRef Expr,
+    LLVMMetadataRef DebugLoc, LLVMBasicBlockRef Block);
+
+LLVMValueRef LLVMIsAAllocaInst(LLVMValueRef Val);
+
+LLVMMetadataRef LLVMDIBuilderCreateTypedef(LLVMDIBuilderRef Builder,
+    LLVMMetadataRef Type, const char *Name, size_t NameLen,
+    LLVMMetadataRef File, unsigned LineNo, LLVMMetadataRef Scope,
+    uint32_t AlignInBits);
+
+void *LLVMGetEnumAttributeAtIndex(LLVMValueRef F, unsigned Idx, unsigned KindID);
+
 LLVMMetadataRef LLVMDIBuilderCreateFunction(LLVMDIBuilderRef Builder,
     LLVMMetadataRef Scope, const char *Name, size_t NameLen,
     const char *LinkageName, size_t LinkageNameLen, LLVMMetadataRef File,

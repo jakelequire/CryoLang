@@ -1,0 +1,212 @@
+/// The variables of a function, for a debugger: what each is called, of what
+/// type it is, in which block, and where its value is.
+
+namespace compiler::codegen::body::debugged_variables;
+
+import compiler::codegen::{ llvm, LContext, LType, LValue };
+import compiler::codegen::body::{ BodyEmitter, Held };
+import compiler::diag::{ PastedFrom, SourceSpan };
+import compiler::mir::{ MirBody, MirLocalKind, MirPlace, MirProjection, MirVariable };
+import compiler::types::{ EnumType, Type, TypeKind, TypeRef };
+
+/// A name of the source whose value is in no storage.
+type struct DebuggedVariable {
+    /// The local its value is, or starts at.
+    local:    i64;
+    /// What a debugger knows it as.
+    shown:    mut void*;
+    /// How its value is come by from the local's.
+    steps:    mut void*;
+    declared: mut void*;
+}
+
+/// The steps from the storage of a local to a place in it, as DWARF writes
+/// them.
+type struct DebuggedSteps {
+    written: [u64];
+
+    private const DEREFERENCE: u64 = 0x06;
+    private const ADD:         u64 = 0x23;
+
+    /// The address that is at the one so far.
+    follow(mut &this) -> void { this.written.push(DebuggedSteps::DEREFERENCE); }
+
+    move_by(mut &this, bytes: u64) -> void {
+        if (bytes == 0) { return; }
+        this.written.push(DebuggedSteps::ADD);
+        this.written.push(bytes);
+    }
+
+    /// Whether the local holds an address, and the place is behind it.
+    start_at_address(&this) -> boolean { return !this.written.is_empty() && this.written[0] == DebuggedSteps::DEREFERENCE; }
+
+    /// As a debugger is told.
+    expression(&this, builder: mut void*) -> mut void* {
+        return llvm::LLVMDIBuilderCreateExpression(builder, this.written.as_pointer() as mut void*, this.written.length() as u64);
+    }
+}
+
+implement struct BodyEmitter {
+    /// Say, before anything is given a value, which of the source's names are
+    /// told of where they are given theirs.
+    show_variables(mut &this) -> void {
+        if (!this.shows_variables()) { return; }
+        for (mut i: i64 = 0; i < this.body.variables.length(); i++) {
+            const variable: &MirVariable = &this.body.variables[i];
+            const local: i64 = variable.place.local.index as i64;
+            if (!this.uses.needs_none(local) || this.is_shown_before(i)) { continue; }
+            const steps: DebuggedSteps = match (this.steps_to(&variable.place)) {
+                Option::Some(found) => { found }
+                Option::None        => { continue; }
+            };
+            // What is in a value has no address to go on from; what is behind
+            // one does.
+            const starts_at_address: boolean = steps.start_at_address();
+            if (!variable.place.is_local() && !starts_at_address) { continue; }
+            const shown: mut void* = this.shown_as(variable);
+            if (shown == null) { continue; }
+            mut read: DebuggedSteps = DebuggedSteps { written: [] };
+            if (starts_at_address) {
+                for (mut s: i64 = 1; s < steps.written.length(); s++) { read.written.push(steps.written[s]); }
+                read.follow();
+            }
+            this.unplaced.push(DebuggedVariable { local: local, shown: shown, steps: read.expression(this.cg.debug_info.builder), declared: this.declared_at(variable) });
+        }
+    }
+
+    /// Say where every other name of the source has its value for as long as the
+    /// function runs.
+    show_placed_variables(mut &this) -> void {
+        if (!this.shows_variables()) { return; }
+        for (mut i: i64 = 0; i < this.body.variables.length(); i++) {
+            const variable: &MirVariable = &this.body.variables[i];
+            const local: i64 = variable.place.local.index as i64;
+            if (this.uses.needs_none(local) || this.is_shown_before(i)) { continue; }
+            mut address: LValue = match (this.locals[local]) {
+                Held::At(found) => { found }
+                _               => { continue; }
+            };
+            mut steps: DebuggedSteps = match (this.steps_to(&variable.place)) {
+                Option::Some(found) => { found }
+                Option::None        => { continue; }
+            };
+            const shown: mut void* = this.shown_as(variable);
+            if (shown == null) { continue; }
+            // An argument that arrives as an address has it in a register, which
+            // is soon used for something else.
+            if (this.shows_every_variable && llvm::LLVMIsAAllocaInst(address.raw) == null) {
+                const kept: LValue = this.cg.flow.create_entry_alloca(this.function_, "given_at", LType::pointer_to(LType::i8()));
+                this.cg.builder.build_store(address, kept);
+                address = kept;
+                mut from_kept: DebuggedSteps = DebuggedSteps { written: [] };
+                from_kept.follow();
+                for (step in steps.written.iter()) { from_kept.written.push(step); }
+                steps = from_kept;
+            }
+            llvm::LLVMDIBuilderInsertDeclareRecordAtEnd(this.cg.debug_info.builder, address.raw, shown, steps.expression(this.cg.debug_info.builder),
+                this.declared_at(variable), this.cg.builder.get_insert_block().raw);
+        }
+    }
+
+    /// The local at `position`, which has no storage, was given its value.
+    show_given(mut &this, position: i64) -> void {
+        if (this.unplaced.is_empty()) { return; }
+        const value: LValue = match (this.locals[position]) {
+            Held::Value(whole) => { whole }
+            _                  => { return; }
+        };
+        if (!value.is_valid()) { return; }
+        for (variable in this.unplaced.iterate_references()) {
+            if (variable.local != position) { continue; }
+            llvm::LLVMDIBuilderInsertDbgValueRecordAtEnd(this.cg.debug_info.builder, value.raw, variable.shown, variable.steps, variable.declared, this.cg.builder.get_insert_block().raw);
+        }
+    }
+
+    private shows_variables(&this) -> boolean { return this.cg.debug_info.is_on() && llvm::LLVMGetSubprogram(this.function_.raw) != null; }
+
+    /// Whether the name at `position` was given to the same place in the same
+    /// block before: by another alternative of its pattern.
+    private is_shown_before(&this, position: i64) -> boolean {
+        const variable: &MirVariable = &this.body.variables[position];
+        for (mut i: i64 = 0; i < position; i++) {
+            const before: &MirVariable = &this.body.variables[i];
+            if (before.name == variable.name && before.scope.index == variable.scope.index && before.place.local == variable.place.local && before.place.projections == variable.place.projections) { return true; }
+        }
+        return false;
+    }
+
+    /// What a debugger knows `variable` as; null where nothing of it could be
+    /// shown.
+    private shown_as(mut &this, variable: &MirVariable) -> mut void* {
+        const held: mut void* = match (&this.cg.debugged_types) {
+            Option::Some(types) => { types.of(this.type_of(&variable.place), this.shows_every_variable) }
+            Option::None        => { return null; }
+        };
+        if (held == null) { return null; }
+        const local: i64 = variable.place.local.index as i64;
+        const name: string = this.cg.ctx.intern_table.resolve(variable.name);
+        const span: SourceSpan = this.named_at(variable);
+        const program: mut void* = llvm::LLVMGetSubprogram(this.function_.raw);
+        const file: mut void* = this.cg.decl.debugged_file(span.file);
+        const builder: mut void* = this.cg.debug_info.builder;
+        if (this.is_argument(variable)) { return llvm::LLVMDIBuilderCreateParameterVariable(builder, program, name, name.length() as u64, local as u32, file, span.start_line, held, 1, 0); }
+        return llvm::LLVMDIBuilderCreateAutoVariable(builder, this.scope_of(variable.scope, span.placed_by(), program), name, name.length() as u64, file, span.start_line, held, 1, 0, 0);
+    }
+
+    private is_argument(&this, variable: &MirVariable) -> boolean {
+        return variable.place.is_local() && match (this.body.locals[variable.place.local.index as i64].kind) { MirLocalKind::Argument => { true } _ => { false } };
+    }
+
+    /// Where a debugger finds the declaration of `variable`.
+    private declared_at(mut &this, variable: &MirVariable) -> mut void* {
+        // An argument is the function's own, also where a macro wrote the function.
+        if (this.is_argument(variable)) {
+            const span: SourceSpan = this.named_at(variable);
+            return llvm::LLVMDIBuilderCreateDebugLocation(LContext::current().raw, span.start_line, span.start_col, llvm::LLVMGetSubprogram(this.function_.raw), null);
+        }
+        return this.place_of(&this.named_at(variable), variable.scope, llvm::LLVMGetSubprogram(this.function_.raw));
+    }
+
+    /// Where `variable` is declared, in a file: its block, where only that is
+    /// known.
+    private named_at(&this, variable: &MirVariable) -> SourceSpan {
+        const own: SourceSpan = this.body.locals[variable.place.local.index as i64].span;
+        mut at: SourceSpan = if (variable.place.is_local() && own.outermost().has_location()) { own } else { this.body.source_scopes[variable.scope.index as i64].span };
+        while (true) {
+            const from: PastedFrom* = at.placed_by();
+            if (from == null || !from.is_text) { return at; }
+            at = from.call;
+        }
+        return at;
+    }
+
+    /// How `place` is reached from where its local is; none where that takes an
+    /// index only the running program knows.
+    private steps_to(mut &this, place: &MirPlace) -> Option<DebuggedSteps> {
+        mut steps: DebuggedSteps = DebuggedSteps { written: [] };
+        mut variant: Option<i64> = Option::None;
+        for (mut i: i64 = 0; i < place.projections.length(); i++) {
+            const held: TypeRef = this.instance.type_at(place, i);
+            const owner: Type* = this.arena.lookup(held);
+            match (place.projections[i]) {
+                MirProjection::Dereference          => { if (!owner.is_wide_reference() && owner.kind != TypeKind::Object) { steps.follow(); } }
+                MirProjection::Downcast(chosen)     => { variant = Option::Some(chosen); }
+                MirProjection::ConstantIndex(index) => { steps.move_by(index * this.arena.lookup(this.arena.concrete(owner.as_array().element)).size_bytes()); }
+                MirProjection::Index(_)             => { return Option::None; }
+                MirProjection::Field(field)         => {
+                    const lowered: LType = this.mapped(held);
+                    steps.move_by(match (variant) {
+                        Option::Some(chosen) => {
+                            const declared: EnumType* = owner.as_enum();
+                            this.cg.llvm_module.offset_of_element(lowered, 1) + this.arena.variant_payload_layout(&declared.variants[chosen], null, null)[field]
+                        }
+                        Option::None if (owner.kind == TypeKind::Struct) => { if (owner.as_struct().is_union) { 0 } else { owner.as_struct().fields[field].offset } }
+                        Option::None                                     => { this.cg.llvm_module.offset_of_element(lowered, field as u32) }
+                    });
+                    variant = Option::None;
+                }
+            }
+        }
+        return Option::Some(steps);
+    }
+}

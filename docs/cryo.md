@@ -10279,7 +10279,8 @@ An explicit `[compiler] optimize` overrides the level of the profile the
 cryoconfig selects.  A profile picked on the command line (`--release`, `--dev`,
 `--profile=NAME`) sets the level itself, over `[compiler] optimize`, so `--dev`
 is always a fast debug build; `--opt-level=N` overrides everything; `-g` forces
-debug info on regardless of profile.
+debug info on regardless of profile. What a debugger makes of it is in
+[section 26.9](#269-debuggers).
 
 The level decides what runs over each module's IR before its object is
 emitted.  At `O1`..`O3` that is LLVM's full optimization pipeline at that
@@ -10288,7 +10289,9 @@ another module or from the standard library, which the pipeline inlines where
 that pays and then discards.  At `O0` nothing is copied but `![inline]`
 functions, and it is one light pass that keeps local variables in registers
 instead of in memory and otherwise leaves the code as written, so a debug
-build stays quick to compile and steps line by line.  `![inline]` functions
+build stays quick to compile and steps line by line. With debug information the
+program's own functions are left out of that pass, so that a debugger finds each
+of their variables ([section 26.9](#269-debuggers)).  `![inline]` functions
 are inlined at every level, `O0` included.  The `.ll` a build writes when
 asked (`emit_llvm`, `--emit-llvm`) is each module's IR as generated, with
 `![inline]` calls inlined and before this optimization; at `O1`..`O3` the
@@ -11307,3 +11310,55 @@ mingw-w64 toolchain). Where the runtime's behaviour differs:
 | Invalid memory access              | `SIGSEGV`, no report, buffered output lost             | not reported, output flushed, `0xC0000005`                    |
 | `std::sys::exit`                   | output flushed, then `exit_group`                      | C library `exit`: output flushed                              |
 | Stack kept back on each thread     | none                                                   | 20 KiB, for the overflow report                               |
+
+### 26.9 Debuggers
+
+A debug build carries debug information, and so does a release build made with
+`-g`. `gdb` and `lldb` read it, on Linux and on Windows: they stop at a line of
+the source, step, and show the calls that led there and the variables of each.
+
+```text
+(gdb) break main.cryo:24
+(gdb) run
+Breakpoint 1, main::Point::moved (this=..., by=10) at src/main.cryo:24
+(gdb) info locals
+x = 13
+y = 14
+(gdb) print this.x
+$1 = 3
+```
+
+- In a debug build every variable and argument of the program's own functions is
+  there wherever the program stands, also in a generic function, a closure and an
+  `async` function that goes on after a wait. One whose declaration is still to
+  come has no value yet, and shows whatever its storage held before.
+- An optimized build shows what is left. A variable the optimizer took away reads
+  `<optimized out>`, as do most of those in the standard library's functions,
+  which are kept fast in every build.
+- A value is shown by its fields. Those of a tuple are `_0`, `_1` and so on. An
+  enum has the field `variant`, and beside it what each variant would hold, by
+  the variant's name.
+- The code of a macro is a function that stands in line at the call.
+
+**The library's types.** `debugger/cryo_values.py`, in the standard library's
+folder, has both debuggers show a text as its text, an enum as the variant it is,
+and a collection as what is in it. `cryo version --verbose` says where the
+standard library is. In `gdb`:
+
+```text
+(gdb) source /usr/lib/cryo/stdlib/debugger/cryo_values.py
+(gdb) info locals
+name = "ada"
+shape = Rectangle = {3, 5}
+words = {"one", "two"}
+ages = 1 in it = {["ada"] = 36}
+```
+
+In `lldb`:
+
+```text
+(lldb) command script import /usr/lib/cryo/stdlib/debugger/cryo_values.py
+```
+
+The line can go into `~/.gdbinit` or `~/.lldbinit`, which the debuggers read when
+they start.

@@ -374,7 +374,6 @@ Not in it yet:
 - macOS and ARM64.
 - Owning trait objects; a trait object is used through a reference.
 - Storing or returning a capturing closure as a function type.
-- Backtraces on panic; debug information beyond function-level line tables.
 - Asynchronous file and pipe I/O.
 - `unsafe function` and `unsafe implement`.
 

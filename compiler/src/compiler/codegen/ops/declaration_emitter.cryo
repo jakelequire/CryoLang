@@ -30,6 +30,7 @@ import std::collections::hashmap::{ HashMap };
 import std::core::pair::{ Pair };
 import compiler::names::{ DefId, InternTable, LangItem, SymbolStr };
 import std::ffi::libc;
+import std::fs::path::{ Path };
 import compiler::ast::{ CodePass, DeclarationNode };
 import compiler::codegen::ops::{ ExprOps, IntrinsicEmitter, IRFlowEmitter, SymbolResolver };
 import compiler::codegen::state::{ FunctionRegistry, GlobalRegistry, StringCache };
@@ -552,12 +553,14 @@ type struct DeclarationEmitter {
         libc::free(one);
     }
 
-    /// What a debugger knows the code `name` as, declared at `line` of `file`
-    /// and holding the symbol `linkage`, which is empty for a macro's.
-    private debugged_program(&this, name: string, linkage: string, linkage_length: u64, file: mut void*, line: u32, flags: i32) -> mut void* {
+    /// What a debugger knows the code `name` as, declared at `line` of `file`.
+    /// `linkage` is what it is said to be linked by.  A debugger shows that in
+    /// place of the name, so a function is not said to be linked by anything; a
+    /// macro is by its own name, which tells the two apart in a panic's report.
+    private debugged_program(&this, name: string, linkage: string, file: mut void*, line: u32, flags: i32) -> mut void* {
         const builder: mut void* = this.debug_info.builder;
         return llvm::LLVMDIBuilderCreateFunction(
-            builder, file, name, name.length() as u64, linkage, linkage_length, file, line,
+            builder, file, name, name.length() as u64, linkage, linkage.length() as u64, file, line,
             llvm::LLVMDIBuilderCreateSubroutineType(builder, file, null, 0, 0),
             0,        // IsLocalToUnit
             1,        // IsDefinition
@@ -580,16 +583,13 @@ type struct DeclarationEmitter {
     }
 
     /// What a debugger knows the code `name` as, declared at `declared`, where it
-    /// stands in line.  `is_function` says it is no macro: it is linked then, as
-    /// far as a debugger is told, by its path, since the code may be of the
-    /// function at any of its types.
+    /// stands in line.  `is_function` says it is no macro.
     private debugged_in_line(mut &this, name: String, declared: SourceSpan, is_function: boolean) -> mut void* {
         for (known in this.in_line.iterate_references()) {
             if (known.declared == declared && known.name == name) { return known.program; }
         }
         const shown: string = name.as_c_string() as string;
-        const program: mut void* = this.debugged_program(shown, if (is_function) { shown } else { "" }, if (is_function) { name.length() as u64 } else { 0 },
-            this.debugged_file(declared.file), declared.start_line, 0);
+        const program: mut void* = this.debugged_program(shown, if (is_function) { "" } else { shown }, this.debugged_file(declared.file), declared.start_line, 0);
         this.in_line.push(DebuggedInLine { name: name, declared: declared, program: program });
         return program;
     }
@@ -602,6 +602,15 @@ type struct DeclarationEmitter {
 
     /// Where a debugger finds what is declared at `span`: a text made while
     /// compiling is in no file it could show, so what one declares is where the
+    /// Whether a debugger finds each variable of the function written at `span`
+    /// wherever the program stands.  In an optimized build it finds those that
+    /// are left; the standard library, which nobody looks into, is tidied in
+    /// any build, for the speed of the programs that use it.
+    shows_every_variable(&this, span: SourceSpan) -> boolean {
+        return this.debug_info.is_on() && this.ctx.options.opt_level == 0 && !this.ctx.module_graph.builds_standard_library
+            && !Path::from(span.outermost().file).starts_with(Path::from(this.ctx.options.stdlib_root));
+    }
+
     /// program places that.
     private static in_a_file(span: SourceSpan) -> SourceSpan {
         const from: PastedFrom* = span.placed_by();
@@ -617,14 +626,14 @@ type struct DeclarationEmitter {
     /// to that subprogram. Called from the prologue once the builder is at
     /// the entry block; every instruction emitted afterward inherits the
     /// location. No-op unless `-g`. The subroutine type carries no
-    /// parameter list (sufficient for function-level file:line backtraces;
-    /// per-argument types and per-statement line granularity are follow-ups).
+    /// parameter list: the function's variables say what it takes.
     emit_debug_subprogram(mut &this, fn_val: LValue, name: string, written: SourceSpan) -> void {
         if (!this.debug_info.is_on()) { return; }
         if (!fn_val.is_valid()) { return; }
         const span: SourceSpan = DeclarationEmitter::in_a_file(written);
 
         mut line: u32 = span.start_line;
+        if (this.shows_every_variable(span)) { this.abi.leave_as_written(fn_val); }
         if (line == 0) { line = 1; }
 
         // Idempotent: if `fn_val` already carries a DISubprogram, REUSE it. A
@@ -639,15 +648,7 @@ type struct DeclarationEmitter {
         // the function scoped to one SP.
         mut sp: mut void* = llvm::LLVMGetSubprogram(fn_val.raw);
         if (sp == null) {
-            // DW_AT_linkage_name: the function's actual ELF symbol (the mangled
-            // name LLVM emits for `fn_val`).  Setting this to exactly the ELF
-            // symbol is what lets perf/gdb/lldb bridge a sampled address -> ELF
-            // symbol -> this DISubprogram and surface the readable DW_AT_name
-            // instead of the raw mangled symbol.  This slot must be the ELF
-            // symbol, not the source name, or the bridge never matches.
-            mut link_len: u64 = 0;
-            const linkage: string = llvm::LLVMGetValueName2(fn_val.raw, &link_len);
-            sp = this.debugged_program(name, linkage, link_len, this.debugged_file(span.file), line, 0);
+            sp = this.debugged_program(name, "", this.debugged_file(span.file), line, 0);
             llvm::LLVMSetSubprogram(fn_val.raw, sp);
         }
 
@@ -730,7 +731,7 @@ type struct DeclarationEmitter {
     private debugged_start(&this, written: &ModuleFunction) -> mut void* {
         const ARTIFICIAL: i32 = 1 << 6;
         if (!this.debug_info.is_on() || this.ctx.options.opt_level == 0) { return null; }
-        return this.debugged_program("main", "main", 4, this.debugged_file(DeclarationEmitter::in_a_file(written.span).file), 0, ARTIFICIAL);
+        return this.debugged_program("main", "", this.debugged_file(DeclarationEmitter::in_a_file(written.span).file), 0, ARTIFICIAL);
     }
 
     /// Synthesize the `--panic=unwind` root-catch wrapper in `llvm_module`.
