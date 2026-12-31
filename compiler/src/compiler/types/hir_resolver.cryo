@@ -21,7 +21,7 @@ namespace compiler::types::hir_resolver;
 import compiler::ast::{ ObjectForm };
 import compiler::diag::{ Diagnostic, ErrorCode, SourceSpan };
 import compiler::hir::{
-    HirArrayLength, HirBound, HirGenericParameter, HirImplementation, HirItemKind, HirOwner, HirParameterBound, HirPath, HirProgram, HirProjection, HirSignature, HirTraitReference, HirType,
+    HirArrayLength, HirBound, HirExpressionKind, HirGenericParameter, HirImplementation, HirItemKind, HirOwner, HirParameterBound, HirPath, HirProgram, HirProjection, HirSignature, HirTraitReference, HirType,
     HirTypeId, HirTypeKind, OwnerId,
 };
 import compiler::names::{ DefId, LangItem, ResBase, SymbolID, SymbolStr };
@@ -97,6 +97,8 @@ implement struct TypeResolver {
         const written: &HirType = owner.type_at(id);
         if (this.const_table.is_type_refused(owner.id, id)) { return TypeRef::invalid(); }
         match (&written.kind) {
+            HirTypeKind::Path(path) if (this.names_constant(&path)) => { return this.written_constant(program, owner, id, ctx); }
+            HirTypeKind::Constant(_) => { return this.written_constant(program, owner, id, ctx); }
             HirTypeKind::Path(path) => { return this.resolve_written_path(program, owner, &path, ctx); }
             HirTypeKind::Pointer(pointee, mutability) => {
                 const inner: TypeRef = this.resolve_written_place(program, owner, pointee, ctx);
@@ -120,6 +122,10 @@ implement struct TypeResolver {
                     HirArrayLength::Growable     => { return this.arena.dynamic_array_of(inner); }
                     HirArrayLength::Fixed(size)  => { return this.arena.get_array_of(inner, size); }
                     HirArrayLength::Computed(size) => {
+                        match (this.length_by_parameter(program, owner, size, ctx)) {
+                            Option::Some(length) => { return this.array_by_parameter(inner, length, owner.expression(size).span); }
+                            Option::None         => { }
+                        }
                         const constants: HirConstants = HirConstants::new(program, this.const_table, this.intern_table).within(ctx);
                         match (constants.without_constant(owner, size)) {
                             Option::Some(run) => { this.refuse_early_run(program, run, "the length of this array", owner.expression(size).span); return TypeRef::invalid(); }
@@ -191,7 +197,7 @@ implement struct TypeResolver {
             HirTypeKind::Object(implemented, _, _) => { return this.written_by_later_stage(owner, implemented); }
             HirTypeKind::Projection(projection) => { return this.written_by_later_stage(owner, projection.base); }
             HirTypeKind::ImplementationOf(_) => { return true; }
-            HirTypeKind::TypeOf(_) | HirTypeKind::Given(_) | HirTypeKind::ThisType | HirTypeKind::Code(_) | HirTypeKind::Inferred | HirTypeKind::Error(_) => { return false; }
+            HirTypeKind::TypeOf(_) | HirTypeKind::Given(_) | HirTypeKind::ThisType | HirTypeKind::Code(_) | HirTypeKind::Constant(_) | HirTypeKind::Inferred | HirTypeKind::Error(_) => { return false; }
         }
     }
 
@@ -207,6 +213,21 @@ implement struct TypeResolver {
         refusal = refusal.at_with_label(written, "this runs only once what it names is declared, and that waits for this");
         if (!written.within(&needed)) { refusal = refusal.with_note_at("needed here", needed); }
         this.diagnostics.emit(refusal);
+    }
+
+    /// Whether the type parameter `parameter`, of `owner` or of what that is written
+    /// in, stands for an array's length: one of `owner` that is declared so.
+    private is_length_parameter(&this, owner: &HirOwner, parameter: SymbolID) -> boolean {
+        const generics: &Slice<HirGenericParameter> = owner.item.generics();
+        for (mut i: i64 = 0; i < generics.length(); i++) {
+            const declared: &HirGenericParameter = &generics[i];
+            if (declared.symbol != parameter) { continue; }
+            return match (declared.constant_type) {
+                Option::Some(spelling) => { this.constant_type(spelling) == this.arena.get_i64() }
+                Option::None           => { false }
+            };
+        }
+        return true;
     }
 
     /// Whether the type `id`, written in `owner`, holds a name the name
@@ -235,7 +256,11 @@ implement struct TypeResolver {
                 match (length) {
                     HirArrayLength::Computed(size) => {
                         const constants: HirConstants = HirConstants::new(program, this.const_table, this.intern_table);
-                        if (!TypeResolver::is_length(&constants.fold(owner, size))) { return true; }
+                        const is_length: boolean = match (&owner.expression(size).kind) {
+                            HirExpressionKind::Path(named) if (HirConstants::parameter_named(&named).is_valid()) => { this.is_length_parameter(owner, HirConstants::parameter_named(&named)) }
+                            _                                                                                    => { TypeResolver::is_length(&constants.fold(owner, size)) }
+                        };
+                        if (!is_length) { return true; }
                     }
                     _ => { }
                 }
@@ -262,7 +287,7 @@ implement struct TypeResolver {
                     Option::None        => { false }
                 };
             }
-            HirTypeKind::ImplementationOf(_) | HirTypeKind::TypeOf(_) | HirTypeKind::Code(_) => { return false; }
+            HirTypeKind::ImplementationOf(_) | HirTypeKind::TypeOf(_) | HirTypeKind::Code(_) | HirTypeKind::Constant(_) => { return false; }
         }
     }
 
@@ -348,10 +373,11 @@ implement struct TypeResolver {
                 const named: &HirTraitReference = &declared[i].traits[k];
                 if (!named.definition.is_valid()) { continue; }
                 const count: i64 = this.trait_parameter_count(named.definition);
+                const template: const TemplateEntry* = this.generic_registry.template_of(named.definition);
                 mut given: [TypeRef] = [];
                 mut associated: [TypeRef] = [];
                 for (mut a: i64 = 0; a < named.arguments.length(); a++) {
-                    const argument: TypeRef = this.resolve_written(program, owner, named.arguments[a], scope);
+                    const argument: TypeRef = this.resolve_argument(program, owner, named.arguments[a], template, a, scope);
                     if (a < count) { given.push(argument); } else { associated.push(argument); }
                 }
                 bounds.push(HeadBound {
@@ -409,12 +435,22 @@ implement struct TypeResolver {
         return f"{name}<{shown.join(", ")}>".into_raw();
     }
 
+    /// The type of the parameter `declared`, at `position` among those of its
+    /// declaration.
+    declared_parameter(&this, declared: &HirGenericParameter, position: i64) -> TypeRef {
+        const held: TypeRef = match (declared.constant_type) {
+            Option::Some(primitive) => { this.constant_type(primitive) }
+            Option::None            => { TypeRef::invalid() }
+        };
+        return this.arena.create_generic_param(declared.symbol, declared.name, position as u64, held);
+    }
+
     /// Bind each of `generics` to its parameter type in `scope`; the types,
     /// in order.
     bind_written_generics(&this, generics: &Slice<HirGenericParameter>, scope: mut ResolutionContext*) -> [TypeRef] {
         mut bound: [TypeRef] = [];
         for (mut i: i64 = 0; i < generics.length(); i++) {
-            const parameter: TypeRef = this.arena.create_generic_param(generics[i].symbol, generics[i].name, i as u64);
+            const parameter: TypeRef = this.declared_parameter(&generics[i], i);
             scope.add_binding(generics[i].symbol, parameter);
             bound.push(parameter);
         }
@@ -441,7 +477,7 @@ implement struct TypeResolver {
         mut defaults: [TypeRef] = [];
         for (mut i: i64 = 0; i < generics.length(); i++) {
             defaults.push(match (generics[i].default_type) {
-                Option::Some(written) => { this.resolve_written(program, owner, written, &scope) }
+                Option::Some(written) => { this.fitted(owner, written, this.resolve_written(program, owner, written, &scope), this.declared_parameter(&generics[i], i)) }
                 Option::None          => { TypeRef::invalid() }
             });
         }
@@ -473,7 +509,7 @@ implement struct TypeResolver {
                     ResBase::GenericParam(symbol) => {
                         for (mut i: i64 = 0; i < generics.length(); i++) {
                             if (generics[i].symbol != symbol) { continue; }
-                            const parameter: TypeRef = this.arena.create_generic_param(symbol, generics[i].name, i as u64);
+                            const parameter: TypeRef = this.declared_parameter(&generics[i], i);
                             if (!head.get(parameter).is_valid()) { head.add(parameter, given); }
                             return;
                         }
@@ -611,7 +647,11 @@ implement struct TypeResolver {
             const bound: &HirTraitReference = program.bounding_trait(bounds[i]);
             match (this.recorded_associated_type(bound.definition, member)) {
                 Option::Some(named) => {
-                    const written: [TypeRef] = this.resolve_written_types(program, program.owner(bounds[i].owner), &bound.arguments, ctx);
+                    const template: const TemplateEntry* = this.generic_registry.template_of(bound.definition);
+                    mut written: [TypeRef] = [];
+                    for (mut a: i64 = 0; a < bound.arguments.length(); a++) {
+                        written.push(this.resolve_argument(program, program.owner(bounds[i].owner), bound.arguments[a], template, a, ctx));
+                    }
                     const given: [TypeRef] = this.recorded_trait_arguments(bound.definition, &written, base, named.declared_in);
                     return this.project_recorded(base, named, &given);
                 }
@@ -701,7 +741,7 @@ implement struct TypeResolver {
         for (mut i: i64 = 0; i < alias.param_count; i++) { scope.add_binding(alias.param_syms[i], alias.param_types[i]); }
         for (mut i: i64 = 0; i < alias.param_count; i++) {
             defaults.push(match (owner.item.generics()[i].default_type) {
-                Option::Some(written) => { this.resolve_written(program, owner, written, &scope) }
+                Option::Some(written) => { this.resolve_argument(program, owner, written, alias, i, &scope) }
                 Option::None          => { TypeRef::invalid() }
             });
         }
@@ -714,13 +754,13 @@ implement struct TypeResolver {
                                      written: &[HirTypeId], ctx: ResolutionContext*) -> TypeRef {
         const base: TypeRef = this.arena.follow_alias(this.decl_index.type_of_def(definition));
         if (!base.is_valid()) { return base; }
+        const entry: const TemplateEntry* = this.generic_registry.template_of_type(base);
         mut args: [TypeRef] = [];
         for (mut i: i64 = 0; i < written.length(); i++) {
-            const arg: TypeRef = this.resolve_written(program, owner, written[i], ctx);
+            const arg: TypeRef = this.resolve_argument(program, owner, written[i], entry, i, ctx);
             if (!arg.is_valid()) { return arg; }
             args.push(arg);
         }
-        const entry: const TemplateEntry* = this.generic_registry.template_of_type(base);
         if (entry != null) {
             if (args.length() < entry.param_count) { args = this.written_default_arguments(program, entry, args, ctx); }
             if (args.length() != entry.param_count) { return TypeRef::invalid(); }
@@ -746,7 +786,7 @@ implement struct TypeResolver {
                             for (mut j: i64 = 0; j < filled.length(); j++) {
                                 default_ctx.add_binding(entry.param_syms[j], filled[j]);
                             }
-                            const resolved: TypeRef = this.resolve_written(program, template, default_type, &default_ctx);
+                            const resolved: TypeRef = this.resolve_argument(program, template, default_type, entry, i, &default_ctx);
                             if (!resolved.is_valid()) { return filled; }
                             filled.push(resolved);
                         }
@@ -798,9 +838,10 @@ implement struct TypeResolver {
                         const trait_type: TypeRef = this.decl_index.type_of_def(trait_def);
                         const t: Type* = this.arena.lookup(trait_type);
                         if (t == null || t.kind != TypeKind::Trait) { return TypeRef::invalid(); }
+                        const template: const TemplateEntry* = this.generic_registry.template_of(trait_def);
                         mut args: [TypeRef] = [];
                         for (mut i: i64 = 0; i < path.arguments.length(); i++) {
-                            const arg: TypeRef = this.resolve_written(program, owner, path.arguments[i], ctx);
+                            const arg: TypeRef = this.resolve_argument(program, owner, path.arguments[i], template, i, ctx);
                             if (!arg.is_valid()) { return arg; }
                             args.push(arg);
                         }

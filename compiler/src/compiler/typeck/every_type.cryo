@@ -1,13 +1,13 @@
 /// The methods that an implementation written for every type, for every
-/// reference or for the tuples of a shape gives: `5.twice()` and `Meter::twice(&meter)` where
+/// reference or for the tuples or fixed arrays of a shape gives: `5.twice()` and `Meter::twice(&meter)` where
 /// `implement<T> trait Twice for T`.
 ///
 /// They are asked for after the methods the type's own declarations give it.
 /// Such an implementation is of the trait at arguments that name the type it
 /// is for (`implement<T> trait From<T> for T`), so the method is the one the
 /// trait declares, at those.  A type over the parameters of a generic body
-/// has only what its bounds give it, and a tuple of such types what an
-/// implementation for tuples gives it where those bounds meet its own.
+/// has only what its bounds give it, and a tuple or an array of such types what an
+/// implementation for its shape gives it where those bounds meet its own.
 
 namespace compiler::typeck::every_type;
 
@@ -22,17 +22,26 @@ implement struct BodyChecker {
     /// The methods `name` that the implementations for every type give a
     /// value of type `value`, or those for every reference where it is one:
     /// of `required` alone where that is a trait, and at `asked` where those
-    /// are arguments of it.  The receiver is a parameter with `by_path`.
+    /// are arguments of it.  The receiver is a parameter with `by_path`.  A
+    /// tuple or an array over the body's parameters has what a bound on it gives
+    /// before what an implementation for its shape does.
     methods_for_every_type(&this, value: TypeRef, name: SymbolStr, required: DefId, asked: &[TypeRef], by_path: boolean) -> [MethodCandidate] {
         mut given: [MethodCandidate] = [];
         if (!value.is_valid()) { return given; }
         const is_open: boolean = this.ctx.type_arena.contains_generic_param(value);
-        const is_tuple: boolean = this.is_tuple(value);
-        if (is_open && !is_tuple) { return given; }
+        const is_unnamed: boolean = this.is_unnamed(value);
+        if (is_open && !is_unnamed) { return given; }
+        if (is_open) {
+            const bounded: NamedMethods = this.bounded_methods(value, name, required, asked, by_path);
+            for (mut i: i64 = 0; i < bounded.given.length(); i++) {
+                if (this.ctx.type_arena.kind_of(value) != TypeKind::Array || !this.ctx.traits().answered_through_slice(bounded.given[i].given_by)) { given.push(bounded.given[i]); }
+            }
+            if (!given.is_empty()) { return given; }
+        }
         const heads: &[TraitImplHead] = &this.ctx.generic_registry.blanket_heads;
         for (mut i: i64 = 0; i < heads.length(); i++) {
-            const is_for_tuples: boolean = this.is_tuple(heads[i].terms.subject);
-            if (if (is_tuple) { is_open && !is_for_tuples } else { is_for_tuples }) { continue; }
+            const is_for_unnamed: boolean = this.is_unnamed(heads[i].terms.subject);
+            if (if (is_unnamed) { is_open && !is_for_unnamed } else { is_for_unnamed }) { continue; }
             if (required.is_valid() && heads[i].trait_id != required) { continue; }
             const method: OwnerId = match (this.method_declared_in(heads[i].trait_id, name)) {
                 Option::Some(found) => { found }
@@ -57,7 +66,7 @@ implement struct BodyChecker {
         return given;
     }
 
-    /// `candidate`, which an implementation for tuples gives the tuple `value`
+    /// `candidate`, which an implementation for its shape gives the tuple or array `value`
     /// of types over the body's parameters by its trait at `arguments`, as the
     /// bounds in scope give it: it waits for the copies where they do not.
     private asked_of_bounds(&this, candidate: MethodCandidate, value: TypeRef, arguments: &[TypeRef]) -> MethodCandidate {
@@ -72,21 +81,25 @@ implement struct BodyChecker {
         return waiting;
     }
 
-    /// `methods_for_every_type`, and of a tuple why it has not another that
+    /// `methods_for_every_type`, and of a tuple or an array why it has not another that
     /// an implementation for its shape would give it.
     named_for_every_type(&this, value: TypeRef, name: SymbolStr, required: DefId) -> NamedMethods {
         mut named: NamedMethods = BodyChecker::given_alone(this.methods_for_every_type(value, name, required, &[], false));
-        if (!named.given.is_empty() || !this.is_tuple(value)) { return named; }
+        if (!named.given.is_empty() || !this.is_unnamed(value)) { return named; }
         const heads: &[TraitImplHead] = &this.ctx.generic_registry.blanket_heads;
         for (mut i: i64 = 0; i < heads.length(); i++) {
-            const is_asked: boolean = this.is_tuple(heads[i].terms.subject) && (!required.is_valid() || heads[i].trait_id == required);
+            const is_asked: boolean = this.is_unnamed(heads[i].terms.subject) && (!required.is_valid() || heads[i].trait_id == required);
             if (!is_asked || !this.trait_declares(heads[i].trait_id, name) || this.heads().written_for_every_type(i, value, &[]).is_none()) { continue; }
             named.withhold(WithheldMethod::Unmet(heads[i].trait_id, this.unmet_by(heads[i].trait_id, value)));
         }
         return named;
     }
 
-    is_tuple(&this, ty: TypeRef) -> boolean { return this.ctx.type_arena.kind_of(ty) == TypeKind::Tuple; }
+    /// Whether `ty` is a tuple or a fixed array, whose shape an implementation writes
+    /// where it writes another type's name.
+    is_unnamed(&this, ty: TypeRef) -> boolean {
+        return match (this.ctx.type_arena.kind_of(ty)) { TypeKind::Tuple | TypeKind::Array => { true } _ => { false } };
+    }
 
     /// The methods `name` that the implementations for every type give the
     /// generic type `owner`, whose instance is still to be found: of
@@ -165,7 +178,10 @@ implement struct BodyChecker {
     call_besides(mut &this, owner: &PathOwner, call: &PathCall, given: &[TypeRef]) -> Option<TypeRef> {
         if (this.is_bounded_subject(owner.value)) { return Option::None; }
         mut everywhere: [MethodCandidate] = this.methods_for_every_type(owner.value, call.name, call.required, &call.asked, true);
-        everywhere.append(&this.bounded_methods(owner.value, call.name, call.required, &call.asked, true).given);
+        // Those of a tuple or an array have its bounds' among them.
+        if (everywhere.is_empty() || !this.is_unnamed(owner.value)) {
+            everywhere.append(&this.bounded_methods(owner.value, call.name, call.required, &call.asked, true).given);
+        }
         const offered: [MethodCandidate] = NamedMethods::taking(&this.signature_rules(), &everywhere, given.length());
         const settled: [MethodCandidate] = match (this.at_arguments(&offered, owner.value, &[], &call.arguments, given, call.expected)) {
             Option::Some(bound) => { bound }

@@ -9,7 +9,8 @@ import compiler::declarations::{ InstanceTypes, TypeBounds };
 import compiler::typeck::{ INSTANTIATION_DEPTH_LIMIT, ReachedInstances };
 import compiler::mir::{ MetInstance, MirInstance, MirInstances, MirLocalId };
 import compiler::names::{ DefId };
-import compiler::types::{ TypeArena, TypeLayouts, TypeRef };
+import compiler::diag::{ Diagnostic, ErrorCode, SourceSpan };
+import compiler::types::{ Type, TypeArena, TypeKind, TypeLayouts, TypeRef };
 import compiler::utils::{ BitSet };
 
 type struct ReachedType {
@@ -31,17 +32,16 @@ implement struct MirInstances {
             // What an address in a body leads to is judged where a value of
             // it, or a method of it, is used.
             if (!used.contains(i) || this.ctx.type_arena.pointee_of(held).is_valid()) { continue; }
-            accepted = this.judge_type(held) && accepted;
+            accepted = this.judge_type(held, instance.body.locals[i].span) && accepted;
         }
-        const measured: [TypeRef] = instance.measured();
-        for (mut i: i64 = 0; i < measured.length(); i++) { accepted = this.judge_type(measured[i]) && accepted; }
+        for ((measured, asked_at) in instance.measured()) { accepted = this.judge_type(measured, asked_at) && accepted; }
         for (mut i: i64 = 0; i < instance.lambda_count(); i++) { accepted = this.judge_types(instance.lambda(i)) && accepted; }
         return accepted;
     }
 
-    /// Judge `used` and every type its values hold or lead to, but those
-    /// judged before; whether none is refused.
-    judge_type(mut &this, used: TypeRef) -> boolean {
+    /// Judge `used`, which the code at `span` uses, and every type its values hold or
+    /// lead to, but those judged before; whether none is refused.
+    judge_type(mut &this, used: TypeRef, span: SourceSpan) -> boolean {
         const arena: mut TypeArena* = this.ctx.type_arena;
         mut reached: [ReachedType] = [ReachedType { reached: used, depth: 0, asked_by: -1 }];
         // Those to judge before the next of them.
@@ -69,7 +69,7 @@ implement struct MirInstances {
                 this.refuse_endless_chain(asking, if (is_large) { asking } else { asked }, is_large);
                 return false;
             }
-            if (!this.is_usable(judged)) {
+            if (!this.is_usable(judged, span)) {
                 this.unusable.insert(judged.key());
                 accepted = false;
                 continue;
@@ -83,9 +83,15 @@ implement struct MirInstances {
         return accepted;
     }
 
-    /// Whether `judged` meets the bounds of its declaration and has a size,
-    /// refused where it does not.
-    private is_usable(&this, judged: TypeRef) -> boolean {
+    /// Whether `judged`, used at `span`, meets the bounds of its declaration and has a
+    /// size, refused where it does not.
+    private is_usable(&this, judged: TypeRef, span: SourceSpan) -> boolean {
+        const t: Type* = this.ctx.type_arena.lookup(judged);
+        if (t.kind == TypeKind::Array && !t.as_array().is_open() && t.as_array().size < 0) {
+            this.ctx.emit_diagnostic(Diagnostic::error(ErrorCode::E0239_NON_CONST_ARRAY_SIZE, f"array size must not be negative (a type parameter stands for {t.as_array().size})")
+                .at_with_label(span, f"this uses {Diagnostic::article(this.ctx.type_resolver.message_display(judged))} `{this.ctx.type_resolver.message_display(judged)}`"));
+            return false;
+        }
         match (TypeBounds::of(this.ctx, this.program.program).of_instance(judged)) {
             Option::Some(refusal) => {
                 this.ctx.emit_diagnostic(refusal);

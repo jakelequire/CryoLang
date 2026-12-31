@@ -1,0 +1,157 @@
+/// Type arguments that are constants: `4` in `Grid<4>`, where `Grid` declares
+/// `<const N: i64>`.
+///
+/// Such an argument is a type of its own kind (`ConstantType`), made here from
+/// the literal or the name it is written with and fitted to the parameter it is
+/// for: a parameter that stands for a constant takes one of the type it is
+/// declared with, and every other takes a type.  An argument that does not fit
+/// is refused once, where it is written (E0325), and denotes no type from then
+/// on.
+
+namespace compiler::types::constant_arguments;
+
+import compiler::diag::{ Diagnostic, ErrorCode, SourceSpan };
+import compiler::hir::{ HirArrayLength, HirExpressionId, HirExpressionKind, HirOwner, HirPath, HirProgram, HirTypeId, HirTypeKind };
+import compiler::names::{ DefKind, ResBase, SymbolID, SymbolStr };
+import std::collections::string::{ String };
+import compiler::types::{ ConstantValue, GenericParamType, HirConstants, IntegerKind, ResolutionContext, TemplateEntry, Type, TypeKind, TypeRef, TypeResolver };
+
+implement struct TypeResolver {
+    /// The type argument `id`, written in `owner` for the parameter of `generic` at
+    /// `position`; invalid where it denotes none, or does not fit the parameter.
+    /// One past the last parameter of `generic`, as a trait's associated types
+    /// are, is a type.
+    resolve_argument(&this, program: &HirProgram, owner: &HirOwner, id: HirTypeId, generic: const TemplateEntry*, position: i64,
+                     ctx: ResolutionContext*) -> TypeRef {
+        const parameter: TypeRef = if (generic != null && position < generic.param_count) { generic.param_types[position] } else { TypeRef::invalid() };
+        return this.fitted(owner, id, this.resolve_written(program, owner, id, ctx), parameter);
+    }
+
+    /// `argument`, written at `id` in `owner`, as what `parameter` stands for;
+    /// invalid where it is another kind of argument, which is refused.
+    fitted(&this, owner: &HirOwner, id: HirTypeId, argument: TypeRef, parameter: TypeRef) -> TypeRef {
+        if (!argument.is_valid()) { return argument; }
+        const wanted: TypeRef = this.arena.constant_held(parameter);
+        const held: TypeRef = this.arena.constant_held(argument);
+        if (!wanted.is_valid() && !held.is_valid()) { return argument; }
+        const span: SourceSpan = owner.type_at(id).span;
+        const given: string = this.message_display(argument);
+        const named: GenericParamType* = if (this.arena.kind_of(parameter) == TypeKind::GenericParam) { this.arena.lookup(parameter).as_generic_param() } else { null };
+        if (!wanted.is_valid()) {
+            mut refusal: Diagnostic = Diagnostic::error(ErrorCode::E0325_CONSTANT_ARGUMENT, f"`{given}` is a constant, and a type goes here");
+            refusal = refusal.at_with_label(span, "a constant, not a type");
+            return this.refuse_argument(owner, id, if (named == null) { refusal } else { this.with_parameter(refusal, named, "stands for a type") });
+        }
+        const wanted_name: string = this.message_display(wanted);
+        const stands_for: string = f"stands for a constant of type `{wanted_name}`".into_raw();
+        if (!held.is_valid()) {
+            mut refusal: Diagnostic = Diagnostic::error(ErrorCode::E0325_CONSTANT_ARGUMENT, f"`{given}` is a type, and a constant of type `{wanted_name}` goes here");
+            refusal = this.with_parameter(refusal.at_with_label(span, "a type, not a constant"), named, stands_for);
+            return this.refuse_argument(owner, id, refusal.help("write a literal, or the name of a constant"));
+        }
+        if (held == wanted) { return argument; }
+        const t: Type* = this.arena.lookup(argument);
+        const is_integer: boolean = this.arena.kind_of(held) == TypeKind::Int && this.arena.kind_of(wanted) == TypeKind::Int;
+        if (t.kind == TypeKind::Constant && is_integer) {
+            const kind: IntegerKind = this.arena.lookup(wanted).int_kind();
+            if (t.as_constant().value.held_in(kind.bit_width() as u64, kind.is_signed())) { return this.arena.get_constant(t.as_constant().value, wanted); }
+            mut refusal: Diagnostic = Diagnostic::error(ErrorCode::E0325_CONSTANT_ARGUMENT, f"`{given}` is past the range of `{wanted_name}`");
+            refusal = refusal.at_with_label(span, f"no value of type `{wanted_name}`");
+            return this.refuse_argument(owner, id, this.with_parameter(refusal, named, stands_for));
+        }
+        mut refusal: Diagnostic = Diagnostic::error(ErrorCode::E0325_CONSTANT_ARGUMENT,
+            f"`{given}` is a constant of type `{this.message_display(held)}`, and one of type `{wanted_name}` goes here");
+        refusal = refusal.at_with_label(span, f"not a constant of type `{wanted_name}`");
+        return this.refuse_argument(owner, id, this.with_parameter(refusal, named, stands_for));
+    }
+
+    private refuse_argument(&this, owner: &HirOwner, id: HirTypeId, refusal: Diagnostic) -> TypeRef {
+        this.const_table.refuse_type(owner.id, id);
+        this.diagnostics.emit(refusal);
+        return TypeRef::invalid();
+    }
+
+    /// `refusal` with where `parameter` is declared, and what it `stands_for`.
+    private with_parameter(&this, refusal: Diagnostic, parameter: GenericParamType*, stands_for: string) -> Diagnostic {
+        const declared: SourceSpan = this.name_resolver.get_symbol(parameter.param_sym).declaring_span;
+        return refusal.with_note_at(f"`{this.intern_table.resolve(parameter.param_name)}` {stands_for}", declared);
+    }
+
+    /// The type of a constant declared with the primitive `spelling`: `i64` for one
+    /// whose type was refused where it is declared.
+    constant_type(&this, spelling: SymbolStr) -> TypeRef {
+        const held: TypeRef = this.resolve_primitive(spelling);
+        return match (this.arena.kind_of(held)) {
+            TypeKind::Int | TypeKind::Bool | TypeKind::Char => { held }
+            _                                               => { this.arena.get_i64() }
+        };
+    }
+
+    /// The array of `element` as long as `length`, a type parameter or what it is
+    /// given, says; written at `span`.  Invalid for one that is no length, refused
+    /// here.
+    array_by_parameter(&this, element: TypeRef, length: TypeRef, span: SourceSpan) -> TypeRef {
+        if (!length.is_valid()) { return length; }
+        const refusal: Diagnostic = Diagnostic::error(ErrorCode::E0239_NON_CONST_ARRAY_SIZE, "array size must be a compile-time integer constant");
+        const held: TypeRef = this.arena.constant_held(length);
+        if (held != this.arena.get_i64()) {
+            const is_type: string = if (held.is_valid()) { f"a constant of type `{this.message_display(held)}`".into_raw() } else { "a type" };
+            this.diagnostics.emit(refusal.at_with_label(span, f"`{this.message_display(length)}` is {is_type}, and an array's length is an `i64`")
+                .help(f"declare the parameter `const {this.message_display(length)}: i64`"));
+            return TypeRef::invalid();
+        }
+        return this.arena.get_array_as_long(element, length);
+    }
+
+    /// Whether `path`, written where a type argument goes, names a constant.
+    names_constant(&this, path: &HirPath) -> boolean {
+        return match (path.base) {
+            ResBase::Def(definition) if (path.relative.is_empty()) => { this.decl_index.defs.kind_of(definition) == DefKind::Value }
+            ResBase::Def(_) | ResBase::PrimTy(_)                   => { path.relative.length() == 1 }
+            _                                                      => { false }
+        };
+    }
+
+    /// The constant that the type argument `id`, written in `owner`, is by its
+    /// literal or its name, of the type it has by itself: an integer that has none
+    /// is an `i64`, or a `u128` where that does not hold it.
+    written_constant(&this, program: &HirProgram, owner: &HirOwner, id: HirTypeId, ctx: ResolutionContext*) -> TypeRef {
+        const constants: HirConstants = HirConstants::new(program, this.const_table, this.intern_table).within(ctx);
+        const span: SourceSpan = owner.type_at(id).span;
+        match (constants.argument_without_constant(owner, id)) {
+            Option::Some(run) => { this.refuse_early_run(program, run, "this type argument", span); return TypeRef::invalid(); }
+            Option::None      => { }
+        }
+        match (constants.argument(owner, id)) {
+            Option::Some(folded) if (folded.overflow.is_none()) => {
+                const held: TypeRef = if (folded.primitive != "") { this.resolve_primitive(this.intern_table.intern(folded.primitive)) }
+                    else if (folded.value.held_in(64, true)) { this.arena.get_i64() } else { this.arena.get_u128() };
+                return this.arena.get_constant(folded.value, held);
+            }
+            _                                                   => { }
+        }
+        const written: string = match (&owner.type_at(id).kind) {
+            HirTypeKind::Path(path) => { this.name_written(&path) }
+            _                       => { "this argument" }
+        };
+        return this.refuse_argument(owner, id, Diagnostic::error(ErrorCode::E0325_CONSTANT_ARGUMENT, f"{written} is neither a type nor a constant known while compiling")
+            .at_with_label(span, "a type argument is a type, or an integer, a `boolean` or a `char` that is constant"));
+    }
+
+    private name_written(&this, path: &HirPath) -> string {
+        mut name: String = f"`{this.intern_table.resolve(path.name)}";
+        for (segment in path.relative.iterate_references()) { name.append(f"::{this.intern_table.resolve(segment.name)}"); }
+        name.append("`");
+        return name.into_raw();
+    }
+
+    /// The length of an array that the expression `size`, written in `owner`, names
+    /// where that is a type parameter that stands for a constant: the parameter, or
+    /// the constant it is given in `ctx`.  None for any other expression.
+    length_by_parameter(&this, program: &HirProgram, owner: &HirOwner, size: HirExpressionId, ctx: ResolutionContext*) -> Option<TypeRef> {
+        return match (&owner.expression(size).kind) {
+            HirExpressionKind::Path(path) if (HirConstants::parameter_named(&path).is_valid()) => { Option::Some(this.resolve_written_base(program, owner, &path, ctx)) }
+            _                                                                                  => { Option::None }
+        };
+    }
+}

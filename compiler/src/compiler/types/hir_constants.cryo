@@ -22,7 +22,7 @@ import compiler::hir::{
 };
 import compiler::lex::{ Lexer };
 import compiler::types::{ CompileTimeConstant, CompileTimeValue, ConstantTable, ConstantValue, DeclaredConstant, FoldedInteger, FoldedOperation, ResolutionContext, Type, TypeRef, TypeResolver };
-import compiler::names::{ DefId, InternTable, ResBase, SymbolStr };
+import compiler::names::{ DefId, InternTable, ResBase, SymbolID, SymbolStr };
 import std::fmt;
 
 /// An operation in HIR, as the refusal of its overflow writes it.
@@ -90,6 +90,8 @@ type enum LacksConstant {
     Refused;
     /// A path to a member that the type before it does not have.
     Unknown(UnknownMember);
+    /// A type parameter, which stands for the constant that each use gives.
+    Parameter(SourceSpan);
     Other;
 }
 
@@ -445,6 +447,50 @@ type struct HirConstants {
         };
     }
 
+    /// The type parameter that `path` names and nothing after it; invalid for any
+    /// other path.
+    static parameter_named(path: &HirPath) -> SymbolID {
+        return match (path.base) {
+            ResBase::GenericParam(parameter) if (path.relative.is_empty()) => { parameter }
+            _                                                              => { SymbolID::invalid() }
+        };
+    }
+
+    /// The constant that the type argument `id`, written in `owner`, is, of the type
+    /// it is written or declared with: that of a truth is `boolean`, and one of an
+    /// integer literal is empty where it has no suffix.  None where it is no
+    /// constant; the tag of a variant is a number of the enum's, and none either.
+    argument(&this, owner: &HirOwner, id: HirTypeId) -> Option<ConstantValue> {
+        return match (&owner.type_at(id).kind) {
+            HirTypeKind::Constant(written) => {
+                mut value: ConstantValue = this.fold(owner, written)?;
+                match (&owner.expression(written).kind) {
+                    HirExpressionKind::Literal(literal) if (literal.kind == LiteralKind::Boolean) => { value.primitive = "boolean"; }
+                    HirExpressionKind::Literal(literal) if (literal.kind == LiteralKind::Char)    => { value.primitive = "char"; }
+                    _                                                                             => { }
+                }
+                Option::Some(value)
+            }
+            HirTypeKind::Path(path)        => {
+                mut value: ConstantValue = this.named(owner, &path)?;
+                if (value.primitive == "") {
+                    this.declared_by(owner, &path)?;
+                    value.primitive = "boolean";
+                }
+                Option::Some(value)
+            }
+            _                              => { Option::None }
+        };
+    }
+
+    /// What has to run before the type argument `id`, written in `owner`, is known.
+    argument_without_constant(&this, owner: &HirOwner, id: HirTypeId) -> Option<WrittenRun> {
+        return match (&owner.type_at(id).kind) {
+            HirTypeKind::Path(path) => { this.item_without_constant(this.constant_named(owner, &path)) }
+            _                       => { Option::None }
+        };
+    }
+
     /// What the path names where that may be a constant: a module's value, or
     /// the constant its type declares (`u8::MAX`); invalid for any other.
     constant_named(&this, owner: &HirOwner, path: &HirPath) -> DefId {
@@ -611,6 +657,7 @@ type struct HirConstants {
                 }
                 LacksConstant::Other
             }
+            HirExpressionKind::Path(path) if (HirConstants::parameter_named(&path).is_valid()) => { LacksConstant::Parameter(written.span) }
             HirExpressionKind::Path(path) => {
                 match (this.lacks_named(owner, &path)) {
                     Option::Some(lacks) => { return lacks; }
