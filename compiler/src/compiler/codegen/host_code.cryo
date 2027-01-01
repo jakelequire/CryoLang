@@ -8,7 +8,8 @@ namespace compiler::codegen::host_code;
 
 import compiler::codegen::{ AbiClassifier, ArgClass, LBasicBlock, LBuilder, LContext, LIntPredicate, llvm, LModule, LTargetMachine, LType, LValue, ParamPlan, SignaturePlan, TypeMapper };
 import compiler::host_llvm::{ HostLlvm };
-import compiler::options::{ Target };
+import compiler::options::{ Processor, Target };
+import compiler::interpret::region::{ code_is_written };
 import compiler::interpret::{ GrowingSpace, NativeCode };
 import compiler::typeck::{ CompilationContext };
 import compiler::types::{ MangledName, TypeArena, TypeRef };
@@ -32,8 +33,10 @@ type struct EngineOptions {
 type struct CodeSpace {
     private space: GrowingSpace;
     private next:  u64;
+    /// Up to where the processor has been told that there is code.
+    private told:  u64;
 
-    static new() -> CodeSpace { return CodeSpace { space: GrowingSpace::none(), next: 0 }; }
+    static new() -> CodeSpace { return CodeSpace { space: GrowingSpace::none(), next: 0, told: 0 }; }
 
     /// Room for `count` bytes from a multiple of `alignment`; 0 when there is
     /// none.
@@ -41,6 +44,7 @@ type struct CodeSpace {
         if (this.next == 0) {
             this.space.take();
             this.next = this.space.start;
+            this.told = this.next;
         }
         const at: u64 = (this.next + alignment - 1) / alignment * alignment;
         if (!this.space.reaches(at + count)) { return 0; }
@@ -54,6 +58,12 @@ type struct CodeSpace {
         if (at != 0) { this.space.let_run(at, at + count); }
         return at;
     }
+
+    /// All there was room made for is written.
+    is_written(mut &this) -> void {
+        code_is_written(this.told, this.next);
+        this.told = this.next;
+    }
 }
 
 // LLVM asks for the room, by the C calling convention.
@@ -66,8 +76,11 @@ private function place_data_for_llvm(space: mut CodeSpace*, count: u64, alignmen
     return space.place(count, alignment as u64);
 }
 
-/// The code runs from where it was placed as soon as it is written.
-private function finish_for_llvm(_space: mut CodeSpace*, _message: mut i8**) -> i32 { return 0; }
+/// The code runs from where it was placed.
+private function finish_for_llvm(space: mut CodeSpace*, _message: mut i8**) -> i32 {
+    space.is_written();
+    return 0;
+}
 
 /// The space goes with the `HostCode` that holds it, after the engine.
 private function end_for_llvm(_space: mut CodeSpace*) -> void { }
@@ -202,19 +215,78 @@ type struct HostCode {
         return this.call(called, this.filled.add_function(MangledName::new(name), called), given, "");
     }
 
-    /// What the frame pointer holds.
-    private frame_pointer(&this) -> LValue {
-        const read: LType = LType::function_type(HostCode::word(), null, 0, false);
-        return this.call(read, LValue::inline_asm(read, "movq %rbp, $0", "=r", true, false, 0, false), &[], "frame");
+    /// Write `text`, assembly that takes `taken` and gives a value of type
+    /// `returned`, by `constraints`.
+    private assembly(&this, text: string, constraints: string, returned: LType, taken: &[LValue]) -> LValue {
+        mut types: [LType] = [];
+        for (value in taken.iter()) { types.push(value.type_of()); }
+        const written: LType = LType::function_type(returned, types.as_pointer() as mut void*, types.length() as u32, false);
+        return this.call(written, LValue::inline_asm(written, text, constraints, true, false, 0, false), taken, "");
     }
 
-    /// The values passed for what lies at `place`, by `plan`.
-    private passed(&this, plan: &ParamPlan, place: LValue, given: mut &[LValue]) -> void {
+    // ---- Leaving C ----
+    //
+    // A place to land on is three words: the frame pointer, the address gone to
+    // and the stack.  LLVM has an intrinsic to fill it in and one to go there, as
+    // clang writes `__builtin_setjmp`, but for ARM64 they do nothing.
+
+    /// Make `place` one to land on: whether the code goes on here for the first
+    /// time, and was not left to.
+    private land_on(&this, place: LValue) -> LValue {
+        if (this.target.processor == Option::Some(Processor::Aarch64)) {
+            // Whoever lands here has every register but those two as it left
+            // them, so all the others are named as written to.
+            mut constraints: String = String::from("={x0},0,~{memory},~{cc}");
+            for (number in 1..29) { constraints.append(f",~{{x{number}}}".as_str()); }
+            constraints.append(",~{x30}");
+            for (number in 0..32) { constraints.append(f",~{{v{number}}}".as_str()); }
+            const text: string = "adr x1, 1f\n\tmov x2, sp\n\tstp x29, x1, [x0]\n\tstr x2, [x0, #16]\n\tmov x0, #0\n\tb 2f\n1:\n\tmov x0, #1\n2:";
+            const taken: [LValue] = [place];
+            const left: LValue = this.assembly(text, constraints.into_raw(), HostCode::word(), &taken);
+            return this.builder.build_icmp(LIntPredicate::EQ, left, LType::const_pointer_null(HostCode::word()), "first");
+        }
+        // The register itself is read, since what `llvm.frameaddress` answers on
+        // Windows is where the frame begins and not what the register holds.
+        const word: LType = HostCode::word();
+        this.builder.build_store(this.assembly("movq %rbp, $0", "=r", word, &[]), place);
+        this.builder.build_store(this.intrinsic("llvm.stacksave.p0", word, &[], &[]), this.past(place, 16));
+        const taken: [LType] = [word];
+        const given: [LValue] = [place];
+        const landed: LValue = this.intrinsic("llvm.eh.sjlj.setjmp", LType::i32(), &taken, &given);
+        return this.builder.build_icmp(LIntPredicate::EQ, landed, LType::const_int(LType::i32(), 0, false), "first");
+    }
+
+    /// Go to where `place` was made one to land on.
+    private leave_to(&this, place: LValue) -> void {
+        if (this.target.processor == Option::Some(Processor::Aarch64)) {
+            this.assembly("ldp x29, x1, [x0]\n\tldr x2, [x0, #16]\n\tmov sp, x2\n\tbr x1", "{x0},~{x1},~{x2},~{memory}", LType::void_type(), &[place]);
+        } else { this.intrinsic("llvm.eh.sjlj.longjmp", LType::void_type(), &[HostCode::word()], &[place]); }
+        this.builder.build_unreachable();
+    }
+
+    // ---- What is passed ----
+
+    /// Room for what `plan` passes or gives back in registers.
+    private registers_of(&this, plan: &ParamPlan, name: string) -> LValue {
+        mut words: u64 = 2;
+        for (mut i: i64 = 0; i < plan.llvm_slots.length(); i++) {
+            const end: u64 = i as u64 + (this.filled.abi_size_of(plan.llvm_slots[i]) + 7) / 8;
+            if (end > words) { words = end; }
+        }
+        const room: LValue = this.builder.build_alloca(LType::array_of(LType::i64(), words as u32), name);
+        room.set_alignment(16);
+        return room;
+    }
+
+    /// The values passed for what lies at `value`, by `plan`.  It is read where
+    /// it lies, also where the last register holds more bytes than it has: the
+    /// storage of each value has whole words.
+    private passed(&this, plan: &ParamPlan, value: LValue, given: mut &[LValue]) -> void {
         if (plan.cls == ArgClass::Indirect) {
-            given.push(place);
+            given.push(value);
             return;
         }
-        for (mut i: i64 = 0; i < plan.llvm_slots.length(); i++) { given.push(this.load(plan.llvm_slots[i], this.past(place, i as u64 * 8))); }
+        for (mut i: i64 = 0; i < plan.llvm_slots.length(); i++) { given.push(this.load(plan.llvm_slots[i], this.past(value, i as u64 * 8))); }
     }
 
     /// Whether `plan` gives back a value in registers.
@@ -245,23 +317,15 @@ implement trait NativeCode for struct HostCode {
         const returned: LValue = made.get_param(2);
         const landing: LValue = made.get_param(3);
 
-        // A place to land on, as clang writes `__builtin_setjmp`: the frame
-        // pointer, the address the intrinsic fills in, and the stack.  The
-        // register itself is read, since what `llvm.frameaddress` answers on
-        // Windows is where the frame begins and not what the register holds.
         this.abi.apply_frame_pointer_attribute(made);
         const place: LValue = this.builder.build_alloca(LType::array_of(word, 5), "landing");
         place.set_alignment(16);
         const before: LValue = this.load(word, landing);
-        this.builder.build_store(this.frame_pointer(), place);
-        this.builder.build_store(this.intrinsic("llvm.stacksave.p0", word, &[], &[]), this.past(place, 16));
         this.builder.build_store(place, landing);
-        const landing_taken: [LType] = [word];
-        const landing_given: [LValue] = [place];
-        const landed: LValue = this.intrinsic("llvm.eh.sjlj.setjmp", LType::i32(), &landing_taken, &landing_given);
+        const is_first: LValue = this.land_on(place);
         const calls: LBasicBlock = LBasicBlock::append(made, "call");
         const leaves: LBasicBlock = LBasicBlock::append(made, "left");
-        this.builder.build_cond_br(this.builder.build_icmp(LIntPredicate::EQ, landed, LType::const_int(LType::i32(), 0, false), "first"), calls, leaves);
+        this.builder.build_cond_br(is_first, calls, leaves);
 
         this.builder.position_at_end(calls);
         mut given: [LValue] = [];
@@ -310,15 +374,13 @@ implement trait NativeCode for struct HostCode {
         llvm::LLVMAddAttributeAtIndex(made.raw, count + 1, llvm::LLVMCreateEnumAttribute(LContext::current().raw, nest, 0));
 
         const arguments: LValue = this.builder.build_alloca(LType::array_of(word, plan.param_plans.length() as u32 + 1), "arguments");
-        const answer: LValue = if (plan.sret_slot) { made.get_param(0) } else { this.builder.build_alloca(LType::array_of(LType::i64(), 2), "answer") };
-        if (!plan.sret_slot) { answer.set_alignment(16); }
+        const answer: LValue = if (plan.sret_slot) { made.get_param(0) } else { this.registers_of(&plan.return_plan, "answer") };
         mut slot: u32 = if (plan.sret_slot) { 1 } else { 0 };
         for (mut i: i64 = 0; i < plan.param_plans.length(); i++) {
             const passed: &ParamPlan = &plan.param_plans[i];
             mut place: LValue = made.get_param(slot);
             if (HostCode::in_registers(passed)) {
-                place = this.builder.build_alloca(LType::array_of(LType::i64(), 2), "argument");
-                place.set_alignment(16);
+                place = this.registers_of(passed, "argument");
                 for (mut part: i64 = 0; part < passed.llvm_slots.length(); part++) { this.store(made.get_param(slot + part as u32), this.past(place, part as u64 * 8)); }
             }
             this.builder.build_store(place, this.past(arguments, i as u64 * 8));
@@ -334,8 +396,7 @@ implement trait NativeCode for struct HostCode {
         this.builder.build_cond_br(this.builder.build_icmp(LIntPredicate::EQ, left_to, LType::const_pointer_null(word), "answered"), goes_on, leaves);
 
         this.builder.position_at_end(leaves);
-        this.intrinsic("llvm.eh.sjlj.longjmp", LType::void_type(), &[word], &[left_to]);
-        this.builder.build_unreachable();
+        this.leave_to(left_to);
 
         this.builder.position_at_end(goes_on);
         if (plan.return_plan.cls == ArgClass::DirectPair) {

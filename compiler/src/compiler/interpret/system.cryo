@@ -7,6 +7,7 @@ namespace compiler::interpret::system;
 
 import compiler::diag::{ SourceSpan };
 import compiler::interpret::{ Address, AllocationKind, Awaited, HostEvent, HostQueue, Machine, MachineArgument, ProgramThread, Scalar, Stop, StorageEnd, Threads };
+import compiler::options::{ Processor };
 import compiler::thir::{ IntegerKind };
 import compiler::types::{ TypeRef };
 import std::collections::string::{ String };
@@ -590,7 +591,8 @@ implement struct Machine {
         if (operation != Machine::POLL_REMOVE) {
             const event: Address = this.address_argument(values, 3, span)?;
             asked.events = this.load_number(event, 32, span)? as u32;
-            asked.data = [this.load_number(event.advanced(4), 32, span)? as u32, this.load_number(event.advanced(8), 32, span)? as u32];
+            const data: Address = event.advanced(this.poll_data_at());
+            asked.data = [this.load_number(data, 32, span)? as u32, this.load_number(data.advanced(4), 32, span)? as u32];
         }
         match (&this.objects[poll]) {
             SystemObject::Poll(held) => {
@@ -618,9 +620,16 @@ implement struct Machine {
     private const POLL_ADD:    i64 = 1;
     private const POLL_REMOVE: i64 = 2;
 
-    /// The bytes of a `struct epoll_event`: a 32-bit mask, and the eight
-    /// bytes of data right after it.
-    private const POLL_EVENT_BYTES: i64 = 12;
+    /// Whether the program is for x86-64, whose Linux lays some records out
+    /// as no other processor's does.
+    private is_for_x86_64(&this) -> boolean { return this.ctx.options.target.processor == Option::Some(Processor::X86_64); }
+
+    /// Where a `struct epoll_event`, which begins with a 32-bit mask, has its
+    /// eight bytes of data: right after the mask on x86-64 alone.
+    private poll_data_at(&this) -> i64 { return if (this.is_for_x86_64()) { 4 } else { 8 }; }
+
+    /// The bytes of a `struct epoll_event`, which its data ends.
+    private poll_event_bytes(&this) -> i64 { return this.poll_data_at() + 8; }
 
     /// `epoll_wait`.
     private poll(mut &this, values: &[MachineArgument], result: TypeRef, span: SourceSpan) -> Result<Option<Scalar>, Stop> {
@@ -647,12 +656,12 @@ implement struct Machine {
                 }
                 const ready: u32 = this.readiness(watched[i].descriptor) & watched[i].events;
                 if (ready == 0) { continue; }
-                this.tell_event(events.advanced(found * Machine::POLL_EVENT_BYTES), ready, &watched[i], span)?;
+                this.tell_event(events.advanced(found * this.poll_event_bytes()), ready, &watched[i], span)?;
                 found += 1;
             }
             if (asks_host && found < most) {
                 const ready: [HostEvent] = this.host_events(number, most - found, if (found == 0) { until } else { this.now() }, span)?;
-                found += this.tell_host_events(number, events.advanced(found * Machine::POLL_EVENT_BYTES), &ready, span)?;
+                found += this.tell_host_events(number, events.advanced(found * this.poll_event_bytes()), &ready, span)?;
             }
             if (found > 0) { return this.integer_result(found as u64, result, span); }
             const goes_on: boolean = if (asks_host) { this.now() < until } else { this.wait(Awaited::Object(number), until, span)? };
@@ -665,8 +674,9 @@ implement struct Machine {
     /// for once is all it tells.
     private tell_event(mut &this, place: Address, ready: u32, watched: mut &Watched, span: SourceSpan) -> Result<(), Stop> {
         this.store_number(place, ready, 32, span)?;
-        this.store_number(place.advanced(4), watched.data[0], 32, span)?;
-        this.store_number(place.advanced(8), watched.data[1], 32, span)?;
+        const data: Address = place.advanced(this.poll_data_at());
+        this.store_number(data, watched.data[0], 32, span)?;
+        this.store_number(data.advanced(4), watched.data[1], 32, span)?;
         if ((watched.events & libc::EPOLLONESHOT) != 0) { watched.events = 0; }
         return Result::Ok(());
     }
@@ -682,7 +692,7 @@ implement struct Machine {
         for (event in ready.iterate_references()) {
             match (Machine::position_of(watched, event.key as i64)) {
                 Option::Some(at) => {
-                    this.tell_event(place.advanced(told * Machine::POLL_EVENT_BYTES), event.count, &watched[at], span)?;
+                    this.tell_event(place.advanced(told * this.poll_event_bytes()), event.count, &watched[at], span)?;
                     told += 1;
                 }
                 Option::None     => { }
@@ -928,12 +938,12 @@ implement struct Machine {
                 this.integer_result(0, result, span)
             }
             "pthread_attr_init" => {
-                Machine::checked(this.memory.fill(this.address_argument(values, 0, span)?, 0, 56), span)?;
+                Machine::checked(this.memory.fill(this.address_argument(values, 0, span)?, 0, if (this.is_for_x86_64()) { 56 } else { 64 }), span)?;
                 this.integer_result(0, result, span)
             }
             "pthread_attr_destroy" => { this.integer_result(0, result, span) }
             "pthread_attr_setstacksize" => {
-                const enough: boolean = this.count_argument(values, 1, span)? >= Machine::LEAST_STACK;
+                const enough: boolean = this.count_argument(values, 1, span)? >= this.least_stack();
                 this.integer_result(if (enough) { 0 } else { libc::EINVAL as u64 }, result, span)
             }
             "__errno_location" | "_errno" => { Result::Ok(Option::Some(Scalar::Pointer(this.errno_place(span)?))) }
@@ -946,7 +956,7 @@ implement struct Machine {
             // POSIX locks, conditions and barriers.
             "pthread_mutex_init" | "pthread_rwlock_init" => {
                 this.no_attributes(values, 1, span)?;
-                this.begin_lock(this.address_argument(values, 0, span)?, if (symbol == "pthread_mutex_init") { 40 } else { 56 }, span)?;
+                this.begin_lock(this.address_argument(values, 0, span)?, if (symbol == "pthread_rwlock_init") { 56 } else { if (this.is_for_x86_64()) { 40 } else { 48 } }, span)?;
                 this.integer_result(0, result, span)
             }
             // A condition's attributes are the number of its clock.
@@ -1094,7 +1104,7 @@ implement struct Machine {
     private const STILL_ACTIVE: u64 = 259;
 
     /// The least stack a POSIX thread may be asked for.
-    private const LEAST_STACK: i64 = 16384;
+    private least_stack(&this) -> i64 { return if (this.is_for_x86_64()) { 16384 } else { 131072 }; }
 }
 
 /// Close the host's handle `handle`, unless it is 0.

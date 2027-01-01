@@ -13,6 +13,7 @@
 namespace compiler::interpret::foreign;
 
 import compiler::diag::{ SourceSpan };
+import compiler::interpret::region::{ code_is_written };
 import compiler::interpret::{
     Address, Allocation, AllocationKind, ByteRun, Machine, MachineArgument, Meaning, MirInterpreter, ProgramThread, Scalar, ScalarForm, Stop,
 };
@@ -101,22 +102,40 @@ type struct CodeTarget {
     interpreter: u64;
 
     /// How much of the memory a function's address stands for it takes: the
-    /// two instructions, then the two addresses.
+    /// instructions, then the two addresses.
     const BYTES: u64 = 32;
     private const CODE_AT:        u64 = 16;
     private const INTERPRETER_AT: u64 = 24;
 
-    /// `movabs $at, %r10` and `jmp *0(%rip)`.  No C function is passed
-    /// anything in `r10`.
+    /// Put it at `at`, for the processor to run.
     write_at(&this, at: u64) -> void {
+        CodeTarget::write_jump(at);
+        *((at + CodeTarget::CODE_AT) as mut u64*) = this.code;
+        *((at + CodeTarget::INTERPRETER_AT) as mut u64*) = this.interpreter;
+        code_is_written(at, at + CodeTarget::BYTES);
+    }
+
+    // The jump leaves its own address in the register that `nest` names to
+    // LLVM, in which no C function is passed anything: that is how the code
+    // gone to knows which function was called.
+
+    /// `movabs $at, %r10` and `jmp *0(%rip)`.
+    ![x86_64]
+    private static write_jump(at: u64) -> void {
         const begun: mut u8* = at as mut u8*;
         begun[0] = 0x49;
         begun[1] = 0xBA;
         libc::memcpy(begun + 2, &at, 8);
         const jump: [u8; 6] = [0xFF, 0x25, 0, 0, 0, 0];
         libc::memcpy(begun + 10, &jump, 6);
-        *((at + CodeTarget::CODE_AT) as mut u64*) = this.code;
-        *((at + CodeTarget::INTERPRETER_AT) as mut u64*) = this.interpreter;
+    }
+
+    /// `adr x18, #0`, `ldr x16, #12`, which reads what is at `CODE_AT`,
+    /// `br x16`, and a `nop` up to there.
+    ![aarch64]
+    private static write_jump(at: u64) -> void {
+        const jump: [u32; 4] = [0x10000012, 0x58000070, 0xD61F0200, 0xD503201F];
+        libc::memcpy(at as mut u8*, &jump, 16);
     }
 
     /// From now on the code at `at` goes on at `code`.
@@ -555,8 +574,8 @@ private function called_from_c(place: u64, arguments: u64*, result: mut u8*) -> 
 ![no_mangle]
 function cryo_interpret_first_called(place: u64) -> u64 { return CodeTarget::interpreter_of(place).first_called_from_c(place); }
 
-/// Keep every register that may hold an argument, and `r10`, which holds the
-/// function called; ask where its calls go; and go there.
+/// Keep every register that may hold an argument, and the one that holds the
+/// function called, `r10` or `x18`; ask where its calls go; and go there.
 ![target(windows)] ![naked]
 private function first_call_from_c() {
     ![arch(x86_64, att)]
@@ -630,6 +649,34 @@ private function first_call_from_c() {
         popq %rdi
         jmp *%r11
     }
+    ![arch(aarch64, att)]
+    asm {
+        stp x29, x30, [sp, #-224]!
+        mov x29, sp
+        stp x0, x1, [sp, #16]
+        stp x2, x3, [sp, #32]
+        stp x4, x5, [sp, #48]
+        stp x6, x7, [sp, #64]
+        stp x8, x18, [sp, #80]
+        stp q0, q1, [sp, #96]
+        stp q2, q3, [sp, #128]
+        stp q4, q5, [sp, #160]
+        stp q6, q7, [sp, #192]
+        mov x0, x18
+        bl cryo_interpret_first_called
+        mov x16, x0
+        ldp x0, x1, [sp, #16]
+        ldp x2, x3, [sp, #32]
+        ldp x4, x5, [sp, #48]
+        ldp x6, x7, [sp, #64]
+        ldp x8, x18, [sp, #80]
+        ldp q0, q1, [sp, #96]
+        ldp q2, q3, [sp, #128]
+        ldp q4, q5, [sp, #160]
+        ldp q6, q7, [sp, #192]
+        ldp x29, x30, [sp], #224
+        br x16
+    }
 }
 
 // The host's `errno`, and what Windows says of its last error, are the
@@ -672,11 +719,22 @@ private function as_va_list(words: mut &[u64]) -> u64 { return words.as_pointer(
 /// of `__va_list_tag`: how much of the registers is used up, all 48 bytes of
 /// the integers' and all 176 of the two kinds', where the next in memory is,
 /// and where the registers are.
-![target(unix)]
+![target(unix)] ![x86_64]
 private function as_va_list(words: mut &[u64]) -> u64 {
     words.insert(0, 0);
     words.insert(0, 0);
     words.insert(0, 48 | (176 << 32));
     words[1] = (words.as_pointer() + 3) as u64;
+    return words.as_pointer() as u64;
+}
+
+/// The `va_list` whose arguments are `words`: one with no register's left, so
+/// that each is read from memory.  It is put before them, in the four words of
+/// `__va_list`: where the next in memory is, where the saved registers of the two
+/// kinds end, and how far before each end the next one is, which is nothing.
+![target(unix)] ![aarch64]
+private function as_va_list(words: mut &[u64]) -> u64 {
+    for (_ in 0..4) { words.insert(0, 0); }
+    words[0] = (words.as_pointer() + 4) as u64;
     return words.as_pointer() as u64;
 }
