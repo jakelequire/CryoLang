@@ -1,0 +1,190 @@
+///! `cryogate systems --cryo <compiler> [--build-root DIR] [--part P]...`:
+///! compile the whole standard library for the made-up system
+///! `tests/fixtures/pebble`, once as it is and once for each part of it that a
+///! system may leave out, objects only.
+///!
+///! A system that a target file brings has the parts of the library's platform
+///! layer that its folder has files for, and the library's own gates leave out
+///! what needs another (`![platform(files)]`).  No build of a program shows a
+///! gate that is missing where the program does not go: each of these compiles
+///! every module that is left.
+///!
+///! Each build has a copy of the system's folder without the part, and without
+///! those that need it, which the compiler refuses to have alone.
+
+namespace cryogate::gates::systems;
+
+import std::collections::array::{ Array };
+import std::collections::str::{ Str };
+import std::collections::string::{ String };
+import std::core::option::{ Option };
+import std::core::result::{ Result };
+import std::fmt;
+import std::fs::directory::{ Directory };
+import std::fs::file::{ File };
+import std::fs::path::{ Path, PathBuf };
+import std::io::error::{ IoError };
+
+import cryogate::core::child::{ Completion, Job };
+import cryogate::core::host::{ Host };
+import cryogate::core::log::{ RunLogs };
+import cryogate::core::options::{ Options, Parsed };
+import cryogate::core::schedule::{ Cost, Scheduler };
+import cryogate::core::text::{ Text };
+import cryogate::core::tree::{ Tree };
+
+/// A system without one of its parts.
+public type struct LackingSystem {
+    /// What the build is called in the report and in its log's name: the part
+    /// that is left out.
+    public name: Str;
+    /// Every part that is not there: that one and those that need it, with
+    /// spaces between.
+    public lacks: Str;
+
+    /// The system as it is, the system without each part in turn, and the system
+    /// without any of them.
+    public static all() -> Array<LackingSystem> {
+        return [
+            LackingSystem { name: "nothing",      lacks: "" },
+            LackingSystem { name: "clock",        lacks: "clock readiness signals processes network certificates" },
+            LackingSystem { name: "console",      lacks: "console" },
+            LackingSystem { name: "environment",  lacks: "environment" },
+            LackingSystem { name: "files",        lacks: "files processes" },
+            LackingSystem { name: "locks",        lacks: "locks threads readiness signals network certificates" },
+            LackingSystem { name: "threads",      lacks: "threads readiness signals network certificates" },
+            LackingSystem { name: "processes",    lacks: "processes" },
+            LackingSystem { name: "signals",      lacks: "signals" },
+            LackingSystem { name: "readiness",    lacks: "readiness network certificates" },
+            LackingSystem { name: "network",      lacks: "network certificates" },
+            LackingSystem { name: "certificates", lacks: "certificates" },
+            LackingSystem { name: "random",       lacks: "random" },
+            LackingSystem { name: "libraries",    lacks: "libraries" },
+            LackingSystem { name: "math",         lacks: "math" },
+            LackingSystem { name: "everything",   lacks: "clock console environment files locks threads processes signals readiness network certificates random libraries math" },
+        ];
+    }
+
+    /// The parts that `line`, the `parts` line of `cryo target show`, names and
+    /// that no build here leaves out.  None can do without `memory` and `base`.
+    public static forgotten(line: Str) -> Array<String> {
+        mut parts: Array<String> = [];
+        for (word in line.strip_prefix("parts").unwrap_or("").split_whitespace()) {
+            const part: Str = word.strip_suffix(",").unwrap_or(word);
+            if (part == "memory" || part == "base" || LackingSystem::all().iter().any((system: LackingSystem) -> boolean => system.name == part)) { continue; }
+            parts.push(String::from_str(part));
+        }
+        return parts;
+    }
+
+    /// Make the system in `directory`, which is not there, from the one in
+    /// `fixture`; the reason where that fails.
+    private make(&this, fixture: Path, directory: Path) -> Result<(), String> {
+        Tree::copy(fixture, directory, &[])?;
+        for (part in this.lacks.split_whitespace()) {
+            const file: PathBuf = directory.join("platform").as_path().join(f"{part}.cryo".as_str());
+            match (File::remove(file.as_path())) {
+                Result::Ok(_)      => { }
+                Result::Err(error) => { return Result::Err(f"cannot leave out {file.as_path()}: {error.describe()}"); }
+            }
+        }
+        return Result::Ok(());
+    }
+}
+
+public type struct SystemsCheck {
+    public static run(repository: Path, logs: &RunLogs, arguments: &Array<String>, first: i64) -> i32 {
+        mut options: Options = Options::new("cryogate systems --cryo <compiler> [--build-root DIR] [--part P]...");
+        options.valued("--cryo");
+        options.valued("--build-root");
+        options.valued("--part");
+        const parsed: Parsed = match (options.parse(arguments, first)) {
+            Result::Ok(parsed)  => { parsed }
+            Result::Err(reason) => { fmt::eprintln(f"cryogate systems: {reason}"); return 2; }
+        };
+        if (!parsed.positionals().is_empty() || parsed.separated()) { fmt::eprintln(f"cryogate systems: usage: {options.usage()}"); return 2; }
+        const compiler: String = match (parsed.value("--cryo")) {
+            Option::Some(path) => { Host::absolute(path) }
+            Option::None       => { fmt::eprintln(f"cryogate systems: --cryo is required; usage: {options.usage()}"); return 2; }
+        };
+        const build_root: String = match (parsed.value("--build-root")) {
+            Option::Some(path) => { Host::absolute(path) }
+            Option::None       => { String::from_str(repository.join(".cross-check").as_path().join("systems").as_path().as_str()) }
+        };
+        const chosen: Array<String> = parsed.values_of("--part");
+        for (part in chosen.iterate_references()) {
+            if (!LackingSystem::all().iter().any((system: LackingSystem) -> boolean => system.name == part.as_str())) {
+                fmt::eprintln(f"cryogate systems: no build leaves out `{part}`");
+                return 2;
+            }
+        }
+        if (!Path::from(compiler.as_str()).is_file()) { return SystemsCheck::fail(f"compiler binary not found: {compiler}"); }
+
+        const fixture: PathBuf = repository.join("tests/fixtures/pebble");
+        mut show: Job = Job::new(compiler.as_str());
+        show.argument("target");
+        show.argument("show");
+        show.argument(fixture.as_path().join("pebble.target").as_path().as_str());
+        show.log_to(logs.file("systems-show").as_str());
+        const shown: Completion = show.run();
+        mut has_parts: boolean = false;
+        for (line in Text::lines(shown.output().as_str()).iterate_references()) {
+            if (!line.as_str().starts_with("parts")) { continue; }
+            has_parts = true;
+            const forgotten: Array<String> = LackingSystem::forgotten(line.as_str());
+            if (!forgotten.is_empty()) { return SystemsCheck::fail(f"no build leaves out {Text::joined(&forgotten, ", ")}; `LackingSystem::all` lists them"); }
+        }
+        if (!shown.outcome.succeeded() || !has_parts) { return SystemsCheck::fail(f"`cryo target show` names no parts of {fixture.as_path()}: {shown.output()}"); }
+
+        const library: PathBuf = repository.join("stdlib");
+        mut systems: Array<LackingSystem> = [];
+        for (system in LackingSystem::all()) { if (chosen.is_empty() || chosen.iterate_references().any((part: &String) -> boolean => part.as_str() == system.name)) { systems.push(system); } }
+        match (Directory::create_all(Path::from(build_root.as_str()))) {
+            Result::Ok(_)      => { }
+            Result::Err(error) => { return SystemsCheck::fail(f"cannot create {build_root}: {error.describe()}"); }
+        }
+        mut scheduler: Scheduler = Scheduler::new();
+        for (system in systems.iterate_references()) {
+            const directory: PathBuf = Path::from(build_root.as_str()).join(system.name);
+            if (directory.as_path().exists()) { const _: Result<(), IoError> = Directory::remove_all(directory.as_path()); }
+            if (directory.as_path().exists()) { return SystemsCheck::fail(f"could not clear {directory.as_path()}"); }
+            match (system.make(fixture.as_path(), directory.as_path())) {
+                Result::Ok(_)       => { }
+                Result::Err(reason) => { return SystemsCheck::fail(reason); }
+            }
+            mut job: Job = Job::new(compiler.as_str());
+            job.argument("build");
+            job.argument(f"--target={directory.as_path().join("pebble.target").as_path()}".as_str());
+            job.argument(f"--build-dir={directory.as_path().join("build").as_path()}".as_str());
+            job.argument("--no-incremental");
+            job.argument("--no-link");
+            job.directory(library.as_path().as_str());
+            job.set_variable("CRYO_STDLIB", Host::stdlib_directory(repository).as_str());
+            job.log_to(logs.file(f"systems-{system.name}".as_str()).as_str());
+            scheduler.add(job, Cost::Compile);
+        }
+
+        mut failed: Array<String> = [];
+        mut index: i64 = 0;
+        for (done in scheduler.run().iterate_references()) {
+            const name: Str = systems[index].name;
+            index++;
+            const output: String = done.output();
+            if (done.outcome.succeeded() && output.as_str().contains("Building")) { continue; }
+            failed.push(String::from_str(name));
+            fmt::println(f"systems-check: without {name} the library does not compile ({done.outcome.describe()})");
+            for (line in Text::lines(output.as_str()).iterate_references().filter((line: &&String) -> boolean => line.as_str().starts_with("error") || line.as_str().trim().starts_with("-->")).take(40)) {
+                fmt::println(f"        | {line}");
+            }
+        }
+        if (!failed.is_empty()) { return SystemsCheck::fail(f"without {Text::joined(&failed, ", ")}"); }
+        const lacking: i64 = systems.iterate_references().filter((system: &&LackingSystem) -> boolean => !system.lacks.is_empty()).count();
+        fmt::println(f"systems-check: OK -- the library compiles for the system of a target file: {systems.length() - lacking} with every part, {lacking} without one");
+        return 0;
+    }
+
+    private static fail(reason: String) -> i32 {
+        fmt::println(f"systems-check: FAIL -- {reason}");
+        return 1;
+    }
+}

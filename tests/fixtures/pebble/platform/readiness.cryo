@@ -1,0 +1,71 @@
+namespace std::platform::system::readiness;
+
+import std::core::option::{ Option };
+import std::core::slice::{ Slice };
+import std::platform::readiness::{ PlatformReadiness, ReadyDescriptor };
+import std::platform::system::system_calls::{ SystemCall };
+
+// What the kernel is asked for and tells: the first and third bit are reading
+// and writing, and the library's two are made from them.
+private const CAN_BE_READ:    u32 = 1;
+private const CAN_BE_WRITTEN: u32 = 4;
+private const FAILED:         u32 = 0x18;
+private const ONCE:           u32 = 1 << 30;
+
+internal type struct Readiness {
+    private events: i64;
+    private wakes:  i64;
+
+    private control(&this, operation: i64, descriptor: i64, events: u32) -> boolean {
+        mut event: [u32; 3] = [events, descriptor as u32, 0];
+        return SystemCall::make(SystemCall::EPOLL_CTL, this.events, operation, descriptor, &event[0] as i64, 0, 0) == 0;
+    }
+}
+
+implement trait PlatformReadiness for struct Readiness {
+    static open() -> Option<Readiness> {
+        const made: Readiness = Readiness {
+            events: SystemCall::make(SystemCall::EPOLL_CREATE1, 0, 0, 0, 0, 0, 0),
+            wakes:  SystemCall::make(SystemCall::EVENTFD2, 0, 0o4000, 0, 0, 0, 0),
+        };
+        return if (made.control(1, made.wakes, CAN_BE_READ)) { Option::Some(made) } else { Option::None };
+    }
+
+    close(mut &this) -> void {
+        SystemCall::make(SystemCall::CLOSE, this.events, 0, 0, 0, 0, 0);
+        SystemCall::make(SystemCall::CLOSE, this.wakes, 0, 0, 0, 0, 0);
+    }
+
+    watch(&this, descriptor: i32, interest: u32, is_watched: boolean) -> boolean {
+        const events: u32 = (interest & 1) * CAN_BE_READ | (interest >> 1) * CAN_BE_WRITTEN | ONCE;
+        return this.control(if (is_watched) { 3 } else { 1 }, descriptor as i64, events);
+    }
+
+    forget(&this, descriptor: i32) -> void { this.control(2, descriptor as i64, 0); }
+
+    wake(&this) -> void {
+        const one: u64 = 1;
+        SystemCall::make(SystemCall::WRITE, this.wakes, &one as i64, 8, 0, 0, 0);
+    }
+
+    wait(&this, ready: mut &Slice<ReadyDescriptor>, milliseconds: i32) -> i64 {
+        mut events: [u32; 192] = [0; 192];
+        const most: i64 = if (ready.length() < 64) { ready.length() } else { 64 };
+        const count: i64 = SystemCall::make(SystemCall::EPOLL_WAIT, this.events, &events[0] as i64, most, milliseconds as i64, 0, 0);
+        mut found: i64 = 0;
+        for (mut i: i64 = 0; i < count; i++) {
+            const told: u32 = events[i * 3];
+            const descriptor: i64 = events[i * 3 + 1] as i64;
+            if (descriptor == this.wakes) {
+                mut wakes: u64 = 0;
+                SystemCall::make(SystemCall::READ, this.wakes, &wakes as i64, 8, 0, 0, 0);
+                continue;
+            }
+            const read: u32 = if ((told & (CAN_BE_READ | FAILED)) != 0) { 1 } else { 0 };
+            const write: u32 = if ((told & (CAN_BE_WRITTEN | FAILED)) != 0) { 2 } else { 0 };
+            ready[found] = ReadyDescriptor { descriptor: descriptor as i32, interest: read | write };
+            found++;
+        }
+        return found;
+    }
+}

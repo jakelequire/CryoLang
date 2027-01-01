@@ -1,0 +1,222 @@
+///! Every lock here is made of numbers of 32 bits that a thread can sleep on in
+///! the kernel until another changes them.
+
+namespace std::platform::system::locks;
+
+import std::core::intrinsics;
+import std::core::option::{ Option };
+import std::platform::locks::{ PlatformBarrier, PlatformCondition, PlatformMutex, PlatformOnce, PlatformReadWriteLock };
+import std::platform::system::system_calls::{ SystemCall };
+import std::time::duration::{ Duration };
+
+/// The strongest order, in which every thread sees the same.
+private const ONE_ORDER: u32 = 7;
+
+/// How long a thread sleeps, as the kernel reads it.
+private type struct TimeLimit {
+    seconds:     i64;
+    nanoseconds: i64;
+}
+
+/// A number that threads sleep on.
+internal type struct Sleepers {
+    private value: u32;
+
+internal:
+    static of(value: u32) -> Sleepers { return Sleepers { value: value }; }
+
+    get(&this) -> u32 { return intrinsics::atomic_load_u32(&this.value, ONE_ORDER); }
+
+    set(mut &this, value: u32) -> void { intrinsics::atomic_store_u32(&this.value, value, ONE_ORDER); }
+
+    swap(mut &this, value: u32) -> u32 { return intrinsics::atomic_swap_u32(&this.value, value, ONE_ORDER); }
+
+    add(mut &this, value: u32) -> u32 { return intrinsics::atomic_add_u32(&this.value, value, ONE_ORDER); }
+
+    /// Put `new` in place of `old`; false where it is something else.
+    change(mut &this, old: u32, new_value: u32) -> boolean {
+        mut done: boolean = false;
+        intrinsics::atomic_cmpxchg_u32(&this.value, old, new_value, ONE_ORDER, ONE_ORDER, &done);
+        return done;
+    }
+
+    /// Sleep while the number is `value`, for no longer than `limit`. Whether
+    /// the time ran out.
+    sleep(&this, value: u32, limit: Option<Duration>) -> boolean {
+        const WAIT:      i64 = 0;
+        const TIMED_OUT: i64 = -110;
+        return match (limit) {
+            Option::None           => { SystemCall::make(SystemCall::FUTEX, &this.value as i64, WAIT, value as i64, 0, 0, 0) == TIMED_OUT }
+            Option::Some(duration) => {
+                const time: TimeLimit = TimeLimit { seconds: duration.as_seconds() as i64, nanoseconds: duration.subsecond_nanoseconds() as i64 };
+                SystemCall::make(SystemCall::FUTEX, &this.value as i64, WAIT, value as i64, &time as i64, 0, 0) == TIMED_OUT
+            }
+        };
+    }
+
+    /// Wake at most `count` of the threads that sleep.
+    wake(&this, count: i64) -> void {
+        const WAKE: i64 = 1;
+        SystemCall::make(SystemCall::FUTEX, &this.value as i64, WAKE, count, 0, 0, 0);
+    }
+}
+
+private const EVERYBODY: i64 = 0x7FFFFFFF;
+
+/// 0 for a lock that is free, 1 for one that is held, and 2 for one that is held
+/// while somebody may sleep.
+internal type struct SystemMutex {
+    private state: Sleepers;
+}
+
+implement trait PlatformMutex for struct SystemMutex {
+    initialize(mut &this) -> boolean {
+        this.state.set(0);
+        return true;
+    }
+
+    lock(mut &this) -> boolean {
+        if (this.state.change(0, 1)) { return true; }
+        while (this.state.swap(2) != 0) { this.state.sleep(2, Option::None); }
+        return true;
+    }
+
+    try_lock(mut &this) -> boolean { return this.state.change(0, 1); }
+
+    unlock(mut &this) -> void { if (this.state.swap(0) == 2) { this.state.wake(1); } }
+}
+
+/// How often anybody was woken, which a waiting thread sleeps on.
+internal type struct SystemCondition {
+    private wakes: Sleepers;
+}
+
+implement trait PlatformCondition for struct SystemCondition {
+    type Mutex = SystemMutex;
+
+    initialize(mut &this) -> boolean {
+        this.wakes.set(0);
+        return true;
+    }
+
+    wait(mut &this, mutex: mut &SystemMutex) -> boolean {
+        const before: u32 = this.wakes.get();
+        mutex.unlock();
+        this.wakes.sleep(before, Option::None);
+        return mutex.lock();
+    }
+
+    wait_for(mut &this, mutex: mut &SystemMutex, duration: &Duration) -> Option<boolean> {
+        const before: u32 = this.wakes.get();
+        mutex.unlock();
+        const timed_out: boolean = this.wakes.sleep(before, Option::Some(*duration));
+        mutex.lock();
+        return Option::Some(timed_out);
+    }
+
+    wake_one(mut &this) -> void {
+        this.wakes.add(1);
+        this.wakes.wake(1);
+    }
+
+    wake_all(mut &this) -> void {
+        this.wakes.add(1);
+        this.wakes.wake(EVERYBODY);
+    }
+}
+
+private const WRITTEN: u32 = 0xFFFFFFFF;
+
+/// How many read, or `WRITTEN`.
+internal type struct SystemReadWriteLock {
+    private state: Sleepers;
+}
+
+implement trait PlatformReadWriteLock for struct SystemReadWriteLock {
+    initialize(mut &this) -> boolean {
+        this.state.set(0);
+        return true;
+    }
+
+    lock_shared(mut &this) -> boolean {
+        while (!this.try_lock_shared()) { this.state.sleep(WRITTEN, Option::None); }
+        return true;
+    }
+
+    try_lock_shared(mut &this) -> boolean {
+        loop {
+            const readers: u32 = this.state.get();
+            if (readers == WRITTEN) { return false; }
+            if (this.state.change(readers, readers + 1)) { return true; }
+        }
+    }
+
+    unlock_shared(mut &this) -> void { if (this.state.add(0xFFFFFFFF) == 1) { this.state.wake(EVERYBODY); } }
+
+    lock_exclusive(mut &this) -> boolean {
+        while (!this.try_lock_exclusive()) {
+            const state: u32 = this.state.get();
+            if (state != 0) { this.state.sleep(state, Option::None); }
+        }
+        return true;
+    }
+
+    try_lock_exclusive(mut &this) -> boolean { return this.state.change(0, WRITTEN); }
+
+    unlock_exclusive(mut &this) -> void {
+        this.state.set(0);
+        this.state.wake(EVERYBODY);
+    }
+}
+
+internal type struct SystemBarrier {
+    private mutex:   SystemMutex;
+    private passed:  SystemCondition;
+    private count:   u32;
+    private waiting: u32;
+    private round:   u64;
+}
+
+implement trait PlatformBarrier for struct SystemBarrier {
+    initialize(mut &this, count: u32) -> boolean {
+        this.mutex.initialize();
+        this.passed.initialize();
+        this.count = count;
+        this.waiting = 0;
+        this.round = 0;
+        return count > 0;
+    }
+
+    wait(mut &this) -> boolean {
+        this.mutex.lock();
+        const round: u64 = this.round;
+        this.waiting += 1;
+        const is_last: boolean = this.waiting == this.count;
+        if (is_last) {
+            this.waiting = 0;
+            this.round += 1;
+            this.passed.wake_all();
+        }
+        while (this.round == round) { this.passed.wait(&this.mutex); }
+        this.mutex.unlock();
+        return is_last;
+    }
+}
+
+/// 0 before the call, 1 while it runs, 2 after it.
+internal type struct SystemOnce {
+    private state: Sleepers;
+}
+
+implement trait PlatformOnce for struct SystemOnce {
+    initialize(mut &this) -> void { this.state.set(0); }
+
+    call(mut &this, run: () -> void) -> void {
+        if (this.state.change(0, 1)) {
+            run();
+            this.state.set(2);
+            this.state.wake(EVERYBODY);
+        }
+        while (this.state.get() == 1) { this.state.sleep(1, Option::None); }
+    }
+}

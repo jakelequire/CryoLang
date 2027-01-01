@@ -230,7 +230,7 @@ EXT_ID        := cryolang.cryo-analyzer
 EXT_VSIX      := $(EXT_DIR)/cryo-analyzer.vsix
 
 .DEFAULT_GOAL := help
-.PHONY: help cryo cryoc cryo-exe selfhost-check test test-list test-census verify roster-check verify-selftest incremental-instance-check incremental-runtime-check file-order-check check-fast layers-check lsp-check tool-check cross-check vendor-check deps-flow registry-flow api-index api-index-check doc-coverage-check doc-coverage-update doc-snippets-check examples examples-golden valgrind-check verify-freestanding warnings-check runtime-abi-check pin \
+.PHONY: help cryo cryoc cryo-exe selfhost-check test test-list test-census verify roster-check verify-selftest incremental-instance-check incremental-runtime-check file-order-check check-fast layers-check lsp-check tool-check cross-check systems-check vendor-check deps-flow registry-flow api-index api-index-check doc-coverage-check doc-coverage-update doc-snippets-check examples examples-golden valgrind-check verify-freestanding warnings-check runtime-abi-check pin \
         pin-impl pin-linux-impl pin-windows-impl _pin-windows-do verify-pin verify-pin-clean incremental-check \
         install uninstall clean lsp install-lsp cryogate cryosmith cryosmith-selftest smith-corpus-pin smith-coverage release release-linux release-windows release-extension install-check
 
@@ -278,7 +278,7 @@ Tests and gates
   make roster-check      The discovered roster against tests/test-roster.txt
                          (ARGS=--merge after adding, --update after removing).
   make verify            Build once; census, examples, lsp-check, tool-check,
-                         cross-check,
+                         cross-check, systems-check,
                          incremental-instance-check, incremental-runtime-check,
                          runtime-abi-check, CryoSmith's pinned corpora
                          (tests/smith-corpus and tests/smith-corpus-swarm,
@@ -354,6 +354,10 @@ Tests and gates
                          whose macros run code for the other OS's triple,
                          objects only
                          (ARGS=--triple=...).
+  make systems-check     the stdlib for the made-up system of
+                         tests/fixtures/pebble, and for it without each part
+                         a system may leave out, objects only
+                         (ARGS=--part files for one).
   make examples          Build every examples/ project.
   make examples-golden   Build every example, run the ones with an
                          expected.out and compare their output with it.
@@ -1048,7 +1052,7 @@ registry-flow: $(STAGE2_FILE) $(TOOL_FILE) $(CRYOGATE)
 	@$(CRYOGATE_COMMAND) registry-flow --cryo "$(STAGE2_FILE)" --stdlib "$(ROOT)/stdlib"
 
 # ---- one verification run ----------------------------------------------
-# Build once, then run census, examples, lsp-check, tool-check, cross-check,
+# Build once, then run census, examples, lsp-check, tool-check, cross-check, systems-check,
 # incremental-instance-check, incremental-runtime-check, runtime-abi-check,
 # CryoSmith's pinned corpus (tests/smith-corpus), deps-flow, registry-flow and
 # check-fast at the same time, hash the objects the census and examples compiled,
@@ -1209,6 +1213,15 @@ endif
 # `cryogate cross`; ARGS passes --triple, --project, --min-modules through.
 cross-check: $(STAGE2_FILE) $(CRYOGATE)
 	@$(CRYOGATE_COMMAND) cross --cryo "$(STAGE2_FILE)" $(ARGS)
+
+# ---- the library for a system of a target file -------------------------
+# A target file may bring a system that lacks parts of the library's platform
+# layer, and the library's `![platform(...)]` gates leave out what needs them.
+# This compiles the whole stdlib for the made-up system in
+# tests/fixtures/pebble, and for it without each part, so a gate that is
+# missing anywhere is refused here (`cryogate systems`).
+systems-check: $(STAGE2_FILE) $(CRYOGATE)
+	@$(CRYOGATE_COMMAND) systems --cryo "$(STAGE2_FILE)" $(ARGS)
 
 # ---- stdlib API index --------------------------------------------------
 # Regenerate docs/stdlib-api.txt, the one-file answer to "does this already
