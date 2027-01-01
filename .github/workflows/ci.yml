@@ -21,6 +21,12 @@ on:
       arm64_tests_sha256:
         description: "The SHA-256 of cryo-arm64-unit-tests.gz in that release"
         default: ""
+      windows_arm64_tests:
+        description: "Run only the tests for ARM64 Windows: the tag of the release that holds them"
+        default: ""
+      windows_arm64_tests_sha256:
+        description: "The SHA-256 of cryo-windows-arm64-tests.zip in that release"
+        default: ""
 
 # Cancel superseded PR runs: a new push to a PR aborts its in-flight CI rather
 # than running redundant 20-40 min jobs to completion. Push runs on `main` are
@@ -41,7 +47,7 @@ jobs:
   build:
     name: make cryo
     runs-on: ubuntu-24.04
-    if: ${{ !inputs.arm64_tests }}
+    if: ${{ !inputs.arm64_tests && !inputs.windows_arm64_tests }}
     # The suite runs twice here, at two opt levels, and the gates after it are
     # cut off when the time runs out.
     timeout-minutes: 75
@@ -209,7 +215,7 @@ jobs:
   selfhost-check:
     name: selfhost-check (stage-3 == stage-4 byte-identity)
     runs-on: ubuntu-24.04
-    if: ${{ !inputs.arm64_tests }}
+    if: ${{ !inputs.arm64_tests && !inputs.windows_arm64_tests }}
     # Runs on PRs and pushes to main: a change that breaks the self-host
     # fixed point must fail the PR that introduces it, not surface only
     # after merge.
@@ -261,7 +267,7 @@ jobs:
   incremental-check:
     name: incremental-check (per-module rebuild == clean build)
     runs-on: ubuntu-24.04
-    if: ${{ !inputs.arm64_tests }}
+    if: ${{ !inputs.arm64_tests && !inputs.windows_arm64_tests }}
     # Per-module incremental compilation must be byte-identical to a clean
     # --no-incremental build for any edit; a false cache hit is a silent
     # miscompile. `cryogate incr --matrix` runs the edit matrix that guards
@@ -299,7 +305,7 @@ jobs:
   windows-smoke:
     name: windows smoke (cross-build + wine)
     runs-on: ubuntu-24.04
-    if: ${{ !inputs.arm64_tests }}
+    if: ${{ !inputs.arm64_tests && !inputs.windows_arm64_tests }}
     # Windows x86_64 is a shipped release target. The binary is cross-built on
     # Linux (mingw-w64 + a synthesized LLVM-C import lib) exactly as in
     # release.yml, then executed under wine so a Windows binary that fails to
@@ -372,7 +378,7 @@ jobs:
   windows-native:
     name: windows native (build + test on windows-latest)
     runs-on: windows-latest
-    if: ${{ !inputs.arm64_tests }}
+    if: ${{ !inputs.arm64_tests && !inputs.windows_arm64_tests }}
     # Independent of the Linux `build` job (different host); runs in parallel.
     #
     # NOT a required check yet, and the one thing standing between it and being
@@ -498,7 +504,7 @@ jobs:
   windows-census:
     name: windows census (test suite, counts and roster asserted)
     runs-on: windows-latest
-    if: ${{ !inputs.arm64_tests }}
+    if: ${{ !inputs.arm64_tests && !inputs.windows_arm64_tests }}
     timeout-minutes: 60
     defaults:
       run:
@@ -539,7 +545,7 @@ jobs:
   windows-census-o0:
     name: windows census at -O0 (opt-level-dependent miscompiles)
     runs-on: windows-latest
-    if: ${{ !inputs.arm64_tests }}
+    if: ${{ !inputs.arm64_tests && !inputs.windows_arm64_tests }}
     timeout-minutes: 60
     defaults:
       run:
@@ -608,4 +614,92 @@ jobs:
           done
           tail -n 3 "$RUNNER_TEMP/round.log"
           echo "$failed of 100 rounds failed"
+          [ "$failed" = 0 ]
+
+  # The same for ARM64 Windows.  `cryo-windows-arm64-tests.zip` holds
+  # `unit-tests.exe`, which `cryo test --target=aarch64-pc-windows-gnu
+  # --suite=unit` builds on another machine, and in `projects` the programs of
+  # some of `tests/tests/projects`, each `NAME.exe`.  What a program has to print
+  # and exit with is in its project's `test.json`.
+  windows-arm64:
+    name: windows arm64 (tests built elsewhere)
+    runs-on: windows-11-arm
+    if: ${{ inputs.windows_arm64_tests }}
+    timeout-minutes: 30
+    steps:
+      # Tests read files of the tree.
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+
+      - name: Fetch the test programs and check that they are the ones named
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TAG: ${{ inputs.windows_arm64_tests }}
+          SHA256: ${{ inputs.windows_arm64_tests_sha256 }}
+        run: |
+          gh release download "$TAG" --pattern cryo-windows-arm64-tests.zip
+          echo "$SHA256  cryo-windows-arm64-tests.zip" | sha256sum --check --strict
+          unzip -q cryo-windows-arm64-tests.zip -d built
+          systeminfo | head -n 20; echo "$PROCESSOR_ARCHITECTURE $NUMBER_OF_PROCESSORS"
+
+      - name: Run every unit test
+        shell: bash
+        working-directory: tests
+        run: timeout 900 ../built/unit-tests.exe --color=never
+
+      - name: Run the programs that crash, panic and use up their stack
+        if: ${{ !cancelled() }}
+        shell: python
+        run: |
+          import glob, json, os, subprocess, sys
+          sys.stdout.reconfigure(encoding="utf-8", errors="replace")
+          failed = 0
+          programs = sorted(glob.glob("built/projects/*.exe"))
+          for program in programs:
+              name = os.path.basename(program)[:-4]
+              project = os.path.join("tests", "tests", "projects", name)
+              expect = json.load(open(os.path.join(project, "test.json"), encoding="utf-8"))["expect"]
+              try:
+                  ran = subprocess.run([os.path.abspath(program)], cwd=project, capture_output=True, timeout=120)
+                  status, out, err = ran.returncode, ran.stdout, ran.stderr
+              except subprocess.TimeoutExpired as late:
+                  status, out, err = "none, stopped after 120 s", late.stdout or b"", late.stderr or b""
+              out, err = [text.decode("utf-8", "replace").replace("\r\n", "\n") for text in (out, err)]
+              texts = {"output": out + err, "stdout": out, "stderr": err}
+              wrong = []
+              for key, want in expect.items():
+                  of, _, how = key.partition("_")
+                  wanted = [want] if isinstance(want, str) else want
+                  if key == "exit_code":
+                      if not isinstance(status, int) or status % 2**32 != want % 2**32: wrong.append(f"exit {status}, not {want}")
+                  elif of in texts and how == "contains": wrong += [f"{of} lacks {text!r}" for text in wanted if text not in texts[of]]
+                  elif of in texts and how == "excludes": wrong += [f"{of} has {text!r}" for text in wanted if text in texts[of]]
+                  elif of in texts and how == "in_order":
+                      at = 0
+                      for text in wanted:
+                          found = texts[of].find(text, at)
+                          if found < 0: wrong.append(f"{of} lacks {text!r} there")
+                          else: at = found + len(text)
+                  else: wrong.append(f"nothing here checks {key!r}")
+              print(name, "FAILED" if wrong else "ok")
+              if wrong:
+                  failed += 1
+                  print("\n".join(wrong), "---- out", out, "---- err", err, sep="\n")
+          print(f"{failed} of {len(programs)} failed")
+          sys.exit(1 if failed or not programs else 0)
+
+      # A mistake in the order of writes shows in one run of many.
+      - name: Run the tests of threads and of what they share, fifty times
+        if: ${{ !cancelled() }}
+        shell: bash
+        working-directory: tests
+        run: |
+          failed=0
+          for round in $(seq 1 50); do
+            timeout 120 ../built/unit-tests.exe --color=never --jobs=12 Stdlib::Sync Stdlib::Thread Stdlib::Future Stdlib::AsyncStress Stdlib::NetTcp Stdlib::AllocPool permit once_value thread GlobalValues > "$RUNNER_TEMP/round.log" 2>&1 && continue
+            failed=$((failed + 1))
+            echo "==== round $round ===="; tail -n 60 "$RUNNER_TEMP/round.log"
+          done
+          tail -n 3 "$RUNNER_TEMP/round.log"
+          echo "$failed of 50 rounds failed"
           [ "$failed" = 0 ]
