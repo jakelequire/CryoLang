@@ -499,6 +499,29 @@ type struct LModule {
         return LValue { raw: llvm::LLVMGetNamedGlobal(this.raw, name.as_string()) };
     }
 
+    /// Put the address of each startup function into the section an ELF
+    /// program's start reads, `.init_array.<priority>`, which every linker
+    /// orders by priority.  Left to itself, a target machine made through
+    /// LLVM's C interface writes them into `.ctors`, which nothing reads: GNU
+    /// ld moves that section's content into `.init_array`, and LLD leaves it
+    /// where it is, so that no startup code would run.  Called once the module
+    /// is optimized, since the optimizer knows `llvm.global_ctors` alone.
+    place_startup_code(&this) -> void {
+        const table: LValue = this.get_named_global(MangledName::new("llvm.global_ctors"));
+        if (!table.is_valid()) { return; }
+        const entries: mut void* = llvm::LLVMGetInitializer(table.raw);
+        for (mut i: i32 = 0; i < llvm::LLVMGetNumOperands(entries); i++) {
+            const entry: mut void* = llvm::LLVMGetOperand(entries, i as u32);
+            const priority: u64 = llvm::LLVMConstIntGetZExtValue(llvm::LLVMGetOperand(entry, 0));
+            const startup: LValue = LValue { raw: llvm::LLVMGetOperand(entry, 1) };
+            const placed: LValue = this.add_global(startup.type_of(), MangledName::new("startup"));
+            placed.set_linkage(LLinkage::Private);
+            placed.set_initializer(startup);
+            llvm::LLVMSetSection(placed.raw, f".init_array.{priority}".into_raw());
+        }
+        llvm::LLVMDeleteGlobal(table.raw);
+    }
+
     /// Idempotent: if a function with `name` is already in this module,
     /// return that existing handle.  LLVMAddFunction would otherwise auto-
     /// rename to `name.N` on collision, which strands every later caller
@@ -1656,9 +1679,10 @@ type struct LBasicBlock {
 
 type struct LTargetMachine {
     raw: mut void*;
+    writes_elf: boolean;
 
     static null() -> LTargetMachine {
-        return LTargetMachine { raw: null };
+        return LTargetMachine { raw: null, writes_elf: false };
     }
 
     is_valid(&this) -> boolean {
@@ -1682,6 +1706,7 @@ type struct LTargetMachine {
     /// Write `llmodule` to `filename`, or answer LLVM's reason it could not;
     /// the caller reports it.
     emit_to_file(&this, llmodule: LModule, filename: string, file_type: LFileType) -> Result<(), String> {
+        if (this.writes_elf) { llmodule.place_startup_code(); }
         mut err_msg: i8* = null;
         const result: i32 = llvm::LLVMTargetMachineEmitToFile(
             this.raw, llmodule.raw, filename, file_type as i32, &err_msg as mut void*);
@@ -1777,7 +1802,7 @@ type struct LTargetMachine {
             LRelocMode::PIC as i32,
             LCodeModel::Default as i32);
 
-        return Result::Ok(LTargetMachine { raw: tm });
+        return Result::Ok(LTargetMachine { raw: tm, writes_elf: target.writes_elf() });
     }
 }
 

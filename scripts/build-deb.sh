@@ -7,7 +7,7 @@
 #
 # The package installs the release tree as /usr/lib/cryo, its licenses moved
 # to /usr/share/doc/cryo where Debian keeps them (the copyright file names
-# Cryo's and the linked LLVM's), the manual pages scripts/packaging/*.1, with
+# Cryo's and LLVM's), the manual pages scripts/packaging/*.1, with
 # /usr/bin/cryo, cryoc and cryolsp linking into it: the compiler finds its
 # stdlib and runtime beside the binary the link names, and the tree is
 # marked shipped, so a build only reads it and builds any archive it lacks
@@ -44,7 +44,7 @@ work="$(mktemp -d)"
 trap 'rm -rf "$work"' EXIT
 mkdir -p "${work}/tree"
 tar -xzf "$TARBALL" -C "${work}/tree" --strip-components=1
-for required in bin/cryo bin/cryoc bin/cryolsp stdlib/.bin/shipped runtime/.bin/shipped VERSION LICENSE \
+for required in bin/cryo bin/cryoc bin/cryolsp lib/lld/ld.lld stdlib/.bin/shipped runtime/.bin/shipped VERSION LICENSE \
                 THIRD_PARTY_LICENSES/LLVM-LICENSE.txt THIRD_PARTY_LICENSES/UNICODE-LICENSE.txt; do
     [ -e "${work}/tree/${required}" ] || { echo "error: the tarball holds no ${required}" >&2; exit 1; }
 done
@@ -57,7 +57,7 @@ VERSION="$(printf '%s' "$RELEASE" | sed 's/-/~/')-${REVISION}"
 DEPENDS="gcc, libc6-dev"
 # The programs load the system's glibc and libgcc, and the tool its OpenSSL: no
 # older glibc than the newest of its symbols one of them asks for.
-GLIBC="$(readelf -V "${work}/tree/bin/cryo" "${work}/tree/bin/cryoc" "${work}/tree/bin/cryolsp" | grep -oE 'GLIBC_[0-9]+(\.[0-9]+)+' | sed 's/GLIBC_//' | sort -uV | tail -1)"
+GLIBC="$(readelf -V "${work}/tree/bin/cryo" "${work}/tree/bin/cryoc" "${work}/tree/bin/cryolsp" "${work}/tree/lib/lld/ld.lld" | grep -oE 'GLIBC_[0-9]+(\.[0-9]+)+' | sed 's/GLIBC_//' | sort -uV | tail -1)"
 [ -n "$GLIBC" ] || { echo "error: the tarball's programs name no glibc version" >&2; exit 1; }
 DEPENDS="${DEPENDS}, libc6 (>= ${GLIBC}), libgcc-s1, libssl3"
 SUFFIX=""
@@ -84,10 +84,11 @@ llvm_license="${third_party}/LLVM-LICENSE.txt"
     echo "Copyright: 2025-2026 Jacob LeQuire"
     echo "License: Apache-2.0"
     echo
-    echo "Files: usr/lib/cryo/bin/cryoc usr/lib/cryo/bin/cryolsp"
+    echo "Files: usr/lib/cryo/bin/cryoc usr/lib/cryo/bin/cryolsp usr/lib/cryo/lib/lld/ld.lld"
     echo "Copyright: 2003-2025 LLVM Project contributors"
     echo "License: Apache-2.0 with LLVM exception"
-    echo "Comment: cryoc and cryolsp link LLVM and libclang.  The LLVM Project's"
+    echo "Comment: cryoc and cryolsp link LLVM and libclang, and ld.lld is LLD, the"
+    echo " LLVM Project's linker, which links LLVM.  The LLVM Project's"
     echo " whole license, with its legacy terms and the notices of the third-party"
     echo " code it holds, is /usr/share/doc/cryo/THIRD_PARTY_LICENSES/LLVM-LICENSE.txt."
     echo
@@ -129,16 +130,16 @@ mkdir -p "${package}/usr/share/man/man1"
 for page in cryo cryoc cryolsp; do
     gzip -9n < "${ROOT}/scripts/packaging/${page}.1" > "${package}/usr/share/man/man1/${page}.1.gz"
 done
-# A release's compiler and language server hold LLVM on purpose, and the zlib it
-# uses, so that they run where neither is installed; lintian is told so.
+# A release's compiler, language server and linker hold LLVM on purpose, and the
+# zlib it uses, so that they run where neither is installed; lintian is told so.
 if [ -z "$SUFFIX" ]; then
     mkdir -p "${package}/usr/share/lintian/overrides"
     {
-        echo "# The programs are self-contained by design: in cryoc and cryolsp,"
-        echo "# LLVM, libclang and the libraries they use (zlib among them) are"
-        echo "# linked in."
-        for binary in cryoc cryolsp; do
-            echo "cryo: embedded-library zlib [usr/lib/cryo/bin/${binary}]"
+        echo "# The programs are self-contained by design: in cryoc, cryolsp and"
+        echo "# ld.lld, LLVM and the libraries it uses (zlib among them) are"
+        echo "# linked in, and libclang in the first two."
+        for binary in bin/cryoc bin/cryolsp lib/lld/ld.lld; do
+            echo "cryo: embedded-library zlib [usr/lib/cryo/${binary}]"
         done
     } > "${package}/usr/share/lintian/overrides/cryo"
 fi
@@ -163,11 +164,12 @@ Priority: optional
 Homepage: https://cryolang.org
 Description: compiler for the Cryo programming language
  The cryo build tool, the cryoc compiler, its standard library and
- runtime, and the cryolsp language server.  Programs are linked with the system's C compiler.
+ runtime, and the cryolsp language server.  Programs are linked with the LLD
+ linker, which the package holds, run by the system's C compiler.
 EOF
 
 chmod -R u=rwX,go=rX "$package"
-chmod 0755 "${package}/usr/lib/cryo/bin/cryo" "${package}/usr/lib/cryo/bin/cryoc" "${package}/usr/lib/cryo/bin/cryolsp" "${package}/usr/lib/cryo/install-dependencies.sh"
+chmod 0755 "${package}/usr/lib/cryo/bin/cryo" "${package}/usr/lib/cryo/bin/cryoc" "${package}/usr/lib/cryo/bin/cryolsp" "${package}/usr/lib/cryo/lib/lld/ld.lld" "${package}/usr/lib/cryo/install-dependencies.sh"
 mkdir -p "$DIST"
 deb="${DIST}/cryo_${VERSION}_amd64${SUFFIX}.deb"
 dpkg-deb --root-owner-group -Zxz --build "$package" "$deb"

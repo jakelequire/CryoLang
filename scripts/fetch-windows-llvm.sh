@@ -1,8 +1,8 @@
 #!/usr/bin/env bash
 #
 # fetch-windows-llvm - provision a wine-runnable Windows toolchain for the Cryo
-# compiler's windows-gnu cross-build + self-host, and the OpenSSL the `cryo`
-# tool links.
+# compiler's windows-gnu cross-build + self-host, the LLD a Windows compiler
+# links with, and the OpenSSL the `cryo` tool links.
 #
 # Three pieces land under the repo's gitignored .toolchains/:
 #
@@ -17,7 +17,9 @@
 #      runtime.  The official DLL statically links the MSVC CRT (`/MT`), so it
 #      only needs kernel32/advapi32/ntdll at runtime - all wine builtins - which
 #      is why the result also runs under wine.  Pinned to LLVM 20 to match the
-#      host build's `-lLLVM-20`.
+#      host build's `-lLLVM-20`.  The same archive holds LLD, placed in
+#      lib/lld/ too, where the compiler of this checkout looks for it
+#      (scripts/build-lld.sh makes a Linux host's).
 #
 #   2. .toolchains/llvm-mingw/ - mstorsjo's llvm-mingw (Windows-PE build): a
 #      wine-runnable `clang.exe` + `ld.lld.exe` + a full mingw-w64 sysroot.
@@ -40,6 +42,7 @@
 # CRYO_WIN_MINGW_PREFIX / CRYO_WIN_OPENSSL_PREFIX):
 #     <llvm-win>/lib/libLLVM-C.dll.a - link against this (`-lLLVM-C`)
 #     <llvm-win>/bin/LLVM-C.dll - ship next to cryo.exe (runtime dep)
+#     <llvm-win>/bin/ld.lld.exe - ships as lib/lld/ld.lld.exe, the linker
 #     <llvm-mingw>/bin/clang.exe - CRYO_CC (preprocess + link driver)
 #     <llvm-mingw>/bin/llvm-ar.exe - CRYO_AR (archiver, wine-runnable)
 #     <openssl-win>/lib/lib{ssl,crypto}.dll.a - the tool links against these
@@ -86,7 +89,7 @@ force=0
 for arg in "$@"; do
     case "$arg" in
         -f|--force) force=1 ;;
-        -h|--help)  sed -n '3,55p' "$0" | sed 's/^# \{0,1\}//'; exit 0 ;;
+        -h|--help)  sed -n '3,60p' "$0" | sed 's/^# \{0,1\}//'; exit 0 ;;
         *) echo "unknown arg: $arg (try --help)" >&2; exit 1 ;;
     esac
 done
@@ -100,6 +103,8 @@ DLL="${PREFIX}/bin/LLVM-C.dll"
 # ABI for CXString/CXCursor/CXType (codegen's AbiKind::Win64 path).
 CLANG_LIB="${PREFIX}/lib/libclang.dll.a"
 CLANG_DLL="${PREFIX}/bin/libclang.dll"
+LLD="${PREFIX}/bin/ld.lld.exe"
+PLACED_LLD="${ROOT}/lib/lld/ld.lld.exe"
 MINGW_CLANG="${MINGW_PREFIX}/bin/clang.exe"
 MINGW_AR="${MINGW_PREFIX}/bin/llvm-ar.exe"
 
@@ -131,7 +136,7 @@ verify_sha256() {
 # ---------------------------------------------------------------------------
 # Part 1: LLVM-C.dll + synthesized mingw import lib (.toolchains/llvm-win)
 # ---------------------------------------------------------------------------
-if [[ -f "$LIB" && -f "$DLL" && -f "$CLANG_LIB" && -f "$CLANG_DLL" \
+if [[ -f "$LIB" && -f "$DLL" && -f "$CLANG_LIB" && -f "$CLANG_DLL" && -f "$LLD" \
       && -d "${PREFIX}/lib/clang" && "$force" -eq 0 ]]; then
     echo "[fetch-windows-llvm] llvm-win already present under $PREFIX (pass --force to rebuild)"
 else
@@ -147,12 +152,13 @@ else
     curl -L --fail --retry 5 --retry-all-errors --progress-bar -o "${work}/llvm.tar.xz" "$URL"
     verify_sha256 "${work}/llvm.tar.xz" "${LLVM_WIN_SHA256:-}" "${ASSET}"
 
-    echo "[fetch-windows-llvm] extracting LLVM-C.dll + libclang.dll…"
+    echo "[fetch-windows-llvm] extracting LLVM-C.dll + libclang.dll + ld.lld.exe…"
     base="clang+llvm-${LLVM_VERSION}-x86_64-pc-windows-msvc"
     tar xJf "${work}/llvm.tar.xz" -C "$work" --strip-components=2 --wildcards \
-        "${base}/bin/LLVM-C.dll" "${base}/bin/libclang.dll"
+        "${base}/bin/LLVM-C.dll" "${base}/bin/libclang.dll" "${base}/bin/ld.lld.exe"
     cp "${work}/LLVM-C.dll"  "$DLL"
     cp "${work}/libclang.dll" "$CLANG_DLL"
+    cp "${work}/ld.lld.exe"  "$LLD"
 
     # libclang's builtin resource headers (stddef.h / stdint.h / ...).  The
     # Windows libclang must find these to parse any header that #includes them
@@ -188,6 +194,12 @@ else
     echo "[fetch-windows-llvm] llvm-win done:"
     echo "  runtime DLLs: $DLL"
     echo "                $CLANG_DLL"
+    echo "  linker:       $LLD"
+fi
+if ! cmp -s "$LLD" "$PLACED_LLD"; then
+    mkdir -p "$(dirname "$PLACED_LLD")"
+    cp "$LLD" "$PLACED_LLD"
+    echo "[fetch-windows-llvm] placed $PLACED_LLD"
 fi
 
 # ---------------------------------------------------------------------------

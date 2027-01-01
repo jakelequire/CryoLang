@@ -98,7 +98,8 @@ Ubuntu 22.04, Debian 12, Fedora or RHEL 9. LLVM is built into the compiler. The
 `cryo` command reaches the package registry through OpenSSL, which is the
 system's on Linux; Windows installs carry OpenSSL 4.1.
 
-A compiled program is linked by a C toolchain. The installer builds and runs a
+A program is linked with LLD, which comes with Cryo, and with the start files
+and C library of a C toolchain on the machine. The installer builds and runs a
 test program with the installed compiler, and if that fails it offers to
 install what is missing: OpenSSL 3, `gcc` and the C library headers through your
 package manager on Linux, llvm-mingw for your user through `winget` on Windows. Run the
@@ -323,11 +324,13 @@ rebuilding the compiler also needs `llvm-20-dev`, and a release build
 (`make release`, whose compiler holds LLVM) needs `libpolly-20-dev` and
 `libzstd-dev` too. The `cryo` tool links OpenSSL (`libssl-dev`), and building it
 the first time downloads the two packages it uses. `make` and a C toolchain are
-needed in every case. On Windows,
+needed in every case. The first build also makes the linker, `lib/lld/ld.lld`,
+from LLD's sources, which it downloads; that takes `curl`, a C++ compiler and
+`libzstd-dev` and `zlib1g-dev`. On Windows,
 the pinned compiler `bin/cryoc.exe` needs `LLVM-C.dll` and `libclang.dll`
 beside it, and the pinned tool `bin/cryo.exe` OpenSSL's two DLLs, which
-`scripts/fetch-windows-llvm.sh` downloads and `make pin` places there, and a
-mingw `gcc` for the link, with OpenSSL (MSYS2's `mingw-w64-x86_64-openssl`).
+`scripts/fetch-windows-llvm.sh` downloads, with LLD, and `make pin` places
+there, and a mingw `gcc` for the link, with OpenSSL (MSYS2's `mingw-w64-x86_64-openssl`).
 [`CONTRIBUTING.md`](./CONTRIBUTING.md) has the details. To report a security issue, see
 [`SECURITY.md`](./SECURITY.md).
 

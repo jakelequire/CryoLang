@@ -26,8 +26,8 @@
 #     file is in, and <repo>/compiler/build has none beside it.  `make
 #     install` builds them and runs this; run it again after a change.
 #
-# The compiler finds its stdlib and runtime beside itself
-# (<bindir>/../stdlib, <bindir>/../runtime); no environment variable is set.
+# The compiler finds its stdlib, runtime and linker beside itself
+# (<bindir>/../stdlib, <bindir>/../runtime, <bindir>/../lib/lld); no environment variable is set.
 # `cryo version --verbose` names the binary that runs and the stdlib it uses.
 #
 # Usage: install.sh [options]
@@ -291,7 +291,7 @@ prod_install() {
 
     # Refuse to install a tarball that doesn't contain what we expect.
     local required
-    for required in bin/cryo bin/cryoc bin/cryolsp stdlib/lib.cryo stdlib/.bin/shipped runtime/lib.cryo \
+    for required in bin/cryo bin/cryoc bin/cryolsp lib/lld/ld.lld stdlib/lib.cryo stdlib/.bin/shipped runtime/lib.cryo \
                     runtime/.bin/shipped install-dependencies.sh VERSION; do
         [ -e "${tmp}/stage/${required}" ] \
             || die "archive is missing ${required} - corrupted or unexpected layout, refusing to install."
@@ -434,6 +434,7 @@ dev_run() {
 
     if [ "$ACTION" = "install" ]; then
         [ -x "$SRC_BIN" ] && [ -x "$SRC_COMPILER" ] || die "$SRC_BIN and $SRC_COMPILER are not built - run \`make cryo\` first."
+        [ -x "${REPO_ROOT}/lib/lld/ld.lld" ] || die "${REPO_ROOT}/lib/lld/ld.lld, which links every program, is not built - run \`make cryo\` first."
         [ -f "$SRC_STDLIB/lib.cryo" ] || die "$SRC_STDLIB/lib.cryo not found - is the stdlib in place?"
         echo "Dev install (the programs copied, the rest symlinked):"
         echo "  ${DEST_BIN} from ${SRC_BIN}"

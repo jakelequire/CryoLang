@@ -1,0 +1,117 @@
+// A stand-in C driver answers as a real one does and writes a line to
+// `asked` each time it is started. `runs-lld` beside it makes LLD the linker
+// it runs by itself.
+
+namespace main;
+
+import std::env;
+import std::fmt;
+import std::collections::str::{ Str };
+import std::collections::string::{ String };
+import std::fs::{ Directory, File, Path };
+import compiler::host_llvm::{ HostLlvm };
+import compiler::link::{ LinkerConfig };
+import compiler::link::tool::{ ToolCommand };
+import compiler::project::toolchain::{ CompilerDriver, DriverFacts, Lld };
+
+mut g_failed: i32 = 0;
+
+function put(path: string, text: string) -> void {
+    match (File::write_text(Path::from(path), Str::new(text))) {
+        Result::Ok(_)  => { }
+        Result::Err(_) => { fmt::printf("FAIL cannot write %s\n", path); g_failed = g_failed + 1; }
+    }
+}
+
+function expect_that(what: string, holds: boolean) -> void {
+    if (!holds) { fmt::printf("FAIL %s\n", what); g_failed = g_failed + 1; }
+}
+
+![target(windows)]
+const DRIVER: string = "build\\toolchain\\driver.cmd";
+
+![target(unix)]
+const DRIVER: string = "build/toolchain/driver";
+
+![target(windows)]
+function put_driver() -> void {
+    put(DRIVER, "@echo off\r\nset \"a=%*\"\r\necho %a%>>\"%~dp0asked\"\r\nif not \"%a:print-file-name=%\"==\"%a%\" (echo libgcc_eh.a& exit /b 0)\r\nif exist \"%~dp0runs-lld\" (echo LLD 20.1.0& exit /b 0)\r\necho GNU ld 2.44\r\n");
+}
+
+![target(unix)]
+function put_driver() -> void {
+    put(DRIVER, "#!/bin/sh\nd=build/toolchain\necho \"$*\" >> $d/asked\ncase \"$*\" in\n*print-file-name*) echo libgcc_eh.a ;;\n*) if [ -e $d/runs-lld ]; then echo LLD 20.1.0; else echo GNU ld 2.42; fi ;;\nesac\n");
+    std::process::command::Command::shell(Str::new("/bin/chmod +x build/toolchain/driver"));
+}
+
+/// How many times the driver has been started.
+function times_asked() -> i64 {
+    return match (File::read_text(Path::from("build/toolchain/asked"))) {
+        Result::Ok(text) => {
+            mut lines: i64 = 0;
+            for (line in text.as_str().split(Str::new("\n"))) { if (!line.is_empty()) { lines++; } }
+            lines
+        }
+        Result::Err(_) => { 0 }
+    };
+}
+
+/// What a build finds out about the driver, in a process of its own: a
+/// process asks once, so another driver is held in between. It is to run GNU
+/// ld as `want` says, and answering is to take `starts` starts of it.
+function check(what: string, want: boolean, starts: i64) -> void {
+    const before: i64 = times_asked();
+    mut config: LinkerConfig = LinkerConfig::for_target(&HostLlvm::target());
+    config.default_driver = "";
+    config.hold_probe();
+    config.default_driver = DRIVER;
+    const facts: DriverFacts = config.driver_facts("build/facts", Path::from("build/probe.log"));
+    const took: i64 = times_asked() - before;
+    if (facts.runs_gnu_ld != want || took != starts) {
+        fmt::printf("FAIL %s: runs GNU ld %d after %lld starts, want %d after %lld\n", what, facts.runs_gnu_ld as i32, took, want as i32, starts);
+        g_failed = g_failed + 1;
+    }
+}
+
+/// Empty what an earlier run left in `directory`, and make it.
+function fresh(directory: string) -> void {
+    match (Directory::remove_all(Path::from(directory))) { _ => { } }
+    match (Directory::create_all(Path::from(directory))) { _ => { } }
+}
+
+function main() -> int {
+    env::remove_var(Str::new("CRYO_CC"));
+    env::remove_var(Str::new("CRYO_HOME"));
+    for (directory in ["build/facts", "build/path", "build/toolchain", "build/home/lib/lld", "build/tree/lib/lld", "build/tree/stdlib"]) { fresh(directory); }
+    put_driver();
+
+    check("a driver that runs GNU ld", true, 2);
+    check("the same driver, answered before", true, 0);
+    put("build/toolchain/runs-lld", "");
+    check("a driver that is the same program", true, 0);
+    fresh("build/facts");
+    check("a driver that runs LLD by itself", false, 2);
+
+    // An LLD on `PATH` is no part of any tree.
+    const file: string = Lld::file_name().into_raw();
+    put(f"build/path/{file}".into_raw(), "an LLD");
+    env::set_var(Str::new("PATH"), Str::new("build/path"));
+    expect_that("with none in a tree there is no LLD", Lld::directory("build/tree/stdlib").is_empty());
+    const refusal: String = ToolCommand::missing_lld().message;
+    expect_that("and the refusal says so", refusal.contains("the linker that comes with Cryo is missing"));
+
+    put(f"build/tree/lib/lld/{file}".into_raw(), "the LLD beside the stdlib");
+    const beside: String = Lld::directory("build/tree/stdlib");
+    expect_that("the LLD of the stdlib's tree", beside.contains("tree") && Path::from(beside.as_str()).join(Str::new(file)).as_path().exists());
+    env::set_var(Str::new("CRYO_HOME"), Str::new("build/home"));
+    expect_that("a CRYO_HOME that holds none is passed over", Lld::directory("build/tree/stdlib") == beside);
+    put(f"build/home/lib/lld/{file}".into_raw(), "the LLD of CRYO_HOME");
+    expect_that("the LLD of CRYO_HOME comes first", Lld::directory("build/tree/stdlib").contains("home"));
+
+    expect_that("-fuse-ld names a linker", CompilerDriver::names_its_linker("gcc -fuse-ld=bfd"));
+    expect_that("--ld-path names a linker", CompilerDriver::names_its_linker("clang --ld-path=/opt/ld"));
+    expect_that("a driver alone names none", !CompilerDriver::names_its_linker("clang --target=x86_64-w64-mingw32"));
+
+    fmt::printf("link driver checks: %d failed\n", g_failed);
+    return if (g_failed == 0) { 0 } else { 1 };
+}

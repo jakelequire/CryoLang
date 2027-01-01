@@ -6,7 +6,7 @@ namespace compiler::link::linker_config;
 import std::collections::str::{ Str };
 import std::fs::path::{ Path };
 
-import compiler::project::{ CompilerDriver, DriverFacts, DriverLinker, ExecutablePath };
+import compiler::project::{ CompilerDriver, DriverFacts };
 import compiler::host_llvm::{ HostLlvm };
 import compiler::options::{ Environment, Processor, Target };
 import compiler::utils::{ Log, LogArea };
@@ -62,7 +62,7 @@ type struct LinkerConfig {
     ///
     ///   - this machine, as LLVM spells it: `cc -lm`, no suffix on POSIX.
     ///   - x86_64 windows-gnu: the driver `windows_gnu_default` names
-    ///     (clang + lld on a POSIX host), `-lm`, `.exe` suffix.
+    ///     (clang on a POSIX host), `-lm`, `.exe` suffix.
     ///     mingw-w64 ships its own libc/libm equivalents; no C++ runtime to
     ///     pull in for cross-compiled cryo programs.
     ///   - anything else (aarch64, riscv, windows-msvc, ...): unsupported;
@@ -127,7 +127,7 @@ type struct LinkerConfig {
         }
         const facts: DriverFacts = match (DriverFacts::read(facts_directory, driver)) {
             Option::Some(kept) => {
-                Log::debug(LogArea::Link, f"`{driver}` answered before: unwinds through libgcc {kept.unwinds_with_libgcc}, linker {kept.linker.word()}");
+                Log::debug(LogArea::Link, f"`{driver}` answered before: unwinds through libgcc {kept.unwinds_with_libgcc}, runs GNU ld {kept.runs_gnu_ld}");
                 kept
             }
             Option::None => { LinkerConfig::ask_driver(facts_directory, driver, log_path) }
@@ -142,46 +142,20 @@ type struct LinkerConfig {
     /// It unwinds through libgcc when it resolves `libgcc_eh.a` to a path:
     /// `-print-file-name` echoes the bare name back when the file is not in
     /// its search directories, and such a toolchain unwinds through LLVM's
-    /// libunwind.  Its linker names itself when asked for its version.  One
-    /// that would run GNU ld is asked to run LLD, which links several times
-    /// as fast, and does where it can start one; a driver whose command line
-    /// names its linker keeps it, as one that runs another than GNU ld does.
+    /// libunwind.  Its linker names itself when asked for its version.
     private static ask_driver(facts_directory: string, driver: string, log_path: Path) -> DriverFacts {
         Log::debug(LogArea::Link, f"launching `{driver}` to find its unwinder and its linker");
         mut library: string = "";
         const library_code: i32 = ToolCommand::capture_tool(f"{driver} -print-file-name=libgcc_eh.a".as_str(), log_path, &library);
         mut version: string = "";
         const version_code: i32 = ToolCommand::capture_tool(f"{driver} -Wl,--version".as_str(), log_path, &version);
-        const runs_gnu_ld: boolean = version_code == 0 && Str::new(version).contains("GNU ld");
-        const names_its_linker: boolean = Str::new(driver).contains("-fuse-ld") || Str::new(driver).contains("--ld-path");
-        mut linker: DriverLinker = if (runs_gnu_ld) { DriverLinker::GnuLd } else { DriverLinker::ItsOwn };
-        mut lld: string = "";
-        if (runs_gnu_ld && !names_its_linker) {
-            lld = LinkerConfig::lld_of(driver, log_path);
-            if (lld.length() > 0) { linker = DriverLinker::LldInstead; }
-        }
         ToolCommand::remove_tool_file(log_path);
         const facts: DriverFacts = DriverFacts {
             unwinds_with_libgcc: library_code == 0 && (Str::new(library).contains("/") || Str::new(library).contains("\\")),
-            linker:              linker,
-            lld:                 lld,
+            runs_gnu_ld:         version_code == 0 && Str::new(version).contains("GNU ld"),
         };
         if (library_code == 0 && version_code == 0) { facts.write(facts_directory, driver); }
         return facts;
-    }
-
-    /// The LLD `driver` starts when asked to link with it, by
-    /// `DriverFacts::program_identity`; "" when it starts none.  It says
-    /// itself where its toolchain keeps one, and looks on `PATH` for one that
-    /// its toolchain does not.
-    private static lld_of(driver: string, log_path: Path) -> string {
-        mut version: string = "";
-        const version_code: i32 = ToolCommand::capture_tool(f"{driver} -fuse-ld=lld -Wl,--version".as_str(), log_path, &version);
-        if (version_code != 0 || !Str::new(version).contains("LLD ")) { return ""; }
-        mut named: string = "";
-        const named_code: i32 = ToolCommand::capture_tool(f"{driver} -print-prog-name={DriverFacts::LLD_PROGRAM}".as_str(), log_path, &named);
-        if (named_code != 0) { return ""; }
-        return DriverFacts::program_identity(ExecutablePath::find(String::from_str(Str::new(named).trim()).into_raw()));
     }
 
     /// Make the process's `ToolchainProbe` the one for this target's default
