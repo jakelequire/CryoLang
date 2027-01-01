@@ -33,6 +33,10 @@ const ILLEGAL_INSTRUCTION:    u32 = 0xC000001D;
 const DIVISION_BY_ZERO:       u32 = 0xC0000094;
 const DIVISION_OVERFLOW:      u32 = 0xC0000095;
 const PRIVILEGED_INSTRUCTION: u32 = 0xC0000096;
+/// What a trap is on ARM64. On x86-64 it is an instruction that the processor
+/// does not have, and this is a debugger's.
+![aarch64]
+const TRAP:                   u32 = 0x80000003;
 
 /// Run first on every thread the program starts, the main one's too: keeps back
 /// the stack that the report of an overflow is written with. That is room for
@@ -112,8 +116,7 @@ type struct Crashes {
             if (function_ == 0) {
                 // Code that keeps nothing on the stack, or no code at all.
                 if (!is_first) { break; }
-                Field::set_u64(walked + Context::INSTRUCTION, Field::u64_at(stack_pointer));
-                Field::set_u64(walked + Context::STACK_POINTER, stack_pointer + 8);
+                Context::leave_function(walked);
                 // Where the program went to is no code: what called it is where it
                 // crashed.
                 if (instruction < Crash::NULL_POINTER_REACH) { calls.count = 0; calls.is_crash = false; }
@@ -121,12 +124,30 @@ type struct Crashes {
                 mut handler_data: u64 = 0;
                 mut frame: u64 = 0;
                 function_tables::RtlVirtualUnwind(0, image, instruction, function_, walked, &handler_data, &frame, 0);
-                if (Field::u64_at(walked + Context::STACK_POINTER) <= stack_pointer) { break; }
+                // Only where it crashed can a function have kept nothing yet.
+                const next: u64 = Field::u64_at(walked + Context::STACK_POINTER);
+                if (next < stack_pointer || (next == stack_pointer && !is_first)) { break; }
             }
             is_first = false;
         }
         calls.shown = calls.count;
     }
+
+    ![x86_64]
+    private static is_trap(_code: u32) -> boolean { return false; }
+
+    ![aarch64]
+    private static is_trap(code: u32) -> boolean { return code == TRAP; }
+
+    /// Whether `named`, the address of a fault, is none that memory can have. The
+    /// system names the last one where x86-64 does not say which it was.
+    ![x86_64]
+    private static is_no_address(named: u64) -> boolean { return named == 0xFFFFFFFFFFFFFFFF; }
+
+    /// The same on ARM64, which says which it was: one of more than the 52 bits
+    /// that the largest space of a program has.
+    ![aarch64]
+    private static is_no_address(named: u64) -> boolean { return (named >> 52) != 0; }
 
     /// Report the exception that ends the program, which `record` and `context`
     /// describe.
@@ -137,6 +158,7 @@ type struct Crashes {
             IN_PAGE_ERROR                                => { Crash::FILE_IS_SHORTER }
             ILLEGAL_INSTRUCTION | PRIVILEGED_INSTRUCTION => { Crash::UNKNOWN_INSTRUCTION }
             DIVISION_BY_ZERO | DIVISION_OVERFLOW         => { Crash::NO_QUOTIENT }
+            code if (Crashes::is_trap(code))             => { Crash::TRAPPED }
             _                                            => { return; }
         };
         if (!Crash::may_report()) { return; }
@@ -147,7 +169,7 @@ type struct Crashes {
             return;
         }
         const address: u64 = Field::u64_at(record + 40);
-        if (address == 0xFFFFFFFFFFFFFFFF) {
+        if (Crashes::is_no_address(address)) {
             Calls::write_crash_report(Crash::OPENING, Crash::NOT_AN_ADDRESS, &calls);
             return;
         }
