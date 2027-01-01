@@ -13,7 +13,8 @@
 #
 # Each archive holds three programs side by side in bin/: `cryo`, the tool a
 # user runs (tools/CryoTool), `cryoc`, the compiler it runs, and `cryolsp`,
-# the language server.
+# the language server.  Beside them, lib/lld/ holds LLD, the linker the
+# compiler links every program with.
 #
 # LINUX: builds the compiler and the language server with `--release-static`:
 # they hold libLLVM, libclang and the C++ runtime, so neither has a
@@ -23,8 +24,9 @@
 # libraries of the program it runs, which only a process with the system's own
 # C library can.  The `cryo` tool talks to the package registry over TLS and
 # takes OpenSSL from the system too (libssl.so.3, libcrypto.so.3), whose
-# updates and certificates are then the ones it uses.  No program loads
-# anything else (check_system_libraries).
+# updates and certificates are then the ones it uses.  LLD is built from its
+# sources (scripts/build-lld.sh) through the same link driver.  No program
+# loads anything else (check_system_libraries).
 #
 # Host prerequisites:
 #   linux:   llvm-20-dev + libpolly-20-dev (the static Polly libs llvm-config
@@ -41,7 +43,7 @@
 #
 # WINDOWS is NOT static (no official static windows-gnu libLLVM): the zip
 # ships cryoc.exe next to LLVM-C.dll and libclang.dll, and cryo.exe next to
-# OpenSSL's two DLLs, all of them from the fetched .toolchains.
+# OpenSSL's two DLLs, all of them and LLD from the fetched .toolchains.
 #
 # Both ship the stdlib archives of the default profiles (release and --dev),
 # built by the shipped compiler under `stdlib/.bin/<triple>/prebuilt/`, and the
@@ -317,8 +319,8 @@ host_is() {   # $1 = linux|windows
 
 stage_third_party_licenses() {
     # libLLVM is redistributed (statically linked into the Linux cryoc, shipped
-    # as LLVM-C.dll on Windows). Its Apache-2.0-with-LLVM-exceptions license
-    # MUST accompany the binary, so this is a hard requirement, not best-effort.
+    # as LLVM-C.dll on Windows), and so is LLD, under the same license. That
+    # Apache-2.0-with-LLVM-exceptions license MUST accompany the binaries, so this is a hard requirement, not best-effort.
     local stage="$1"
     local llvm_lic="${ROOT}/LLVM-LICENSE.txt"
     [ -f "$llvm_lic" ] || { echo "error: ${llvm_lic} missing - libLLVM is redistributed and its license must ship" >&2; exit 1; }
@@ -345,6 +347,9 @@ system_link_driver() {
     # instead, with the same functions, each only at its first version, which
     # every later glibc still has; the linker takes the two for one library,
     # so the real one is not read.  The stand-in never ships.
+    # glibc's libmvec, which the link reads beside libm, asks for the newer
+    # versions too, and finds them in the real libm when a program starts: the
+    # linker is told not to refuse a shared library for what it lacks here.
     local directory="$1" driver="${CRYO_CC:-cc}"
     mkdir -p "$directory"
     # Each function's first version, as `<version> <name>`.
@@ -358,7 +363,7 @@ system_link_driver() {
          END { print "};" }' "${directory}/functions" > "${directory}/libm.map"
     $driver -w -shared -fPIC -fno-builtin -nostdlib -Wl,-soname,libm.so.6 \
         -Wl,--version-script="${directory}/libm.map" -o "${directory}/libm.so.6" "${directory}/libm.c"
-    echo "${driver} -Wl,--push-state,--no-as-needed ${directory}/libm.so.6 -Wl,--pop-state"
+    echo "${driver} -Wl,--push-state,--no-as-needed ${directory}/libm.so.6 -Wl,--pop-state -Wl,--allow-shlib-undefined"
 }
 
 llvm_link_driver() {
@@ -400,7 +405,7 @@ check_system_libraries() {
 }
 
 stage_static_library_notices() {
-    # $1 = staging dir.  The Linux cryoc and cryolsp carry, besides LLVM,
+    # $1 = staging dir.  The Linux cryoc, cryolsp and LLD carry, besides LLVM,
     # the C++ runtime and the system libraries LLVM uses
     # (`llvm-config --system-libs --link-static`), each from an archive
     # the build host's package manager installed.  The copyright file of
@@ -436,6 +441,13 @@ build_linux() {
         # The static libclang `[link.release-static]` names.
         "${ROOT}/scripts/build-static-libclang.sh"
         LINK_ENV=("CRYO_CC=$(llvm_link_driver "${DIST}/link" "$tool_driver")")
+    fi
+    mkdir -p "${stage}/lib/lld"
+    if [ "$DYNAMIC" = 1 ]; then
+        cp "${ROOT}/lib/lld/ld.lld" "${stage}/lib/lld/ld.lld"
+    else
+        env "${LINK_ENV[@]}" "${ROOT}/scripts/build-lld.sh" --output="${stage}/lib/lld/ld.lld"
+        check_system_libraries "${stage}/lib/lld/ld.lld"
     fi
     echo "[build-release] linking cryoc (${link[*]})"
     rm -rf "${ROOT}/compiler/build/release-static"
@@ -488,6 +500,8 @@ build_windows() {
     local clang_dll="${ROOT}/.toolchains/llvm-win/bin/libclang.dll"
     [ -f "$dll" ] || { echo "error: ${dll} missing - run scripts/fetch-windows-llvm.sh first" >&2; exit 1; }
     [ -f "$clang_dll" ] || { echo "error: ${clang_dll} missing - run scripts/fetch-windows-llvm.sh first" >&2; exit 1; }
+    local lld="${ROOT}/.toolchains/llvm-win/bin/ld.lld.exe"
+    [ -f "$lld" ] || { echo "error: ${lld} missing - run scripts/fetch-windows-llvm.sh first" >&2; exit 1; }
     local openssl="${ROOT}/.toolchains/openssl-win"
     [ -f "${openssl}/bin/libssl-4-x64.dll" ] || { echo "error: ${openssl}/bin/libssl-4-x64.dll missing - run scripts/fetch-windows-llvm.sh first" >&2; exit 1; }
 
@@ -506,7 +520,7 @@ build_windows() {
         [ -f "$exe" ] || { echo "error: cryoc.exe not produced at $exe" >&2; exit 1; }
         local project
         for project in tools/CryoTool:cryo.exe tools/CryoLSP:cryolsp.exe; do
-            CRYO_CC="clang-20 --target=x86_64-w64-mingw32 -fuse-ld=lld" \
+            CRYO_CC="clang-20 --target=x86_64-w64-mingw32" \
                 stage_program "$stage" "${ROOT}/compiler/build/cryoc" "${project%%:*}" "${project##*:}" \
                 --target=x86_64-pc-windows-gnu
         done
@@ -517,6 +531,8 @@ build_windows() {
     cp "$dll" "${stage}/bin/LLVM-C.dll"
     # libclang.dll: runtime dep of the C-import engine (Compiler::Bindgen).
     cp "$clang_dll" "${stage}/bin/libclang.dll"
+    mkdir -p "${stage}/lib/lld"
+    cp "$lld" "${stage}/lib/lld/ld.lld.exe"
     # OpenSSL's: runtime deps of the tool, which talks to the registry over TLS.
     cp "${openssl}/bin/libssl-4-x64.dll" "${openssl}/bin/libcrypto-4-x64.dll" "${stage}/bin/"
 

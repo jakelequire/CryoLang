@@ -122,16 +122,26 @@ $(HOST_TRIPLE_MK): $(PIN) $(PIN_COMPILER)
 	@printf 'HOST_TRIPLE := %s\n' "$$("$(PIN)" version --triple)" > "$@"
 endif
 endif
+# The LLD the compiler links every program with, looked for in lib/lld of the
+# tree the compiler is in, this checkout or an install.  The pin finds it there
+# as the compiler under test does, so every program a pin builds asks for it
+# first.  One file per host OS, so a checkout shared with WSL holds both.
+ifeq ($(HOST_OS),windows)
+LLD          := $(ROOT)/lib/lld/ld.lld.exe
+else
+LLD          := $(ROOT)/lib/lld/ld.lld
+endif
 MINGW_GCC    := x86_64-w64-mingw32-gcc
 MINGW_STRIP  := x86_64-w64-mingw32-strip
-# The link driver for the cross build of both programs: clang driving lld over the
-# same mingw-w64 sysroot, not mingw gcc's GNU ld.  The GNU ld that Ubuntu's
-# binutils-mingw-w64 ships (2.41.90) emits a 32-bit base relocation over every
-# thread-local's section-relative offset, so the loader adds the ASLR delta to
-# the offset and the first thread-local access faults; lld emits none.
-# verify-pin refuses a pin carrying such a relocation.
-WIN_LINK_CC  := clang-20 --target=x86_64-w64-mingw32 -fuse-ld=lld
+# The link driver for the cross build of both programs: clang over the
+# mingw-w64 sysroot, started by the compiler with its LLD.  The GNU ld that
+# Ubuntu's binutils-mingw-w64 ships (2.41.90) emits a 32-bit base relocation
+# over every thread-local's section-relative offset, so the loader adds the
+# ASLR delta to the offset and the first thread-local access faults; lld emits
+# none.  verify-pin refuses a pin carrying such a relocation.
+WIN_LINK_CC  := clang-20 --target=x86_64-w64-mingw32
 WIN_LLVM_LIB := $(ROOT)/.toolchains/llvm-win/lib/libLLVM-C.dll.a
+WIN_LLD      := $(ROOT)/.toolchains/llvm-win/bin/ld.lld.exe
 WIN_LLVM_DLL := $(ROOT)/.toolchains/llvm-win/bin/LLVM-C.dll
 # libclang import lib + DLL: the C-import engine (Compiler::Bindgen) links
 # libclang, so a cryoc.exe cross-build needs both alongside LLVM-C.
@@ -563,6 +573,18 @@ cryo: $(STAGE2_FILE) $(TOOL_FILE)
 
 cryoc: $(STAGE2_FILE)
 
+# A Linux LLD is built from its sources, which are downloaded; a Windows one is
+# part of what scripts/fetch-windows-llvm.sh fetches, and is placed from there.
+ifeq ($(HOST_OS),windows)
+$(LLD):
+	@if not exist "$(subst /,\,$(WIN_LLD))" (echo ERROR: $(WIN_LLD) is missing; run scripts/fetch-windows-llvm.sh in Git Bash & exit /b 1)
+	@if not exist "$(subst /,\,$(dir $@))" mkdir "$(subst /,\,$(dir $@))"
+	@copy /y /b "$(subst /,\,$(WIN_LLD))" "$(subst /,\,$@)" >NUL
+else
+$(LLD):
+	@scripts/build-lld.sh
+endif
+
 # The pin builds the tool, as it builds the compiler, and the tool is then
 # placed beside the compiler it runs.  The order-only prerequisite makes the
 # directory, and a tool there always has a compiler to run.  The fetch puts the
@@ -590,14 +612,14 @@ $(TOOL): $(TOOL_INPUTS) | $(STAGE2)
 endif
 
 ifeq ($(HOST_OS),windows)
-$(STAGE2_EXE): $(STAGE2_INPUTS)
+$(STAGE2_EXE): $(STAGE2_INPUTS) | $(LLD)
 	@echo "==> Building self-hosted cryoc via bin/cryo.exe"
 	@cd compiler && "$(subst /,\,$(PIN_EXE))" build --profile=$(CRYO_PROFILE)
 	@"$(subst /,\,$(PIN_EXE))" stamp "$(STAGE2_EXE)" --profile=$(CRYO_PROFILE) --exclude=$(STAMP_EXCLUDE)
 	@copy /b "$(subst /,\,$(STAGE2_EXE))" +,, "$(subst /,\,$(STAGE2_EXE))" >NUL
 	@echo "==> Self-hosted cryoc built: $(STAGE2_EXE)"
 else
-$(STAGE2): $(STAGE2_INPUTS)
+$(STAGE2): $(STAGE2_INPUTS) | $(LLD)
 	@echo "==> Building self-hosted cryoc via bin/cryo"
 	@cd compiler && "$(PIN)" build --profile=$(CRYO_PROFILE)
 	@"$(PIN)" stamp "$(STAGE2)" --profile=$(CRYO_PROFILE) --exclude=$(STAMP_EXCLUDE)
@@ -641,7 +663,7 @@ endif
 # on first use, as it does for any target it links.
 cryo-exe: cryo
 	@command -v $(MINGW_GCC) >/dev/null 2>&1 || { echo "ERROR: $(MINGW_GCC) not found (install gcc-mingw-w64-x86-64)."; exit 1; }
-	@command -v ld.lld-20 >/dev/null 2>&1 || { echo "ERROR: ld.lld-20 not found (install lld-20); WIN_LINK_CC links with it."; exit 1; }
+	@command -v clang-20 >/dev/null 2>&1 || { echo "ERROR: clang-20 not found (install clang-20); WIN_LINK_CC runs it."; exit 1; }
 	@test -f "$(WIN_LLVM_LIB)" || { echo "ERROR: windows libLLVM-C import lib missing at"; echo "       $(WIN_LLVM_LIB)"; echo "       Run: scripts/fetch-windows-llvm.sh"; exit 1; }
 	@test -f "$(WIN_CLANG_LIB)" || { echo "ERROR: windows libclang import lib missing at"; echo "       $(WIN_CLANG_LIB)"; echo "       Run: scripts/fetch-windows-llvm.sh"; exit 1; }
 	@test -f "$(WIN_SSL_LIB)" || { echo "ERROR: windows OpenSSL import lib missing at"; echo "       $(WIN_SSL_LIB)"; echo "       Run: scripts/fetch-windows-llvm.sh"; exit 1; }
@@ -767,20 +789,20 @@ cryogate: $(CRYOGATE) $(CRYOGATE_TESTS)
 # and the rule would then run the pin on every later make - inside verify,
 # too, where the pin's stdlib archive lands among the archives it hashes.
 ifeq ($(HOST_OS),windows)
-$(CRYOGATE): $(CRYOGATE_INPUTS)
+$(CRYOGATE): $(CRYOGATE_INPUTS) | $(LLD)
 	@echo "==> Building cryogate via bin/cryo.exe"
 	@cd tools/CryoGate && "$(subst /,\,$(PIN_EXE))" build
 	@copy /b "$(subst /,\,$(CRYOGATE))" +,, "$(subst /,\,$(CRYOGATE))" >NUL
-$(CRYOGATE_TESTS): $(CRYOGATE_INPUTS) $(call rwildcard,$(CRYOGATE_DIR)/tests,*.cryo)
+$(CRYOGATE_TESTS): $(CRYOGATE_INPUTS) $(call rwildcard,$(CRYOGATE_DIR)/tests,*.cryo) | $(LLD)
 	@echo "==> Building cryogate's unit tests via bin/cryo.exe"
 	@cd tools/CryoGate && "$(subst /,\,$(PIN_EXE))" test --list
 	@copy /b "$(subst /,\,$(CRYOGATE_TESTS))" +,, "$(subst /,\,$(CRYOGATE_TESTS))" >NUL
 else
-$(CRYOGATE): $(CRYOGATE_INPUTS)
+$(CRYOGATE): $(CRYOGATE_INPUTS) | $(LLD)
 	@echo "==> Building cryogate via bin/cryo"
 	@cd tools/CryoGate && "$(PIN)" build
 	@touch "$(CRYOGATE)"
-$(CRYOGATE_TESTS): $(CRYOGATE_INPUTS) $(call rwildcard,$(CRYOGATE_DIR)/tests,*.cryo)
+$(CRYOGATE_TESTS): $(CRYOGATE_INPUTS) $(call rwildcard,$(CRYOGATE_DIR)/tests,*.cryo) | $(LLD)
 	@echo "==> Building cryogate's unit tests via bin/cryo"
 	@cd tools/CryoGate && "$(PIN)" test --list
 	@touch "$(CRYOGATE_TESTS)"
@@ -796,12 +818,12 @@ endif
 cryosmith: $(CRYOSMITH)
 
 ifeq ($(HOST_OS),windows)
-$(CRYOSMITH): $(CRYOSMITH_INPUTS)
+$(CRYOSMITH): $(CRYOSMITH_INPUTS) | $(LLD)
 	@echo "==> Building cryosmith via bin/cryo.exe"
 	@cd tools/CryoSmith && "$(subst /,\,$(PIN_EXE))" build
 	@copy /b "$(subst /,\,$(CRYOSMITH))" +,, "$(subst /,\,$(CRYOSMITH))" >NUL
 else
-$(CRYOSMITH): $(CRYOSMITH_INPUTS)
+$(CRYOSMITH): $(CRYOSMITH_INPUTS) | $(LLD)
 	@echo "==> Building cryosmith via bin/cryo"
 	@cd tools/CryoSmith && "$(PIN)" build
 	@touch "$(CRYOSMITH)"

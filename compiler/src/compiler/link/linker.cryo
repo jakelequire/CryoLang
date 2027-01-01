@@ -14,7 +14,7 @@ import std::process::command::{ Command, Output };
 import compiler::codegen::{ PhaseArtifacts };
 import compiler::typeck::{ CompilationContext };
 import compiler::options::{ Target };
-import compiler::project::{ Archiver, DriverFacts, DriverLinker, ExecutablePath, PrebuiltStdlib, ProjectConfig, SourceTexts };
+import compiler::project::{ Archiver, CompilerDriver, DriverFacts, ExecutablePath, Lld, PrebuiltStdlib, ProjectConfig, SourceTexts };
 import compiler::modules::{ ModuleInfo, ModuleOrigin };
 import compiler::diag::{ ErrorCode, PassResult };
 import std::fmt;
@@ -90,6 +90,17 @@ type struct Linker {
             return PassResult::failure(1);
         }
 
+        mut cmd: String = String::from_string(link_driver);
+        const uses_lld: boolean = Linker::links_with_lld(ctx, link_driver);
+        if (uses_lld) {
+            const lld_directory: String = Lld::directory(ctx.options.stdlib_root);
+            if (lld_directory.is_empty()) {
+                ctx.emit_diagnostic(ToolCommand::missing_lld());
+                return PassResult::failure(1);
+            }
+            cmd.append(ToolCommand::lld_options(lld_directory.as_str()));
+        }
+
         // The executable is linked under the per-profile cache
         // (`<output_dir>/target/<profile>/<name>[.exe]`) and HOISTED to
         // the build root afterwards; ensure the per-profile dir exists
@@ -118,9 +129,7 @@ type struct Linker {
         // historic "The command line is too long." native self-host link
         // failure.  gcc / clang / cc all accept `@file` with one
         // whitespace- or newline-separated, optionally double-quoted entry
-        // per object; the `@"%s"` spelling (literal double quotes, not
-        // `shell_quote`'s single quotes) matches the archiver precedent so
-        // it parses identically under `sh -c` and `cmd /c`.  Same objects,
+        // per object.  Same objects,
         // same order, same libs => a byte-identical executable on every
         // host, so selfhost byte-identity is unaffected.
         const link_rsp_path: PathBuf = PathBuf::from(f"{exe_path.as_str()}.rsp".as_str());
@@ -131,18 +140,9 @@ type struct Linker {
         }
 
         const probe_log: PathBuf = PathBuf::from(f"{link_rsp_path.as_str()}.probe".as_str());
-        const facts_directory: string = DriverFacts::directory_for(ctx.options.stdlib_root, target.triple);
-        const linker: DriverLinker = Linker::linker_for(ctx, link_cfg.driver_facts(facts_directory, probe_log.as_path()).linker);
-        mut cmd: String = String::from_string(link_driver);
-        match (linker) {
-            DriverLinker::LldInstead => { cmd.append(Str::new(" -fuse-ld=lld")); }
-            DriverLinker::GnuLd | DriverLinker::ItsOwn => { }
-        }
         cmd.append(Str::new(" -o "));
         cmd.append(ToolCommand::link_quote(exe_path.as_str()));
-        cmd.append(Str::new(" @\""));
-        cmd.append(link_rsp_path.as_str());
-        cmd.append(Str::new("\""));
+        cmd.append(ToolCommand::object_list(link_rsp_path.as_path(), uses_lld && ctx.options.target.is_windows()));
         // The prebuilt stdlib archive (`prebuilt_stdlib`) supplies what the
         // program's stdlib modules' objects no longer define.  It comes right
         // after the objects, ahead of the libraries the project names: its
@@ -207,9 +207,9 @@ type struct Linker {
             // symbol of its function, unless it is told to leave out the
             // names local to an object; LLD writes none, and refuses the
             // option.
-            match (linker) {
-                DriverLinker::GnuLd => { cmd.append(Str::new(" -Wl,--discard-all")); }
-                DriverLinker::LldInstead | DriverLinker::ItsOwn => { }
+            const facts_directory: string = DriverFacts::directory_for(ctx.options.stdlib_root, target.triple);
+            if (!uses_lld && link_cfg.driver_facts(facts_directory, probe_log.as_path()).runs_gnu_ld) {
+                cmd.append(Str::new(" -Wl,--discard-all"));
             }
         }
         Linker::append_project_libraries(ctx, &cmd);
@@ -365,23 +365,28 @@ type struct Linker {
         return if (ctx.options.static_link) { &cfg.link_static_release_static } else { &cfg.link_static_unix };
     }
 
-    /// The linker the program is linked with, by a driver that `offers` one:
-    /// GNU ld in place of LLD for a program that names a linker script.
-    private static linker_for(ctx: CompilationContext*, offers: DriverLinker) -> DriverLinker {
-        return match (offers) {
-            DriverLinker::LldInstead                 => { Linker::names_a_linker_script(ctx) ? DriverLinker::GnuLd : DriverLinker::LldInstead }
-            DriverLinker::GnuLd | DriverLinker::ItsOwn => { offers }
-        };
+    /// Whether `driver` links the program with the LLD that comes with Cryo:
+    /// it does unless its command line names a linker, or the program names a
+    /// linker script that LLD cannot take.  The driver then runs its own.
+    static links_with_lld(ctx: CompilationContext*, driver: string) -> boolean {
+        return !CompilerDriver::names_its_linker(driver) && !Linker::names_a_script_lld_cannot_take(ctx);
     }
 
-    /// Whether a `static` input is a linker script rather than an archive or
-    /// an object.  A script is written in GNU ld's language: LLD takes none
-    /// for a Windows program and part of the language for a Linux one, so
-    /// GNU ld links a program that names one.
-    private static names_a_linker_script(ctx: CompilationContext*) -> boolean {
+    /// Whether a `static` input is a linker script, rather than an archive or
+    /// an object, and one that LLD does not read as GNU ld does.  For a
+    /// Windows program LLD takes none.  For a Linux one it takes those that
+    /// name inputs, versions and symbols; one that lays out sections replaces
+    /// the program's whole layout in LLD, where in GNU ld it adds to it, and
+    /// one that includes another file may do either.
+    private static names_a_script_lld_cannot_take(ctx: CompilationContext*) -> boolean {
+        const windows: boolean = ctx.options.target.is_windows();
         for (list in [&ctx.project_config.link_static, Linker::static_inputs_of_the_system(ctx)]) {
             for (mut i: i64 = 0; i < list.length(); i++) {
-                if (Linker::is_linker_script(Path::from(list[i]))) { return true; }
+                const path: Path = Path::from(list[i]);
+                if (!Linker::is_linker_script(path)) { continue; }
+                if (windows) { return true; }
+                const text: String = File::read_text(path).unwrap_or(String::new());
+                if (text.contains("SECTIONS") || text.contains("INCLUDE")) { return true; }
             }
         }
         return false;
