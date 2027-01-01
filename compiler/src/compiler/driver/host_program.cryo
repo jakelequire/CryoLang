@@ -18,7 +18,7 @@ import compiler::mir::{ MirProgram, MissingPart };
 import compiler::names::{ DefId, ResBase };
 import compiler::project::{ InputKind, OutsideReads, ProjectConfig };
 import compiler::thir::{ BodyOwner, ThirBody };
-import compiler::typeck::{ AskedProgram, CalledFunction, CapturedValue, CheckedItems, CodeAnswer, CodeQuestions, CodeValue, CompilationContext, HeldAttribute };
+import compiler::typeck::{ AskedProgram, BodyChecker, CalledFunction, CapturedValue, CheckedItems, CodeAnswer, CodeQuestions, CodeValue, CompilationContext, FunctionVersion, HeldAttribute };
 import compiler::types::{ StaticData, TypeRef };
 import std::alloc::box::{ Box };
 import std::alloc::allocator::{ GlobalAllocator };
@@ -87,6 +87,37 @@ type struct HostCrossings {
         const there: TypeRef = this.outward.carried_type(held)?;
         return Result::Ok(CapturedValue::of(this.outward.to, this.outward.to.constant_of(this.outward.value(data, held)?, there), there));
     }
+
+    /// Check, in the program being built, what `item` of this machine's program is there,
+    /// and each version of a function that holds what is wrong at `refused`: what is wrong
+    /// in both programs is said of that one.
+    check_there(mut &this, item: OwnerId, refused: SourceSpan) -> void {
+        this.outward.returns(&this.inward);
+        const from: mut CompilationContext* = this.outward.from;
+        mut holding: [OwnerId] = [item];
+        for (mut i: i64 = 0; i < from.versions.count(); i++) {
+            const version: &FunctionVersion = from.versions.at(i);
+            if (RefusedPart::is_written_in(&refused, &from.program.owner(version.written).item.span)) { holding.push(version.id); }
+        }
+        for (each in holding.iter()) {
+            match (this.outward.owner(each)) {
+                Result::Ok(there) => { BodyChecker::checked(this.outward.to, &this.outward.to.program, there); }
+                // One that only this machine has is wrong here alone.
+                Result::Err(_)    => { }
+            }
+        }
+    }
+}
+
+/// Why this machine's program lacks a part of itself.
+type struct RefusedPart {
+    error: Diagnostic;
+    /// What the error is in; none where that is the code which runs.
+    item:  Option<OwnerId>;
+
+    /// Whether what is at `place` is code of the function written at `item`, which a
+    /// version of it pastes once more.
+    static is_written_in(place: &SourceSpan, item: &SourceSpan) -> boolean { return place.in_version() != null && place.pasted_by(item.pasted).within(item); }
 }
 
 type struct HostProgram {
@@ -174,12 +205,15 @@ type struct HostProgram {
 
     // ---- What is refused ----
 
+    /// The message of `not_read`.
+    private const NOT_READ: string = "this code cannot run: the program does not compile on this machine";
+
     /// What is reported where the declarations of the program are refused on
-    /// this machine; none once that was.
+    /// this machine, until `explain_refusal`; none once that was.
     private not_read(mut &this, span: SourceSpan) -> Option<Diagnostic> {
         if (this.is_said) { return Option::None; }
         this.is_said = true;
-        mut refusal: Diagnostic = this.headed(String::from("this code cannot run: the program does not compile on this machine"), span);
+        mut refusal: Diagnostic = this.headed(String::from(HostProgram::NOT_READ), span);
         if (this.build.ctx != null && !this.build.ctx.diagnostics.diagnostics.is_empty()) { refusal = HostProgram::because(refusal, &this.build.ctx.diagnostics.diagnostics[0]); }
         return Option::Some(refusal);
     }
@@ -215,30 +249,69 @@ type struct HostProgram {
         }
     }
 
+    /// Refuse each declaration of the program being built that came too late for code that
+    /// ran in this one, where the names of that code were read; whether none was refused.
+    /// What only this machine declares is not in the program being built.
+    judge_declared_late(&this) -> boolean {
+        if (this.build.ctx == null) { return true; }
+        mut is_sound: boolean = true;
+        for (error in this.build.ctx.diagnostics.reports().iterate_references()) {
+            if (error.code != ErrorCode::E0654_DECLARED_TOO_LATE || this.is_reported(error)) { continue; }
+            if (!this.target.program.written_owners().iterate_references().any((written: &OwnerId) -> boolean { return error.span.within(&this.target.program.owner(*written).item.span); })) { continue; }
+            this.target.diagnostics.emit_reported(error.clone());
+            is_sound = false;
+        }
+        return is_sound;
+    }
+
+    /// Say why this machine does not have the program, where code could not run for that: what
+    /// the code stands in says nothing of it.  An error that the program being built has too is
+    /// said as one of that.
+    explain_refusal(&this) -> void {
+        if (!this.is_said || this.build.ctx == null) { return; }
+        const errors: [Diagnostic] = this.build.ctx.diagnostics.reports();
+        if (!errors.iterate_references().any((error: &Diagnostic) -> boolean { return error.severity.is_error(); })) { return; }
+        this.target.diagnostics.withdraw(ErrorCode::E0650_COMPILE_TIME_RUN_FAILED, HostProgram::NOT_READ);
+        for (error in errors.iterate_references()) {
+            if (!error.severity.is_error() || error.is_consequence || this.is_reported(error)) { continue; }
+            this.target.diagnostics.emit_reported(error.clone()
+                .with_note(f"found as the program is read for {this.build.ctx.options.target.triple}, the machine that compiles: code that runs while compiling runs there"));
+        }
+    }
+
+    /// Whether `error`, one of this program, was reported of the one being built too.
+    private is_reported(&this, error: &Diagnostic) -> boolean {
+        return this.target.diagnostics.reports().iterate_references().any((reported: &Diagnostic) -> boolean { return reported.code == error.code && reported.span.is_at(&error.span); });
+    }
+
     /// Report the code at `span`, which comes to `part`, that this program
     /// lacks, where something of it was refused; false where nothing was.
-    reports_missing(&this, part: MissingPart, span: SourceSpan) -> boolean {
+    reports_missing(mut &this, part: MissingPart, span: SourceSpan) -> boolean {
         const ctx: mut CompilationContext* = this.build.ctx;
         if (!ctx.diagnostics.has_errors()) { return false; }
-        const cause: Option<Diagnostic> = HostProgram::cause_of(ctx, part, span);
+        const cause: Option<RefusedPart> = HostProgram::cause_of(ctx, part, span);
         match (&cause) {
-            Option::Some(error) => {
+            Option::Some(refused) => {
+                const error: &Diagnostic = &refused.error;
                 // The code itself, refused as it would be in a build for this machine.
                 if (error.span.is_at(&span)) {
-                    this.target.emit_diagnostic(error.clone());
+                    this.target.diagnostics.emit_reported(error.clone());
                     return true;
                 }
-                // What is refused for both machines has been reported.
-                for (reported in this.target.diagnostics.reports().iterate_references()) {
-                    if (reported.code == error.code && reported.span.is_at(&error.span)) { return true; }
+                // What is refused for both machines is reported of the program being built.
+                if (this.is_reported(error)) { return true; }
+                match (&this.crossings) {
+                    Option::Some(crossings) if (refused.item.is_some()) => { crossings.check_there(refused.item.unwrap(), error.span); }
+                    _                                                   => { }
                 }
+                if (this.is_reported(error)) { return true; }
             }
             Option::None        => { }
         }
         const refusal: Diagnostic = this.headed(f"this code uses {part.shown(ctx)}, which does not compile on this machine", span);
         const explained: Diagnostic = match (&cause) {
-            Option::Some(error) => { HostProgram::because(refusal, error) }
-            Option::None        => { refusal }
+            Option::Some(refused) => { HostProgram::because(refusal, &refused.error) }
+            Option::None          => { refusal }
         };
         this.target.emit_diagnostic(explained
             .help("make it compile for this machine too, or run this code when the program runs, without `#`"));
@@ -249,20 +322,21 @@ type struct HostProgram {
     /// `span` comes to `part`, which was refused there: whatever uses the code
     /// is told so in turn.
     static note_missing(ctx: mut CompilationContext*, part: MissingPart, span: SourceSpan) -> void {
-        const refusal: Diagnostic = Diagnostic::error(ErrorCode::E0650_COMPILE_TIME_RUN_FAILED, f"this code uses {part.shown(ctx)}, which does not compile")
+        mut refusal: Diagnostic = Diagnostic::error(ErrorCode::E0650_COMPILE_TIME_RUN_FAILED, f"this code uses {part.shown(ctx)}, which does not compile")
             .at_with_label(span, "run while the program is compiled");
+        refusal.is_consequence = true;
         ctx.emit_diagnostic(match (&HostProgram::cause_of(ctx, part, span)) {
-            Option::Some(error) => { HostProgram::because(refusal, error) }
-            Option::None        => { refusal }
+            Option::Some(refused) => { HostProgram::because(refusal, &refused.error) }
+            Option::None          => { refusal }
         });
     }
 
     /// What refused `part`: the error at the code at `span` itself, else the
     /// one in what declares `part`, else the one in the nearest item it comes
     /// to by the names written in it; none where no such item has one.
-    private static cause_of(ctx: mut CompilationContext*, part: MissingPart, span: SourceSpan) -> Option<Diagnostic> {
+    private static cause_of(ctx: mut CompilationContext*, part: MissingPart, span: SourceSpan) -> Option<RefusedPart> {
         const errors: [Diagnostic] = ctx.diagnostics.reports();
-        for (error in errors.iterate_references()) { if (error.severity.is_error() && error.span.is_at(&span)) { return Option::Some(error.clone()); } }
+        for (error in errors.iterate_references()) { if (error.severity.is_error() && error.span.is_at(&span)) { return Option::Some(RefusedPart { error: error.clone(), item: Option::None }); } }
         mut met: HashSet<u32> = HashSet::<u32>::new();
         mut items: [OwnerId] = match (part.item(ctx)) {
             Option::Some(item) => { [item] }
@@ -272,7 +346,7 @@ type struct HostProgram {
             const id: OwnerId = items[i];
             if (!met.insert(id.index)) { continue; }
             const item: &HirOwner = ctx.program.owner(id);
-            for (error in errors.iterate_references()) { if (error.severity.is_error() && error.span.within(&item.item.span)) { return Option::Some(error.clone()); } }
+            for (error in errors.iterate_references()) { if (error.severity.is_error() && (error.span.within(&item.item.span) || RefusedPart::is_written_in(&error.span, &item.item.span))) { return Option::Some(RefusedPart { error: error.clone(), item: Option::Some(id) }); } }
             for (mut e: i64 = 0; e < item.expressions.length(); e++) {
                 const named: DefId = HostProgram::named_by(ctx, item, e);
                 if (!named.is_valid()) { continue; }

@@ -17,9 +17,9 @@ import compiler::hir::{ HirItemKind, HirOwner, HirProgram, HirTemplateId, HirWri
 import compiler::mir::{ MirProgram };
 import compiler::names::{ DeclName, DefId, DefKey, DefKind, SymbolStr };
 import compiler::ast::{ Visibility };
-import compiler::typeck::{ BodyChecker, CodeValue, CompilationContext, FunctionPiece };
+import compiler::typeck::{ BodyChecker, CodeValue, CompilationContext, FunctionPiece, FunctionVersion };
 import compiler::types::{
-    AssocProjectionType, AsyncFuture, EnumType, FamilyOwner, FieldInfo, MethodInfo, ObjectType, OverloadId, StaticBlockId, StructType,
+    AssocProjectionType, AsyncFuture, EnumType, FamilyOwner, FieldInfo, GenericBinding, MethodInfo, ObjectType, OverloadId, StaticBlockId, StructType,
     TemplateKind, Type, TypeArena, TypeKey, TypeKind, TypeRef, TypeSubstitution,
 };
 import std::alloc::allocator::{ GlobalAllocator };
@@ -110,9 +110,9 @@ type struct Crossing {
         return Result::Err(this.absent(named));
     }
 
-    /// The definition written where `named` is, or else the one declared under
-    /// its path as the same kind of thing.  Of several functions it is the
-    /// one that takes and gives the same types.
+    /// The definition written where `named` is, in the same pass of a `#for`, or
+    /// else the one declared under its path as the same kind of thing.  Of several
+    /// functions it is the one that takes and gives the same types.
     private declared(mut &this, named: DefId) -> Result<DefId, NotCarried> {
         const home: DefId = match (this.definition(this.from.defs.module_of(named))) {
             Result::Ok(found) => { found }
@@ -124,7 +124,7 @@ type struct Crossing {
         mut among: [DefId] = [];
         for (candidate in this.to.defs.of_module(home)) {
             if (this.to.defs.kind_of(candidate) != kind || this.to.defs.path_of(candidate).spelling() != path) { continue; }
-            if (this.to.defs.span_of(candidate).is_at(&written)) { return Result::Ok(candidate); }
+            if (this.to.defs.span_of(candidate).is_same_code(&written)) { return Result::Ok(candidate); }
             among.push(candidate);
         }
         if (among.length() == 1) { return Result::Ok(among[0]); }
@@ -153,41 +153,107 @@ type struct Crossing {
         mut beside: OwnerId = OwnerId { index: 0 };
         for (candidate in this.to.program.written_owners().iter()) {
             const span: SourceSpan = this.to.program.owner(candidate).item.span;
-            if (span.is_at(&written)) { return candidate; }
+            if (span.is_same_code(&written)) { return candidate; }
             if (beside.index == 0 && Str::new(span.file) == Str::new(written.file)) { beside = candidate; }
         }
         return beside;
     }
 
-    /// The template of the other program that is written where `id` is.  It is
-    /// known there, with what it is made in, once the body it is in is checked.
-    template(&this, id: HirTemplateId) -> Result<HirTemplateId, NotCarried> {
-        const written: SourceSpan = this.from.pasting.lowering.template_at(id).code.taken.span;
-        match (this.template_written_at(&written)) {
-            Result::Ok(found) => { return Result::Ok(found); }
-            Result::Err(_)    => { }
-        }
-        for (owner in this.from.program.written_owners().iter()) {
-            const item: SourceSpan = this.from.program.owner(owner).item.span;
-            if (!written.within(&item)) { continue; }
-            match (&this.to.const_table.items) {
-                Option::Some(items) => { items.run(this.item_at(item)); }
-                Option::None        => { }
+    /// The item of the other program that `id` is, or the version of one for the
+    /// same types, which is made there where nothing asked for it.
+    owner(mut &this, id: OwnerId) -> Result<OwnerId, NotCarried> {
+        const version: &FunctionVersion = match (this.from.versions.of(id)) {
+            Option::Some(found) => { found }
+            Option::None        => { return this.written_owner(id); }
+        };
+        const written: OwnerId = this.written_owner(version.written)?;
+        const form: Option<u32> = match (version.form) {
+            Option::Some(taking) => { Option::Some(this.form(taking)?) }
+            Option::None         => { Option::None }
+        };
+        const here: [TypeRef] = Crossing::parameters_of(this.from, version.written, version.form);
+        const there: [TypeRef] = Crossing::parameters_of(this.to, written, form);
+        mut given: TypeSubstitution = TypeSubstitution::empty();
+        for (mut i: i64 = 0; i < version.bindings.params.length(); i++) {
+            match (here.iterate_references().position((each: &TypeRef) -> boolean { return *each == version.bindings.params[i]; })) {
+                Option::Some(at) if (at < there.length()) => { given.add(there[at], this.carried_type(version.bindings.replacements[i])?); }
+                _                                         => { }
             }
         }
-        return match (this.template_written_at(&written)) {
-            Result::Ok(found)       => { Result::Ok(found) }
-            Result::Err(difference) => { Result::Err(NotCarried { name: this.from.source_text(written), difference: difference, declared: written }) }
+        return match (BodyChecker::version(this.to, &this.to.program, written, form, &given, version.asked)) {
+            Option::Some(found) => { Result::Ok(found) }
+            Option::None        => { Result::Err(this.absent(this.from.program.owner(version.written).item.definition)) }
         };
     }
 
-    private template_written_at(&this, written: &SourceSpan) -> Result<HirTemplateId, Difference> {
+    /// As by `owner`, of an item that is as the program writes it: the one that
+    /// declares the same, or for what declares nothing the one written there.
+    private written_owner(mut &this, id: OwnerId) -> Result<OwnerId, NotCarried> {
+        const named: DefId = this.from.program.owner(id).item.definition;
+        if (named.is_valid()) {
+            const counterpart: DefId = this.definition(named)?;
+            return match (this.to.program.owner_of(this.to.defs.table_key(counterpart))) {
+                Option::Some(found) => { Result::Ok(found) }
+                Option::None        => { Result::Err(this.absent(named)) }
+            };
+        }
+        const written: SourceSpan = this.from.program.owner(id).item.span;
+        for (candidate in this.to.program.written_owners().iter()) {
+            if (this.to.program.owner(candidate).item.span.is_same_code(&written)) { return Result::Ok(candidate); }
+        }
+        return Result::Err(NotCarried { name: this.from.source_text(written), difference: Difference::Absent, declared: written });
+    }
+
+    /// The type parameters that may be named in the function `written` of the
+    /// program `ctx`, or in the `form` of it that takes closures, in the same order
+    /// in either program.
+    private static parameters_of(ctx: mut CompilationContext*, written: OwnerId, form: Option<u32>) -> [TypeRef] {
+        mut parameters: [TypeRef] = BodyChecker::written_scope(ctx, &ctx.program, ctx.program.owner(written)).generic_bindings.iterate_references()
+            .map((each: &GenericBinding) -> TypeRef { return each.ty; }).collect();
+        match (form) {
+            Option::Some(taking) => { parameters.append(&ctx.closure_forms.at(taking).parameters); }
+            Option::None         => { }
+        }
+        return parameters;
+    }
+
+    /// The template of the other program that `id` is.  It is known there, with
+    /// what it is made in, once the body it is in is checked.
+    template(mut &this, id: HirTemplateId) -> Result<HirTemplateId, NotCarried> {
+        const written: &HirWrittenTemplate = this.from.pasting.lowering.template_at(id);
+        const span: SourceSpan = written.code.taken.span;
+        const found: Result<HirTemplateId, Difference> = match (this.owner(written.owner)) {
+            Result::Ok(owner) => { this.template_in(owner, &span) }
+            Result::Err(_)    => { Result::Err(Difference::Absent) }
+        };
+        return match (found) {
+            Result::Ok(there)       => { Result::Ok(there) }
+            Result::Err(difference) => { Result::Err(NotCarried { name: this.from.source_text(span), difference: difference, declared: span }) }
+        };
+    }
+
+    /// The template written at `span` in `owner`, one of the other program's.
+    private template_in(&this, owner: OwnerId, span: &SourceSpan) -> Result<HirTemplateId, Difference> {
+        match (this.known_template(owner, span)) {
+            Option::Some(found) => { return Result::Ok(found); }
+            Option::None        => { }
+        }
+        match (&this.to.const_table.items) {
+            Option::Some(items) => { items.run(owner); }
+            Option::None        => { }
+        }
+        return match (this.known_template(owner, span)) {
+            Option::Some(found) => { Result::Ok(found) }
+            Option::None        => { Result::Err(if (this.to.checked_bodies.is_unfinished(owner)) { Difference::Unfinished } else { Difference::Absent }) }
+        };
+    }
+
+    private known_template(&this, owner: OwnerId, span: &SourceSpan) -> Option<HirTemplateId> {
         const templates: &[HirWrittenTemplate] = &this.to.pasting.lowering.templates;
         for (mut i: i64 = 0; i < templates.length(); i++) {
-            if (!templates[i].code.taken.span.is_at(written)) { continue; }
-            return if (templates[i].maker != null) { Result::Ok(HirTemplateId { index: i as u32 }) } else { Result::Err(Difference::Unfinished) };
+            if (templates[i].maker != null && templates[i].owner == owner && templates[i].code.taken.span.is_same_code(span)) { return Option::Some(HirTemplateId { index: i as u32 }); }
         }
-        return Result::Err(Difference::Absent);
+        return Option::None;
     }
 
     // ---- Functions ----
