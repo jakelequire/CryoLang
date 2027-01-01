@@ -1,6 +1,8 @@
-/// The link of a program whose target says itself how it is linked
-/// (`Target.links_by_itself`): Cryo's linker is started alone, and nothing of a
-/// C toolchain, neither a start file nor a library, comes into the program.
+/// The link of a program that no C driver has a part in
+/// (`Target.is_linked_by_cryo`): Cryo's linker is started alone, and nothing of a
+/// C toolchain of this machine's, neither a start file nor a library, comes into
+/// the program.  One for Linux with musl has the C library that comes with Cryo in
+/// it; one whose target says itself how it is linked has none.
 
 namespace compiler::link::own_link;
 
@@ -10,27 +12,33 @@ import std::fmt;
 import std::fs::path::{ Path, PathBuf };
 import std::process::command::{ Command };
 
+import compiler::codegen::{ PhaseArtifacts };
 import compiler::diag::{ Diagnostic, ErrorCode };
 import compiler::link::{ Linker, ToolCommand };
 import compiler::options::{ Processor, System, Target };
-import compiler::project::{ Lld, ProjectConfig };
+import compiler::project::{ Lld, Musl, ProjectConfig };
 import compiler::typeck::{ CompilationContext };
 import compiler::utils::{ Log, LogArea };
 
 type struct OwnLink {
     arguments: [String];
 
-    /// Link `objects` into `executable`, and report it where that fails; whether
-    /// it did not.
-    static run(ctx: mut CompilationContext*, objects: &[string], executable: Path) -> boolean {
+    /// Link the objects of `artifacts` into `executable`, and report it where that
+    /// fails; whether it did not.
+    static run(ctx: mut CompilationContext*, artifacts: mut PhaseArtifacts*, executable: Path) -> boolean {
         const directory: String = Lld::directory(ctx.options.stdlib_root);
         if (directory.is_empty()) {
             ctx.emit_diagnostic(ToolCommand::missing_lld(false));
             return false;
         }
+        const musl: String = OwnLink::musl_directory(ctx);
+        if (musl.is_empty() && OwnLink::takes_musl(ctx)) {
+            ctx.emit_diagnostic(Musl::missing(&ctx.options.target));
+            return false;
+        }
         ProjectConfig::mkdir_p(ctx.project_config.profile_dir().as_path());
         const list: PathBuf = PathBuf::from(f"{executable.as_str()}.rsp".as_str());
-        if (!ToolCommand::write_rsp_file(list.as_path(), objects)) {
+        if (!ToolCommand::write_rsp_file(list.as_path(), &artifacts.object_files)) {
             ctx.emit_error(ErrorCode::E0802_FILE_WRITE_ERROR, f"could not open linker response file for writing: {list.as_str()}");
             return false;
         }
@@ -38,10 +46,33 @@ type struct OwnLink {
         link.take_target(&ctx.options.target);
         link.arguments.push(String::from("-o"));
         link.arguments.push(String::from_str(executable.as_str()));
+        if (!musl.is_empty()) { link.take_files(&Musl::files(musl.as_str(), &Musl::before(&ctx.options.target))); }
         link.arguments.push(f"@{list.as_str()}");
+        for (file in Linker::prebuilt_library_files(ctx, artifacts).iter()) { link.arguments.push(String::from(file)); }
         for (input in Linker::project_libraries(ctx)) { link.arguments.push(f"{input.first}{input.second}"); }
-        for (archive in Linker::runtime_archives(ctx)) { link.arguments.push(String::from_str(archive.as_path().as_str())); }
+        link.take_files(&Linker::runtime_archives(ctx));
+        if (!musl.is_empty()) {
+            link.arguments.push(f"-L{musl}");
+            link.take_files(&Musl::files(musl.as_str(), &Musl::AFTER));
+        }
+        Log::debug(LogArea::Link, f"startup order: {artifacts.startup_order()}");
         return link.start(ctx, Path::from(directory.as_str()).join(Lld::file_name().as_str()).as_path(), list.as_path());
+    }
+
+    /// Whether the program is to have musl in it: one without Cryo's hosted runtime
+    /// starts by itself and asks the system itself.
+    private static takes_musl(ctx: CompilationContext*) -> boolean {
+        return ctx.options.target.has_musl() && !ctx.project_config.no_runtime;
+    }
+
+    /// The directory of the musl the program has in it; "" where it has none, or
+    /// where it is missing.
+    static musl_directory(ctx: CompilationContext*) -> String {
+        return if (OwnLink::takes_musl(ctx)) { Musl::directory(&ctx.options.target, ctx.options.stdlib_root) } else { String::new() };
+    }
+
+    private take_files(mut &this, files: &[PathBuf]) -> void {
+        for (mut i: i64 = 0; i < files.length(); i++) { this.arguments.push(String::from_str(files[i].as_str())); }
     }
 
     /// The arguments that say what `target` does of its link.
@@ -52,6 +83,16 @@ type struct OwnLink {
             for (part in ["-static", "-nostdlib"]) { this.arguments.push(String::from(part)); }
         }
         this.arguments.push(String::from("--gc-sections"));
+        // A panic finds the functions it leaves by this header.  A thread that names
+        // no stack size gets the one the file says, and 128 KiB where it says none;
+        // with the system's C library it has 8 MiB.
+        if (target.has_musl()) { for (part in ["--eh-frame-hdr", "-z", "stack-size=8388608"]) { this.arguments.push(String::from(part)); } }
+        // The program is loaded anywhere and puts its own addresses right, so none
+        // may be in its code, which cannot be written to.  The list of where they
+        // are is written short.
+        if (target.has_musl() && !target.code.fixed_address) {
+            for (part in ["-pie", "--no-dynamic-linker", "-z", "text", "--pack-dyn-relocs=relr"]) { this.arguments.push(String::from(part)); }
+        }
         match (target.link.subsystem) {
             Option::Some(subsystem) => { for (part in ["--subsystem", subsystem.name()]) { this.arguments.push(String::from(part)); } }
             Option::None            => { }
@@ -95,6 +136,11 @@ type struct OwnLink {
     /// nothing defines what a program without a system defines itself.
     private static with_what_is_missing(failure: Diagnostic, printed: Str, target: &Target) -> Diagnostic {
         mut told: Diagnostic = failure;
+        if (target.has_musl()) {
+            return if (OwnLink::takes_a_library_of_another(printed)) {
+                told.help("every library of a program for this target is a static one (`lib<name>.a`) built for musl, and those of a Linux system are built for its own C library: build the library for musl, and name its directory in `[link] search`")
+            } else { told };
+        }
         if (printed.contains("cannot find entry symbol") || (target.link.entry.length() > 0 && OwnLink::lacks(printed, target.link.entry))) {
             told = told.help("nothing here defines the symbol the program starts at: write that function with `![no_mangle]`, or name another in the linker script's ENTRY or with `entry` in the target file");
         }
@@ -118,6 +164,17 @@ type struct OwnLink {
                 "![no_mangle]\nfunction __cryo_alloc(size: u64, align: u64) -> mut u8* { ... }\n\n![no_mangle]\nfunction __cryo_dealloc(pointer: u8*, size: u64, align: u64) -> void { ... }");
         }
         return told;
+    }
+
+    /// Whether `printed`, the linker's words, says that a library was not there, or
+    /// that one calls what only glibc has: its checked functions (`__memcpy_chk`)
+    /// and its newer number readers (`__isoc23_strtol`).
+    private static takes_a_library_of_another(printed: Str) -> boolean {
+        for (line in printed.lines()) {
+            if (line.contains("unable to find library -l") || line.contains("undefined symbol: __isoc23_")) { return true; }
+            if (line.contains("undefined symbol: __") && line.trim().ends_with("_chk")) { return true; }
+        }
+        return false;
     }
 
     /// Whether `printed`, the linker's words, says that nothing defines `symbol`.

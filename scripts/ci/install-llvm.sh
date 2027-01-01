@@ -15,7 +15,8 @@
 # archives scripts/build-static-libclang.sh merges) so a single cache entry
 # serves every job, including the --release-static release build.  The linker,
 # LLD, is not among them: scripts/build-lld.sh builds it from this LLVM's
-# archives, and the cache keeps the program it built.
+# archives, and the cache keeps the program it built, with the musl that
+# scripts/build-musl.sh builds.
 #
 # The version comes from scripts/llvm-version.env (single source of truth).
 
@@ -131,6 +132,14 @@ if [ ! -f "$CACHED_LLD" ]; then
 fi
 mkdir -p "${ROOT}/lib/lld"
 cp "$CACHED_LLD" "${ROOT}/lib/lld/ld.lld"
+
+# A program for Linux with musl holds the C library of the checkout's lib/musl.
+CACHED_MUSL="${CACHE_DIR}/musl"
+if [ ! -f "${CACHED_MUSL}/x86_64/libc.a" ]; then
+    "${ROOT}/scripts/build-musl.sh" --output="${CACHED_MUSL}/x86_64"
+fi
+mkdir -p "${ROOT}/lib/musl"
+cp -r "${CACHED_MUSL}/x86_64" "${ROOT}/lib/musl/"
 
 echo "[install-llvm] $("clang-${LLVM_MAJOR}" --version | head -1)"
 echo "[install-llvm] llvm-config: $("llvm-config-${LLVM_MAJOR}" --version)"

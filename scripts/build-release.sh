@@ -14,7 +14,8 @@
 # Each archive holds three programs side by side in bin/: `cryo`, the tool a
 # user runs (tools/CryoTool), `cryoc`, the compiler it runs, and `cryolsp`,
 # the language server.  Beside them, lib/lld/ holds LLD, the linker the
-# compiler links every program with.
+# compiler links every program with, and lib/musl/ the C library of a program
+# for Linux with musl (scripts/build-musl.sh), the same in both archives.
 #
 # LINUX: builds the compiler and the language server with `--release-static`:
 # they hold libLLVM, libclang and the C++ runtime, so neither has a
@@ -34,12 +35,13 @@
 #            scripts/build-static-libclang.sh merges), the archives of the
 #            system libraries LLVM uses (libzstd-dev, zlib1g-dev,
 #            libxml2-dev), libssl-dev for the tool, a C toolchain with static libstdc++ (gcc, g++),
-#            curl, make, tar, and dpkg: the notices of the archives the static
+#            curl, make, patch, tar, and dpkg: the notices of the archives the static
 #            link takes are their packages' copyright files.
 #   windows: x86_64-w64-mingw32-gcc + binutils, the fetched .toolchains (run
 #            scripts/fetch-windows-llvm.sh first; llvm-mingw's clang.exe
 #            drives the smoke link under wine and its llvm-ar.exe bundles
-#            the stdlib archive), wine, zip.
+#            the stdlib archive), wine, zip, and for musl clang-20, llvm-20,
+#            make, patch and curl.
 #
 # WINDOWS is NOT static (no official static windows-gnu libLLVM): the zip
 # ships cryoc.exe next to LLVM-C.dll and libclang.dll, and cryo.exe next to
@@ -118,6 +120,8 @@ stage_common() {
     ( cd "${ROOT}/stdlib" && tar --exclude='.bin' -cf - . ) | ( cd "${stage}/stdlib" && tar -xf - )
     [ -f "${ROOT}/LICENSE" ] && cp "${ROOT}/LICENSE" "${stage}/LICENSE" || true
     stage_third_party_licenses "$stage"
+    # Built anew from its sources, whatever this checkout's lib/musl holds.
+    "${ROOT}/scripts/build-musl.sh" --output="${stage}/lib/musl/x86_64"
     echo "$VER" > "${stage}/VERSION"
 }
 
@@ -331,6 +335,9 @@ stage_third_party_licenses() {
     # The standard library's tables of letters are written from the Unicode
     # Character Database, whose license asks to go with copies of its data.
     cp "${ROOT}/UNICODE-LICENSE.txt" "${stage}/THIRD_PARTY_LICENSES/UNICODE-LICENSE.txt"
+    # musl, whose license asks to go with every copy; the unwinder and the
+    # helper functions beside it are LLVM's.
+    cp "${ROOT}/MUSL-LICENSE.txt" "${stage}/THIRD_PARTY_LICENSES/MUSL-LICENSE.txt"
 }
 
 # The oldest glibc the shipped Linux programs run on: the one the oldest

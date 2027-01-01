@@ -27,7 +27,7 @@
 #     install` builds them and runs this; run it again after a change.
 #
 # The compiler finds its stdlib, runtime and linker beside itself
-# (<bindir>/../stdlib, <bindir>/../runtime, <bindir>/../lib/lld); no environment variable is set.
+# (<bindir>/../stdlib, <bindir>/../runtime, <bindir>/../lib/lld, <bindir>/../lib/musl); no environment variable is set.
 # `cryo version --verbose` names the binary that runs and the stdlib it uses.
 #
 # Usage: install.sh [options]
@@ -291,7 +291,7 @@ prod_install() {
 
     # Refuse to install a tarball that doesn't contain what we expect.
     local required
-    for required in bin/cryo bin/cryoc bin/cryolsp lib/lld/ld.lld stdlib/lib.cryo stdlib/.bin/shipped runtime/lib.cryo \
+    for required in bin/cryo bin/cryoc bin/cryolsp lib/lld/ld.lld lib/musl/x86_64/libc.a stdlib/lib.cryo stdlib/.bin/shipped runtime/lib.cryo \
                     runtime/.bin/shipped install-dependencies.sh VERSION; do
         [ -e "${tmp}/stage/${required}" ] \
             || die "archive is missing ${required} - corrupted or unexpected layout, refusing to install."

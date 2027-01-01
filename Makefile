@@ -131,6 +131,9 @@ LLD          := $(ROOT)/lib/lld/ld.lld.exe
 else
 LLD          := $(ROOT)/lib/lld/ld.lld
 endif
+# The C library of a program for Linux with musl, in lib/musl of the same tree.
+# No compiler needs it; the tests that build such a program do.
+MUSL         := $(ROOT)/lib/musl/x86_64/libc.a
 MINGW_GCC    := x86_64-w64-mingw32-gcc
 MINGW_STRIP  := x86_64-w64-mingw32-strip
 # The link driver for the cross build of both programs: clang over the
@@ -589,6 +592,16 @@ $(LLD):
 	@scripts/build-lld.sh
 endif
 
+# musl is the same from every host.  Its script needs a shell, which make on
+# Windows does not start recipes with.
+ifeq ($(HOST_OS),windows)
+$(MUSL):
+	@echo ERROR: $(MUSL) is missing; run scripts/build-musl.sh in Git Bash& exit /b 1
+else
+$(MUSL):
+	@scripts/build-musl.sh
+endif
+
 # The pin builds the tool, as it builds the compiler, and the tool is then
 # placed beside the compiler it runs.  The order-only prerequisite makes the
 # directory, and a tool there always has a compiler to run.  The fetch puts the
@@ -974,7 +987,7 @@ ifeq ($(HOST_OS),windows)
 # target, so the compiler is rebuilt only when an input is newer, matching the
 # Linux semantics.
 STAGE2_EXE_WIN := $(subst /,\,$(STAGE2_EXE))
-test: $(STAGE2_EXE) $(TOOL_EXE) $(TEST_HELPERS_A)
+test: $(STAGE2_EXE) $(TOOL_EXE) $(TEST_HELPERS_A) | $(MUSL)
 	@cd tests && "$(STAGE2_EXE_WIN)" test $(ARGS)
 
 test-list: $(STAGE2_EXE) $(TEST_HELPERS_A)
@@ -983,10 +996,10 @@ test-list: $(STAGE2_EXE) $(TEST_HELPERS_A)
 roster-check: $(STAGE2_EXE) $(TEST_HELPERS_A) $(CRYOGATE)
 	@$(CRYOGATE_COMMAND) roster --cryo "$(STAGE2_FILE)" $(ARGS)
 
-test-census: $(STAGE2_EXE) $(TOOL_EXE) $(TEST_HELPERS_A) $(CRYOGATE)
+test-census: $(STAGE2_EXE) $(TOOL_EXE) $(TEST_HELPERS_A) $(CRYOGATE) | $(MUSL)
 	@$(CRYOGATE_HEAVY) $(CRYOGATE_COMMAND) census --cryo "$(STAGE2_FILE)" -- $(ARGS)
 else
-test: $(STAGE2) $(TOOL) $(TEST_HELPERS_A) $(TEST_CPP_HELPERS_A) $(TEST_STARTUP_HELPERS_A)
+test: $(STAGE2) $(TOOL) $(TEST_HELPERS_A) $(TEST_CPP_HELPERS_A) $(TEST_STARTUP_HELPERS_A) | $(MUSL)
 	@cd tests && "$(STAGE2)" test $(ARGS)
 
 test-list: $(STAGE2) $(TEST_HELPERS_A) $(TEST_CPP_HELPERS_A) $(TEST_STARTUP_HELPERS_A)
@@ -1006,7 +1019,7 @@ roster-check: $(STAGE2) $(TEST_HELPERS_A) $(TEST_CPP_HELPERS_A) $(TEST_STARTUP_H
 # ran against the roster golden.  Use it wherever the run is being taken as
 # evidence; `make test` stays for the working loop, where a pattern filter is
 # the point.  ARGS are passed to `cryo test`.  `cryogate census`.
-test-census: $(STAGE2) $(TOOL) $(TEST_HELPERS_A) $(TEST_CPP_HELPERS_A) $(TEST_STARTUP_HELPERS_A) $(CRYOGATE)
+test-census: $(STAGE2) $(TOOL) $(TEST_HELPERS_A) $(TEST_CPP_HELPERS_A) $(TEST_STARTUP_HELPERS_A) $(CRYOGATE) | $(MUSL)
 	@$(CRYOGATE_HEAVY) $(CRYOGATE_COMMAND) census --cryo "$(STAGE2_FILE)" -- $(ARGS)
 endif
 

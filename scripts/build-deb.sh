@@ -44,8 +44,8 @@ work="$(mktemp -d)"
 trap 'rm -rf "$work"' EXIT
 mkdir -p "${work}/tree"
 tar -xzf "$TARBALL" -C "${work}/tree" --strip-components=1
-for required in bin/cryo bin/cryoc bin/cryolsp lib/lld/ld.lld stdlib/.bin/shipped runtime/.bin/shipped VERSION LICENSE \
-                THIRD_PARTY_LICENSES/LLVM-LICENSE.txt THIRD_PARTY_LICENSES/UNICODE-LICENSE.txt; do
+for required in bin/cryo bin/cryoc bin/cryolsp lib/lld/ld.lld lib/musl/x86_64/libc.a stdlib/.bin/shipped runtime/.bin/shipped VERSION LICENSE \
+                THIRD_PARTY_LICENSES/LLVM-LICENSE.txt THIRD_PARTY_LICENSES/UNICODE-LICENSE.txt THIRD_PARTY_LICENSES/MUSL-LICENSE.txt; do
     [ -e "${work}/tree/${required}" ] || { echo "error: the tarball holds no ${required}" >&2; exit 1; }
 done
 
@@ -98,6 +98,18 @@ llvm_license="${third_party}/LLVM-LICENSE.txt"
     echo "Comment: cryo links zstd, whose license is"
     echo " /usr/share/doc/cryo/THIRD_PARTY_LICENSES/ZSTD-LICENSE.txt."
     echo
+    echo "Files: usr/lib/cryo/lib/musl/*"
+    echo "Copyright: 2005-2020 Rich Felker, et al."
+    echo "License: Expat"
+    echo "Comment: musl, the C library of a program for Linux with musl.  Its whole"
+    echo " license, with the notices of the code it holds, is"
+    echo " /usr/share/doc/cryo/THIRD_PARTY_LICENSES/MUSL-LICENSE.txt."
+    echo
+    echo "Files: usr/lib/cryo/lib/musl/x86_64/libunwind.a"
+    echo " usr/lib/cryo/lib/musl/x86_64/libbuiltins.a"
+    echo "Copyright: 2003-2025 LLVM Project contributors"
+    echo "License: Apache-2.0 with LLVM exception"
+    echo
     echo "Files: usr/lib/cryo/stdlib/core/unicode_tables.cryo"
     echo "Copyright: 1991-2026 Unicode, Inc."
     echo "License: Unicode-3.0"
@@ -106,6 +118,11 @@ llvm_license="${third_party}/LLVM-LICENSE.txt"
     echo "License: Unicode-3.0"
     # The whole text, each line indented one space, a blank line written ` .`.
     awk '/^[[:space:]]*$/ {print " ."; next} {print " " $0}' "${third_party}/UNICODE-LICENSE.txt"
+    echo
+    echo "License: Expat"
+    # The license itself, which a line of dashes ends in musl's file.
+    sed -n '/^Copyright/,$p' "${third_party}/MUSL-LICENSE.txt" | sed '/^---/,$d' \
+        | awk '/^[[:space:]]*$/ {print " ."; next} {print " " $0}'
     echo
     echo "License: Apache-2.0"
     echo " On Debian systems the full text of the Apache License, Version 2.0 is"

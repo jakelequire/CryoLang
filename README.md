@@ -326,7 +326,9 @@ rebuilding the compiler also needs `llvm-20-dev`, and a release build
 the first time downloads the two packages it uses. `make` and a C toolchain are
 needed in every case. The first build also makes the linker, `lib/lld/ld.lld`,
 from LLD's sources, which it downloads; that takes `curl`, a C++ compiler and
-`libzstd-dev` and `zlib1g-dev`. On Windows,
+`libzstd-dev` and `zlib1g-dev`. `make test` also makes musl, the C library of
+the programs it builds for `x86_64-unknown-linux-musl`; on Windows run
+`scripts/build-musl.sh` once in Git Bash for it. On Windows,
 the pinned compiler `bin/cryoc.exe` needs `LLVM-C.dll` and `libclang.dll`
 beside it, and the pinned tool `bin/cryo.exe` OpenSSL's two DLLs, which
 `scripts/fetch-windows-llvm.sh` downloads, with LLD, and `make pin` places

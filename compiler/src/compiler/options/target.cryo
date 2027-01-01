@@ -62,10 +62,13 @@ implement enum System {
     }
 }
 
-/// Whose C library and linker a Windows program is made for.
+/// Whose C library a program is made for, and on Windows whose linker.
 type enum Environment with [Eq] {
     Gnu;
     Msvc;
+    /// The one that comes with Cryo and is put into the program, which then needs
+    /// no other file to run.
+    Musl;
     Other;
 }
 
@@ -161,7 +164,8 @@ type struct TargetCode {
     /// processor's own.
     features:   string;
     /// Whether the code runs only where it was linked for, as a program that
-    /// nothing loads does.
+    /// nothing loads does.  Other code runs wherever it is loaded, and a system
+    /// that chooses a new place for each run makes an attack on it harder.
     fixed_address: boolean;
 }
 
@@ -238,19 +242,25 @@ type struct Target {
     link:        TargetLink;
 
     /// The triples of the targets a target file can be based on.
-    static built_in() -> [string] { return ["x86_64-pc-windows-gnu", "x86_64-unknown-linux-gnu", "aarch64-unknown-linux-gnu", "x86_64-unknown-none-elf", "aarch64-unknown-none-elf"]; }
+    static built_in() -> [string] {
+        return [
+            "x86_64-pc-windows-gnu", "x86_64-unknown-linux-gnu", "x86_64-unknown-linux-musl", "aarch64-unknown-linux-gnu",
+            "x86_64-unknown-none-elf", "aarch64-unknown-none-elf",
+        ];
+    }
 
     static of(triple: string) -> Target {
         const text: Str = Str::new(triple);
         const system: System = Target::system_in(text);
         const processor: Option<Processor> = Target::processor_in(text);
+        const environment: Environment = Target::environment_in(text);
         return Target {
             name:        triple,
             file:        "",
             triple:      triple,
             processor:   processor,
             system:      system,
-            environment: if (text.contains("msvc")) { Environment::Msvc } else { if (text.contains("gnu")) { Environment::Gnu } else { Environment::Other } },
+            environment: environment,
             code:        Target::code_for(processor, system),
             link:        TargetLink { script: "", entry: "", subsystem: Option::None },
         };
@@ -270,6 +280,13 @@ type struct Target {
             features:      if (has_system) { "" } else { if (is_arm) { "+strict-align" } else { "-mmx,-sse,-x87,+soft-float" } },
             fixed_address: !has_system,
         };
+    }
+
+    /// Whose C library `triple` names.
+    private static environment_in(triple: Str) -> Environment {
+        if (triple.contains("msvc")) { return Environment::Msvc; }
+        if (triple.contains("musl")) { return Environment::Musl; }
+        return if (triple.contains("gnu")) { Environment::Gnu } else { Environment::Other };
     }
 
     /// The processor `triple` names.  Apple's triples have a name of their own for
@@ -329,16 +346,28 @@ type struct Target {
         };
     }
 
-    /// Whether the target says itself how its programs are linked.  Cryo's linker
-    /// then links them alone, with nothing of a C toolchain, and a program starts
-    /// where the target says and needs no `main`.
+    /// Whether a program has musl in it, the C library that comes with Cryo.  It
+    /// comes for x86-64.
+    has_musl(&this) -> boolean {
+        return this.system == System::Linux && this.environment == Environment::Musl
+            && this.processor == Option::Some(Processor::X86_64) && !this.links_by_itself();
+    }
+
+    /// Whether Cryo's linker links the target's programs alone, with nothing of a
+    /// C toolchain of this machine's.
+    is_linked_by_cryo(&this) -> boolean { return this.links_by_itself() || this.has_musl(); }
+
+    /// Whether the target says itself how its programs are linked.  A program then
+    /// starts where the target says and needs no `main`, and has no C library.
     links_by_itself(&this) -> boolean {
         return this.link.script.length() > 0 || this.link.entry.length() > 0 || this.link.subsystem.is_some();
     }
 
     /// Whether each function is given a section of its own, by which the
     /// linker leaves out what nothing reaches.
-    separates_functions(&this) -> boolean { return this.is_windows() || this.system == System::None || this.links_by_itself(); }
+    separates_functions(&this) -> boolean {
+        return this.is_windows() || this.system == System::None || this.links_by_itself() || this.has_musl();
+    }
 
     /// What `--target=` takes to name this target, in whatever directory.
     argument(&this) -> string { return if (this.file.length() > 0) { this.file } else { this.triple }; }
@@ -351,7 +380,7 @@ type struct Target {
             Option::Some(written) => { written.name() }
             Option::None          => { "" }
         };
-        return f"{this.name} {this.triple} red_zone={this.code.red_zone} code_model={this.code.code_model.name()} features={this.code.features} script={this.link.script} entry={this.link.entry} subsystem={subsystem}";
+        return f"{this.name} {this.triple} red_zone={this.code.red_zone} fixed_address={this.code.fixed_address} code_model={this.code.code_model.name()} features={this.code.features} script={this.link.script} entry={this.link.entry} subsystem={subsystem}";
     }
 
     /// Whether a declaration behind `gate` is part of a program for this target.
@@ -377,13 +406,15 @@ type struct Target {
 
     /// The processor and the system, `x86_64-linux`, `x86_64-windows`: equal for
     /// every spelling of one target, since each host's LLVM has its own for the
-    /// same machine.  Windows with Microsoft's C library is a target of its own,
-    /// for which no C compiler here builds; it and one of any other system answer
-    /// the triple.
+    /// same machine.  Linux with musl is apart from Linux with the system's C
+    /// library, since the C code of one does not fit the other.  Windows with
+    /// Microsoft's C library is a target of its own, for which no C compiler here
+    /// builds; it and one of any other system answer the triple.
     system_name(&this) -> String {
         const processor: Str = Target::processor_text(Str::new(this.triple));
         return match (this.system) {
             System::Windows if (this.environment != Environment::Msvc) => { f"{processor}-windows" }
+            System::Linux if (this.environment == Environment::Musl) => { f"{processor}-linux-musl" }
             System::Linux => { f"{processor}-linux" }
             _             => { String::from_string(this.triple) }
         };

@@ -20,6 +20,7 @@ Every gate is a `cryogate` subcommand (`tools/CryoGate`); none is a script.
 | `user-setup.ps1` | Shipped at the root of every Windows install, and run as the installing user: adds the install's `bin` to the User PATH, and on removal takes it out and deletes the archives the install built in the user's cache | `install.ps1`, the MSI |
 | `build-static-libclang.sh` | Builds libclang's C API, with the clang libraries it needs, as one archive under `.toolchains/libclang-static/` for the static Linux compiler (`[link.release-static]`) | `build-release.sh linux` |
 | `build-lld.sh` | Builds LLD, the linker the compiler links every program with, from its sources against the installed LLVM's archives, as one Linux program in `lib/lld/` (`lld-without-manifests.cpp` stands in for the part of LLVM that needs libxml2) | `make cryo` on Linux, `build-release.sh linux`, `ci/install-llvm.sh`, the WSL copy `cryogate selfhost` makes |
+| `build-musl.sh` | Builds musl, the C library of a program for `x86_64-unknown-linux-musl`, into `lib/musl/x86_64/`, with LLVM's unwinder and helper functions, from their sources (`musl-patches/` holds the security fixes musl's release page names); the same on Linux and in Git Bash | `build-release.sh`, `make test` (Linux), `ci/install-llvm.sh`, the Windows toolchain action |
 | `install-dependencies.sh` | Shipped at the root of every Linux install: builds and runs a hello-world with the installed compiler, and when OpenSSL 3 is missing or the compiler refuses it with E0705 (no C toolchain) offers to install OpenSSL, gcc and the C library headers with the package manager | `install.sh`, the user |
 | `install-dependencies.ps1` | Shipped at the root of every Windows install: the same check, with the PATH a new terminal gets, offering llvm-mingw for the current user through winget (`-Yes` installs without asking, `-No` only reports, `-Log` writes the report to a file) | `install.ps1`, the MSI's wizard, the user |
 
@@ -27,8 +28,8 @@ Every gate is a `cryogate` subcommand (`tools/CryoGate`); none is a script.
 
 | script | what it does | called by |
 |---|---|---|
-| `llvm-version.env` | The one place the LLVM version is pinned, and the OpenSSL a Windows release ships; CI cache keys hash it | CI, release, `ci/install-llvm.sh`, `build-lld.sh`, `fetch-windows-llvm.sh` |
-| `ci/install-llvm.sh` | Installs and caches LLVM, and the LLD built from it, on the CI runner | CI, release |
+| `llvm-version.env` | The one place the LLVM version is pinned, and the OpenSSL a Windows release ships; CI cache keys hash it | CI, release, `ci/install-llvm.sh`, `build-lld.sh`, `build-musl.sh`, `fetch-windows-llvm.sh` |
+| `ci/install-llvm.sh` | Installs and caches LLVM, and the LLD and the musl built with it, on the CI runner | CI, release |
 | `fetch-windows-llvm.sh` | Downloads the Windows LLVM-C and libclang import libraries and DLLs into `.toolchains/llvm-win`, with LLD, which it places in `lib/lld/` too, and OpenSSL's into `.toolchains/openssl-win` | CI, release, by hand before `make pin` |
 
 ## By hand
