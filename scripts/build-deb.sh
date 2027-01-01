@@ -2,8 +2,10 @@
 #
 # build-deb - package a Linux release tarball as a Debian package.
 #
-#   scripts/build-deb.sh dist/cryo-<ver>-linux-x86_64.tar.gz [--revision N]
-#       -> dist/cryo_<debian-version>_amd64.deb
+#   scripts/build-deb.sh dist/cryo-<ver>-linux-<processor>.tar.gz [--revision N]
+#       -> dist/cryo_<debian-version>_<architecture>.deb
+#
+# The architecture, amd64 or arm64, is that of the tarball's programs.
 #
 # The package installs the release tree as /usr/lib/cryo, its licenses moved
 # to /usr/share/doc/cryo where Debian keeps them (the copyright file names
@@ -32,7 +34,7 @@ while [ $# -gt 0 ]; do
     case "$1" in
         --revision) REVISION="$2"; shift 2 ;;
         --revision=*) REVISION="${1#--revision=}"; shift ;;
-        -h|--help) sed -n '3,19p' "$0" | sed 's/^# \{0,1\}//'; exit 0 ;;
+        -h|--help) sed -n '3,21p' "$0" | sed 's/^# \{0,1\}//'; exit 0 ;;
         -*) echo "build-deb.sh: unknown argument $1" >&2; exit 2 ;;
         *) TARBALL="$1"; shift ;;
     esac
@@ -48,6 +50,13 @@ for required in bin/cryo bin/cryoc bin/cryolsp lib/lld/ld.lld lib/musl/x86_64/li
                 THIRD_PARTY_LICENSES/LLVM-LICENSE.txt THIRD_PARTY_LICENSES/UNICODE-LICENSE.txt THIRD_PARTY_LICENSES/MUSL-LICENSE.txt; do
     [ -e "${work}/tree/${required}" ] || { echo "error: the tarball holds no ${required}" >&2; exit 1; }
 done
+
+machine="$(readelf -h "${work}/tree/bin/cryoc" | sed -n 's/^ *Machine: *//p')"
+case "$machine" in
+    *X86-64) ARCHITECTURE=amd64 ;;
+    AArch64) ARCHITECTURE=arm64 ;;
+    *) echo "error: no package is made for the processor of the tarball's cryoc: ${machine}" >&2; exit 1 ;;
+esac
 
 RELEASE="$(cat "${work}/tree/VERSION")"
 VERSION="$(printf '%s' "$RELEASE" | sed 's/-/~/')-${REVISION}"
@@ -172,7 +181,7 @@ installed_kb="$(du -sk --exclude=DEBIAN "$package" | cut -f1)"
 cat > "${package}/DEBIAN/control" <<EOF
 Package: cryo
 Version: ${VERSION}
-Architecture: amd64
+Architecture: ${ARCHITECTURE}
 Maintainer: ${MAINTAINER}
 Installed-Size: ${installed_kb}
 Depends: ${DEPENDS}
@@ -188,7 +197,7 @@ EOF
 chmod -R u=rwX,go=rX "$package"
 chmod 0755 "${package}/usr/lib/cryo/bin/cryo" "${package}/usr/lib/cryo/bin/cryoc" "${package}/usr/lib/cryo/bin/cryolsp" "${package}/usr/lib/cryo/lib/lld/ld.lld" "${package}/usr/lib/cryo/install-dependencies.sh"
 mkdir -p "$DIST"
-deb="${DIST}/cryo_${VERSION}_amd64${SUFFIX}.deb"
+deb="${DIST}/cryo_${VERSION}_${ARCHITECTURE}${SUFFIX}.deb"
 dpkg-deb --root-owner-group -Zxz --build "$package" "$deb"
 ( cd "$DIST" && sha256sum "$(basename "$deb")" > "$(basename "$deb").sha256" )
 echo "[build-deb] wrote ${deb#$ROOT/}"

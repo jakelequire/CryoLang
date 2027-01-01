@@ -6,10 +6,10 @@
 #
 #   PRODUCTION (default) - the one-liner target:
 #       curl -fsSL https://cryolang.org/install.sh | bash
-#     Downloads the Linux x86_64 release tarball from GitHub Releases (or
-#     takes a local one with --archive), verifies its sha256, installs it
-#     into ~/.cryo, and adds ~/.cryo/bin to PATH via your shell rc.  An
-#     existing install is replaced whole.  The shipped programs hold
+#     Downloads the release tarball for this processor, x86-64 or ARM64,
+#     from GitHub Releases (or takes a local one with --archive), verifies its
+#     sha256, installs it into ~/.cryo, and adds ~/.cryo/bin to PATH via your
+#     shell rc.  An existing install is replaced whole.  The shipped programs hold
 #     LLVM and load the system's C library, glibc 2.34 or newer, and `cryo`
 #     its OpenSSL 3.  No repo checkout required.
 #
@@ -142,11 +142,12 @@ prod_detect_target() {
     case "$(uname -s)" in
         Linux) os="linux" ;;
         Darwin) die "macOS is not supported by the v1 installer yet (no prebuilt artifact). Build from source: clone the repo and run './install.sh --dev'." ;;
-        *) die "unsupported OS '$(uname -s)'. v1 ships Linux x86_64 and Windows x86_64 (use install.ps1 on Windows)." ;;
+        *) die "unsupported OS '$(uname -s)'. Cryo runs on Linux, and on Windows, where install.ps1 installs it." ;;
     esac
     case "$(uname -m)" in
         x86_64|amd64) arch="x86_64" ;;
-        *) die "unsupported architecture '$(uname -m)'. v1 ships x86_64 only." ;;
+        aarch64|arm64) arch="aarch64" ;;
+        *) die "unsupported processor '$(uname -m)'. Cryo runs on x86-64 and ARM64." ;;
     esac
     echo "${os}-${arch}"
 }
@@ -307,7 +308,7 @@ prod_install() {
     # The compiler needs only the C library of this system; `cryo` needs its
     # OpenSSL too, which install-dependencies.sh sees to.
     "${incoming}/tree/bin/cryoc" --version >/dev/null 2>&1 \
-        || die "the new cryoc does not start on this machine, so ${INSTALL_ROOT} is unchanged. It needs an x86-64 Linux with glibc 2.34 or newer."
+        || die "the new cryoc does not start on this machine, so ${INSTALL_ROOT} is unchanged. It needs glibc 2.34 or newer, and the archive for this processor ($(uname -m))."
     prod_restore
     rm -rf "${INSTALL_ROOT}.old"
     if [ -e "$INSTALL_ROOT" ]; then

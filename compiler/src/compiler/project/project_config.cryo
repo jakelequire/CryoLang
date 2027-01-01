@@ -274,6 +274,32 @@ type struct VendorPin {
     }
 }
 
+/// One `[link.<processor>-<system>]` section, as `[link.aarch64-linux]`: what
+/// is linked for that target alone, after what its system's section names.  An
+/// archive of C code is for one processor, so a library that brings one for
+/// each names each in a section of its own.
+type struct LinkSection with [Clone] {
+    /// The target, as `Target::system_name` has it.
+    target: String;
+    system: [string];
+    search: [string];
+    static_archives: [string];
+
+    static empty(target: String) -> LinkSection {
+        return LinkSection { target: target, system: [], search: [], static_archives: [] };
+    }
+
+    /// The targets a section can name.
+    static targets() -> [string] { return ["x86_64-linux", "x86_64-linux-musl", "x86_64-windows", "aarch64-linux", "aarch64-linux-musl"]; }
+
+    static names_a_target(text: Str) -> boolean {
+        for (name in LinkSection::targets()) {
+            if (text == name) { return true; }
+        }
+        return false;
+    }
+}
+
 /// The C source a package bundles for one of its native libraries, the
 /// `[native.<name>.bundled]` section: what is compiled when the system has
 /// no copy of the library, or the program asks for this one.
@@ -607,6 +633,8 @@ type struct ProjectConfig {
     link_system_release_static: [string];
     link_search_release_static: [string];
     link_static_release_static: [string];
+    /// The `[link.<processor>-<system>]` sections, one for each target named.
+    link_targets: [LinkSection];
     source_paths: [string];   // extra source roots resolved relative to
                                // project_root, e.g. ["../../compiler/src",
                                // "../../stdlib"] for tools that depend on
@@ -704,6 +732,7 @@ type struct ProjectConfig {
             link_system_release_static: [],
             link_search_release_static: [],
             link_static_release_static: [],
+            link_targets:         [],
             source_paths: [],
             lib:          LibTarget::empty(),
             bins:         [],
@@ -881,6 +910,9 @@ type struct ProjectConfig {
         // Index into config.profile_tables for the current `[profile.<name>]`
         // section, or -1 when not inside one.
         mut current_profile_idx: i64 = -1;
+        // Index into config.link_targets for the current
+        // `[link.<processor>-<system>]` section, or -1 when not inside one.
+        mut current_link_idx: i64 = -1;
         // Index into config.natives for the current `[native.<name>]` or
         // `[native.<name>.bundled]` section, or -1 when not inside one.
         mut current_native_idx: i64 = -1;
@@ -916,6 +948,7 @@ type struct ProjectConfig {
                     current_section = String::from_str(Str::new(trimmed).byte_substring(2, t_len - 2)).into_raw();
                     current_vendor_idx = -1;
                     current_native_idx = -1;
+                    current_link_idx = -1;
                     if (current_section.eq("bin")) {
                         config.bins.push(BinTarget::empty());
                         current_bin_idx = config.bins.length() as i64 - 1;
@@ -938,6 +971,19 @@ type struct ProjectConfig {
                     current_vendor_idx = -1;
                     current_profile_idx = -1;
                     current_native_idx = -1;
+                    current_link_idx = -1;
+                    match (current_section) {
+                        "link.unix" | "link.windows" | "link.release-static" => { }
+                        _ => {
+                            match (Str::new(current_section).strip_prefix("link.")) {
+                                Option::Some(target) => {
+                                    current_link_idx = config.link_section(target);
+                                    if (!LinkSection::names_a_target(target)) { ProjectConfig::report_unknown_link_section(target); }
+                                }
+                                Option::None => { }
+                            }
+                        }
+                    }
                     match (Str::new(current_section).strip_prefix("native.")) {
                         Option::Some(rest) => {
                             const name: Str = rest.strip_suffix(".bundled").unwrap_or(rest);
@@ -986,6 +1032,16 @@ type struct ProjectConfig {
             if (current_vendor_idx >= 0) {
                 match (key) {
                     "triple" => { config.vendor_pins[current_vendor_idx].triple = val; }
+                    _ => { ProjectConfig::report_unknown_key(current_section, key); }
+                }
+                continue;
+            }
+            if (current_link_idx >= 0) {
+                const section: mut &LinkSection = &config.link_targets[current_link_idx];
+                match (key) {
+                    "system" => { section.system = ProjectConfig::parse_string_array(raw_val); }
+                    "search" => { section.search = ProjectConfig::parse_string_array(raw_val); }
+                    "static" => { section.static_archives = ProjectConfig::parse_string_array(raw_val); }
                     _ => { ProjectConfig::report_unknown_key(current_section, key); }
                 }
                 continue;
@@ -1365,6 +1421,31 @@ type struct ProjectConfig {
         ProjectConfig::append_links(&this.link_system_release_static, &dependency.link_system_release_static, root, false);
         ProjectConfig::append_links(&this.link_search_release_static, &dependency.link_search_release_static, root, true);
         ProjectConfig::append_links(&this.link_static_release_static, &dependency.link_static_release_static, root, true);
+        for (section in dependency.link_targets.iterate_references()) {
+            const at: i64 = this.link_section(section.target.as_str());
+            ProjectConfig::append_links(&this.link_targets[at].system, &section.system, root, false);
+            ProjectConfig::append_links(&this.link_targets[at].search, &section.search, root, true);
+            ProjectConfig::append_links(&this.link_targets[at].static_archives, &section.static_archives, root, true);
+        }
+    }
+
+    /// Where the `[link]` section of the target called `target` is in
+    /// `link_targets`, which has one from now on.
+    private link_section(mut &this, target: Str) -> i64 {
+        for (mut i: i64 = 0; i < this.link_targets.length(); i++) {
+            if (this.link_targets[i].target.as_str() == target) { return i; }
+        }
+        this.link_targets.push(LinkSection::empty(String::from_str(target)));
+        return this.link_targets.length() - 1;
+    }
+
+    /// What is linked for `target` alone.
+    links_for(&this, target: &Target) -> LinkSection {
+        const name: String = target.system_name();
+        for (section in this.link_targets.iterate_references()) {
+            if (section.target == name) { return section.clone(); }
+        }
+        return LinkSection::empty(name);
     }
 
     /// Append each of `values` to `into`; when `paths`, each is a path, and
@@ -1652,6 +1733,10 @@ type struct ProjectConfig {
     /// silently ignoring them.  The build still proceeds.
     static report_unknown_key(section: string, key: string) -> void {
         fmt::eprintln(f"warning: [{section}] ignores unknown key '{key}'");
+    }
+
+    static report_unknown_link_section(target: Str) -> void {
+        fmt::eprintln(f"warning: [link.{target}] is not read for any target; a [link] section is for `unix`, `windows`, `release-static` or one of {LinkSection::targets().join(", ")}");
     }
 
     /// Parse a `[dependencies]` value, a quoted version requirement or an
@@ -2002,6 +2087,7 @@ implement trait Clone for struct ProjectConfig {
             link_system_release_static: link_system_release_static_c,
             link_search_release_static: link_search_release_static_c,
             link_static_release_static: link_static_release_static_c,
+            link_targets:         this.link_targets.clone(),
             source_paths:  source_paths_c,
             lib:           this.lib,
             bins:          bins_c,

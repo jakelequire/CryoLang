@@ -10657,6 +10657,21 @@ static = ["helpers/libhelpers-windows.a"]
 system = ["ws2_32"]                  # winsock, windows targets only
 ```
 
+A section named by a processor and a system is read for that target alone, after the two above. An archive of C code is for one processor, so a library that brings one for each says which is which:
+
+```ini
+[link.unix]
+system = ["pthread"]
+
+[link.x86_64-linux]
+static = ["native/linux/libzstd.a"]
+
+[link.aarch64-linux]
+static = ["native/linux-aarch64/libzstd.a"]
+```
+
+The names are `x86_64-linux`, `x86_64-linux-musl`, `x86_64-windows`, `aarch64-linux` and `aarch64-linux-musl`; a build warns of a `[link.…]` section with any other name, which is read for no target. A program for Linux with musl reads the section with `-musl` and not the other, since C code compiled for glibc does not fit musl. A `--release-static` build reads the section of its target too.
+
 The link line names every section's `search` directories, then every section's `static` archives, then every section's `system` libraries. A linker reads each archive and library once, in order, keeping only what an earlier input needs, so a library an archive calls into is found after the archive that needs it. Every section's lists, and the bytes of every `static` archive, are inputs of the build: a build after one of them changes links the program again, though no source changed.
 
 A program is linked with the LLD that comes with Cryo, `lib/lld/ld.lld` (`ld.lld.exe` on Windows) of the install or checkout the compiler is in. The C driver starts it, with the start files and libraries of its toolchain, and no other LLD on the machine is used. The directory is looked for as the [runtime's](#232-compiler) is: below `$CRYO_HOME`, one and two directories above the compiler's, then beside the stdlib. A link that finds none is refused with `E0707`; it does not take another linker instead. `lib/musl`, the C library of a program for Linux with musl, is looked for in the same places and refused in the same way.
@@ -10926,7 +10941,7 @@ Cryo's linker links it alone, so this works the same on Linux and on Windows, wi
 
 ARM64 Linux has no musl here yet: a build for `aarch64-unknown-linux-musl` stops at its object files.
 
-**ARM64 Linux.** A program for `aarch64-unknown-linux-gnu` has the whole standard library. On Linux it is linked by the C compiler for that machine, `aarch64-linux-gnu-gcc`, which a distribution has as a package (`gcc-aarch64-linux-gnu` on Debian and Ubuntu), unless `CRYO_CC` names another. On Windows a build stops at its object files.
+**ARM64 Linux.** A program for `aarch64-unknown-linux-gnu` has the whole standard library. Cryo runs on ARM64 Linux itself, and there this is the target of a build that names none, linked by `cc`. On x86-64 Linux it is linked by the C compiler for ARM64, `aarch64-linux-gnu-gcc`, which a distribution has as a package (`gcc-aarch64-linux-gnu` on Debian and Ubuntu), unless `CRYO_CC` names another. On Windows a build stops at its object files.
 
 ```sh
 sudo apt install gcc-aarch64-linux-gnu qemu-user
@@ -11258,7 +11273,8 @@ built without the standard library, and on Windows reports a stack overflow. Thi
 section describes what a program sees of it. The build options that choose its
 configuration are in [section 23.2](#232-compiler).
 
-Cryo runs on x86-64 Linux and x86-64 Windows. Where the two differ, the
+Cryo runs on Linux, on x86-64 and ARM64, and on x86-64 Windows. Where the
+systems differ, the
 difference is stated where it applies and collected in
 [section 26.8](#268-platform-notes).
 
@@ -11798,7 +11814,8 @@ cannot pull the standard library in, and a freestanding program links without it
 
 Cryo targets x86-64 Linux (ELF, linked against glibc by `cc`, or with musl
 in it, or statically for a freestanding program), x86-64 Windows (`x86_64-pc-windows-gnu`, linked by the
-mingw-w64 toolchain), ARM64 Linux (linked by `aarch64-linux-gnu-gcc`), and
+mingw-w64 toolchain), ARM64 Linux (linked by `cc` there and by
+`aarch64-linux-gnu-gcc` on x86-64 Linux), and
 x86-64 and ARM64 with no system at all
 ([section 23.9](#239-target-files)). Where the runtime's behaviour differs:
 

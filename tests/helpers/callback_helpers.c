@@ -1,7 +1,8 @@
 // C that calls back into Cryo, and that keeps memory of its own, for the
-// projects `calls_c_and_back` and `interpret_calls_c_and_back`.  In the same
-// archive as abi_helpers.c, but not in the same file: this one starts threads,
-// and so includes the host's own headers.
+// projects `calls_c_and_back` and `calls_c_with_every_struct_shape`, and the
+// two that interpret them.  In the same archive as abi_helpers.c, but not in
+// the same file: this one starts threads, and so includes the host's own
+// headers.
 
 #include <stdint.h>
 #include <stdlib.h>
@@ -23,6 +24,45 @@ Three  callback_turn_three(Three v)            { Three r = { v.c, v.a, v.b }; re
 Floats callback_turn_floats(Floats v)          { Floats r = { v.z, v.x, v.y }; return r; }
 Mixed  callback_change_mixed(int32_t k, Mixed v) { Mixed r = { v.n + k, v.d * 2 }; return r; }
 Large  callback_turn_large(Large v, int32_t k) { Large r = { v.c, v.b, v.a + k }; return r; }
+
+// ----- Structs of every size a processor passes in its own way ---------------
+//
+// Each `shape_NAME` gives back what it is given, changed, and `shape_back_NAME`
+// has `f` do so.
+
+typedef struct Five    { uint8_t at[5]; } Five;
+typedef struct Twelve  { int32_t a, b, c; } Twelve;
+typedef struct Singles { float a, b, c, d; } Singles;
+typedef struct Doubles { double a, b, c, d; } Doubles;
+typedef struct Forty   { int64_t a, b, c, d, e; } Forty;
+
+Five    shape_five(Five v)       { for (int i = 0; i < 5; i++) v.at[i] += i; return v; }
+Twelve  shape_twelve(Twelve v)   { Twelve r = { v.c, v.a, v.b }; return r; }
+Singles shape_singles(Singles v) { Singles r = { v.d, v.c, v.b, v.a }; return r; }
+Doubles shape_doubles(Doubles v) { Doubles r = { v.d, v.c, v.b, v.a }; return r; }
+Forty   shape_forty(Forty v)     { Forty r = { v.e, v.d, v.c, v.b, v.a }; return r; }
+
+Five    shape_back_five(Five (*f)(Five), Five v)             { return f(v); }
+Twelve  shape_back_twelve(Twelve (*f)(Twelve), Twelve v)     { return f(v); }
+Singles shape_back_singles(Singles (*f)(Singles), Singles v) { return f(v); }
+Doubles shape_back_doubles(Doubles (*f)(Doubles), Doubles v) { return f(v); }
+// Two at once: what is taken of the second must not reach into the first.
+Doubles shape_back_two(Doubles (*f)(Doubles, Doubles), Doubles v, Doubles w) { return f(v, w); }
+Forty   shape_back_forty(Forty (*f)(Forty), Forty v)         { return f(v); }
+
+// Write over the struct given: C may, as what it is given is its own.
+int64_t shape_written_over(Forty v) {
+    Forty *volatile own = &v;
+    own->a = -1; own->e = -5;
+    return v.a + v.b + v.c + v.d + v.e;
+}
+
+// More than the registers hold, so that structs are passed on the stack.
+int64_t shape_on_the_stack(int64_t a, int64_t b, int64_t c, int64_t d, int64_t e, int64_t f, int64_t g,
+                           Twelve h, Five i, Singles j, Doubles k, Singles l, uint8_t m, Twelve n) {
+    return a + b + c + d + e + f + g + h.a * 10 + h.c * 100 + i.at[4] * 1000 + (int64_t)(j.d + k.d + l.d) * 10000
+         + m * 1000000 + (int64_t)(n.b + n.c) * 1000000000;
+}
 
 // ----- Calls back -----------------------------------------------------------
 

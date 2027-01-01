@@ -2,7 +2,8 @@
 #
 # build-release - build + package one platform's distributable Cryo toolchain.
 #
-#   scripts/build-release.sh linux     # cryo, cryoc + stdlib   -> dist/cryo-<ver>-linux-x86_64.tar.gz
+#   scripts/build-release.sh linux     # cryo, cryoc + stdlib   -> dist/cryo-<ver>-linux-<processor>.tar.gz
+#   scripts/build-release.sh linux-aarch64 # the same for ARM64, on any Linux host
 #   scripts/build-release.sh windows   # cross cryo.exe, cryoc.exe + DLLs -> dist/cryo-<ver>-windows-x86_64.zip
 #   scripts/build-release.sh extension # VS Code extension      -> dist/cryo-analyzer-<ver>.vsix
 #   scripts/build-release.sh version   # prints <ver>, the version every artifact is named by
@@ -29,6 +30,11 @@
 # sources (scripts/build-lld.sh) through the same link driver.  No program
 # loads anything else (check_system_libraries).
 #
+# The Linux archive is for the host's processor.  `linux-aarch64` on an x86-64
+# host cross-builds ARM64's: this tree's compiler builds the programs, and GCC
+# for ARM64 compiles the C++ and links, against the system that
+# scripts/fetch-arm64-llvm.sh puts below .toolchains/.
+#
 # Host prerequisites:
 #   linux:   llvm-20-dev + libpolly-20-dev (the static Polly libs llvm-config
 #            lists) + libclang-20-dev (the clang archives
@@ -37,6 +43,10 @@
 #            libxml2-dev), libssl-dev for the tool, a C toolchain with static libstdc++ (gcc, g++),
 #            curl, make, patch, tar, and dpkg: the notices of the archives the static
 #            link takes are their packages' copyright files.
+#   linux-aarch64 on x86-64: what linux needs, gcc-aarch64-linux-gnu and
+#            g++-aarch64-linux-gnu, the fetched .toolchains (run
+#            scripts/fetch-arm64-llvm.sh first), and for the smoke a kernel that
+#            starts ARM64 programs (qemu-user-static).
 #   windows: x86_64-w64-mingw32-gcc + binutils, the fetched .toolchains (run
 #            scripts/fetch-windows-llvm.sh first; llvm-mingw's clang.exe
 #            drives the smoke link under wine and its llvm-ar.exe bundles
@@ -69,6 +79,8 @@ DYNAMIC=0
 # The environment the shipped binaries are linked in: the link driver of the
 # Linux build (build_linux), and nothing otherwise.
 LINK_ENV=()
+# The processor of a Linux archive.
+PROCESSOR="$(uname -m)"
 shift || true
 for arg in "$@"; do
     case "$arg" in
@@ -80,7 +92,8 @@ done
 
 case "$PLATFORM" in
     linux|windows|extension|version) ;;
-    *) echo "usage: build-release.sh <linux|windows|extension|version> [--allow-unsmoked] [--dynamic]" >&2; exit 1 ;;
+    linux-x86_64|linux-aarch64) PROCESSOR="${PLATFORM#linux-}"; PLATFORM=linux ;;
+    *) echo "usage: build-release.sh <linux|linux-aarch64|windows|extension|version> [--allow-unsmoked] [--dynamic]" >&2; exit 1 ;;
 esac
 
 . "${ROOT}/scripts/llvm-version.env"
@@ -142,7 +155,8 @@ stage_runtime() {
 }
 
 smoke_stage() {
-    # $1 = staging dir, $2 = exe name, $3 = 1 when the artifact is foreign here,
+    # $1 = staging dir, $2 = exe name, $3 = 1 when the artifact is a Windows
+    # program and the host is not, or 2 when it is for another processor,
     # $4 = the link driver a foreign compiler runs, when it needs one, and
     # $5 = the archiver it bundles the stdlib archive with.
     #
@@ -179,6 +193,21 @@ smoke_stage() {
             echo "error: cannot run ${exe} here to smoke the archive (no wine)." >&2
             echo "  Install wine, build on the target OS, or pass --allow-unsmoked" >&2
             echo "  and accept that the archive ships unexercised." >&2
+            exit 1
+        fi
+    fi
+    if [ "$foreign" = 2 ]; then
+        # The emulator the kernel starts a program of ARM64 with finds the C
+        # library there, and the programs start each other as they do on ARM64.
+        smoke_env+=("QEMU_LD_PREFIX=${CROSS}/sysroot" "CRYO_CC=${driver}")
+        if ! env "${smoke_env[@]}" "${stage}/bin/${exe}" --version >/dev/null 2>&1; then
+            if [ "$ALLOW_UNSMOKED" = 1 ]; then
+                echo "[build-release] NOT SMOKED: this host starts no ${PROCESSOR} program (--allow-unsmoked).  The archive is being packaged without ever having compiled anything." >&2
+                return 0
+            fi
+            echo "error: this host starts no ${PROCESSOR} program, so the archive cannot be smoked." >&2
+            echo "  Install qemu-user-static, or pass --allow-unsmoked and accept that" >&2
+            echo "  the archive ships unexercised." >&2
             exit 1
         fi
     fi
@@ -357,7 +386,7 @@ system_link_driver() {
     # glibc's libmvec, which the link reads beside libm, asks for the newer
     # versions too, and finds them in the real libm when a program starts: the
     # linker is told not to refuse a shared library for what it lacks here.
-    local directory="$1" driver="${CRYO_CC:-cc}"
+    local directory="$1" driver="$DRIVER"
     mkdir -p "$directory"
     # Each function's first version, as `<version> <name>`.
     readelf -W --dyn-syms "$($driver -print-file-name=libm.so.6)" \
@@ -379,7 +408,7 @@ llvm_link_driver() {
     # archives call functions younger than OLDEST_GLIBC: the link takes those
     # from scripts/newer-glibc.c.
     local directory="$1" driver="$2"
-    ${CRYO_CC:-cc} -std=c11 -O2 -Wall -Werror -fPIC -c -o "${directory}/newer-glibc.o" "${ROOT}/scripts/newer-glibc.c"
+    $DRIVER -std=c11 -O2 -Wall -Werror -fPIC -c -o "${directory}/newer-glibc.o" "${ROOT}/scripts/newer-glibc.c"
     echo "${driver} ${directory}/newer-glibc.o"
 }
 
@@ -400,7 +429,7 @@ check_system_libraries() {
     fi
     needed="$(readelf -d "$program" | sed -n 's/.*(NEEDED).*\[\(.*\)\]/\1/p')"
     for library in $needed; do
-        case " libgcc_s.so.1 libc.so.6 libm.so.6 ld-linux-x86-64.so.2 $* " in
+        case " libgcc_s.so.1 libc.so.6 libm.so.6 ${LOADER} $* " in
             *" ${library} "*) ;;
             *) echo "error: the shipped ${name} loads ${library}, which no install promises" >&2; exit 1 ;;
         esac
@@ -418,28 +447,74 @@ stage_static_library_notices() {
     # the build host's package manager installed.  The copyright file of
     # each archive's package ships beside LLVM's licence, so the notices
     # are those of the very archives linked.
-    local stage="$1" archive path package
+    local stage="$1" archive path package documents
     command -v dpkg >/dev/null 2>&1 \
         || { echo "error: dpkg is needed to find the packages of the archives the static link takes" >&2; exit 1; }
     for archive in libstdc++.a libgcc.a libz.a libzstd.a libxml2.a; do
-        path="$("${CRYO_CC:-gcc}" -print-file-name="$archive")"
+        # shellcheck disable=SC2086 # a driver is a command line
+        path="$($DRIVER -print-file-name="$archive")"
         [ -f "$path" ] || { echo "error: the static link's ${archive} is not installed" >&2; exit 1; }
-        package="$(dpkg -S "$(readlink -f "$path")" | head -1 | cut -d: -f1)"
-        [ -f "/usr/share/doc/${package}/copyright" ] \
-            || { echo "error: ${package}, which installed ${archive}, has no /usr/share/doc/${package}/copyright" >&2; exit 1; }
-        cp -L "/usr/share/doc/${package}/copyright" "${stage}/THIRD_PARTY_LICENSES/${package}.txt"
+        path="$(readlink -f "$path")"
+        documents=/usr/share/doc
+        case "$path" in
+            "${CROSS}/sysroot/"*)
+                # fetch-arm64-llvm.sh wrote which package each archive is from.
+                documents="${CROSS}/sysroot/usr/share/doc"
+                package="$(awk -v path="${path#"${CROSS}/sysroot/"}" '$1 == path { print $2 }' "${CROSS}/sysroot/packages")" ;;
+            *) package="$(dpkg -S "$path" | head -1 | cut -d: -f1)" ;;
+        esac
+        [ -f "${documents}/${package}/copyright" ] \
+            || { echo "error: ${package}, which installed ${archive}, has no ${documents}/${package}/copyright" >&2; exit 1; }
+        cp -L "${documents}/${package}/copyright" "${stage}/THIRD_PARTY_LICENSES/${package}.txt"
     done
 }
 
+# What fetch-arm64-llvm.sh wrote, for a release cross-built for ARM64.
+CROSS="${ROOT}/.toolchains/linux-aarch64"
+# The C driver of the release, the loader of its programs, and what the tree's
+# compiler is told to build for another processor than its own.
+DRIVER="${CRYO_CC:-cc}"
+# The driver a user's program is linked by while the archive is smoked, when
+# the host's own compiler is not one for the archive's processor.
+SMOKE_DRIVER=""
+LOADER=ld-linux-x86-64.so.2
+TARGET=()
+
+choose_processor() {
+    case "$PROCESSOR" in
+        x86_64)  ;;
+        aarch64) LOADER=ld-linux-aarch64.so.1 ;;
+        *) echo "error: no release is made for the processor ${PROCESSOR}" >&2; exit 1 ;;
+    esac
+    if [ "$PROCESSOR" = "$(uname -m)" ] && host_is linux; then return; fi
+    [ "$PROCESSOR" = aarch64 ] && host_is linux \
+        || { echo "error: the Linux release for ${PROCESSOR} is built on such a machine" >&2; exit 1; }
+    [ "$DYNAMIC" = 0 ] || { echo "error: --dynamic is for the host's own processor" >&2; exit 1; }
+    [ -f "${CROSS}/sysroot/packages" ] \
+        || { echo "error: ${CROSS} missing - run scripts/fetch-arm64-llvm.sh first" >&2; exit 1; }
+    # The emulator shows a program the sysroot where it asks for the root, so a
+    # linker run by it takes every path to be inside a --sysroot of the same
+    # directory.  The smoke's programs need none: they use the C library alone,
+    # which the cross GCC brings.
+    SMOKE_DRIVER="${CRYO_CC:-aarch64-linux-gnu-gcc}"
+    DRIVER="${SMOKE_DRIVER} --sysroot=${CROSS}/sysroot"
+    TARGET=(--target=aarch64-unknown-linux-gnu)
+    # CXX is the name of one program.
+    printf '#!/usr/bin/env bash\nexec %s --sysroot="%s" "$@"\n' "${CXX:-aarch64-linux-gnu-g++}" "${CROSS}/sysroot" > "${CROSS}/bin/c++"
+    chmod +x "${CROSS}/bin/c++"
+    export CXX="${CROSS}/bin/c++" CRYO_LLVM_CONFIG="${CROSS}/bin/llvm-config"
+}
+
 build_linux() {
-    local stage="${DIST}/cryo-${VER}-linux-x86_64"
+    choose_processor
+    local stage="${DIST}/cryo-${VER}-linux-${PROCESSOR}"
     rm -rf "$stage"; mkdir -p "${stage}/bin"
 
     # The tool too: building it fetches the packages the shipped one is built from.
     echo "[build-release] building the bootstrap compiler and tool"
     make -C "$ROOT" cryo >/dev/null
 
-    local link=(--release-static) name="cryo-${VER}-linux-x86_64"
+    local link=(--release-static "${TARGET[@]}") name="cryo-${VER}-linux-${PROCESSOR}"
     local tool_driver
     tool_driver="$(system_link_driver "${DIST}/link")"
     if [ "$DYNAMIC" = 1 ]; then
@@ -467,13 +542,17 @@ build_linux() {
     cp "$out" "${stage}/bin/cryoc"
 
     stage_program "$stage" "${ROOT}/compiler/build/cryoc" tools/CryoLSP cryolsp "${link[@]}"
-    # The tool holds no LLVM, and loads OpenSSL.
+    # The tool holds no LLVM, though the compiler's library it is built from names
+    # it: it calls none of it, and an archive gives a link only what is called.
+    # It loads OpenSSL.
     LINK_ENV=("CRYO_CC=${tool_driver}")
-    stage_program "$stage" "${ROOT}/compiler/build/cryoc" tools/CryoTool cryo --profile=release
+    stage_program "$stage" "${ROOT}/compiler/build/cryoc" tools/CryoTool cryo "${link[@]}"
     rm -rf "${DIST}/link"
-    local binary
+    local binary strip
+    # shellcheck disable=SC2086 # a driver is a command line
+    strip="$($DRIVER -print-prog-name=strip)"
     for binary in cryo cryoc cryolsp; do
-        strip "${stage}/bin/${binary}" 2>/dev/null || true
+        "$strip" "${stage}/bin/${binary}" 2>/dev/null || true
         stamp_binary "${stage}/bin/${binary}"
     done
 
@@ -490,10 +569,10 @@ build_linux() {
     cp "${ROOT}/scripts/install-dependencies.sh" "${stage}/install-dependencies.sh"
     chmod +x "${stage}/install-dependencies.sh"
 
-    if host_is linux; then smoke_stage "$stage" "cryo" 0; else smoke_stage "$stage" "cryo" 1; fi
+    if [ "${#TARGET[@]}" = 0 ]; then smoke_stage "$stage" "cryo" 0; else smoke_stage "$stage" "cryo" 2 "$SMOKE_DRIVER"; fi
 
     local archive="${DIST}/${name}.tar.gz"
-    ( cd "$DIST" && tar -czf "$archive" "cryo-${VER}-linux-x86_64" )
+    ( cd "$DIST" && tar -czf "$archive" "cryo-${VER}-linux-${PROCESSOR}" )
     ( cd "$DIST" && sha256sum "$(basename "$archive")" > "$(basename "$archive").sha256" )
     rm -rf "$stage"
     echo "[build-release] wrote ${archive#$ROOT/}"
