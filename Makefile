@@ -349,7 +349,8 @@ Tests and gates
   make cross-check       runtime (each configuration), stdlib, compiler,
                          the tool, CryoLSP, CryoGate, CryoSmith and a program
                          whose macros run code for the other OS's triple,
-                         objects only
+                         and the runtime, the stdlib and that program for
+                         ARM64 Linux, objects only
                          (ARGS=--triple=...).
   make examples          Build every examples/ project.
   make examples-golden   Build every example, run the ones with an
