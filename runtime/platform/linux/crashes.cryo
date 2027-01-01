@@ -21,6 +21,7 @@ extern "C" {
 }
 
 const SIGILL:  i32 = 4;
+const SIGTRAP: i32 = 5;
 const SIGBUS:  i32 = 7;
 const SIGFPE:  i32 = 8;
 const SIGSEGV: i32 = 11;
@@ -54,7 +55,8 @@ type struct SignalStack {
 }
 
 /// The registers of the thread that made the fault, in the kernel's
-/// `ucontext_t`. Where each is there is the processor's.
+/// `ucontext_t`, and what the processor says of it.
+![x86_64]
 type struct FaultContext {
     address: u64;
 
@@ -66,6 +68,97 @@ type struct FaultContext {
     get(&this, field: u64) -> u64 { return Field::u64_at(this.address + field); }
 
     set(&this, field: u64, value: u64) -> void { Field::set_u64(this.address + field, value); }
+
+    /// Whether the address is none that memory can have: the system then names
+    /// another.
+    has_no_address(&this) -> boolean {
+        const TRAP_PROTECTION: u64 = 13;
+        return this.get(FaultContext::TRAP) == TRAP_PROTECTION;
+    }
+
+    /// Whether the fault was made reading an instruction.
+    is_fetch(&this) -> boolean {
+        const ERROR_FETCH: u64 = 16;
+        return (this.get(FaultContext::ERROR) & ERROR_FETCH) != 0;
+    }
+
+    /// Whether it is known if the fault was a read or a write.
+    knows_access(&this) -> boolean { return true; }
+
+    is_write(&this) -> boolean {
+        const ERROR_WRITE: u64 = 2;
+        return (this.get(FaultContext::ERROR) & ERROR_WRITE) != 0;
+    }
+
+    /// Make the registers those of the call that went to the instruction they
+    /// are at, of which nothing has run.
+    go_to_caller(&this) -> void {
+        const stack_pointer: u64 = this.get(FaultContext::STACK_POINTER);
+        this.set(FaultContext::INSTRUCTION, Field::u64_at(stack_pointer) - 1);
+        this.set(FaultContext::STACK_POINTER, stack_pointer + 8);
+    }
+
+    /// Have a trap reported, where a signal of its own tells of it. Here it is
+    /// an instruction that the processor does not have.
+    static report_traps() -> void { }
+
+    static is_trap(_signal: i32) -> boolean { return false; }
+}
+
+/// The same on ARM64.
+![aarch64]
+type struct FaultContext {
+    address: u64;
+
+    /// The register that holds where a call returns to.
+    const LINK:          u64 = 424;
+    const STACK_POINTER: u64 = 432;
+    const INSTRUCTION:   u64 = 440;
+    /// Where the records begin that the kernel adds, each with its kind and its
+    /// size in front; one of kind 0 ends them.
+    const RECORDS:       u64 = 464;
+
+    get(&this, field: u64) -> u64 { return Field::u64_at(this.address + field); }
+
+    set(&this, field: u64, value: u64) -> void { Field::set_u64(this.address + field, value); }
+
+    /// What the processor says of the fault (`ESR_EL1`), and 0 where the kernel
+    /// does not pass it on, as an emulator may not.
+    private syndrome(&this) -> u64 {
+        const SYNDROME_RECORD: u32 = 0x45535201;
+        mut record: u64 = this.address + FaultContext::RECORDS;
+        while (Field::u32_at(record) != 0 && Field::u32_at(record) != SYNDROME_RECORD) { record = record + Field::u32_at(record + 4) as u64; }
+        return if (Field::u32_at(record) == 0) { 0 } else { Field::u64_at(record + 8) };
+    }
+
+    /// The system names the address whatever it is.
+    has_no_address(&this) -> boolean { return false; }
+
+    /// Whether the fault was made reading an instruction.
+    is_fetch(&this) -> boolean {
+        const INSTRUCTION_ABORT: u64 = 0x20;
+        return (this.syndrome() >> 26) == INSTRUCTION_ABORT;
+    }
+
+    /// Whether it is known if the fault was a read or a write.
+    knows_access(&this) -> boolean {
+        const DATA_ABORT: u64 = 0x24;
+        return (this.syndrome() >> 26) == DATA_ABORT;
+    }
+
+    is_write(&this) -> boolean {
+        const WRITES: u64 = 1 << 6;
+        return (this.syndrome() & WRITES) != 0;
+    }
+
+    /// Make the registers those of the call that went to the instruction they
+    /// are at, of which nothing has run.
+    go_to_caller(&this) -> void { this.set(FaultContext::INSTRUCTION, this.get(FaultContext::LINK) - 1); }
+
+    /// Have a trap reported, where a signal of its own tells of it.
+    static report_traps() -> void { Crashes::report_signal(SIGTRAP); }
+
+    static is_trap(signal: i32) -> boolean { return signal == SIGTRAP; }
 }
 
 /// The frames of a stack from the one at `start` on: those before it are of what
@@ -111,6 +204,7 @@ function __cryo_program_start() -> void {
     Crashes::report_signal(SIGBUS);
     Crashes::report_signal(SIGILL);
     Crashes::report_signal(SIGFPE);
+    FaultContext::report_traps();
 }
 
 /// Run first on every thread the program starts, the main one's too: gives it
@@ -191,10 +285,7 @@ type struct Crashes {
     }
 
     private static report_fault(signal: i32, code: i32, address: u64, context: FaultContext) -> void {
-        const TRAP_PROTECTION: u64 = 13;
-        const ERROR_WRITE:     u64 = 2;
-        const ERROR_FETCH:     u64 = 16;
-        const BUS_NO_ADDRESS:  i32 = 2;
+        const BUS_NO_ADDRESS: i32 = 2;
         const stack_pointer: u64 = context.get(FaultContext::STACK_POINTER);
         // A thread's stack ends in memory nothing may use, which a function that
         // starts there runs into close to where its stack pointer is.
@@ -206,11 +297,8 @@ type struct Crashes {
         // The unwinder reads `context`, so it goes on from there as well; the
         // system is given its own back, to end the program for what it did.
         const instruction: u64 = context.get(FaultContext::INSTRUCTION);
-        const is_fetch: boolean = signal == SIGSEGV && !is_overflow && (address == instruction || (context.get(FaultContext::ERROR) & ERROR_FETCH) != 0);
-        if (is_fetch) {
-            context.set(FaultContext::INSTRUCTION, Field::u64_at(stack_pointer) - 1);
-            context.set(FaultContext::STACK_POINTER, stack_pointer + 8);
-        }
+        const is_fetch: boolean = signal == SIGSEGV && !is_overflow && (address == instruction || context.is_fetch());
+        if (is_fetch) { context.go_to_caller(); }
         mut calls: RecordedCalls = Calls::no_calls();
         FramesFrom::record(&calls, context.get(FaultContext::INSTRUCTION));
         context.set(FaultContext::INSTRUCTION, instruction);
@@ -219,14 +307,19 @@ type struct Crashes {
             Calls::write_calls(&calls);
             return;
         }
-        const is_no_address: boolean = signal == SIGBUS || context.get(FaultContext::TRAP) == TRAP_PROTECTION;
+        if (FaultContext::is_trap(signal)) {
+            Calls::write_crash_report(Crash::OPENING, Crash::TRAPPED, &calls);
+            return;
+        }
+        const is_no_address: boolean = signal == SIGBUS || context.has_no_address();
         match (signal) {
             SIGILL                            => { Calls::write_crash_report(Crash::OPENING, Crash::UNKNOWN_INSTRUCTION, &calls); }
             SIGFPE                            => { Calls::write_crash_report(Crash::OPENING, Crash::NO_QUOTIENT, &calls); }
             SIGBUS if (code == BUS_NO_ADDRESS) => { Calls::write_crash_report(Crash::OPENING, Crash::FILE_IS_SHORTER, &calls); }
             _ if (is_no_address)              => { Calls::write_crash_report(Crash::OPENING, Crash::NOT_AN_ADDRESS, &calls); }
             _ if (is_fetch)                   => { Crash::report_access(AccessKind::Execute, address, &calls); }
-            _ if ((context.get(FaultContext::ERROR) & ERROR_WRITE) != 0) => { Crash::report_access(AccessKind::Write, address, &calls); }
+            _ if (!context.knows_access())    => { Calls::write_crash_report(Crash::OPENING, Crash::NOT_ITS_MEMORY, &calls); }
+            _ if (context.is_write())         => { Crash::report_access(AccessKind::Write, address, &calls); }
             _                                 => { Crash::report_access(AccessKind::Read, address, &calls); }
         }
     }
