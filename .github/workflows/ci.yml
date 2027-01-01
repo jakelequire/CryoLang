@@ -8,7 +8,19 @@ on:
   # Run CI on a branch without opening a PR first. Without this the workflow
   # only ever fires against `main`, so a long-lived branch reaches the merge
   # with no CI result at all.
+  #
+  # Started with the tag of a test program, it runs that program on ARM64 Linux
+  # and nothing else. The program is built where the work is done, since there
+  # is no compiler for ARM64 Linux to build it here, and lies in a pre-release
+  # for as long as the run takes.
   workflow_dispatch:
+    inputs:
+      arm64_tests:
+        description: "Run only the unit tests for ARM64 Linux: the tag of the release that holds them"
+        default: ""
+      arm64_tests_sha256:
+        description: "The SHA-256 of cryo-arm64-unit-tests.gz in that release"
+        default: ""
 
 # Cancel superseded PR runs: a new push to a PR aborts its in-flight CI rather
 # than running redundant 20-40 min jobs to completion. Push runs on `main` are
@@ -29,6 +41,7 @@ jobs:
   build:
     name: make cryo
     runs-on: ubuntu-24.04
+    if: ${{ !inputs.arm64_tests }}
     # The suite runs twice here, at two opt levels, and the gates after it are
     # cut off when the time runs out.
     timeout-minutes: 75
@@ -196,6 +209,7 @@ jobs:
   selfhost-check:
     name: selfhost-check (stage-3 == stage-4 byte-identity)
     runs-on: ubuntu-24.04
+    if: ${{ !inputs.arm64_tests }}
     # Runs on PRs and pushes to main: a change that breaks the self-host
     # fixed point must fail the PR that introduces it, not surface only
     # after merge.
@@ -247,6 +261,7 @@ jobs:
   incremental-check:
     name: incremental-check (per-module rebuild == clean build)
     runs-on: ubuntu-24.04
+    if: ${{ !inputs.arm64_tests }}
     # Per-module incremental compilation must be byte-identical to a clean
     # --no-incremental build for any edit; a false cache hit is a silent
     # miscompile. `cryogate incr --matrix` runs the edit matrix that guards
@@ -284,6 +299,7 @@ jobs:
   windows-smoke:
     name: windows smoke (cross-build + wine)
     runs-on: ubuntu-24.04
+    if: ${{ !inputs.arm64_tests }}
     # Windows x86_64 is a shipped release target. The binary is cross-built on
     # Linux (mingw-w64 + a synthesized LLVM-C import lib) exactly as in
     # release.yml, then executed under wine so a Windows binary that fails to
@@ -356,6 +372,7 @@ jobs:
   windows-native:
     name: windows native (build + test on windows-latest)
     runs-on: windows-latest
+    if: ${{ !inputs.arm64_tests }}
     # Independent of the Linux `build` job (different host); runs in parallel.
     #
     # NOT a required check yet, and the one thing standing between it and being
@@ -481,6 +498,7 @@ jobs:
   windows-census:
     name: windows census (test suite, counts and roster asserted)
     runs-on: windows-latest
+    if: ${{ !inputs.arm64_tests }}
     timeout-minutes: 60
     defaults:
       run:
@@ -521,6 +539,7 @@ jobs:
   windows-census-o0:
     name: windows census at -O0 (opt-level-dependent miscompiles)
     runs-on: windows-latest
+    if: ${{ !inputs.arm64_tests }}
     timeout-minutes: 60
     defaults:
       run:
@@ -547,3 +566,46 @@ jobs:
           name: build-logs-windows-census-o0
           path: build-logs/
           if-no-files-found: ignore
+
+  # What an emulator cannot show: the order in which the cores of a real ARM64
+  # processor see each other's writes, and Linux's own waiting and waking there.
+  linux-arm64:
+    name: linux arm64 (unit tests built elsewhere)
+    runs-on: ubuntu-24.04-arm
+    if: ${{ inputs.arm64_tests }}
+    timeout-minutes: 30
+    steps:
+      # Tests read files of the tree.
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+
+      - name: Fetch the test program and check that it is the one named
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TAG: ${{ inputs.arm64_tests }}
+          SHA256: ${{ inputs.arm64_tests_sha256 }}
+        run: |
+          gh release download "$TAG" --pattern cryo-arm64-unit-tests.gz --dir "$RUNNER_TEMP"
+          echo "$SHA256  $RUNNER_TEMP/cryo-arm64-unit-tests.gz" | sha256sum --check --strict
+          gunzip "$RUNNER_TEMP/cryo-arm64-unit-tests.gz"
+          chmod +x "$RUNNER_TEMP/cryo-arm64-unit-tests"
+          uname -a; getconf PAGESIZE; nproc; lscpu | grep 'Model name'
+
+      - name: Run every unit test
+        working-directory: tests
+        run: timeout 900 "$RUNNER_TEMP/cryo-arm64-unit-tests" --color=never
+
+      # A mistake in the order of writes shows in one run of many. More tests at
+      # once than there are cores makes the threads change places more often.
+      - name: Run the tests of threads and of what they share, a hundred times
+        if: ${{ !cancelled() }}
+        working-directory: tests
+        run: |
+          failed=0
+          for round in $(seq 1 100); do
+            timeout 120 "$RUNNER_TEMP/cryo-arm64-unit-tests" --color=never --jobs=12 Stdlib::Sync Stdlib::Thread Stdlib::Future Stdlib::Process Stdlib::AsyncFiles Stdlib::AsyncStress Stdlib::NetTcp Stdlib::AllocPool permit once_value thread GlobalValues > "$RUNNER_TEMP/round.log" 2>&1 && continue
+            failed=$((failed + 1))
+            echo "==== round $round ===="; tail -n 60 "$RUNNER_TEMP/round.log"
+          done
+          tail -n 3 "$RUNNER_TEMP/round.log"
+          echo "$failed of 100 rounds failed"
+          [ "$failed" = 0 ]
