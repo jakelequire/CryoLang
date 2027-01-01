@@ -8393,7 +8393,35 @@ type struct PacketHeader {
 - The type's alignment is 1.
 - The size of the type equals the sum of its fields' sizes.
 
-A `repr(packed)` type may contain misaligned fields. Taking a Cryo reference (`&` or `mut &`) to a field of a `repr(packed)` type is a compile error: the reference would not be naturally aligned for its referent, which is undefined behaviour. Read or write the field by value instead; the compiler emits the unaligned load/store at the use site.
+A field of a `repr(packed)` type may lie at any address, whatever its type needs. A reference promises the address its type needs, so none is made to such a field or to a part of it (`E0466`), by a written `&` or by what borrows without one: a method that takes `&this` or `mut &this`, an argument for a `&T`, an operator of a type's own, a loop over an array, a pattern. Copy the value into a variable first, and borrow that:
+
+```cryo
+type struct Checksum with [Eq] {
+    value: u32;
+    is_empty(&this) -> boolean { return this.value == 0; }
+}
+implement trait Copy for struct Checksum { }
+
+![repr(packed)]
+type struct Frame with [Eq] {
+    kind:     u8;
+    checksum: Checksum;
+}
+
+function is_unchecked(frame: &Frame) -> boolean {
+    const checksum: Checksum = frame.checksum;  // `frame.checksum.is_empty()` is refused
+    return checksum.is_empty();
+}
+```
+
+What reads or writes the value itself needs no reference, and the compiler emits the unaligned load or store for it:
+
+- reading and writing the field, and computing with a number in it: `header.length += 1`, `header.length < 64`;
+- a method that takes `this` itself;
+- a formatted text that shows a `Copy` field, as `f"{header.length}"` does;
+- the methods that a [`with` list](#108-derived-implementations-with-) writes, where every field is `Copy`.
+
+A field whose type lies at any address, such as a `u8`, a `[u8; 6]` or another packed struct, is borrowed as any other. So is a raw pointer made of any field, by `&header.length` where a `u32*` is wanted or by `&header.length as u8*`: it promises nothing about its address. Reading a `u32` through that `u32*` is undefined behaviour where the address is not one for a `u32`; read its bytes through a `u8*`, or copy the field.
 
 `![repr(packed)]` and `![align(N)]` are mutually exclusive on the same type.
 
