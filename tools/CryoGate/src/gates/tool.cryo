@@ -4,6 +4,8 @@
 ///!
 ///!   libraries   the tool's bytes name neither LLVM nor libclang
 ///!               (`tool/libraries`)
+///!   itself      with a copy of the tool beside it under the compiler's
+///!               name, the tool refuses instead of running itself
 ///!   transcript  with the compiler under test beside it, the tool answers
 ///!               every command line of tests/fixtures/tool/transcript as it
 ///!               is recorded there (`tool/transcript`): what it prints on
@@ -34,8 +36,10 @@ import std::fs::directory::{ Directory };
 import std::fs::file::{ File };
 import std::fs::path::{ Path, PathBuf };
 import std::fs::temporary::{ TemporaryDirectory };
+import std::time::duration::{ Duration };
 
 import cryogate::core::child::{ Completion, Job };
+import cryogate::core::compiler_program::{ CompilerProgram };
 import cryogate::core::host::{ Host };
 import cryogate::core::log::{ RunLogs };
 import cryogate::core::options::{ Options, Parsed };
@@ -144,6 +148,7 @@ public type struct ToolGate {
     /// of it.
     private static build(repository: Path, logs: &RunLogs, compiler: Str, scratch: Path) -> Result<Pair<String, String>, String> {
         if (!Path::from(compiler).is_file()) { return Result::Err(f"compiler binary not found: {compiler} (run `make cryo` first)"); }
+        CompilerProgram::judged(compiler, logs, Str::new("tool-compiler"))?;
         const project: PathBuf = repository.join(Str::new("tools/CryoTool"));
         const output: PathBuf = project.join(Str::new("build/gate"));
         if (output.as_path().exists() && Directory::remove_all(output.as_path()).is_err()) {
@@ -172,6 +177,7 @@ public type struct ToolGate {
             Option::Some(name) => { return Result::Err(f"the tool holds `{name}`: it links the compiler's code generator or C importer, which only `cryoc` may"); }
             Option::None       => { }
         }
+        ToolGate::refuses_itself(logs, linked.as_path(), scratch.join(Str::new("itself")).as_path())?;
         const beside: PathBuf = scratch.join(Str::new("bin"));
         if (Directory::create_all(beside.as_path()).is_err()) { return Result::Err(f"cannot create {beside.as_path().as_str()}"); }
         const tool: PathBuf = beside.join(Host::executable_name(Str::new("cryo")).as_str());
@@ -181,6 +187,27 @@ public type struct ToolGate {
         }
         ToolLibraries::place_beside(repository, beside.as_path())?;
         return Result::Ok(Pair::new(String::from_str(tool.as_path().as_str()), f"{build.described().as_str()}, no LLVM in it; "));
+    }
+
+    /// Refused unless the tool at `tool`, put in `directory` with a copy of
+    /// itself under the compiler's name, says so and ends.  One that handed
+    /// its command line on would start itself without end, so the run is
+    /// held to a time, after which it ends with all it started.
+    private static refuses_itself(logs: &RunLogs, tool: Path, directory: Path) -> Result<(), String> {
+        const first: PathBuf = directory.join(Host::executable_name(Str::new("cryo")).as_str());
+        const second: PathBuf = directory.join(Host::compiler_name().as_str());
+        if (Directory::create_all(directory).is_err() || File::copy(tool, first.as_path()).is_err() || File::copy(tool, second.as_path()).is_err()) {
+            return Result::Err(f"cannot copy the tool into {directory.as_str()}");
+        }
+        mut job: Job = Job::new(first.as_path().as_str());
+        job.argument(Str::new("build"));
+        job.directory(directory.as_str());
+        job.limit(Duration::from_seconds(ToolGate::ITSELF_SECONDS));
+        job.root_tree();
+        job.log_to(logs.file(Str::new("tool-itself")).as_str());
+        const done: Completion = job.run();
+        if (done.outcome.exit_code() == Option::Some(1) && done.output().as_str().contains("is a copy of `cryo`, not the compiler")) { return Result::Ok(()); }
+        return Result::Err(f"with a copy of itself in the compiler's place the tool does not refuse ({done.outcome.describe().as_str()}); see {done.log.as_str()}");
     }
 
     /// What the tool answers to each command line of `expected`, in order.
@@ -235,4 +262,8 @@ public type struct ToolGate {
     /// The command lines the transcript holds at least, so a file cut short
     /// does not pass.
     const MINIMUM_COMMANDS: i64 = 40;
+
+    /// How long a tool with itself in the compiler's place may take to say
+    /// so: it starts twice and builds nothing.
+    const ITSELF_SECONDS: u64 = 10;
 }

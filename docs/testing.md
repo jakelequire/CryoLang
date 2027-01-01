@@ -1029,7 +1029,8 @@ row, which is how "none listed" is told from "no warnings" - so its run prints
 ## 9. The `cryo` tool's answers
 
 `make tool-check` (`cryogate tool`) builds `tools/CryoTool` with the compiler
-under test, refuses a tool binary that loads LLVM or libclang, and then runs
+under test, refuses a tool binary that loads LLVM or libclang, and one that
+starts itself where a copy of it stands in the compiler's place, and then runs
 the command lines of `tests/fixtures/tool/transcript` through it, each in a
 fresh copy of the projects beside the transcript. Every answer - the exit
 status and each line printed - must be the one recorded. Paths, version
