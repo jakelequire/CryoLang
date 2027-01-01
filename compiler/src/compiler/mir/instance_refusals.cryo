@@ -1,7 +1,8 @@
 /// What is refused of a generic body only where its types are known: a
 /// `static match` with no arm for the type, or with several, a cast no
 /// conversion makes, a function whose where-clause the types do not meet,
-/// a volatile place of a type no one instruction reads, and a panic caught
+/// a volatile place of a type no one instruction reads, or off its boundary in
+/// a packed type, and a panic caught
 /// where the build unwinds from none.
 
 namespace compiler::mir::instance_refusals;
@@ -10,7 +11,7 @@ import compiler::diag::{ ErrorCode, SourceSpan };
 import compiler::declarations::{ DeclarationRefusals, UnmetClause };
 import compiler::typeck::{ CastOperand, CastRefusals, CompilationContext, Conversion, ObjectRefusals, ObjectWanted, TypeArgumentRefusals, UnmetBound, UnmetCallableBound };
 import compiler::hir::{ HirItem };
-import compiler::mir::{ MirInstance, MirOperand, MirPlace, MirStaticSwitch, MirStaticTest };
+import compiler::mir::{ MirInstance, MirOperand, MirPlace, MirStaticSwitch, MirStaticTest, PackedBorrows };
 import compiler::thir::{ ExpressionId, ThirBody, ThirExpressionKind };
 import compiler::types::{ TraitChecker, TypeArena, TypeChecker, TypeRef };
 
@@ -56,10 +57,21 @@ type struct InstanceRefusals {
 
     /// Refuse (E0254) the read or write at `span` of the volatile place at
     /// `address`, unless one instruction makes it for the types of
-    /// `instance`.
+    /// `instance`, and (E0467) where the place is in a packed type and for them needs a
+    /// boundary.
     volatile_access(&this, instance: MirInstance*, address: &MirOperand, span: SourceSpan) -> void {
         const place: TypeRef = this.ctx.type_arena.pointee_of(this.ctx.type_arena.concrete(instance.type_of_operand(address)));
-        DeclarationRefusals { ctx: this.ctx }.volatile_whole(this.ctx.type_arena.value_held(place), span);
+        const refusals: DeclarationRefusals = DeclarationRefusals { ctx: this.ctx };
+        const held: TypeRef = this.ctx.type_arena.concrete(this.ctx.type_arena.value_held(place));
+        refusals.volatile_whole(held, span);
+        if (this.ctx.type_arena.lookup(held).alignment() <= 1) { return; }
+        match (PackedBorrows::field_accessed(this.ctx, instance.body, address)) {
+            // What the body as written says of its type is refused there.
+            Option::Some(field) if (this.ctx.ownership.is_open(field.held)) => {
+                this.ctx.emit_diagnostic(refusals.packed_volatile(instance.settled(field.owner), field.name, field.is_whole, span));
+            }
+            _                                                              => { }
+        }
     }
 
     /// Refuse (E0600) the `catch_unwind` whose catch is at `span` where a

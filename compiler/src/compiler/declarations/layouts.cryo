@@ -1,14 +1,14 @@
 /// The layout stage on HIR: every declared type is laid out, one of no end
-/// is refused, and then what a layout decides is judged: each
-/// `static_assert` of a module.
+/// is refused, and then what a layout decides is judged: where the volatile
+/// fields of a packed type may lie, and each `static_assert` of a module.
 
 namespace compiler::declarations::layouts;
 
 import compiler::diag::{ Diagnostic, ErrorCode, SourceSpan };
-import compiler::declarations::{ InstanceTypes };
+import compiler::declarations::{ DeclarationRefusals, InstanceTypes };
 import compiler::typeck::{ CompilationContext };
-import compiler::hir::{ HirItemKind, HirModule, HirOwner, HirProgram };
-import compiler::types::{ ConstantValue, HirConstants, TypeLayouts, TypeRef };
+import compiler::hir::{ HirItemKind, HirModule, HirOwner, HirProgram, HirStruct };
+import compiler::types::{ ConstantValue, HirConstants, OwnershipQuery, StructType, Type, TypeKind, TypeLayouts, TypeRef };
 
 type struct LayoutDeclarations {
     ctx:       mut CompilationContext*;
@@ -27,7 +27,10 @@ type struct LayoutDeclarations {
         }
         TypeLayouts::refuse_endless_types(ctx, 0);
         for (mut i: i64 = 0; i < modules.length(); i++) {
-            for (mut k: i64 = 0; k < modules[i].items.length(); k++) { stage.assertion(program.owner(modules[i].items[k])); }
+            for (mut k: i64 = 0; k < modules[i].items.length(); k++) {
+                stage.packed_fields(program.owner(modules[i].items[k]));
+                stage.assertion(program.owner(modules[i].items[k]));
+            }
         }
     }
 
@@ -63,6 +66,27 @@ type struct LayoutDeclarations {
             }
             HirItemKind::Global(_) => { this.instances.settle(this.ctx.decl_index.global_entry_of_def(owner.item.definition).type_ref); }
             _ => { }
+        }
+    }
+
+    /// Refuse (E0467) each field of the packed type `owner` declares that has a
+    /// volatile place which needs a boundary.  Where the types a generic one is
+    /// used with say so, it is refused at the read or write.
+    private packed_fields(&this, owner: &HirOwner) -> void {
+        const written: &HirStruct = match (&owner.item.kind) {
+            HirItemKind::Struct(declared) | HirItemKind::Union(declared) => { &declared }
+            _                                                            => { return; }
+        };
+        if (owner.item.is_former_type()) { return; }
+        const type_ref: TypeRef = this.ctx.decl_index.type_of_def(owner.item.definition);
+        const declared: Type* = this.ctx.type_arena.lookup(type_ref);
+        if (declared == null || declared.kind != TypeKind::Struct || !declared.as_struct().repr_packed) { return; }
+        const packed: StructType* = declared.as_struct();
+        for (mut i: i64 = 0; i < packed.fields.length(); i++) {
+            const held: TypeRef = packed.fields[i].field_type;
+            if (!OwnershipQuery::holds_bounded_volatile(this.ctx.type_arena, this.ctx.generic_registry, held)) { continue; }
+            this.ctx.emit_diagnostic(DeclarationRefusals { ctx: this.ctx }.packed_volatile(type_ref, this.ctx.intern_table.shown(packed.fields[i].decl_name()),
+                this.ctx.type_arena.kind_of(held) == TypeKind::Volatile, owner.type_at(written.fields[i].field_type).span));
         }
     }
 
