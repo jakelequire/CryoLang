@@ -43,7 +43,7 @@ import std::collections::string::{ String };
 import std::collections::str::{ Str };
 import std::fs::path::{ Path, PathBuf };
 import std::env;
-import compiler::project::{ PrebuiltCache };
+import compiler::project::{ CHeaders, PrebuiltCache };
 import compiler::host_llvm::{ HostLlvm };
 import std::core::mem;
 import compiler::names::{ SymbolStr };
@@ -2378,6 +2378,7 @@ type struct Importer {
         }
 
         mut total_imported: i32 = 0;
+        mut system: Option<CHeaders> = Option::None;
         for (mut i: i64 = 0; i < root.statements.length(); i++) {
             const node: DeclarationNode* = root.statements[i].as_decl();
             if (node == null) { continue; }
@@ -2442,9 +2443,12 @@ type struct Importer {
                     contents: entry.as_c_string(),
                     length:   entry.length() as u64
                 };
-                mut no_extra: [u8*] = [];
+                if (system.is_none()) { system = Option::Some(CHeaders::of(&ctx.options.target, "c")); }
+                const headers: &CHeaders = system.as_reference().unwrap();
+                mut extra: [u8*] = [];
+                for (argument in headers.arguments.iterate_references()) { extra.push(argument.as_c_string()); }
                 total_imported += Importer::collect_from_tu("cryo_extern_module.c" as u8*, &main_file, 1,
-                                                            &no_extra, written.as_str(), node.span, extern_node,
+                                                            &extra, headers, written.as_str(), node.span, extern_node,
                                                             functions_only, ctx, null, "c", "");
             }
 
@@ -2538,7 +2542,7 @@ type struct Importer {
     /// recorded on `ctx` (`note_read_file`): the build fingerprint and
     /// the vendor generator's include-graph `.deps` sidecar both read it.
     static collect_from_tu(source_filename: u8*, unsaved: CXUnsavedFile*, num_unsaved: u32,
-                           extra_args: &[u8*], label: Str, at: SourceSpan, extern_node: mut ExternBlock*,
+                           extra_args: &[u8*], system: &CHeaders, label: Str, at: SourceSpan, extern_node: mut ExternBlock*,
                            functions_only: boolean,
                            ctx: mut SourceContext*, out_report: mut ImportReport*,
                            lang: Str, cpp_std: Str) -> i32 {
@@ -2551,8 +2555,8 @@ type struct Importer {
         // `CRYO_CLANG_RESOURCE_DIR` when it is set, else the release tree's
         // when this compiler is one (`release_resource_directory`), else
         // libclang's own default.
-        // `extra_args` carries the vendor generator's `-I<dir>` / `-D<def>` flags
-        // (empty for the inline `#include` path).
+        // `extra_args` carries the vendor generator's `-I<dir>` / `-D<def>` flags,
+        // and what `system` has libclang read the target's headers by.
         const is_cpp: boolean = lang == "c++";
         // The two arguments built here are read by clang_parseTranslationUnit
         // below, so both are held for the whole function and lent to `args`
@@ -2574,6 +2578,10 @@ type struct Importer {
         } else {
             args.push("c" as u8*);
         }
+        // Whether C's plain `char` has a sign is each processor's: on ARM64 it has
+        // none.  It is an `i8` for every target, so that a program that calls C is
+        // the same text on all of them.
+        args.push("-fsigned-char" as u8*);
         if (resource_dir.length() > 0) {
             args.push("-resource-dir" as u8*);
             args.push(resource_dir.as_c_string());
@@ -2609,7 +2617,11 @@ type struct Importer {
                 mut refusal: Diagnostic = Diagnostic::error(ErrorCode::E0806_HEADER_PREPROC_FAILED,
                     f"C header '{label}' could not be read: {report}");
                 refusal = refusal.at_with_label(at, "imported here");
-                refusal = refusal.help("nothing is bound from a header libclang could not read; fix what it reports, then build again");
+                if (system.missing.is_empty()) {
+                    refusal = refusal.help("nothing is bound from a header libclang could not read; fix what it reports, then build again");
+                } else {
+                    refusal = refusal.with_note(system.missing.as_str()).help(system.remedy.as_str());
+                }
                 ctx.diagnostics.emit(refusal);
                 clang::clang_disposeString(rendered);
                 unreadable = true;

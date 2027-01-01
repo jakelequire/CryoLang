@@ -3,14 +3,14 @@
 ///! and what a driver answered is kept on disk for the next build.
 namespace compiler::project::toolchain;
 
-import compiler::options::{ Environment, Target };
+import compiler::options::{ Environment, System, Target };
 import compiler::project::{ ContentHasher, InstallTree, Manifest, PrebuiltCache };
 import compiler::utils::{ Log, LogArea };
 import std::env;
 import std::fmt;
 import std::process;
 import std::fs::{ Directory, File, Path };
-import std::process::command::{ Command };
+import std::process::command::{ Command, Stdio };
 import std::collections::string::{ String };
 import std::collections::str::{ Str };
 import std::core::option::{ Option };
@@ -200,26 +200,100 @@ type struct CompilerDriver {
         return Str::new(driver).contains("-fuse-ld") || Str::new(driver).contains("--ld-path");
     }
 
-    /// The directories `driver` looks for an `#include <...>` in, in its own
-    /// order; none when it does not say.
-    static include_directories(driver: string, empty_file: Path) -> [String] {
-        mut directories: [String] = [];
+    /// Where `driver` looks for an `#include <...>` of a file in `language` (`c`,
+    /// `c++`), in its own order, and for which machine it compiles; empty when it
+    /// does not say.
+    static headers(driver: string, language: string) -> DriverHeaders {
+        mut headers: DriverHeaders = DriverHeaders { machine: String::new(), directories: [] };
         mut asked: Command = CompilerDriver::command(driver);
-        asked.env(Str::new("LC_ALL"), Str::new("C"));
-        asked.argument("-E").argument("-v").argument("-x").argument("c").argument(empty_file.as_str());
+        asked.env(Str::new("LC_ALL"), Str::new("C")).stdin(Stdio::Null);
+        asked.argument("-E").argument("-v").argument("-x").argument(language).argument("-");
         match (asked.output()) {
             Result::Ok(answer) => {
                 mut listing: boolean = false;
                 const text: String = String::from_utf8_lossy(answer.stderr());
                 for (line in text.lines()) {
+                    match (line.strip_prefix("Target: ")) {
+                        Option::Some(machine) => { headers.machine = String::from_str(machine.trim()); }
+                        Option::None          => { }
+                    }
                     if (line.starts_with("#include <...>")) { listing = true; continue; }
                     if (line.starts_with("End of search list")) { break; }
-                    if (listing) { directories.push(String::from_str(line.trim())); }
+                    if (listing) { headers.directories.push(String::from_str(line.trim())); }
                 }
             }
             Result::Err(_) => { }
         }
-        return directories;
+        return headers;
+    }
+}
+
+/// What a C driver says of its headers.
+type struct DriverHeaders {
+    /// The machine it compiles for, as it spells it.
+    machine:     String;
+    directories: [String];
+
+    /// Whether they are those of a program for `target`.
+    are_for(&this, target: &Target) -> boolean {
+        const compiled_for: Target = Target::of(this.machine.as_c_string() as string);
+        // GCC has a name of its own for Windows, `x86_64-w64-mingw32`.
+        const for_windows: boolean = compiled_for.is_windows() || this.machine.contains("mingw");
+        return compiled_for.processor == target.processor
+            && (if (target.is_windows()) { for_windows } else { compiled_for.system == target.system });
+    }
+}
+
+/// How libclang is made to read a C header as it is for a target: a type has
+/// another size there and a constant another value, so the headers of this
+/// machine do for no other.
+type struct CHeaders {
+    /// What libclang is given.  Nothing where the program is for this machine,
+    /// whose headers it finds itself.
+    arguments: [String];
+    /// Why the headers of the target's C library are not read, and what to do
+    /// about it; "" where they are, or there is no such library.
+    missing:   String;
+    remedy:    String;
+
+    /// This machine's.
+    static of_this_machine() -> CHeaders { return CHeaders { arguments: [], missing: String::new(), remedy: String::new() }; }
+
+    /// Those for a program in `language` that is built for `target`.  The ones of
+    /// another machine are where the C compiler that links for it has them, and a
+    /// header that needs none of them is read without that compiler.
+    static of(target: &Target, language: string) -> CHeaders {
+        const here: Target = HostTriple::of_this_machine();
+        if (target.system == here.system && target.processor == here.processor) { return CHeaders::of_this_machine(); }
+        mut headers: CHeaders = CHeaders::of_this_machine();
+        headers.arguments.push(f"--target={target.triple}");
+        headers.arguments.push(String::from("-nostdlibinc"));
+        if (target.system == System::None) { return headers; }
+        const name: String = target.system_name();
+        const default_driver: string = CompilerDriver::default_for(target);
+        if (default_driver.length() == 0) {
+            headers.missing = f"the program is built for {name}, for which Cryo knows no C compiler on this machine, so the headers of its C library are not here";
+            headers.remedy = f"build the program on {name}, or import a header that includes none of the C library's";
+            return headers;
+        }
+        const driver: string = CompilerDriver::or_default(default_driver);
+        headers.remedy = f"install the C compiler `{ExecutablePath::program_word(default_driver)}`, or set CRYO_CC to one that compiles for {name}";
+        if (ExecutablePath::of_command(driver).length() == 0) {
+            headers.missing = f"the program is built for {name}, and the headers of its C library come with a C compiler for it: `{ExecutablePath::program_word(driver)}` is not on PATH";
+            return headers;
+        }
+        const found: DriverHeaders = CompilerDriver::headers(driver, language);
+        if (!found.are_for(target)) {
+            const machine: string = if (found.machine.is_empty()) { "does not say what it compiles for" } else { "compiles for another machine" };
+            headers.missing = f"the program is built for {name}, and the C compiler `{driver}` {machine}";
+            return headers;
+        }
+        // After libclang's own, which only it can read.
+        for (directory in found.directories.iterate_references()) {
+            headers.arguments.push(String::from("-idirafter"));
+            headers.arguments.push(directory.clone());
+        }
+        return headers;
     }
 }
 
