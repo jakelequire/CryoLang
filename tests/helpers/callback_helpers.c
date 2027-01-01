@@ -46,6 +46,8 @@ Five    shape_back_five(Five (*f)(Five), Five v)             { return f(v); }
 Twelve  shape_back_twelve(Twelve (*f)(Twelve), Twelve v)     { return f(v); }
 Singles shape_back_singles(Singles (*f)(Singles), Singles v) { return f(v); }
 Doubles shape_back_doubles(Doubles (*f)(Doubles), Doubles v) { return f(v); }
+// Two at once: what is taken of the second must not reach into the first.
+Doubles shape_back_two(Doubles (*f)(Doubles, Doubles), Doubles v, Doubles w) { return f(v, w); }
 Forty   shape_back_forty(Forty (*f)(Forty), Forty v)         { return f(v); }
 
 // Write over the struct given: C may, as what it is given is its own.
