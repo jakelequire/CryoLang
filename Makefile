@@ -293,7 +293,9 @@ Tests and gates
                          compiler/src names a later stage, takes the
                          syntax tree mutably once it is expanded, or
                          reports an error of the program from the LLVM
-                         emitter.  Reads the source; builds only cryogate.
+                         emitter; and no file of stdlib outside its
+                         platform layer has a part for one system.
+                         Reads the source; builds only cryogate.
   make cryosmith-selftest
                          cryosmith's in-process checks: one seed, one
                          program; the feature switches; the static audit of
@@ -1055,8 +1057,9 @@ file-order-check: cryo $(CRYOGATE)
 verify-selftest: $(CRYOGATE) $(CRYOGATE_TESTS)
 	@$(CRYOGATE_COMMAND) selftest
 
-# The compiler's stages in their order, read from compiler/src; `cryogate
-# layers`, whose gate file's header says what it refuses.
+# The compiler's stages in their order and the library's system code in its
+# platform layer, read from compiler/src and stdlib; `cryogate layers`, whose
+# gate file's header says what it refuses.
 layers-check: $(CRYOGATE)
 	@$(CRYOGATE_COMMAND) layers
 
@@ -1067,7 +1070,7 @@ layers-check: $(CRYOGATE)
 # not.  A short gate everybody runs is worth more than a twenty-minute one
 # nobody does.
 check-fast: verify-selftest layers-check verify-pin cryosmith-selftest
-	@echo "check-fast: OK (cryogate's self-test, the compiler's layers, pin integrity, cryosmith's self-test)"
+	@echo "check-fast: OK (cryogate's self-test, the layers of the compiler and the library, pin integrity, cryosmith's self-test)"
 
 # ---- language-server compile gate --------------------------------------
 # The LSP links the compiler as a LIBRARY (tools/CryoLSP/cryoconfig ->
