@@ -326,6 +326,9 @@ stage_third_party_licenses() {
     cp "$llvm_lic" "${stage}/THIRD_PARTY_LICENSES/LLVM-LICENSE.txt"
     # The `cryo` tool holds zstd, which unpacks the registry's archives.
     cp "${ROOT}/tools/CryoTool/ZSTD-LICENSE.txt" "${stage}/THIRD_PARTY_LICENSES/ZSTD-LICENSE.txt"
+    # The standard library's tables of letters are written from the Unicode
+    # Character Database, whose license asks to go with copies of its data.
+    cp "${ROOT}/UNICODE-LICENSE.txt" "${stage}/THIRD_PARTY_LICENSES/UNICODE-LICENSE.txt"
 }
 
 # The oldest glibc the shipped Linux programs run on: the one the oldest

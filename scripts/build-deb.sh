@@ -45,7 +45,7 @@ trap 'rm -rf "$work"' EXIT
 mkdir -p "${work}/tree"
 tar -xzf "$TARBALL" -C "${work}/tree" --strip-components=1
 for required in bin/cryo bin/cryoc bin/cryolsp stdlib/.bin/shipped runtime/.bin/shipped VERSION LICENSE \
-                THIRD_PARTY_LICENSES/LLVM-LICENSE.txt; do
+                THIRD_PARTY_LICENSES/LLVM-LICENSE.txt THIRD_PARTY_LICENSES/UNICODE-LICENSE.txt; do
     [ -e "${work}/tree/${required}" ] || { echo "error: the tarball holds no ${required}" >&2; exit 1; }
 done
 
@@ -96,6 +96,15 @@ llvm_license="${third_party}/LLVM-LICENSE.txt"
     echo "License: BSD-3-clause"
     echo "Comment: cryo links zstd, whose license is"
     echo " /usr/share/doc/cryo/THIRD_PARTY_LICENSES/ZSTD-LICENSE.txt."
+    echo
+    echo "Files: usr/lib/cryo/stdlib/core/unicode_tables.cryo"
+    echo "Copyright: 1991-2026 Unicode, Inc."
+    echo "License: Unicode-3.0"
+    echo "Comment: The tables are written from the Unicode Character Database."
+    echo
+    echo "License: Unicode-3.0"
+    # The whole text, each line indented one space, a blank line written ` .`.
+    awk '/^[[:space:]]*$/ {print " ."; next} {print " " $0}' "${third_party}/UNICODE-LICENSE.txt"
     echo
     echo "License: Apache-2.0"
     echo " On Debian systems the full text of the Apache License, Version 2.0 is"
