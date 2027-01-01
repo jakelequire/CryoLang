@@ -90,9 +90,10 @@ implement trait PlatformNetwork for struct Network {
         return Network::done(syscall::ioctlsocket(socket as u64, syscall::FIONBIO, &value));
     }
 
-    /// This is wider here: another socket that is open can have the address too.
+    /// Windows lets that be without being asked. What has the name of it there
+    /// lets another open socket take the address, so the opposite is asked for.
     static reuse_address(socket: i32) -> Result<(), IoError> {
-        return Network::set(socket, syscall::SOL_SOCKET, syscall::SO_REUSEADDR, true);
+        return Network::set(socket, syscall::SOL_SOCKET, syscall::SO_EXCLUSIVEADDRUSE, true);
     }
 
     static set_broadcast(socket: i32, enabled: boolean) -> Result<(), IoError> {
@@ -125,21 +126,21 @@ implement trait PlatformNetwork for struct Network {
         return Network::done(syscall::connect(socket as u64, address.as_pointer(), address.length as i32));
     }
 
-    /// The socket is asked. To connect again would begin again where the first
-    /// time failed, and never tell of that. The failure is there once there is
-    /// one, and until then how long the connection stands tells whether it does.
-    static connect_status(socket: i32, _remote: &SocketAddress) -> ConnectStatus {
-        match (Network::option_of(socket, syscall::SO_ERROR)) {
-            Result::Ok(0)    => { }
-            Result::Ok(code) => { return ConnectStatus::Failed(IoError::from_wsa(code as i32)); }
-            Result::Err(_)   => { }
+    /// A connection that stands has lasted for some time, and one that is still
+    /// being made has its other end already. Only one that is neither is asked
+    /// why: Windows answers that for a socket which has just begun to connect
+    /// only with the next tick of its clock, and the thread waits for it.
+    static connect_status(socket: i32, remote: &SocketAddress) -> ConnectStatus {
+        if (Network::option_of(socket, syscall::SO_CONNECT_TIME).unwrap_or(syscall::SO_CONNECT_TIME_NEVER) != syscall::SO_CONNECT_TIME_NEVER) {
+            return ConnectStatus::Connected;
         }
-        // Where the time is not told, waiting on is better than a connection
-        // that is none.
-        return if (Network::option_of(socket, syscall::SO_CONNECT_TIME).unwrap_or(syscall::SO_CONNECT_TIME_NEVER) == syscall::SO_CONNECT_TIME_NEVER) {
-            ConnectStatus::Pending
-        } else {
-            ConnectStatus::Connected
+        if (Network::peer_address(socket).is_ok()) { return ConnectStatus::Pending; }
+        const code: u32 = Network::option_of(socket, syscall::SO_ERROR).unwrap_or(0);
+        if (code != 0) { return ConnectStatus::Failed(IoError::from_wsa(code as i32)); }
+        // It was refused before it began, which the socket does not remember.
+        return match (Network::connect(socket, remote)) {
+            Result::Ok(_)      => { ConnectStatus::Connected }
+            Result::Err(error) => { if (error.kind == IoErrorKind::WouldBlock) { ConnectStatus::Pending } else { ConnectStatus::Failed(error) } }
         };
     }
 
