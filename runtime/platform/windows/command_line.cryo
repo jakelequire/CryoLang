@@ -1,0 +1,112 @@
+///! The arguments of a Windows program, which the system hands over as one text.
+///!
+///! This is the only place that takes it apart: `main` of a program with the C
+///! library is given what comes out of it too, so `std::env::args()` and
+///! `__cryo_argv` never differ. The C library's own arguments are text in the
+///! system's code page, which loses characters.
+
+namespace CryoRt::platform::windows::command_line;
+
+import CryoRt::platform::contracts::{ ArgumentList };
+import CryoRt::platform::windows::process_block::{ ProcessBlock };
+import CryoRt::platform::windows::wide_text::{ WideText };
+
+/// The command line, taken apart by the rules of Microsoft's C library:
+///
+///   - `2n` backslashes before a quote are `n` backslashes, and the quote begins
+///     or ends quoted text; `2n+1` are `n` backslashes and a quote.
+///   - Backslashes before anything else are themselves.
+///   - In quoted text `""` is a quote, and whitespace is text.
+///   - The program's name, the first, has a simpler rule: in quotes it goes on
+///     to the next quote, otherwise to the first whitespace, and a backslash
+///     is only ever itself.
+type struct CommandLine {
+    const TAB:       u32 = 9;
+    const SPACE:     u32 = 32;
+    const QUOTE:     u32 = 34;
+    const BACKSLASH: u32 = 92;
+
+    private static is_space(unit: u32) -> boolean { return unit == CommandLine::SPACE || unit == CommandLine::TAB; }
+
+    /// The arguments; none where the system has no memory to give.
+    ///
+    /// The room for them is counted from the length of the command line, so none
+    /// is cut: a unit is three bytes at most, and every argument after the first
+    /// costs a character and a space at least, which leaves `count / 2 + 3` places
+    /// for them and the null that ends them.
+    static arguments() -> ArgumentList {
+        const count: u64 = ProcessBlock::command_line_units();
+        if (count == 0 || ProcessBlock::command_line() == 0) { return ArgumentList::none(); }
+        const places: u64 = count / 2 + 3;
+        const bytes: mut u8* = ProcessBlock::take(count * 3 + places + 1);
+        const values: mut (mut i8*)* = ProcessBlock::take(places * 8) as mut (mut i8*)*;
+        if (bytes == null || values == null) { return ArgumentList::none(); }
+
+        mut text: WideText = WideText::over(ProcessBlock::command_line(), count, bytes);
+        values[0] = text.next_text();
+        CommandLine::take_name(&text);
+        mut taken: i64 = 1;
+        while (true) {
+            while (CommandLine::is_space(text.peek(0))) { text.at = text.at + 1; }
+            if (text.is_done() || (taken as u64) + 1 >= places) { break; }
+            values[taken] = text.next_text();
+            CommandLine::take_argument(&text);
+            taken = taken + 1;
+        }
+        values[taken] = null;
+        return ArgumentList { count: taken, values: values };
+    }
+
+    /// Write the program's name.
+    private static take_name(text: mut &WideText) -> void {
+        if (text.peek(0) == CommandLine::QUOTE) {
+            text.at = 1;
+            while (!text.is_done() && text.peek(0) != CommandLine::QUOTE) { text.take(); }
+            text.at = text.at + 1;
+        } else {
+            while (!text.is_done() && !CommandLine::is_space(text.peek(0))) { text.take(); }
+        }
+        text.end_text();
+    }
+
+    /// Write the argument that begins here.
+    private static take_argument(text: mut &WideText) -> void {
+        mut is_quoted: boolean = false;
+        while (!text.is_done() && (is_quoted || !CommandLine::is_space(text.peek(0)))) {
+            match (text.peek(0)) {
+                CommandLine::BACKSLASH => { CommandLine::take_backslashes(text); }
+                CommandLine::QUOTE     => {
+                    if (is_quoted && text.peek(1) == CommandLine::QUOTE) {
+                        text.put(CommandLine::QUOTE);
+                        text.at = text.at + 2;
+                    } else {
+                        is_quoted = !is_quoted;
+                        text.at = text.at + 1;
+                    }
+                }
+                _                      => { text.take(); }
+            }
+        }
+        text.end_text();
+    }
+
+    /// Write what the backslashes that begin here stand for, and the quote after
+    /// them where it is one of the text. One that is not is left to be read.
+    private static take_backslashes(text: mut &WideText) -> void {
+        mut count: u64 = 0;
+        while (text.peek(0) == CommandLine::BACKSLASH) {
+            count = count + 1;
+            text.at = text.at + 1;
+        }
+        const is_before_quote: boolean = text.peek(0) == CommandLine::QUOTE;
+        mut written: u64 = if (is_before_quote) { count / 2 } else { count };
+        while (written > 0) {
+            text.put(CommandLine::BACKSLASH);
+            written = written - 1;
+        }
+        if (is_before_quote && count % 2 == 1) {
+            text.put(CommandLine::QUOTE);
+            text.at = text.at + 1;
+        }
+    }
+}

@@ -1,0 +1,72 @@
+///! Where a Windows program with the C library starts.
+///!
+///! The C library and its start files are linked, and only what would call `main`
+///! is passed by: the linker's entry is `__cryo_entry`, so that the arguments
+///! come from the runtime's one reader of the command line (`CommandLine`). What
+///! the C library's start would have done before `main` is done here.
+///!
+///! The start files stay in the link on purpose. `atexit` and
+///! `_pei386_runtime_relocator` are in them, and the C library itself needs the
+///! first, so a link without them fails.
+
+namespace CryoRt::platform::windows::hosted_start;
+
+import CryoRt::Sys;
+import CryoRt::platform::contracts::{ ArgumentList };
+import CryoRt::platform::windows::command_line::{ CommandLine };
+import CryoRt::platform::windows::crashes::{ Crashes };
+import CryoRt::platform::windows::environment_block::{ EnvironmentBlock };
+
+/// The program's `main` as the compiler makes it for a program with the C
+/// library, whatever arguments the program gave it.
+extern "C" {
+    function main(argc: i32, argv: mut i8**, envp: mut i8**) -> i32;
+}
+
+/// What the start files have for the C library's start to call.
+///
+///   - `_pei386_runtime_relocator` puts the addresses of other libraries' DATA in
+///     the places that name it, which point elsewhere until then. Functions are
+///     the loader's work.
+///   - `__main` runs the C constructors, once: `main` itself calls it again.
+extern "C" {
+    function _pei386_runtime_relocator() -> void;
+    function __main() -> void;
+    function _setmode(descriptor: i32, mode: i32) -> i32;
+}
+
+/// PE entry of a program with the C library. Not `![naked]`: the loader calls it
+/// as any function is called, and a function with a frame has the entry in
+/// `.pdata` that unwinding needs.
+![no_mangle]
+function __cryo_entry() -> never { __cryo_hosted_start(0, null); }
+
+/// Get the process ready, run `main` and end with what it gives.
+///
+/// The order matters. The places of other libraries' data come first, since all
+/// that follows may read one. Crashes are reported and the streams are in binary
+/// mode before the constructors run: one may panic, outside the catch that
+/// `--panic=unwind` puts around `main`, or print.
+///
+/// It ends through the C library's `exit`, which writes out what the program
+/// printed and runs its exit handlers. The parameters are not used.
+![no_mangle]
+function __cryo_hosted_start(argc: i64, argv: mut i8**) -> never {
+    _pei386_runtime_relocator();
+    Crashes::report_from_here_on();
+    use_binary_streams();
+    const arguments: ArgumentList = CommandLine::arguments();
+    const environment: mut i8** = EnvironmentBlock::variables();
+    __main();
+    Sys::rt_exit(main(arguments.count as i32, arguments.values, environment));
+}
+
+/// Put the standard streams in binary mode, so that a pipe or a file gets and
+/// gives exactly the bytes written: in the text mode the C runtime opens them
+/// in, it writes each line feed as CR LF, drops the CR of each CR LF it reads
+/// and ends the input at a Ctrl-Z byte. A stream the process was not given is
+/// refused by `_setmode` and left as it is.
+function use_binary_streams() -> void {
+    const O_BINARY: i32 = 0x8000;
+    for (mut descriptor: i32 = 0; descriptor < 3; descriptor++) { _setmode(descriptor, O_BINARY); }
+}

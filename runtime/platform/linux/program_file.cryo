@@ -1,0 +1,79 @@
+///! `PlatformProgramFile` of Linux: an ELF file.
+
+namespace CryoRt::platform::linux::program_file;
+
+import CryoRt::DebugInfo::OwnFile;
+import CryoRt::DebugInfo::OwnFile::{ Image };
+import CryoRt::DebugInfo::Reading::{ Bytes };
+import CryoRt::platform::contracts::{ PlatformProgramFile };
+
+extern "C" {
+    function open(path: string, flags: i32) -> i32;
+    function close(file: i32) -> i32;
+    function lseek(file: i32, offset: i64, from: i32) -> i64;
+    function mmap(address: i64, length: u64, protection: i32, flags: i32, file: i32, offset: i64) -> i64;
+    function munmap(address: i64, length: u64) -> i32;
+    function getauxval(kind: u64) -> u64;
+}
+
+type struct ProgramFile {
+    /// Find the sections of `image` and how far its code was moved.
+    private static read_elf(image: mut &Image) -> void {
+        const PT_PHDR:        u64 = 6;
+        const AT_PHDR:        u64 = 3;
+        const SHT_NOBITS:     u64 = 8;
+        const SHF_COMPRESSED: u64 = 1 << 11;
+        const file: Bytes = image.file;
+
+        // Where the program headers are in memory, less where they say they are.
+        const program_headers: u64 = OwnFile::number_at(file, 0x20, 8);
+        const program_header_size: u64 = OwnFile::number_at(file, 0x36, 2);
+        const program_header_count: u64 = OwnFile::number_at(file, 0x38, 2);
+        mut i: u64 = 0;
+        while (i < program_header_count) {
+            const header: u64 = program_headers + i * program_header_size;
+            if (OwnFile::number_at(file, header, 4) == PT_PHDR) { image.moved_by = getauxval(AT_PHDR) - OwnFile::number_at(file, header + 0x10, 8); }
+            i = i + 1;
+        }
+
+        const sections: u64 = OwnFile::number_at(file, 0x28, 8);
+        const section_size: u64 = OwnFile::number_at(file, 0x3A, 2);
+        const section_count: u64 = OwnFile::number_at(file, 0x3C, 2);
+        const names_section: u64 = sections + OwnFile::number_at(file, 0x3E, 2) * section_size;
+        const names: Bytes = file.part(OwnFile::number_at(file, names_section + 0x18, 8), OwnFile::number_at(file, names_section + 0x20, 8));
+        i = 0;
+        while (i < section_count) {
+            const header: u64 = sections + i * section_size;
+            // One that is compressed is as if it were not there.
+            if (OwnFile::number_at(file, header + 4, 4) != SHT_NOBITS && (OwnFile::number_at(file, header + 8, 8) & SHF_COMPRESSED) == 0) {
+                image.keep(OwnFile::text_at(names, OwnFile::number_at(file, header, 4)), file.part(OwnFile::number_at(file, header + 0x18, 8), OwnFile::number_at(file, header + 0x20, 8)));
+            }
+            i = i + 1;
+        }
+    }
+}
+
+implement trait PlatformProgramFile for struct ProgramFile {
+    /// The file the program was started from, which `/proc/self/exe` leads to also
+    /// once it has been moved or deleted.
+    static open() -> Image {
+        const O_CLOEXEC:   i32 = 1 << 19;
+        const SEEK_END:    i32 = 2;
+        const PROT_READ:   i32 = 1;
+        const MAP_PRIVATE: i32 = 2;
+        mut image: Image = Image::none();
+        const file: i32 = open("/proc/self/exe", O_CLOEXEC);
+        if (file < 0) { return image; }
+        const length: i64 = lseek(file, 0, SEEK_END);
+        const start: i64 = if (length <= 0) { -1 } else { mmap(0, length as u64, PROT_READ, MAP_PRIVATE, file, 0) };
+        close(file);
+        if (start == -1) { return image; }
+        image.file = Bytes { start: start as u64, length: length as u64 };
+        ProgramFile::read_elf(&image);
+        return image;
+    }
+
+    static close(image: &Image) -> void {
+        if (!image.file.is_none()) { munmap(image.file.start as i64, image.file.length); }
+    }
+}

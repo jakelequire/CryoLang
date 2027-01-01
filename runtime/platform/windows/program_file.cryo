@@ -1,0 +1,96 @@
+///! `PlatformProgramFile` of Windows: a PE file.
+
+namespace CryoRt::platform::windows::program_file;
+
+import CryoRt::DebugInfo::OwnFile;
+import CryoRt::DebugInfo::OwnFile::{ Image };
+import CryoRt::DebugInfo::Reading::{ Bytes, Reader };
+import CryoRt::platform::contracts::{ PlatformProgramFile };
+
+extern "C" {
+    function GetModuleHandleW(name: i64) -> i64;
+    function GetModuleFileNameW(module_: i64, name: mut u16*, capacity: u32) -> u32;
+    function CreateFileW(name: u16*, access: u32, share: u32, security: i64, disposition: u32, attributes: u32, template: i64) -> i64;
+    function GetFileSizeEx(file: i64, size: mut i64*) -> i32;
+    function CreateFileMappingW(file: i64, security: i64, protection: u32, high: u32, low: u32, name: i64) -> i64;
+    function MapViewOfFile(mapping: i64, access: u32, high: u32, low: u32, length: u64) -> i64;
+    function UnmapViewOfFile(view: i64) -> i32;
+    function CloseHandle(handle: i64) -> i32;
+}
+
+type struct ProgramFile {
+    /// Find the sections of `image`, which the system put at `loaded`, and how far
+    /// its code was moved.
+    private static read_pe(image: mut &Image, loaded: u64) -> void {
+        const SYMBOL_SIZE:  u64 = 18;
+        const SECTION_SIZE: u64 = 40;
+        const file: Bytes = image.file;
+        const header: u64 = OwnFile::number_at(file, 0x3C, 4);
+        // The headers in memory are those of the file that is running.  The time
+        // it was linked at, its size and where it starts tell another one apart.
+        const running: Bytes = Bytes { start: loaded, length: 0x1000 };
+        if (OwnFile::number_at(running, 0x3C, 4) != header || OwnFile::number_at(running, header + 8, 4) != OwnFile::number_at(file, header + 8, 4)
+                || OwnFile::number_at(running, header + 24 + 16, 4) != OwnFile::number_at(file, header + 24 + 16, 4)
+                || OwnFile::number_at(running, header + 24 + 56, 4) != OwnFile::number_at(file, header + 24 + 56, 4)) { return; }
+        image.moved_by = loaded - OwnFile::number_at(file, header + 24 + 24, 8);
+
+        const count: u64 = OwnFile::number_at(file, header + 6, 2);
+        // The names longer than 8 bytes follow the symbols.
+        const symbols: u64 = OwnFile::number_at(file, header + 12, 4);
+        const long_names: Bytes = if (symbols == 0) { Bytes::none() } else { file.after(symbols + OwnFile::number_at(file, header + 16, 4) * SYMBOL_SIZE) };
+        const sections: u64 = header + 24 + OwnFile::number_at(file, header + 20, 2);
+        mut i: u64 = 0;
+        while (i < count) {
+            const section: u64 = sections + i * SECTION_SIZE;
+            // `/123` is the name at 123 among those; a debug section's is always there.
+            mut name: Reader = Reader::over(file.part(section, 8), 0);
+            if (name.number(1) == 47) {
+                mut offset: u64 = 0;
+                while (!name.is_done()) {
+                    const digit: u64 = name.number(1);
+                    if (digit < 48 || digit > 57) { break; }
+                    offset = offset * 10 + (digit - 48);
+                }
+                const size: u64 = OwnFile::number_at(file, section + 8, 4);
+                const held: u64 = OwnFile::number_at(file, section + 16, 4);
+                image.keep(OwnFile::text_at(long_names, offset), file.part(OwnFile::number_at(file, section + 20, 4), if (size < held) { size } else { held }));
+            }
+            i = i + 1;
+        }
+    }
+}
+
+implement trait PlatformProgramFile for struct ProgramFile {
+    /// The file the program was started from, where it is still there under the
+    /// name it had: a program that is running may be given another name, and another
+    /// be put in its place.
+    static open() -> Image {
+        const NAME_CAPACITY:      u32 = 4096;
+        const GENERIC_READ:       u32 = 0x80000000;
+        const SHARE_ALL:          u32 = 7;
+        const OPEN_EXISTING:      u32 = 3;
+        const PAGE_READONLY:      u32 = 2;
+        const FILE_MAP_READ:      u32 = 4;
+        mut image: Image = Image::none();
+        mut name: [u16; 4096] = [0; 4096];
+        const loaded: i64 = GetModuleHandleW(0);
+        const name_length: u32 = GetModuleFileNameW(loaded, &name[0], NAME_CAPACITY);
+        if (name_length == 0 || name_length >= NAME_CAPACITY) { return image; }
+        const file: i64 = CreateFileW(&name[0], GENERIC_READ, SHARE_ALL, 0, OPEN_EXISTING, 0, 0);
+        if (file == -1) { return image; }
+        mut length: i64 = 0;
+        const mapping: i64 = if (GetFileSizeEx(file, &length) == 0) { 0 } else { CreateFileMappingW(file, 0, PAGE_READONLY, 0, 0, 0) };
+        CloseHandle(file);
+        if (mapping == 0) { return image; }
+        const start: i64 = MapViewOfFile(mapping, FILE_MAP_READ, 0, 0, 0);
+        CloseHandle(mapping);
+        if (start == 0) { return image; }
+        image.file = Bytes { start: start as u64, length: length as u64 };
+        ProgramFile::read_pe(&image, loaded as u64);
+        return image;
+    }
+
+    static close(image: &Image) -> void {
+        if (!image.file.is_none()) { UnmapViewOfFile(image.file.start as i64); }
+    }
+}

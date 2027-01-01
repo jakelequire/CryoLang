@@ -6,9 +6,9 @@
 ///! the native stack: each frame the compiler marked with a cleanup landing pad
 ///! (`--panic=unwind`, see `compiler .../call_emitter.cryo`) runs its local
 ///! destructors and `resume`s; a `catch_unwind`, or the root catch the compiler
-///! wraps `main` in, stops the unwind and turns the panic into an error. Every
-///! declaration here is gated `panic_unwind`: only a build compiled to unwind
-///! defines it, and `panic/abort` defines the same symbols for the others.
+///! wraps `main` in, stops the unwind and turns the panic into an error. Only a
+///! build compiled to unwind has this file, and `panic/abort` defines the same
+///! symbols for the others.
 ///! The runtime has no destructors of its own, so compiling it to unwind adds
 ///! no landing pad to the machinery itself.
 ///!
@@ -26,19 +26,16 @@
 ///! reaches the personality: on Linux it is called with the Itanium 5-argument
 ///! signature, while on Windows LLVM registers it in `.xdata` as the frame's
 ///! language handler and the OS calls it with the 4-argument SEH signature.
-///! `_GCC_specific_handler` bridges the two.
+///! `__cryo_personality_v0` itself is the platform layer's for that reason
+///! (`personality`), and calls `cryo_personality_imp` here.
 ///!
 ///! Write/format primitives come from the shared `CryoRt::Sys` module.
 
 namespace CryoRt::Panic::Unwind;
 
-![config(panic_unwind)]
 import CryoRt::Report;
-![config(panic_unwind)]
 import CryoRt::Sys;
-![config(panic_unwind)]
 import CryoRt::Panic::Calls::{ RecordedCalls };
-![config(panic_unwind)]
 import CryoRt::Panic::Calls;
 
 /// The Itanium base exception object (`struct _Unwind_Exception`). `private_` is
@@ -54,8 +51,7 @@ import CryoRt::Panic::Calls;
 ///
 /// The ABI places the object at the alignment every type fits, and LLVM's
 /// unwinder clears `private_` with instructions that fault on less.
-![align(16)] ![config(panic_unwind)]
-type struct UnwindException {
+![align(16)] type struct UnwindException {
     exception_class:   u64;
     exception_cleanup: i64;
     private_:          [u64; 6];
@@ -63,7 +59,6 @@ type struct UnwindException {
 
 /// Vendor exception class, the 8 ASCII bytes "CRYOPAN1", identifying a Cryo
 /// panic to the personality (a foreign exception would carry a different class).
-![config(panic_unwind)]
 const CRYO_EXCEPTION_CLASS: u64 = 0x4352594F50414E31;
 
 /// The in-flight panic's exception object, per thread. The unwinder writes its
@@ -71,8 +66,7 @@ const CRYO_EXCEPTION_CLASS: u64 = 0x4352594F50414E31;
 /// at once must NOT share one object - each needs its own in-flight exception.
 /// `![thread_local]` gives each thread a distinct copy; the host C runtime sets
 /// up the per-thread TLS block for the main thread and every spawned worker.
-![thread_local] ![config(panic_unwind)]
-mut g_exn: UnwindException = UnwindException {
+![thread_local] mut g_exn: UnwindException = UnwindException {
     exception_class: 0, exception_cleanup: 0, private_: [0; 6],
 };
 
@@ -89,31 +83,24 @@ mut g_exn: UnwindException = UnwindException {
 /// leaves. A message longer than the copy holds is cut at a character boundary
 /// and ends in `TRUNCATION_MARKER`; the copy stays valid until the thread's next
 /// panic.
-![config(panic_unwind)]
 const HELD_MESSAGE_CAPACITY: u64 = 1024;
-![config(panic_unwind)]
 const TRUNCATION_MARKER: string = "...";
-![thread_local] ![config(panic_unwind)]
-mut held_message: [u8; 1024] = [0; 1024];
-![thread_local] ![config(panic_unwind)]
-mut g_panic_loc: Report::Location = Report::Location { file: null, line: 0, column: 0, function: null };
+![thread_local] mut held_message: [u8; 1024] = [0; 1024];
+![thread_local] mut g_panic_loc: Report::Location = Report::Location { file: null, line: 0, column: 0, function: null };
 
 /// The calls that led to the in-flight panic, recorded before its unwind leaves
 /// them, for its report. Per-thread, as the payload is.
-![thread_local] ![config(panic_unwind)]
-mut recorded_calls: RecordedCalls = RecordedCalls { nearest: [0; 40], farthest: [0; 24], count: 0, shown: 0, caught: false, is_crash: false };
+![thread_local] mut recorded_calls: RecordedCalls = RecordedCalls { nearest: [0; 40], farthest: [0; 24], count: 0, shown: 0, caught: false, is_crash: false };
 
 /// Whether a panic raised on this thread is unwinding: set when it is raised,
 /// cleared when a catch takes it (`__cryo_panic_caught`). A panic raised
 /// while it is set - by a destructor its unwind runs - is a panic while
 /// panicking.
-![thread_local] ![config(panic_unwind)]
-mut unwinding: boolean = false;
+![thread_local] mut unwinding: boolean = false;
 
 /// Copy `message` into `held_message`, NUL-terminated. A message that does not
 /// fit keeps as many whole characters as leave room for the marker. Copying
 /// forward from the start makes a message already held copy onto itself.
-![config(panic_unwind)]
 function hold_message(message: string) -> void {
     const limit: u64 = HELD_MESSAGE_CAPACITY - 1;
     mut length: u64 = 0;
@@ -138,7 +125,6 @@ function hold_message(message: string) -> void {
 }
 
 /// The held message as a `string`, for the report and the accessors.
-![config(panic_unwind)]
 function held_message_text() -> string {
     return &held_message[0] as string;
 }
@@ -147,7 +133,6 @@ function held_message_text() -> string {
 /// for the catch about to take it, so `catch_unwind` and
 /// the root report name it as foreign rather than reading what an earlier panic
 /// on this thread left (or nothing).
-![config(panic_unwind)]
 function hold_foreign_exception() -> void {
     hold_message("foreign exception: an unwind not raised by a Cryo panic");
     recorded_calls.shown = 0;
@@ -162,7 +147,6 @@ function hold_foreign_exception() -> void {
 // NOT OS-gated: mingw's libgcc implements these same Level-1 entry points on top
 // of Win64 SEH, so the raise side of this strategy is identical on both platforms.
 // Only the personality's CALLING CONVENTION differs (see below).
-![config(panic_unwind)]
 extern "C" {
     function _Unwind_RaiseException(exception_object: i64) -> i32;
     function _Unwind_GetLanguageSpecificData(context: i64) -> i64;
@@ -172,21 +156,8 @@ extern "C" {
     function _Unwind_SetGR(context: i64, index: i32, new_value: i64) -> void;
 }
 
-/// mingw's bridge from a Win64 SEH dispatch to an Itanium personality routine.
-/// It translates the OS's `EXCEPTION_RECORD`/`DISPATCHER_CONTEXT` into the
-/// two-phase Itanium protocol and calls `gcc_per` per phase, which is exactly
-/// how libstdc++'s `__gxx_personality_seh0` is built. Resolved from
-/// `libgcc_eh.a`, which the gcc driver already links.
-![config(windows)] ![config(panic_unwind)]
-extern "C" {
-    function _GCC_specific_handler(ms_exc: i64, this_frame: i64,
-                                   ms_orig_context: i64, ms_disp: i64,
-                                   gcc_per: (i32, i32, u64, i64, i64) -> i32) -> i32;
-}
-
 /// Read a little-endian ULEB128 from `base[*off]`, advancing `*off` past it.
 /// The LSDA call-site and action tables are ULEB128-encoded.
-![config(panic_unwind)]
 function read_uleb128(base: u8*, off: mut u64*) -> u64 {
     mut result: u64 = 0;
     mut shift:  u64 = 0;
@@ -215,8 +186,7 @@ function read_uleb128(base: u8*, off: mut u64*) -> u64 {
 /// A panic raised while this thread's panic unwinds is not raised: the panic
 /// being unwound is reported, then this one as raised again while unwinding,
 /// and the process ends at once, as under the abort strategy.
-![no_mangle] ![config(panic_unwind)]
-function __cryo_panic(msg: string, loc: Report::Location*) -> never {
+![no_mangle] function __cryo_panic(msg: string, loc: Report::Location*) -> never {
     if (unwinding) {
         Calls::write_report(Report::PANIC_REPORT_OPENING, held_message_text(), &g_panic_loc, &recorded_calls);
         Calls::write_report_here(Report::NESTED_PANIC_REPORT_OPENING, msg, loc);
@@ -244,28 +214,23 @@ function __cryo_panic(msg: string, loc: Report::Location*) -> never {
 
 /// The caught panic's message: the runtime's per-thread copy, valid until this
 /// thread panics again.
-![no_mangle] ![config(panic_unwind)]
-function __cryo_panic_taken_message() -> string { return held_message_text(); }
+![no_mangle] function __cryo_panic_taken_message() -> string { return held_message_text(); }
 
-![no_mangle] ![config(panic_unwind)]
-function __cryo_panic_taken_file() -> string { return g_panic_loc.file; }
+![no_mangle] function __cryo_panic_taken_file() -> string { return g_panic_loc.file; }
 
-![no_mangle] ![config(panic_unwind)]
-function __cryo_panic_taken_line() -> u32 { return g_panic_loc.line; }
+![no_mangle] function __cryo_panic_taken_line() -> u32 { return g_panic_loc.line; }
 
 /// Write the report of the panic this thread last caught, as the root catch
 /// does, without ending the process: a spawned thread's body reports its
 /// panic when the thread catches it, and the thread that joins it reads the
 /// payload.
-![no_mangle] ![config(panic_unwind)]
-function __cryo_panic_write_report() -> void {
+![no_mangle] function __cryo_panic_write_report() -> void {
     Calls::write_report(Report::PANIC_REPORT_OPENING, held_message_text(), &g_panic_loc, &recorded_calls);
 }
 
 /// Called by a `catch_unwind` catch pad once the catch has taken the panic:
 /// its unwind is over, so a panic raised from here on is raised anew.
-![no_mangle] ![config(panic_unwind)]
-function __cryo_panic_caught() -> void { unwinding = false; }
+![no_mangle] function __cryo_panic_caught() -> void { unwinding = false; }
 
 /// Called by the compiler-synthesized root-catch `main` wrapper when a panic
 /// unwinds all the way out (uncaught by any `catch_unwind`). The raising funnel
@@ -273,8 +238,7 @@ function __cryo_panic_caught() -> void { unwinding = false; }
 /// the stashed payload here, then terminate with the panic exit code (101).
 /// Never returns. The intermediate frames' cleanup pads have already run (phase
 /// 2), so all pending destructors executed before this point.
-![no_mangle] ![config(panic_unwind)]
-function __cryo_panic_finish() -> never {
+![no_mangle] function __cryo_panic_finish() -> never {
     Calls::write_report(Report::PANIC_REPORT_OPENING, held_message_text(), &g_panic_loc, &recorded_calls);
     Sys::end_panicking_process();
 }
@@ -293,10 +257,9 @@ function __cryo_panic_finish() -> never {
 /// (a single catch-all root uses selector 1); typed catches are a follow-up.
 /// Cleanup-only frames (action 0) never report a handler.
 ///
-/// OS-agnostic, and NOT the linked symbol: both `__cryo_personality_v0`
-/// definitions below funnel into this, because the LSDA format LLVM emits is the
+/// OS-agnostic, and NOT the linked symbol: each system's
+/// `__cryo_personality_v0` funnels into this, because the LSDA format LLVM emits is the
 /// same on both targets — only how the unwinder REACHES the personality differs.
-![config(panic_unwind)]
 function cryo_personality_imp(version: i32, actions: i32, exception_class: u64,
                               exception_object: i64, context: i64) -> i32 {
     const URC_FATAL_PHASE1_ERROR: i32 = 3;
@@ -399,36 +362,12 @@ function cryo_personality_imp(version: i32, actions: i32, exception_class: u64,
     return URC_CONTINUE_UNWIND;
 }
 
-/// Linux: LLVM names this as the function's `personality`, and the SysV
-/// unwinder calls it with the Itanium 5-argument signature directly, so this is
-/// a straight forward.
-![no_mangle] ![config(linux)] ![config(panic_unwind)]
-function __cryo_personality_v0(version: i32, actions: i32, exception_class: u64,
-                               exception_object: i64, context: i64) -> i32 {
-    return cryo_personality_imp(version, actions, exception_class,
-                                exception_object, context);
-}
-
-/// Windows: LLVM emits this same symbol into the frame's `.xdata` as its Win64
-/// LANGUAGE handler, so the OS reaches it through `RtlDispatchException` with the
-/// 4-argument SEH handler signature — NOT the Itanium one. Declaring it with the
-/// Itanium signature and hoping is how a personality silently reads garbage
-/// arguments; `_GCC_specific_handler` is the supported bridge, and it drives the
-/// two-phase protocol against `cryo_personality_imp` on our behalf.
-![no_mangle] ![config(windows)] ![config(panic_unwind)]
-function __cryo_personality_v0(ms_exc: i64, this_frame: i64,
-                               ms_orig_context: i64, ms_disp: i64) -> i32 {
-    return _GCC_specific_handler(ms_exc, this_frame, ms_orig_context, ms_disp,
-                                 cryo_personality_imp);
-}
-
 // --- Check handlers (route raw operands through the funnel) ------------------
 // OS-agnostic: each formats its message and diverges via `__cryo_panic`. Signatures mirror `panic/abort` exactly — the
 // compiler emits the identical call shape regardless of strategy.
 
 /// Index out of bounds: "index <index> out of bounds for length <len>".
-![no_mangle] ![config(panic_unwind)]
-function __cryo_panic_bounds_check(loc: Report::Location*, index: u64, len: u64) -> never {
+![no_mangle] function __cryo_panic_bounds_check(loc: Report::Location*, index: u64, len: u64) -> never {
     mut buf: [u8; 128] = [0; 128];
     mut pos: u64 = 0;
     Report::append_cstr(&buf[0], &pos, "index ");
@@ -442,20 +381,17 @@ function __cryo_panic_bounds_check(loc: Report::Location*, index: u64, len: u64)
 /// An integer operation whose true result leaves its type's range, where
 /// the build checks for overflow, or an array allocation's byte size.
 /// `operation` is the code `lang_items.def` gives it.
-![no_mangle] ![config(panic_unwind)]
-function __cryo_panic_overflow(loc: Report::Location*, operation: u32) -> never {
+![no_mangle] function __cryo_panic_overflow(loc: Report::Location*, operation: u32) -> never {
     __cryo_panic(Report::overflow_message(operation), loc);
 }
 
 /// Division or remainder by zero.
-![no_mangle] ![config(panic_unwind)]
-function __cryo_panic_div_zero(loc: Report::Location*) -> never {
+![no_mangle] function __cryo_panic_div_zero(loc: Report::Location*) -> never {
     __cryo_panic("attempt to divide by zero", loc);
 }
 
 /// `MIN / -1` or `MIN % -1`: the quotient is one past the type's maximum.
-![no_mangle] ![config(panic_unwind)]
-function __cryo_panic_div_overflow(loc: Report::Location*) -> never {
+![no_mangle] function __cryo_panic_div_overflow(loc: Report::Location*) -> never {
     __cryo_panic("attempt to divide with overflow", loc);
 }
 
@@ -463,8 +399,7 @@ function __cryo_panic_div_overflow(loc: Report::Location*) -> never {
 /// amount <n> is not less than the width <w>", or "shift amount -<n> is
 /// negative".  `magnitude` is the amount's distance from zero, and
 /// `negative` is 1 for a negative amount.
-![no_mangle] ![config(panic_unwind)]
-function __cryo_panic_shift(loc: Report::Location*, magnitude: u64, negative: u32, width: u32) -> never {
+![no_mangle] function __cryo_panic_shift(loc: Report::Location*, magnitude: u64, negative: u32, width: u32) -> never {
     mut buf: [u8; 128] = [0; 128];
     mut pos: u64 = 0;
     Report::append_cstr(&buf[0], &pos, "shift amount ");
@@ -482,7 +417,6 @@ function __cryo_panic_shift(loc: Report::Location*, magnitude: u64, negative: u3
 }
 
 /// Fell through a non-exhaustive match with no arm for the scrutinee.
-![no_mangle] ![config(panic_unwind)]
-function __cryo_panic_no_match(loc: Report::Location*) -> never {
+![no_mangle] function __cryo_panic_no_match(loc: Report::Location*) -> never {
     __cryo_panic("no matching pattern (non-exhaustive match)", loc);
 }
