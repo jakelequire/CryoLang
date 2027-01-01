@@ -10301,7 +10301,7 @@ entry_point   = "src/main.cryo"     # main file (executables only)
 source_dir    = "src"               # source root (libraries / stdlib)
 output_dir    = "build"             # where build artifacts are written
 source_paths  = ["../shared/src"]   # extra source roots to scan for modules
-target_triple = ""                  # cross-compile triple; empty => build for host
+target_triple = ""                  # a target's name or a target file (section 23.9); empty => this machine
 stdlib_root   = ""                  # project-pinned stdlib root (see section 23.3)
 ```
 
@@ -10309,7 +10309,7 @@ stdlib_root   = ""                  # project-pinned stdlib root (see section 23
 
 An executable starts at the `main` its `entry_point` file declares (`function main() -> i32`, or [`async`](#188-async-function-main)). A build that links one from an entry file declaring no `main` is refused (`E0366`). A library has no entry point, a build writing a single object (`-o x.o`) or stopping at its objects (`cryo build --no-link`) links nothing, so whoever links them names the entry, and `cryo test` supplies its own `main`. A build whose linker or archiver fails is refused with `E0706`, naming the command it ran and the file of objects it gave it, with the tool's own output as a note: a symbol declared in an `extern` block and defined in nothing the build links is reported there, by the linker. `llvm-config` answering no link flags for a static build is `E0706` too. A build that finds no C driver, or no archiver, is refused with `E0705`, and one whose LLD is missing with [`E0707`](#233-link). A file the build writes and cannot (a response file, IR text, the library manifest, a copy of the executable) is refused with `E0802`, naming the path.
 
-`target_triple` (e.g. `"x86_64-pc-windows-gnu"`) cross-compiles: it is threaded into LLVM and selects the target ABI and toolchain. For `x86_64-pc-windows-gnu` the build drives a full mingw-w64 link to a `.exe`: from a Linux host with `clang-20 --target=x86_64-w64-mingw32` over the mingw-w64 sysroot, and the environment variable `CRYO_CC` names another driver.  The driver is found by searching `PATH`, not by starting it; what it answers about its toolchain (whether it unwinds through libgcc, and whether the linker it runs by itself is GNU ld) is kept in the stdlib's `.bin/<triple>/toolchain/` and asked again only for a driver that resolves to another program, or to the same program with another size or modification time.  For other x86-64 triples without a known toolchain (windows-msvc, ...) the host link step is skipped and the object files are left for a manual link. The compiler's LLVM carries the x86-64 backend only: a triple for another architecture (aarch64, riscv64, ...) is refused with `E0647`, which gives LLVM's reason, and so is an object file LLVM cannot write. The CLI `--target=TRIPLE` overrides it.
+`target_triple` (e.g. `"x86_64-pc-windows-gnu"`) cross-compiles: it is threaded into LLVM and selects the target ABI and toolchain. For `x86_64-pc-windows-gnu` the build drives a full mingw-w64 link to a `.exe`: from a Linux host with `clang-20 --target=x86_64-w64-mingw32` over the mingw-w64 sysroot, and the environment variable `CRYO_CC` names another driver.  The driver is found by searching `PATH`, not by starting it; what it answers about its toolchain (whether it unwinds through libgcc, and whether the linker it runs by itself is GNU ld) is kept in the stdlib's `.bin/<triple>/toolchain/` and asked again only for a driver that resolves to another program, or to the same program with another size or modification time.  For other x86-64 triples without a known toolchain (windows-msvc, ...) the host link step is skipped and the object files are left for a manual link. The compiler's LLVM carries the x86-64 backend only: a triple for another architecture (aarch64, riscv64, ...) is refused with `E0647`, which gives LLVM's reason, and so is an object file LLVM cannot write. A program for no system at all, a UEFI program and every other choice about the code and the link is said in a target file ([section 23.9](#239-target-files)). The CLI `--target=TARGET` overrides it.
 
 With no `target_triple` and no `--target`, a build targets the host. On Windows the host's ABI follows the C driver the link will run: `x86_64-pc-windows-gnu` when `CRYO_CC` names a gcc (the program it starts, without its directory and `.exe`, is `gcc` or ends in `-gcc`), whether or not that gcc is on `PATH`; otherwise `x86_64-pc-windows-gnu` when `x86_64-w64-mingw32-gcc` is on `PATH`; otherwise `x86_64-pc-windows-msvc` when `lld-link` or `link` is on `PATH`, whose objects are left for a manual link; otherwise `x86_64-pc-windows-gnu`. `cryo version --triple` prints the answer.
 
@@ -10820,6 +10820,50 @@ The registry reads the cryoconfig as TOML, so a library's has every text value i
 
 **The account.** A change is made with an API token of one of the package's owners: `CRYO_TOKEN`, or the one `cryo pkg login` kept for the registry the command asks. `login` keeps it in `registry-tokens.json`, in `$CRYO_HOME`, or else `$XDG_CONFIG_HOME/cryo` or `~/.config/cryo`, and on Windows `%LOCALAPPDATA%\cryo`. On Linux the file is readable by its user alone; on Windows it has the permissions of its directory, and `%LOCALAPPDATA%` is closed to other users. A kept token is sent to the registry it was kept for and no other, and no token is sent to an address that is neither `https://` nor on this machine. Reading the registry sends none.
 
+### 23.9 Target Files
+
+`target_triple` and `--target=` take the name of a target or the path of a target file, which ends in `.target`. `cryo target list` prints Cryo's own targets and how far each is supported:
+
+| Target                     | Support | What it is                                                                       |
+| -------------------------- | ------- | -------------------------------------------------------------------------------- |
+| `x86_64-pc-windows-gnu`    | tested  | Windows                                                                          |
+| `x86_64-unknown-linux-gnu` | tested  | Linux                                                                            |
+| `x86_64-unknown-none-elf`  | builds  | no system at all: a kernel, or anything else that runs first on the machine      |
+
+*Tested* means that programs built for the target are run at each check of Cryo itself; *builds* means that they are built there.
+
+A target file makes another target of one of these. It is written as a cryoconfig is, and says only what it changes:
+
+```ini
+# kernel.target
+[target]
+name       = "my-kernel"                 # names the directories it is built in
+based_on   = "x86_64-unknown-none-elf"   # one of `cryo target list`
+
+[code]
+red_zone   = false                       # may a function keep data below the stack pointer
+code_model = "kernel"                    # small | kernel | medium | large
+features   = "+popcnt"                   # processor features, added to the base's
+
+[link]
+script     = "linker.ld"                 # the linker script, from this file's directory
+entry      = "kernel_entry"              # the symbol the program starts at
+```
+
+- The keys of `[target]` are needed; every other may be left out. A key, a section or a value that is not understood is an error, never a warning: a misspelt `red_zone` would be a kernel that fails now and then.
+- `code_model` says where the program may lie: `small` below 2 GiB, `kernel` in the topmost 2 GiB, `medium` with its large data anywhere, `large` anywhere.
+- `features` takes the names LLVM has for the processor's features, each with `+` or `-` before it and a comma between two. They are added to the base's, so one named in both is as the file says.
+- `script` is given to the linker as it is. Without `entry` the program starts where the script's `ENTRY` says; a symbol that nothing defines is refused.
+- `subsystem` stands in a file based on `x86_64-pc-windows-gnu`, and makes a program the UEFI firmware starts: `efi_application`, `efi_boot_service_driver` or `efi_runtime_driver`. The file it makes ends in `.efi`.
+
+The path in `target_triple` starts from the cryoconfig's directory, and the one in `--target=` from the working directory. Whatever the file says is part of what a build is reused for, and so is the text of the linker script: a build after a change of either is made again.
+
+**No system.** A program for `x86_64-unknown-none-elf`, or for a target based on it, is always built with `no_std`, without the C runtime and with `panic = "abort"`; the cryoconfig need not say so. Its code keeps no red zone, since an interrupt may be taken on the stack in use, and uses no vector or floating-point register, since a kernel does not save them. `f32` and `f64` therefore need a target file that switches the registers on: `features = "-soft-float,+x87,+mmx,+sse,+sse2"`. No gate of a system holds (`![config(linux)]`, `![config(windows)]`, `![config(unix)]`).
+
+**The link.** With a `[link]` section the linker that comes with Cryo links the program alone: no C compiler is started, and no start file and no C library comes into it. `[link]` of the cryoconfig still names libraries of the project's own. Such a program starts where its target says, so it needs no `main`. On a target that has a system, the project sets `no_runtime = true`, without which it is refused. Without a `[link]` section a program for no system stops at its object files.
+
+`cryo target show` prints all that the target of the project in the working directory says, and `cryo target show <target>` what a name or a file says. What such a program defines itself is in [section 26.7](#267-freestanding-programs).
+
 ---
 
 ## 24. Command-Line Interface
@@ -10846,6 +10890,7 @@ Two programs sit side by side in an install's `bin/`. `cryo` is the one to run: 
 | `cryo update`            | Move every git dependency to the commit its ref names now, and every registry package to the newest version accepted, and rewrite the lock. |
 | `cryo pkg <sub>`         | Ask about packages: `search <query>` \| `info <name>` \| `tree` \| `outdated`. `tree` reads only the lock and the cache. Publish one (23.8): `login [token]` \| `logout` \| `pack [dir]` \| `publish [dir]` \| `yank <name> <version>` \| `deprecate <name> <message>` \| `owner <name>`. |
 | `cryo vendor <sub>`      | Manage the per-machine registry of vendored C libraries: `<path>` \| `list` \| `remove <name>` \| `rebuild [name]`. |
+| `cryo target list\|show [target]` | List the targets a program can be built for, or show all that one of them says: a name, a target file, or the project's own when none is given (23.9). |
 | `cryo upgrade`           | Replace the install `cryo` runs from with the newest release of Cryo; `--check` says whether a newer one is out and changes nothing. |
 | `cryo version`           | Print the version; `--verbose` adds the build details, of `cryo` and then of the compiler beside it, the SHA-256 of each one's file among them, `--triple` prints only the default target triple. |
 
@@ -10895,7 +10940,7 @@ Accepted by `build` / `run` / `test` / `check` as noted; run `cryo help flags` o
 | `--no-std`            | Build with `std::core` alone of the standard library, as `[compiler] no_std = true`.                                                    |
 | `--no-core`           | Build without any of the standard library, as `[compiler] no_core = true`.                                                              |
 | `--no-runtime`        | Freestanding build, as `[compiler] no_runtime = true`: no crt0 or libc, and the runtime's freestanding configuration is linked.         |
-| `--target=TRIPLE`     | Cross-compile for an LLVM target triple. `x86_64-pc-windows-gnu` links to a `.exe` via mingw-w64; other x86-64 triples emit object files only; another architecture is `E0647`. |
+| `--target=TARGET`     | Build for another target: an LLVM triple, or the path of a target file (23.9). `x86_64-pc-windows-gnu` links to a `.exe` via mingw-w64; other x86-64 triples emit object files only; another architecture is `E0647`. |
 | `--opt-level=N`       | Optimization level `0`..`3`; overrides the profile and `[compiler] optimize`.                                                           |
 | `-g`, `--debug-info`  | Emit DWARF debug info.                                                                                                                  |
 | `--release`           | Build with the `release` profile (O2, no debug info, no overflow checks).                                                               |
@@ -11559,6 +11604,19 @@ a constant and assign the computed value at the start of `main`. An `Atomic` tha
 starts at zero is declared with no value, `mut ticks: Atomic<u64>;`, and any other
 with a value made while compiling, `mut next: Atomic<u64> = #Atomic::<u64>::new(1);`.
 
+**With no system.** A program for a target with no system ([section 23.9](#239-target-files)) has nothing that could
+write a report, end a process or give out memory, so it has no entry of the runtime's, no
+allocator and no `__cryo_backtrace`. It keeps the checks, the memory functions and the
+arithmetic above, but for the arithmetic of floats, and defines what it uses of the rest:
+
+- `__cryo_panic`, which every panic and every failed check calls, as above;
+- `__cryo_alloc(size: u64, align: u64) -> mut u8*` and
+  `__cryo_dealloc(pointer: u8*, size: u64, align: u64) -> void`, if it uses `new` and
+  `delete`. The size given to `__cryo_dealloc` is 0 where the program says `delete`.
+
+A program that lacks one it uses is refused when it is linked, and the error shows what
+to write. A program the firmware starts defines the same ones.
+
 The runtime itself is built this way. It never imports the standard library, in
 any configuration (its cryoconfig sets `no_core`), so a hosted program's panic path
 cannot pull the standard library in, and a freestanding program links without it.
@@ -11566,8 +11624,8 @@ cannot pull the standard library in, and a freestanding program links without it
 ### 26.8 Platform Notes
 
 Cryo targets x86-64 only: Linux (ELF, linked against glibc by `cc`, or statically
-for a freestanding program) and Windows (`x86_64-pc-windows-gnu`, linked by the
-mingw-w64 toolchain). Where the runtime's behaviour differs:
+for a freestanding program), Windows (`x86_64-pc-windows-gnu`, linked by the
+mingw-w64 toolchain), and no system at all ([section 23.9](#239-target-files)). Where the runtime's behaviour differs:
 
 | Behaviour                              | Linux                                              | Windows                                                       |
 | -------------------------------------- | -------------------------------------------------- | ------------------------------------------------------------- |

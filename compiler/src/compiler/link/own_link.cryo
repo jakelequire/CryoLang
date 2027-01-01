@@ -1,0 +1,137 @@
+/// The link of a program whose target says itself how it is linked
+/// (`Target.links_by_itself`): Cryo's linker is started alone, and nothing of a
+/// C toolchain, neither a start file nor a library, comes into the program.
+
+namespace compiler::link::own_link;
+
+import std::collections::str::{ Str };
+import std::collections::string::{ String };
+import std::fmt;
+import std::fs::path::{ Path, PathBuf };
+import std::process::command::{ Command };
+
+import compiler::diag::{ Diagnostic, ErrorCode };
+import compiler::link::{ Linker, ToolCommand };
+import compiler::options::{ System, Target };
+import compiler::project::{ Lld, ProjectConfig };
+import compiler::typeck::{ CompilationContext };
+import compiler::utils::{ Log, LogArea };
+
+type struct OwnLink {
+    arguments: [String];
+
+    /// Link `objects` into `executable`, and report it where that fails; whether
+    /// it did not.
+    static run(ctx: mut CompilationContext*, objects: &[string], executable: Path) -> boolean {
+        const directory: String = Lld::directory(ctx.options.stdlib_root);
+        if (directory.is_empty()) {
+            ctx.emit_diagnostic(ToolCommand::missing_lld(false));
+            return false;
+        }
+        ProjectConfig::mkdir_p(ctx.project_config.profile_dir().as_path());
+        const list: PathBuf = PathBuf::from(f"{executable.as_str()}.rsp".as_str());
+        if (!ToolCommand::write_rsp_file(list.as_path(), objects)) {
+            ctx.emit_error(ErrorCode::E0802_FILE_WRITE_ERROR, f"could not open linker response file for writing: {list.as_str()}");
+            return false;
+        }
+        mut link: OwnLink = OwnLink { arguments: [] };
+        link.take_target(&ctx.options.target);
+        link.arguments.push(String::from("-o"));
+        link.arguments.push(String::from_str(executable.as_str()));
+        link.arguments.push(f"@{list.as_str()}");
+        for (input in Linker::project_libraries(ctx)) { link.arguments.push(f"{input.first}{input.second}"); }
+        for (archive in Linker::runtime_archives(ctx)) { link.arguments.push(String::from_str(archive.as_path().as_str())); }
+        return link.start(ctx, Path::from(directory.as_str()).join(Lld::file_name().as_str()).as_path(), list.as_path());
+    }
+
+    /// The arguments that say what `target` does of its link.
+    private take_target(mut &this, target: &Target) -> void {
+        if (target.is_windows()) {
+            for (part in ["-m", "i386pep"]) { this.arguments.push(String::from(part)); }
+        } else {
+            for (part in ["-static", "-nostdlib"]) { this.arguments.push(String::from(part)); }
+        }
+        this.arguments.push(String::from("--gc-sections"));
+        match (target.link.subsystem) {
+            Option::Some(subsystem) => { for (part in ["--subsystem", subsystem.name()]) { this.arguments.push(String::from(part)); } }
+            Option::None            => { }
+        }
+        if (target.link.script.length() > 0) { for (part in ["-T", target.link.script]) { this.arguments.push(String::from(part)); } }
+        if (target.link.entry.length() > 0) { for (part in ["-e", target.link.entry]) { this.arguments.push(String::from(part)); } }
+    }
+
+    /// Start `linker`, which reads the objects named in `list`.
+    private start(&this, ctx: mut CompilationContext*, linker: Path, list: Path) -> boolean {
+        mut command: Command = Command::new(linker.as_str());
+        mut shown: String = ToolCommand::link_quote(linker.as_str());
+        for (mut i: i64 = 0; i < this.arguments.length(); i++) {
+            command.argument(this.arguments[i].as_str());
+            shown.append(f" {ToolCommand::link_quote(this.arguments[i].as_str())}");
+        }
+        Log::debug(LogArea::Link, f"link command: {shown}");
+        mut printed: String = String::new();
+        const succeeded: boolean = match (command.output()) {
+            Result::Ok(answer) => {
+                printed.append(String::from_utf8_lossy(answer.stdout()));
+                printed.append(String::from_utf8_lossy(answer.stderr()));
+                // The linker only warns of a start that nothing defines, and the
+                // program would begin at no function of it.
+                answer.status().success() && !printed.as_str().contains("cannot find entry symbol")
+            }
+            Result::Err(reason) => { printed = f"{reason}"; false }
+        };
+        if (!succeeded) {
+            const failure: Diagnostic = ToolCommand::tool_failure("Cryo's linker could not link the program", shown.as_str(), list, printed.clone().into_raw());
+            ctx.emit_diagnostic(OwnLink::with_what_is_missing(failure, printed.as_str(), &ctx.options.target));
+            return false;
+        }
+        // What it warned of.
+        if (!printed.is_empty()) { fmt::eprintf("%s", printed.as_c_string()); }
+        ToolCommand::remove_tool_file(list);
+        return true;
+    }
+
+    /// `failure` with what to write where `printed`, the linker's words, says that
+    /// nothing defines what a program without a system defines itself.
+    private static with_what_is_missing(failure: Diagnostic, printed: Str, target: &Target) -> Diagnostic {
+        mut told: Diagnostic = failure;
+        if (printed.contains("cannot find entry symbol") || (target.link.entry.length() > 0 && OwnLink::lacks(printed, target.link.entry))) {
+            told = told.help("nothing here defines the symbol the program starts at: write that function with `![no_mangle]`, or name another in the linker script's ENTRY or with `entry` in the target file");
+        }
+        // A program the firmware starts has no Windows below it, which the
+        // runtime's own panic and allocator for this file format ask.
+        const firmware: boolean = target.link.subsystem.is_some();
+        if (target.system != System::None && !firmware) { return told; }
+        if (OwnLink::lacks_number_function(printed)) {
+            told = told.help("a number with a fraction (`f32`, `f64`) is computed with registers this target leaves alone, and nothing here computes it without them: use whole numbers, or switch the registers on with `features` in the target file");
+        }
+        if (OwnLink::lacks(printed, "__cryo_panic") || (firmware && OwnLink::lacks(printed, "NtTerminateProcess"))) {
+            told = told.help_with_example("nothing here says what a panic does: with no system to report it to and to end the program, the program does it",
+                "![no_mangle]\nfunction __cryo_panic(message: string, location: Location*) -> never {\n    while (true) { }\n}");
+        }
+        if (OwnLink::lacks(printed, "__cryo_alloc") || OwnLink::lacks(printed, "__cryo_dealloc") || (firmware && OwnLink::lacks(printed, "RtlAllocateHeap"))) {
+            told = told.help_with_example("nothing here gives memory to `new` and takes it back: with no system to ask, the program does it",
+                "![no_mangle]\nfunction __cryo_alloc(size: u64, align: u64) -> mut u8* { ... }\n\n![no_mangle]\nfunction __cryo_dealloc(pointer: u8*, size: u64, align: u64) -> void { ... }");
+        }
+        return told;
+    }
+
+    /// Whether `printed`, the linker's words, says that nothing defines `symbol`.
+    private static lacks(printed: Str, symbol: string) -> boolean {
+        const said: String = f"undefined symbol: {symbol}";
+        for (line in printed.lines()) { if (line.trim().ends_with(said.as_str())) { return true; } }
+        return false;
+    }
+
+    /// Whether `printed` names a function the compiler calls to compute a number
+    /// with a fraction without the registers for it: `__muldf3`, `__fixsfsi`.
+    private static lacks_number_function(printed: Str) -> boolean {
+        for (line in printed.lines()) {
+            match (line.split_once("undefined symbol: __")) {
+                Option::Some(parts) => { if (parts.second.contains("df") || parts.second.contains("sf")) { return true; } }
+                Option::None        => { }
+            }
+        }
+        return false;
+    }
+}

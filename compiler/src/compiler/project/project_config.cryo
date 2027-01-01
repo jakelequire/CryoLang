@@ -17,6 +17,8 @@ import std::collections::string::{ String };
 import std::core::slice::{ Slice };
 import compiler::deps::{ GitUrl, Requirement, Version };
 import compiler::diag::{ find_best_candidate };
+import compiler::options::{ System, Target };
+import compiler::project::{ TargetFile };
 
 
 // Native-build cache bucket, stamped at compile time per the OS this compiler
@@ -555,13 +557,13 @@ type struct ProjectConfig {
     /// unaffected (it runs without a project cryoconfig).
     cxx_ffi:      boolean;
     project_root: string;      // directory containing cryoconfig
-    /// Cross-compilation target triple (e.g. "x86_64-pc-windows-gnu").
-    /// Empty string <=> build for the host.  Set in cryoconfig under
-    /// `[project] target = "..."`; CLI `--target=TRIPLE` overrides.
-    /// Threaded into LLVM via `LLVMSetTarget` at IR generation time;
-    /// suppresses the `cc` link step when it differs from the host so
-    /// cross-compiled object files aren't fed to the host linker.
+    /// `[project] target_triple` as it is written: the triple of a target
+    /// ("x86_64-pc-windows-gnu"), or the path of a target file, which ends in
+    /// `.target`; empty for this machine.  Read it through `target`.
     target_triple: string;
+    /// What the project is built for, the command line's `--target` before
+    /// `target_triple`; None for this machine.  `choose_target` settles it.
+    target: Option<Target>;
     /// Project-pinned stdlib root.  Set in cryoconfig under
     /// `[project] stdlib_root = "/path/to/stdlib"`; empty string <=> unset
     /// (use the binary-relative auto-detection).  Used by projects that
@@ -684,6 +686,7 @@ type struct ProjectConfig {
             cxx_ffi:      false,
             project_root: ".",
             target_triple: "",
+            target:       Option::None,
             stdlib_root:  "",
             link_system:  [],
             link_search:  [],
@@ -726,6 +729,41 @@ type struct ProjectConfig {
             PanicStrategy::Abort       => { false }
             PanicStrategy::Unwind      => { true  }
             PanicStrategy::Unspecified => { true  }
+        };
+    }
+
+    /// Settle what the project is built for: what `asked`, the command line's
+    /// `--target`, says, or where that is empty what `target_triple` does.  A
+    /// target file is named from the working directory there and from the
+    /// project's here, and what it gets wrong is reported and counted.
+    ///
+    /// On a target with no system a program has neither the library above
+    /// `std::core` nor the C runtime, and nothing unwinds its stack, so none of it
+    /// has to be written down.
+    choose_target(mut &this, asked: string) -> void {
+        const written: Str = Str::new(if (asked.length() > 0) { asked } else { this.target_triple });
+        if (written.is_empty()) { return; }
+        if (!TargetFile::is_path(written)) {
+            this.target = Option::Some(Target::of(String::from_str(written).into_raw()));
+        } else {
+            const path: PathBuf = if (asked.length() > 0) { PathBuf::from(written) } else { Path::from(this.project_root).join(written) };
+            match (TargetFile::read(path.as_path())) {
+                Result::Ok(target)  => { this.target = Option::Some(target); }
+                Result::Err(errors) => { this.error_count += errors; return; }
+            }
+        }
+        if (this.target.unwrap().system == System::None) {
+            this.no_std = true;
+            this.no_runtime = true;
+            this.panic = PanicStrategy::Abort;
+        }
+    }
+
+    /// The triple of the target that was asked for; "" for this machine.
+    asked_triple(&this) -> string {
+        return match (this.target) {
+            Option::Some(target) => { target.triple }
+            Option::None         => { "" }
         };
     }
 
@@ -1238,8 +1276,8 @@ type struct ProjectConfig {
     /// Visible per-profile cache root:
     /// `<output_dir>/target/<profile>/<target_subdir>`.
     ///
-    /// `target_subdir` is the cross-compile triple (e.g.
-    /// "x86_64-pc-windows-gnu") when one is in effect, or the literal
+    /// `target_subdir` is the name of the target asked for (e.g.
+    /// "x86_64-pc-windows-gnu") when there is one, or the literal
     /// "host" when building for the host.  The per-target subdir keeps
     /// host and cross intermediates from colliding: switching between
     /// `cryo build` (host) and `cryo build --target=...` (cross) used
@@ -1256,7 +1294,7 @@ type struct ProjectConfig {
             .join(this.target_subdir());
     }
 
-    /// Returns the active cross-compile triple if set, otherwise the native
+    /// Returns the name of the target that was asked for, otherwise the native
     /// build bucket for the platform this compiler runs on.  Threaded into
     /// `profile_dir` so every per-build path (deps, IR, incremental,
     /// per-profile bin) carries the per-target separation.
@@ -1269,11 +1307,10 @@ type struct ProjectConfig {
     /// the Linux-native ELF ones (and vice-versa), forcing callers to pass
     /// `--build-dir` to keep them apart.
     target_subdir(&this) -> string {
-        if (this.target_triple == null
-                || this.target_triple.length() == 0) {
-            return native_target_subdir();
-        }
-        return this.target_triple;
+        return match (this.target) {
+            Option::Some(target) => { target.name }
+            Option::None         => { native_target_subdir() }
+        };
     }
 
     /// Per-origin object output dir: `<profile_dir>/<origin_subdir>/deps`.
@@ -1939,6 +1976,7 @@ implement trait Clone for struct ProjectConfig {
             cxx_ffi:       this.cxx_ffi,
             project_root:  this.project_root,
             target_triple: this.target_triple,
+            target:        this.target,
             stdlib_root:   this.stdlib_root,
             link_system:   link_system_c,
             link_search:   link_search_c,

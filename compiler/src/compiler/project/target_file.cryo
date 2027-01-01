@@ -1,0 +1,341 @@
+/// A target file: what a program is built for where that is not one of the
+/// compiler's own targets.  It is written like a `cryoconfig`, names the
+/// target it is based on, and says only what it changes of it:
+///
+///     [target]
+///     name     = "my-kernel"
+///     based_on = "x86_64-unknown-none-elf"
+///
+///     [code]
+///     code_model = "kernel"
+///
+///     [link]
+///     script = "linker.ld"
+///
+/// Whatever it says that is not understood is an error: a misspelt `red_zone`
+/// would be a kernel that fails once a week.
+
+namespace compiler::project::target_file;
+
+import std::collections::str::{ Str };
+import std::collections::string::{ String };
+import std::core::pair::{ Pair };
+import std::fmt;
+import std::fs::file::{ File };
+import std::fs::path::{ Path, PathBuf };
+
+import compiler::diag::{ find_best_candidate };
+import compiler::options::{ CodeModel, Processor, ProcessorFeatures, Subsystem, Target };
+import compiler::project::{ InstallTree };
+
+/// One `key = value` line.
+type struct TargetEntry with [Clone] {
+    section: String;
+    key:     String;
+    /// The text between the quotes, or the word that stands without them.
+    value:   String;
+    quoted:  boolean;
+    line:    i64;
+}
+
+type struct TargetFile {
+    /// Its path as it was written, for the reports.
+    path:     String;
+    /// The directory its own paths start from.
+    folder:   PathBuf;
+    /// What has been read of it.
+    target:   Target;
+    entries:  [TargetEntry];
+    /// The line a report is about.
+    line:     i64;
+    /// How many errors were reported, and how many of them for a missing key.
+    errors:   i64;
+    missing:  i64;
+
+    /// What the name of a target file ends in.
+    const ENDING: string = ".target";
+
+    /// Whether `written`, given where a target is asked for, is a file's path and
+    /// not a target's name.
+    static is_path(written: Str) -> boolean { return written.ends_with(TargetFile::ENDING); }
+
+    /// The target that the file at `path` describes; how many errors were
+    /// reported where it describes none.
+    static read(path: Path) -> Result<Target, i64> {
+        const text: String = match (File::read_text(path)) {
+            Result::Ok(read)   => { read }
+            Result::Err(error) => {
+                fmt::eprintln(f"error: cannot read the target file {path.as_str()}: {error}");
+                fmt::eprintln("  help: `target_triple` names it from the directory of the cryoconfig, and `--target` from the working directory");
+                return Result::Err(1);
+            }
+        };
+        const whole: String = InstallTree::canonical(String::from_str(path.as_str()));
+        mut file: TargetFile = TargetFile {
+            path: String::from_str(path.as_str()), folder: PathBuf::from(Path::from(whole.as_str()).parent().unwrap_or(Path::from(".")).as_str()),
+            target: Target::of(""), entries: [], line: 0, errors: 0, missing: 0,
+        };
+        file.split(text.as_str());
+        file.take_base();
+        if (file.errors > 0) { return Result::Err(file.errors); }
+        file.target.file = whole.into_raw();
+        for (mut i: i64 = 0; i < file.entries.length(); i++) { file.take(file.entries[i].clone()); }
+        return if (file.errors > 0) { Result::Err(file.errors) } else { Result::Ok(file.target) };
+    }
+
+    /// Report an error at the line that is read, with what to do about it.
+    private report(mut &this, problem: Str, help: Str) -> void {
+        this.errors += 1;
+        fmt::eprintln(f"error: {this.path}:{this.line}: {problem}");
+        fmt::eprintln(f"  help: {help}");
+    }
+
+    /// What to write in place of `written`, which is none of `names`: the one it is
+    /// like, or every one.
+    private static meant(written: Str, names: &[string]) -> String {
+        match (TargetFile::likeliest(written, names)) {
+            Option::Some(name) => { return f"did you mean `{name}`?"; }
+            Option::None       => { }
+        }
+        mut text: String = String::from("write ");
+        for (mut i: i64 = 0; i < names.length(); i++) {
+            if (i > 0) { text.append(if (i == names.length() - 1) { " or " } else { ", " }); }
+            text.append(f"`{names[i]}`");
+        }
+        return text;
+    }
+
+    /// The keys each section has; none for a section that is not one.
+    private static keys_of(section: Str) -> [string] {
+        return match (section) {
+            "target" => { ["name", "based_on"] }
+            "code"   => { ["red_zone", "code_model", "features"] }
+            "link"   => { ["script", "entry", "subsystem"] }
+            _        => { [] }
+        };
+    }
+
+    /// Put the `key = value` lines of `text` into `entries`.
+    private split(mut &this, text: Str) -> void {
+        const SECTIONS: [string] = ["target", "code", "link"];
+        mut section: String = String::new();
+        for (written in text.lines()) {
+            this.line += 1;
+            const line: Str = written.trim();
+            if (line.is_empty() || line.starts_with("#")) { continue; }
+            if (line.starts_with("[")) {
+                const name: Str = line.byte_substring(1, line.find("]").unwrap_or(line.length())).trim();
+                section = String::from_str(name);
+                if (TargetFile::keys_of(name).is_empty()) { this.report(f"a target file has no section `[{name}]`", TargetFile::meant(name, &SECTIONS)); }
+                continue;
+            }
+            const parts: Pair<Str, Str> = match (line.split_once("=")) {
+                Option::Some(found) => { found }
+                Option::None        => {
+                    this.report(f"`{line}` is neither a section nor a key with its value", "write `[section]`, `key = value` or `# a comment`");
+                    continue;
+                }
+            };
+            this.split_entry(&section, parts.first.trim(), parts.second.trim());
+        }
+    }
+
+    /// Put `key = written`, which stands in `section`, into `entries`.
+    private split_entry(mut &this, section: &String, key: Str, written: Str) -> void {
+        if (section.is_empty()) {
+            this.report(f"`{key}` stands above the first section", "begin the file with `[target]`");
+            return;
+        }
+        const keys: [string] = TargetFile::keys_of(section.as_str());
+        // A section that is none has been reported.
+        if (keys.is_empty()) { return; }
+        if (!keys.position((known: &string) -> boolean { return key == *known; }).is_some()) {
+            this.report(f"[{section}] has no key `{key}`", TargetFile::meant(key, &keys));
+            return;
+        }
+        for (mut i: i64 = 0; i < this.entries.length(); i++) {
+            if (this.entries[i].section == *section && this.entries[i].key == key) {
+                this.report(f"[{section}] {key} is given a second time", f"line {this.entries[i].line} gives it too: leave one of them out");
+                return;
+            }
+        }
+        const quoted: boolean = written.starts_with("\"");
+        const rest: Str = if (quoted) { written.byte_substring(1, written.length()) } else { written };
+        const end: Option<i64> = if (quoted) { rest.find("\"") } else { Option::Some(rest.find("#").unwrap_or(rest.length())) };
+        const length: i64 = match (end) {
+            Option::Some(at) => { at }
+            Option::None     => { this.report(f"the value of [{section}] {key} has no closing quote", f"write `{key} = {written}\"`"); return; }
+        };
+        const after: Str = if (quoted) { rest.byte_substring(length + 1, rest.length()).trim() } else { Str::new("") };
+        if (!after.is_empty() && !after.starts_with("#")) {
+            this.report(f"`{after}` stands after the value of [{section}] {key}", "a line holds one key and its value, and a comment begins with `#`");
+            return;
+        }
+        this.entries.push(TargetEntry {
+            section: section.clone(), key: String::from_str(key), value: String::from_str(rest.byte_substring(0, length).trim()),
+            quoted: quoted, line: this.line,
+        });
+    }
+
+    /// Take `[target]`, wherever it stands: what the others change depends on it.
+    private take_base(mut &this) -> void {
+        mut name: Option<TargetEntry> = Option::None;
+        mut base: Option<TargetEntry> = Option::None;
+        for (mut i: i64 = 0; i < this.entries.length(); i++) {
+            const entry: TargetEntry = this.entries[i].clone();
+            if (entry.section != "target") { continue; }
+            match (entry.key.as_str()) {
+                "name" => { name = Option::Some(entry); }
+                _      => { base = Option::Some(entry); }
+            }
+        }
+        match (base) {
+            Option::Some(entry) => {
+                this.line = entry.line;
+                const built_in: [string] = Target::built_in();
+                match (built_in.position((known: &string) -> boolean { return entry.value == *known; })) {
+                    Option::Some(at) => { this.target = Target::of(built_in[at]); }
+                    Option::None     => { this.report(f"no target of Cryo's own is called `{entry.value}`", TargetFile::meant(entry.value.as_str(), &built_in)); }
+                }
+            }
+            Option::None => { this.report_missing("based_on", "based_on = \"x86_64-unknown-none-elf\""); }
+        }
+        match (name) {
+            Option::Some(entry) => {
+                this.line = entry.line;
+                if (Target::built_in().position((known: &string) -> boolean { return entry.value == *known; }).is_some()) {
+                    this.report(f"`{entry.value}` is the name of one of Cryo's own targets", "what is built for a target lies in a directory of its name, so give this one another");
+                    return;
+                }
+                if (!TargetFile::is_name(entry.value.as_str())) {
+                    this.report(f"`{entry.value}` cannot name a target", "what is built for a target lies in a directory of its name: write it with letters, digits, `-`, `_` and `.`, and begin with a letter");
+                    return;
+                }
+                this.target.name = entry.value.clone().into_raw();
+            }
+            Option::None => { this.report_missing("name", "name = \"my-kernel\""); }
+        }
+    }
+
+    /// Report that `[target]` lacks `key`, which a file cannot do without.
+    private report_missing(mut &this, key: string, example: string) -> void {
+        // It may stand in a line that was not understood.
+        if (this.errors > this.missing) { return; }
+        this.missing += 1;
+        this.errors += 1;
+        fmt::eprintln(f"error: {this.path}: [target] has no `{key}`");
+        fmt::eprintln(f"  help: add `{example}` under `[target]`");
+    }
+
+    /// Whether `text` can name a target, and with it a directory on every system.
+    private static is_name(text: Str) -> boolean {
+        for (mut i: i64 = 0; i < text.length(); i++) {
+            const byte: u8 = text.as_bytes()[i];
+            const is_letter: boolean = (byte >= ('a' as u8) && byte <= ('z' as u8)) || (byte >= ('A' as u8) && byte <= ('Z' as u8));
+            const is_other: boolean = (byte >= ('0' as u8) && byte <= ('9' as u8)) || byte == ('-' as u8) || byte == ('_' as u8) || byte == ('.' as u8);
+            if (!is_letter && (i == 0 || !is_other)) { return false; }
+        }
+        return !text.is_empty() && !text.ends_with(".");
+    }
+
+    /// Change the target as `entry`, of `[code]` or `[link]`, says.
+    private take(mut &this, entry: TargetEntry) -> void {
+        this.line = entry.line;
+        match (entry.key.as_str()) {
+            "red_zone"   => {
+                match (entry.value.as_str()) {
+                    "true"  if (!entry.quoted) => { this.target.code.red_zone = true; }
+                    "false" if (!entry.quoted) => { this.target.code.red_zone = false; }
+                    _ => { this.report(f"`{entry.value}` is not a value of [code] red_zone", "write `red_zone = true` or `red_zone = false`"); }
+                }
+            }
+            "code_model" => { this.take_code_model(entry.value.as_str()); }
+            "features"   => { this.take_features(entry.value.as_str()); }
+            "script"     => { this.take_script(entry.value.as_str()); }
+            "entry"      => { this.take_entry(entry.value.as_str()); }
+            "subsystem"  => { this.take_subsystem(entry.value.as_str()); }
+            _            => { }
+        }
+    }
+
+    private take_code_model(mut &this, written: Str) -> void {
+        mut names: [string] = [];
+        for (model in CodeModel::every()) {
+            if (written == model.name()) { this.target.code.code_model = model; return; }
+            names.push(model.name());
+        }
+        this.report(f"`{written}` is not a code model", TargetFile::meant(written, &names));
+    }
+
+    /// Add the processor features `written` switches on and off to the base's.
+    private take_features(mut &this, written: Str) -> void {
+        const processor: Processor = match (this.target.processor) {
+            Option::Some(known) => { known }
+            Option::None        => { return; }
+        };
+        const known: [string] = ProcessorFeatures::of(processor);
+        mut features: String = String::from_string(this.target.code.features);
+        for (part in written.split(",")) {
+            const feature: Str = part.trim();
+            if (!feature.starts_with("+") && !feature.starts_with("-")) {
+                this.report(f"`{feature}` in [code] features is neither switched on nor off", f"write `+{feature}` or `-{feature}`, with a comma between two features");
+                return;
+            }
+            const name: Str = feature.byte_substring(1, feature.length());
+            if (!known.position((other: &string) -> boolean { return name == *other; }).is_some()) {
+                this.report(f"`{name}` is not a feature of {processor.name()}", match (TargetFile::likeliest(name, &known)) {
+                    Option::Some(other) => { f"did you mean `{feature.byte_substring(0, 1)}{other}`?" }
+                    Option::None        => { String::from("the names are LLVM's, such as `sse2`, `avx` and `soft-float`") }
+                });
+                return;
+            }
+            if (!features.is_empty()) { features.append(","); }
+            features.append(feature);
+        }
+        this.target.code.features = features.into_raw();
+    }
+
+    /// The one of `names` that `written` is like, where there is one.
+    private static likeliest(written: Str, names: &[string]) -> Option<string> {
+        mut candidates: [Str] = [];
+        for (name in names.iter()) { candidates.push(Str::new(name)); }
+        return match (find_best_candidate(written, &candidates)) {
+            Option::Some(at) => { Option::Some(names[at]) }
+            Option::None     => { Option::None }
+        };
+    }
+
+    private take_script(mut &this, written: Str) -> void {
+        if (this.target.is_windows()) {
+            this.report(f"a program for {this.target.triple} takes no linker script", "its file format has a fixed layout: `entry` says where the program starts, and `subsystem` what starts it");
+            return;
+        }
+        const path: PathBuf = this.folder.join(written);
+        if (!path.as_path().is_file()) {
+            this.report(f"there is no linker script {path.as_str()}", "`script` names the file from the directory of the target file");
+            return;
+        }
+        this.target.link.script = path.into_raw();
+    }
+
+    private take_entry(mut &this, written: Str) -> void {
+        if (written.is_empty() || written.contains(" ")) {
+            this.report(if (written.is_empty()) { String::from("[link] entry is empty") } else { f"`{written}` is not a symbol a program can start at" }, "`entry` names a function as the linker sees it: write it with `![no_mangle]`, and its name here");
+            return;
+        }
+        this.target.link.entry = String::from_str(written).into_raw();
+    }
+
+    private take_subsystem(mut &this, written: Str) -> void {
+        if (!this.target.is_windows()) {
+            this.report(f"a program for {this.target.triple} has no subsystem", "only a file in Windows's format has one: a program the firmware starts is based on `x86_64-pc-windows-gnu`");
+            return;
+        }
+        mut names: [string] = [];
+        for (subsystem in Subsystem::every()) {
+            if (written == subsystem.name()) { this.target.link.subsystem = Option::Some(subsystem); return; }
+            names.push(subsystem.name());
+        }
+        this.report(f"`{written}` is not a subsystem", TargetFile::meant(written, &names));
+    }
+}

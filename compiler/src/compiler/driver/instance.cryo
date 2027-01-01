@@ -615,6 +615,7 @@ type struct CompilerInstance {
         }
 
         mut config: ProjectConfig = this.single_file_config(source);
+        if (config.error_count > 0) { return CompilationResult::failed(config.error_count as u32, 0); }
         config.emit_llvm    = this.config.emit_llvm;
         // Artifacts land NEXT TO THE SOURCE FILE, not in the invoking
         // directory: output_dir is consumed as-is by the build-layout
@@ -709,6 +710,7 @@ type struct CompilerInstance {
         // discovery finds this file as the entry point and follows its
         // imports (including the prelude + stdlib) into the module graph.
         const config: ProjectConfig = this.single_file_config(source);
+        if (config.error_count > 0) { return ProjectBuild::refused(); }
 
         const root_path: string = config.discovery_root_path();
         if (!Path::from(root_path).exists()) {
@@ -732,9 +734,7 @@ type struct CompilerInstance {
         config.no_core      = this.config.no_core;
         config.no_runtime   = this.config.no_runtime;
         config.panic        = this.config.panic;
-        if (this.config.target_triple_override.length() > 0) {
-            config.target_triple = this.config.target_triple_override;
-        }
+        config.choose_target(this.config.target_triple_override);
         return config;
     }
 
@@ -823,10 +823,7 @@ type struct CompilerInstance {
                 && this.config.output_dir_override.length() > 0) {
             config.output_dir = this.config.output_dir_override;
         }
-        if (this.config.target_triple_override != ""
-                && this.config.target_triple_override.length() > 0) {
-            config.target_triple = this.config.target_triple_override;
-        }
+        config.choose_target(this.config.target_triple_override);
         // Multi-target projects ([lib] + [[bin]]) need a single view
         // picked: the orchestrator only handles one target at a time
         // and `compile_project_multi` builds them in sequence.  The
@@ -889,12 +886,6 @@ type struct CompilerInstance {
                 && this.config.output_dir_override.length() > 0) {
             config.output_dir = this.config.output_dir_override;
         }
-        // CLI `--target=TRIPLE` overrides the cryoconfig `target` key.
-        // Empty string in either slot means "build for the host".
-        if (this.config.target_triple_override != ""
-                && this.config.target_triple_override.length() > 0) {
-            config.target_triple = this.config.target_triple_override;
-        }
         // CLI `--no-std` and `--no-core` leave the library out on top of what
         // the cryoconfig says.  One-directional: no flag gives a project more
         // of it than the project declared.
@@ -908,6 +899,8 @@ type struct CompilerInstance {
         // has to be able to select abort as well as unwind.  `pick` keeps the
         // project's answer when the CLI said nothing.
         config.panic = PanicStrategy::pick(config.panic, this.config.panic);
+        config.choose_target(this.config.target_triple_override);
+        if (config.error_count > 0) { return Result::Err(CompilationResult::failed(config.error_count as u32, 0)); }
         if (config.test_plant_unanswered_name.length() > 0) {
             this.config.plant_unanswered_name = config.test_plant_unanswered_name;
         }
@@ -1107,11 +1100,23 @@ type struct CompilerInstance {
             config.profile = this.config.profile_override;
         }
 
+        match (config.target) {
+            Option::Some(target) => {
+                if (target.links_by_itself() && !config.no_runtime && config.requires_entry_point()) {
+                    fmt::eprintln(f"error: {target.file}: a program linked as [link] says has no C library, and this project is built to have one");
+                    fmt::eprintln("  help: write `no_runtime = true` under `[compiler]` in the cryoconfig, or build with `--no-runtime`");
+                    return ProjectBuild::refused();
+                }
+            }
+            Option::None => { }
+        }
+
         mut stdlib_root: string = "";
         const library: LibraryPart = LibraryPart::left_by(config.no_std, config.no_core);
         if (library != LibraryPart::Whole && mode.skip_user_main()) {
             fmt::eprintf("error: `cryo test` needs the standard library, and this build has none\n");
             fmt::eprintf("  a test build's `main` is the test runner in `std::test`\n");
+            fmt::eprintf("  a target with no system under it has none either\n");
             fmt::eprintf("  test without `--no-std` and `--no-core`, and without `no_std`, `no_core` or `no_runtime` in the cryoconfig\n");
             return ProjectBuild::refused();
         }
@@ -1122,7 +1127,7 @@ type struct CompilerInstance {
             }
         }
 
-        mut options: BuildOptions = BuildOptions::defaults(mode, HostLlvm::target_for(config.target_triple));
+        mut options: BuildOptions = BuildOptions::defaults(mode, HostLlvm::target_for(config.target));
         options.output = OutputOverride::from_cli(this.config.output_kind,
                                                   this.config.output_path_override);
         options.link = !this.config.no_link;
@@ -1370,7 +1375,7 @@ type struct CompilerInstance {
                 PathBuf::new()
             };
         loader.set_vendor_context(
-            config.target_triple, &config.vendor_pins, vendor_build_root);
+            config.asked_triple(), &config.vendor_pins, vendor_build_root);
 
         // The language server's open buffers: discovery reads them, so a
         // freshly typed `import std::collections::str` reaches its module
@@ -1656,9 +1661,9 @@ type struct CompilerInstance {
                 ctx.project_config, build_shape, ctx.options.opt_level, ctx.options.debug_info,
                 ctx.options.target.triple, manifest_stdlib_archive, manifest_stdlib_archive_key);
             const recorded_inputs: [BuildInput] = manifest.recorded_inputs();
-            const runtime_archives: [PathBuf] = Linker::runtime_archives(ctx);
+            const linked_files: [PathBuf] = Linker::files_read(ctx);
             const build_fp: u128 = manifest.compute_fingerprint(&mod_entries, &recorded_inputs,
-                                                                &runtime_archives);
+                                                                &linked_files);
             build_fp_hex = compiler::project::build_manifest::Manifest::hex128(build_fp);
 
             if (manifest.is_up_to_date(build_fp_hex, &manifest_artifacts)) {
@@ -1806,7 +1811,7 @@ type struct CompilerInstance {
                 && !ctx.module_graph.builds_standard_library) {
             const keys_path: PathBuf = ctx.project_config.module_keys_path();
             module_cache = compiler::project::build_manifest::ModuleObjectCache::open(
-                ctx.options.opt_level, ctx.options.target.triple, keys_path.as_path());
+                ctx.options.opt_level, ctx.options.target.description().into_raw(), keys_path.as_path());
         }
 
         stage_start = TimeTrace::now();
@@ -1867,7 +1872,7 @@ type struct CompilerInstance {
         // someone else, who names the entry, and a test build supplies its
         // own `main`.
         if (!phase6_failed && ctx.options.mode.codegen_enabled() && config.requires_entry_point()
-            && Linker::links(ctx) && !ctx.options.mode.skip_user_main()
+            && Linker::links(ctx) && !ctx.options.target.links_by_itself() && !ctx.options.mode.skip_user_main()
             && !ctx.names.entry_fn.is_valid()) {
             ctx.diagnostics.emit(Diagnostic::error(ErrorCode::E0366_MISSING_MAIN,
                     fmt::format("`%s` declares no `main`, where a program starts", ctx.source.entry_file))
@@ -2064,7 +2069,7 @@ type struct CompilerInstance {
             const manifest: build_manifest::Manifest = compiler::project::build_manifest::Manifest::new(
                 ctx.project_config, build_shape, ctx.options.opt_level, ctx.options.debug_info,
                 ctx.options.target.triple, manifest_stdlib_archive, manifest_stdlib_archive_key);
-            const runtime_archives: [PathBuf] = Linker::runtime_archives(ctx);
+            const linked_files: [PathBuf] = Linker::files_read(ctx);
             mut inputs: [BuildInput] = ctx.source.build_inputs();
             // The next build has not found the modules that code brought in when it
             // asks whether anything changed: their files are among what was read,
@@ -2078,7 +2083,7 @@ type struct CompilerInstance {
                 manifest_artifacts.push(path);
             }
             const built_fp_hex: string = compiler::project::build_manifest::Manifest::hex128(
-                manifest.compute_fingerprint(&mod_entries, &inputs, &runtime_archives));
+                manifest.compute_fingerprint(&mod_entries, &inputs, &linked_files));
             manifest.write_fingerprint(built_fp_hex, &inputs, ctx.diagnostics.has_warnings() || ctx.source.outside_reads.unrecorded.is_some());
             manifest.write_manifest(&CompilerInstance::module_entries(ctx, 0), built_fp_hex, &manifest_artifacts);
             // Per-module cache keys for the NEXT build to consult: every

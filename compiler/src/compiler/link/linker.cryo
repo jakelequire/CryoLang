@@ -6,6 +6,7 @@ namespace compiler::link::linker;
 import std::env;
 import std::collections::str::{ Str };
 import std::collections::string::{ String };
+import std::core::pair::{ Pair };
 import std::fs::file::{ File };
 import std::fs::path::{ Path, PathBuf };
 import std::io::{ Read };
@@ -13,13 +14,13 @@ import std::process::command::{ Command, Output };
 
 import compiler::codegen::{ PhaseArtifacts };
 import compiler::typeck::{ CompilationContext };
-import compiler::options::{ Target };
+import compiler::options::{ System, Target };
 import compiler::project::{ Archiver, CompilerDriver, DriverFacts, ExecutablePath, Lld, PrebuiltStdlib, ProjectConfig, SourceTexts };
 import compiler::modules::{ ModuleInfo, ModuleOrigin };
 import compiler::diag::{ ErrorCode, PassResult };
 import std::fmt;
 import compiler::utils::{ Log, LogArea };
-import compiler::link::{ LinkerConfig, ToolCommand };
+import compiler::link::{ LinkerConfig, OwnLink, ToolCommand };
 
 type struct Linker {
     /// Whether a program's build ends in a link: its output is not an
@@ -57,7 +58,6 @@ type struct Linker {
         }
 
         const cfg: ProjectConfig* = ctx.project_config;
-        const output_dir: string = cfg.output_dir;
 
         // Resolve the toolchain for the effective triple.  For host
         // builds (empty triple, or triple == host) this picks `cc` plus
@@ -72,6 +72,10 @@ type struct Linker {
         if (!Linker::links(ctx)) {
             const obj_only_dir: PathBuf = cfg.profile_dir();
             fmt::println(f"Produced {artifacts.object_files.length()} object file(s) for target '{ctx.options.target.triple}' in {obj_only_dir.as_str()}, not linked");
+            if (!link_cfg.supported && target.system == System::None) {
+                fmt::println("  (a target file says how a program with no system is linked: see `cryo help target`)");
+                return PassResult::ok();
+            }
             if (!link_cfg.supported) {
                 fmt::println(f"  (this host cannot link for {ctx.options.target.triple}; link with a {ctx.options.target.triple}-aware toolchain, e.g.:");
                 fmt::println(f"     clang --target={ctx.options.target.triple} {obj_only_dir.as_str()}/*/deps/*.o -o <output>)");
@@ -79,7 +83,13 @@ type struct Linker {
             return PassResult::ok();
         }
 
-        // Every link is driven by a C compiler; one that is not on PATH is
+        if (target.links_by_itself()) {
+            const executable: PathBuf = Linker::profile_bin_path_for_target(cfg, ctx);
+            return if (OwnLink::run(ctx, &artifacts.object_files, executable.as_path())) { Linker::place_executable(ctx, executable.as_path()) }
+                   else { PassResult::failure(1) };
+        }
+
+        // Every other link is driven by a C compiler; one that is not on PATH is
         // refused before the link is attempted.
         const link_driver: string = link_cfg.link_driver();
         if (ExecutablePath::of_command(link_driver).length() == 0) {
@@ -95,7 +105,7 @@ type struct Linker {
         if (uses_lld) {
             const lld_directory: String = Lld::directory(ctx.options.stdlib_root);
             if (lld_directory.is_empty()) {
-                ctx.emit_diagnostic(ToolCommand::missing_lld());
+                ctx.emit_diagnostic(ToolCommand::missing_lld(true));
                 return PassResult::failure(1);
             }
             cmd.append(ToolCommand::lld_options(lld_directory.as_str()));
@@ -276,15 +286,21 @@ type struct Linker {
         // linger in the per-profile dir.
         ToolCommand::remove_tool_file(link_rsp_path.as_path());
 
-        Log::debug(LogArea::Link, f"linked executable {exe_path.as_str()}");
+        return Linker::place_executable(ctx, exe_path.as_path());
+    }
+
+    /// Put the program linked at `linked` where it is asked for.
+    private static place_executable(ctx: mut CompilationContext*, linked: Path) -> PassResult {
+        const cfg: ProjectConfig* = ctx.project_config;
+        Log::debug(LogArea::Link, f"linked executable {linked.as_str()}");
 
         // Hoist the freshly-linked binary from the per-profile cache up to
         // the build root (`<output_dir>/<name>[.exe]`) so it can be run
         // as `build/<name>[.exe]` regardless of which profile produced
         // it.
         const hoisted_exe: PathBuf = Linker::bin_artifact_path_for_target(cfg, ctx);
-        ProjectConfig::mkdir_p(Path::from(output_dir));
-        const hrc: i32 = ToolCommand::hoist_binary(exe_path.as_path(), hoisted_exe.as_path());
+        ProjectConfig::mkdir_p(Path::from(cfg.output_dir));
+        const hrc: i32 = ToolCommand::hoist_binary(linked, hoisted_exe.as_path());
         if (hrc != 0) {
             ctx.emit_error(ErrorCode::E0802_FILE_WRITE_ERROR,
                 f"failed to hoist executable to {hoisted_exe.as_str()} (copy exited with {hrc})");
@@ -314,7 +330,7 @@ type struct Linker {
         // link.  POSIX-only (a shell glob); a no-op on a Windows-hosted
         // compiler.
         if (ctx.options.emit_llvm) {
-            Linker::emit_linked_ir_dump(profile_dir.as_path(), f"{hoisted_exe.as_str()}.ll".as_str());
+            Linker::emit_linked_ir_dump(cfg.profile_dir().as_path(), f"{hoisted_exe.as_str()}.ll".as_str());
         }
 
         return PassResult::ok();
@@ -343,19 +359,28 @@ type struct Linker {
     /// resolves nothing.  -L and -l are single-token args with the value
     /// glued to the flag, so the quoting goes around the value only.
     static append_project_libraries(ctx: CompilationContext*, cmd: mut &String) -> void {
+        for (input in Linker::project_libraries(ctx)) { cmd.append(f" {input.first}{ToolCommand::link_quote(Str::new(input.second))}"); }
+    }
+
+    /// Those libraries and directories in the order a linker takes them, each
+    /// with the flag before it, "" for an archive's path.  A target with no
+    /// system has the common set alone.
+    static project_libraries(ctx: CompilationContext*) -> [Pair<string, string>] {
         const cfg: ProjectConfig* = ctx.project_config;
-        const windows_link: boolean = ctx.options.target.is_windows();
-        const os_search: &[string] = if (windows_link) { &cfg.link_search_windows }
+        mut inputs: [Pair<string, string>] = [];
+        for (value in cfg.link_search.iter()) { inputs.push(Pair::new("-L", value)); }
+        const has_system: boolean = ctx.options.target.system != System::None;
+        const windows: boolean = ctx.options.target.is_windows();
+        const os_search: &[string] = if (windows) { &cfg.link_search_windows }
             else { if (ctx.options.static_link) { &cfg.link_search_release_static } else { &cfg.link_search_unix } };
-        const os_static: &[string] = Linker::static_inputs_of_the_system(ctx);
-        const os_system: &[string] = if (windows_link) { &cfg.link_system_windows }
+        const os_system: &[string] = if (windows) { &cfg.link_system_windows }
             else { if (ctx.options.static_link) { &cfg.link_system_release_static } else { &cfg.link_system_unix } };
-        Linker::append_link_values(cmd, " -L", &cfg.link_search);
-        Linker::append_link_values(cmd, " -L", os_search);
-        Linker::append_link_values(cmd, " ", &cfg.link_static);
-        Linker::append_link_values(cmd, " ", os_static);
-        Linker::append_link_values(cmd, " -l", &cfg.link_system);
-        Linker::append_link_values(cmd, " -l", os_system);
+        if (has_system) { for (value in os_search.iter()) { inputs.push(Pair::new("-L", value)); } }
+        for (value in cfg.link_static.iter()) { inputs.push(Pair::new("", value)); }
+        if (has_system) { for (value in Linker::static_inputs_of_the_system(ctx).iter()) { inputs.push(Pair::new("", value)); } }
+        for (value in cfg.link_system.iter()) { inputs.push(Pair::new("-l", value)); }
+        if (has_system) { for (value in os_system.iter()) { inputs.push(Pair::new("-l", value)); } }
+        return inputs;
     }
 
     /// The `static` list of the `[link]` overlay the target takes.
@@ -414,20 +439,7 @@ type struct Linker {
 
     /// Whether the project names any library for the host's kind of system.
     static names_libraries(ctx: CompilationContext*) -> boolean {
-        mut named: String = String::new();
-        Linker::append_project_libraries(ctx, &named);
-        return !named.is_empty();
-    }
-
-    /// Append each of a `[link]` list's values to a link command, quoted and
-    /// glued to `flag` (` -L`, ` -l`, or ` ` for an archive path): `-L` and
-    /// `-l` take their value in the same argument, so only the value is
-    /// quoted.
-    private static append_link_values(cmd: mut &String, flag: string, values: &[string]) -> void {
-        for (mut i: i64 = 0; i < values.length(); i++) {
-            cmd.append(Str::new(flag));
-            cmd.append(ToolCommand::link_quote(Str::new(values[i])));
-        }
+        return !Linker::project_libraries(ctx).is_empty();
     }
 
     /// Append the runtime archive a HOSTED link needs, plus, on Windows, the
@@ -529,10 +541,18 @@ type struct Linker {
         }
     }
 
+    /// The files a link reads besides the objects and the libraries the project
+    /// names, which the whole-build fingerprint folds the bytes of.
+    static files_read(ctx: CompilationContext*) -> [PathBuf] {
+        mut files: [PathBuf] = Linker::runtime_archives(ctx);
+        const script: string = ctx.options.target.link.script;
+        if (script.length() > 0) { files.push(PathBuf::from(script)); }
+        return files;
+    }
+
     /// The runtime archives a link names: the one archive of the build's
     /// configuration (`PrebuiltRuntime`), or none for a build that links
-    /// nothing.  The link names exactly these, and the whole-build
-    /// fingerprint folds their bytes, so a rebuilt runtime relinks a program
+    /// nothing.  The link names exactly these, so a rebuilt runtime relinks a program
     /// built against the one before.
     static runtime_archives(ctx: CompilationContext*) -> [PathBuf] {
         mut archives: [PathBuf] = [];

@@ -1,6 +1,6 @@
 /// What a program is built for: the one description every stage asks.  It is
-/// read once from the target triple, and no other code looks inside a triple's
-/// text.
+/// read once, from the target triple and the target file that changes it, and no
+/// other code looks inside a triple's text.
 
 namespace compiler::options::target;
 
@@ -44,8 +44,22 @@ type enum System with [Eq] {
     Windows;
     Linux;
     Macos;
+    /// None: the program is what runs first, as a kernel does.
+    None;
     /// One that nothing here is built for.
     Other;
+}
+
+implement enum System {
+    name(&this) -> string {
+        return match (this) {
+            System::Windows => { "Windows" }
+            System::Linux   => { "Linux" }
+            System::Macos   => { "macOS" }
+            System::None    => { "none" }
+            System::Other   => { "unknown" }
+        };
+    }
 }
 
 /// Whose C library and linker a Windows program is made for.
@@ -53,6 +67,102 @@ type enum Environment with [Eq] {
     Gnu;
     Msvc;
     Other;
+}
+
+/// How far one of the compiler's own targets is supported.
+type enum Support with [Eq] {
+    Tested;
+    Builds;
+}
+
+implement enum Support {
+    static every() -> [Support] { return [Support::Tested, Support::Builds]; }
+
+    name(&this) -> string {
+        return match (this) {
+            Support::Tested => { "tested" }
+            Support::Builds => { "builds" }
+        };
+    }
+
+    meaning(&this) -> string {
+        return match (this) {
+            Support::Tested => { "every change to Cryo is checked by running programs built for it" }
+            Support::Builds => { "every change to Cryo is checked by building programs for it" }
+        };
+    }
+}
+
+/// Where a program's code and data may lie, which decides how its code reaches
+/// them.
+type enum CodeModel with [Eq] {
+    /// Below 2 GiB.
+    Small;
+    /// In the topmost 2 GiB, where a kernel lies.
+    Kernel;
+    /// Code below 2 GiB, and large data anywhere.
+    Medium;
+    /// Anywhere.
+    Large;
+}
+
+implement enum CodeModel {
+    static every() -> [CodeModel] { return [CodeModel::Small, CodeModel::Kernel, CodeModel::Medium, CodeModel::Large]; }
+
+    /// What a target file calls it.
+    name(&this) -> string {
+        return match (this) {
+            CodeModel::Small  => { "small" }
+            CodeModel::Kernel => { "kernel" }
+            CodeModel::Medium => { "medium" }
+            CodeModel::Large  => { "large" }
+        };
+    }
+}
+
+/// What starts a program in Windows's file format, where Windows does not: the
+/// firmware.
+type enum Subsystem with [Eq] {
+    EfiApplication;
+    EfiBootServiceDriver;
+    EfiRuntimeDriver;
+}
+
+implement enum Subsystem {
+    static every() -> [Subsystem] { return [Subsystem::EfiApplication, Subsystem::EfiBootServiceDriver, Subsystem::EfiRuntimeDriver]; }
+
+    /// What a target file calls it, and the linker.
+    name(&this) -> string {
+        return match (this) {
+            Subsystem::EfiApplication       => { "efi_application" }
+            Subsystem::EfiBootServiceDriver => { "efi_boot_service_driver" }
+            Subsystem::EfiRuntimeDriver     => { "efi_runtime_driver" }
+        };
+    }
+}
+
+/// How code is made for a target.
+type struct TargetCode {
+    /// Whether a function that calls no other may keep its locals below the
+    /// stack pointer.  An interrupt taken on the same stack writes over them.
+    red_zone:   boolean;
+    code_model: CodeModel;
+    /// The processor features switched on and off, as LLVM takes them
+    /// (`-sse,+soft-float`), a later one before an earlier; "" for the
+    /// processor's own.
+    features:   string;
+    /// Whether the code runs only where it was linked for, as a program that
+    /// nothing loads does.
+    fixed_address: boolean;
+}
+
+/// How a program is linked where the target says so itself.
+type struct TargetLink {
+    /// The path of the linker script; "" for the linker's own layout.
+    script:    string;
+    /// The symbol the program starts at; "" for the script's, or the linker's.
+    entry:     string;
+    subsystem: Option<Subsystem>;
 }
 
 /// What a gate asks of the target: `![windows]`, `![config(unix)]`,
@@ -103,21 +213,49 @@ implement enum TargetGate {
 }
 
 type struct Target {
-    /// The triple as it was written.  It names directories and goes into the
-    /// objects, so two spellings of one target stay apart.
+    /// What the target is called, which names directories: the triple, or the
+    /// name its target file gives.
+    name:        string;
+    /// The path of the target file, absolute; "" for a target that has none.
+    file:        string;
+    /// The triple as it was written.  It goes into the objects, so two spellings
+    /// of one target stay apart.
     triple:      string;
     /// None for a processor that nothing here is built for.
     processor:   Option<Processor>;
     system:      System;
     environment: Environment;
+    code:        TargetCode;
+    link:        TargetLink;
+
+    /// The triples of the targets a target file can be based on.
+    static built_in() -> [string] { return ["x86_64-pc-windows-gnu", "x86_64-unknown-linux-gnu", "x86_64-unknown-none-elf"]; }
 
     static of(triple: string) -> Target {
         const text: Str = Str::new(triple);
+        const system: System = Target::system_in(text);
         return Target {
+            name:        triple,
+            file:        "",
             triple:      triple,
             processor:   Target::processor_in(text),
-            system:      Target::system_in(text),
+            system:      system,
             environment: if (text.contains("msvc")) { Environment::Msvc } else { if (text.contains("gnu")) { Environment::Gnu } else { Environment::Other } },
+            code:        Target::code_for(system),
+            link:        TargetLink { script: "", entry: "", subsystem: Option::None },
+        };
+    }
+
+    /// How code is made for `system` unless a target file says otherwise.  With
+    /// none, it is what a kernel needs: an interrupt may come at any time, on the
+    /// stack in use, and saves no vector or floating-point register.
+    private static code_for(system: System) -> TargetCode {
+        const has_system: boolean = system != System::None;
+        return TargetCode {
+            red_zone:      has_system,
+            code_model:    CodeModel::Small,
+            features:      if (has_system) { "" } else { "-mmx,-sse,-x87,+soft-float" },
+            fixed_address: !has_system,
         };
     }
 
@@ -142,6 +280,7 @@ type struct Target {
         if (triple.contains("windows")) { return System::Windows; }
         if (triple.contains("linux")) { return System::Linux; }
         if (triple.contains("darwin") || triple.contains("macos") || triple.contains("apple")) { return System::Macos; }
+        if (triple.contains("-none")) { return System::None; }
         return System::Other;
     }
 
@@ -154,6 +293,9 @@ type struct Target {
         };
     }
 
+    /// How far the target is supported, where it is one of the compiler's own.
+    support(&this) -> Support { return if (this.system == System::None) { Support::Builds } else { Support::Tested }; }
+
     is_windows(&this) -> boolean { return this.system == System::Windows; }
 
     /// Whether an object for this target is an ELF file, which every system
@@ -163,8 +305,34 @@ type struct Target {
             System::Windows => { false }
             System::Macos   => { false }
             System::Linux   => { true }
+            System::None    => { true }
             System::Other   => { true }
         };
+    }
+
+    /// Whether the target says itself how its programs are linked.  Cryo's linker
+    /// then links them alone, with nothing of a C toolchain, and a program starts
+    /// where the target says and needs no `main`.
+    links_by_itself(&this) -> boolean {
+        return this.link.script.length() > 0 || this.link.entry.length() > 0 || this.link.subsystem.is_some();
+    }
+
+    /// Whether each function is given a section of its own, by which the
+    /// linker leaves out what nothing reaches.
+    separates_functions(&this) -> boolean { return this.is_windows() || this.system == System::None || this.links_by_itself(); }
+
+    /// What `--target=` takes to name this target, in whatever directory.
+    argument(&this) -> string { return if (this.file.length() > 0) { this.file } else { this.triple }; }
+
+    /// All that the target says, as text: what was built for one is reused for
+    /// another only where these are equal.
+    description(&this) -> String {
+        if (this.file.length() == 0) { return String::from_string(this.triple); }
+        const subsystem: string = match (this.link.subsystem) {
+            Option::Some(written) => { written.name() }
+            Option::None          => { "" }
+        };
+        return f"{this.name} {this.triple} red_zone={this.code.red_zone} code_model={this.code.code_model.name()} features={this.code.features} script={this.link.script} entry={this.link.entry} subsystem={subsystem}";
     }
 
     /// Whether a declaration behind `gate` is part of a program for this target.
