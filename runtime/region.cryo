@@ -1,10 +1,9 @@
-///! runtime/region — where the runtime's allocator takes its regions from.
+///! runtime/region - where the runtime's allocator takes its regions from.
 ///!
 ///! A region comes from the OS or from libc, by configuration:
 ///!
-///!   - freestanding: no libc, so straight from the OS, one mapping per
-///!     allocation: Linux `mmap`/`munmap` syscalls, Windows kernel32
-///!     `VirtualAlloc`/`VirtualFree`;
+///!   - freestanding: no libc, so straight from the system, one mapping per
+///!     allocation (`pages` of the platform layer);
 ///!   - hosted: libc's `malloc` and `free`, which the hosted runtime is
 ///!     linked beside.
 ///!
@@ -21,93 +20,8 @@
 
 namespace CryoRt::Region;
 
-const MMAP:          i64 = 0x9;
-const MUNMAP:        i64 = 0xb;
-const PROT_READ:     i64 = 1 << 0;
-const PROT_WRITE:    i64 = 1 << 1;
-const MAP_PRIVATE:   i64 = 1 << 1;
-const MAP_ANONYMOUS: i64 = 1 << 5;
-
-// --- Linux OS primitives (raw mmap/munmap) ----------------------------------
-
-/// Map `len` bytes of anonymous, writable memory. Returns the base address, or
-/// a negative value (`-errno`) on failure. `mmap` (syscall 9) takes its 4th
-/// argument in r10 (not rcx); rdi/r9 are zeroed as scratch and declared
-/// clobbered so the allocator does not corrupt caller state on return.
-![config(no_runtime)] ![config(linux)]
-function os_map(len: u64) -> i64 {
-    const nr:    i64 = MMAP;
-    const prot:  i64 = PROT_READ | PROT_WRITE;
-    const flags: i64 = MAP_PRIVATE | MAP_ANONYMOUS;
-    const fd:    i64 = -1;
-    mut ret: i64 = 0;
-
-    ![arch(x86_64, intel)]
-    ![clobber(rcx, r11, rdi, r9, memory)]
-    asm {
-        mov rax, ${nr:"rax"}
-        xor rdi, rdi
-        mov rsi, ${len:"rsi"}
-        mov rdx, ${prot:"rdx"}
-        mov r10, ${flags:"r10"}
-        mov r8,  ${fd:"r8"}
-        xor r9, r9
-        syscall
-        mov ${=ret:"rax"}, rax
-    }
-
-    return ret;
-}
-
-/// Unmap a mapping previously returned by `os_map`. `munmap` (syscall 11).
-![config(no_runtime)] ![config(linux)]
-function os_unmap(addr: i64, len: u64) -> void {
-    const nr: i64 = MUNMAP;
-    mut ret: i64 = 0;
-    
-    ![arch(x86_64, intel)]
-    ![clobber(rcx, r11, memory)]
-    asm {
-        mov rax, ${nr:"rax"}
-        mov rdi, ${addr:"rdi"}
-        mov rsi, ${len:"rsi"}
-        syscall
-        mov ${=ret:"rax"}, rax
-    }
-}
-
-// --- Windows OS primitives (VirtualAlloc/VirtualFree) -----------------------
-
-/// kernel32 virtual-memory API. `VirtualAlloc(NULL, size, MEM_COMMIT|
-/// MEM_RESERVE, PAGE_READWRITE)` returns the base or 0 on failure;
-/// `VirtualFree(base, 0, MEM_RELEASE)` releases the whole reservation.
-![config(windows)]
-extern "C" {
-    function VirtualAlloc(addr: i64, size: u64, alloc_type: u32, protect: u32) -> i64;
-    function VirtualFree(addr: i64, size: u64, free_type: u32) -> i32;
-}
-
-![config(no_runtime)] ![config(windows)]
-function os_map(len: u64) -> i64 {
-    const MEM_COMMIT:         u32 = 1 << 12;
-    const MEM_RESERVE:        u32 = 1 << 13;
-    const MEM_COMMIT_RESERVE: u32 = MEM_COMMIT | MEM_RESERVE;
-    const PAGE_READWRITE:     u32 = 1 << 2;
-    const base: i64 = VirtualAlloc(0, len, MEM_COMMIT_RESERVE, PAGE_READWRITE);
-    // VirtualAlloc returns 0 on failure; map that to the negative sentinel the
-    // shared code checks, so both OSes share one failure test.
-    if (base == 0) { return -1; }
-    return base;
-}
-
-![config(no_runtime)] ![config(windows)]
-function os_unmap(addr: i64, len: u64) -> void {
-    const MEM_RELEASE: u32 = 1 << 15;
-    // With MEM_RELEASE the size must be 0 and the whole reservation is freed.
-    VirtualFree(addr, 0, MEM_RELEASE);
-}
-
-// --- Hosted primitives (libc malloc/free) -----------------------------------
+![config(no_runtime)]
+import CryoRt::platform::{ Pages };
 
 ![config(not(no_runtime))]
 extern "C" {
@@ -115,22 +29,24 @@ extern "C" {
     function free(ptr: mut void*) -> void;
 }
 
-/// Take `len` bytes from libc's heap. Returns the base address, or -1 when
-/// libc has no memory to give. A hosted program is linked beside libc, whose
-/// heap is shared with every other allocation in the process, so a region per
-/// allocation costs one `malloc`, not one OS mapping.
-![config(not(no_runtime))]
-function os_map(len: u64) -> i64 {
-    const base: mut void* = malloc(len);
-    if (base == null) { return -1; }
-    return base as i64;
-}
+/// Take a region of `length` bytes; null where there is no memory.
+![config(no_runtime)]
+function take(length: u64) -> mut u8* { return Pages::take(length); }
 
-/// Return a region taken by `os_map` to libc's heap.
+/// Take a region of `length` bytes; null where there is no memory.  A hosted
+/// program is linked beside libc, whose heap is shared with every other
+/// allocation in the process, so a region per allocation costs one `malloc`, not
+/// one OS mapping.
 ![config(not(no_runtime))]
-function os_unmap(addr: i64, len: u64) -> void {
-    free(addr as mut void*);
-}
+function take(length: u64) -> mut u8* { return malloc(length) as mut u8*; }
+
+/// Give back a region that `take` gave for `length`.
+![config(no_runtime)]
+function give_back(base: mut u8*, length: u64) -> void { Pages::give_back(base, length); }
+
+/// Give back a region that `take` gave for `length`.
+![config(not(no_runtime))]
+function give_back(base: mut u8*, length: u64) -> void { free(base as mut void*); }
 
 /// Round `x` up to a multiple of `a` (a power of two, >= 1).
 function align_up(x: u64, a: u64) -> u64 {

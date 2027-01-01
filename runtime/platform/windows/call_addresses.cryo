@@ -1,0 +1,57 @@
+///! The calls a Windows program without a C library is in, by their addresses.
+///!
+///! Win64 code keeps no chain of frame pointers, so each frame is undone by the
+///! tables of the program's functions. A function with no entry there keeps
+///! nothing on the stack, and what it returns to is at the stack pointer.
+///!
+///! ntdll's own walk, `RtlCaptureStackBackTrace`, runs away in such a program and
+///! uses up the stack: a fault in it finds no exception handler of a language,
+///! and the walk never ends. So each step here is held against the bounds of the
+///! thread's stack, and there are `MAX_FRAMES` at most.
+
+namespace CryoRt::platform::windows::call_addresses;
+
+import CryoRt::Backtrace;
+import CryoRt::platform::records::{ Field };
+import CryoRt::platform::windows::function_tables::{ Context };
+import CryoRt::platform::windows::function_tables;
+import CryoRt::platform::windows::thread_block::{ ThreadBlock };
+
+/// Room for the registers: a global, as a backtrace is mostly written while the
+/// program ends for a fault, which an allocation might add to.
+mut registers: [u64; 156];
+
+/// See `backtrace.cryo`.
+![no_mangle]
+function __cryo_backtrace() -> void {
+    const stack_top: u64 = ThreadBlock::stack_top();
+    const stack_bottom: u64 = ThreadBlock::stack_bottom();
+    const context: u64 = Context::place_in(&registers[0]);
+    function_tables::RtlCaptureContext(context);
+
+    Backtrace::write_opening();
+    mut depth: i32 = 0;
+    while (depth < Backtrace::MAX_FRAMES) {
+        const instruction: u64 = Field::u64_at(context + Context::INSTRUCTION);
+        if (instruction == 0) { break; }
+        Backtrace::write_address(instruction);
+
+        mut image: u64 = 0;
+        const function_: u64 = function_tables::RtlLookupFunctionEntry(instruction, &image, 0);
+        const stack_pointer: u64 = Field::u64_at(context + Context::STACK_POINTER);
+        if (function_ == 0) {
+            if (stack_pointer < stack_bottom || stack_pointer + 8 > stack_top) { break; }
+            Field::set_u64(context + Context::INSTRUCTION, Field::u64_at(stack_pointer));
+            Field::set_u64(context + Context::STACK_POINTER, stack_pointer + 8);
+        } else {
+            mut handler_data: u64 = 0;
+            mut frame: u64 = 0;
+            function_tables::RtlVirtualUnwind(0, image, instruction, function_, context, &handler_data, &frame, 0);
+        }
+
+        // Anywhere but in the thread's stack, the frame could not be undone.
+        const next: u64 = Field::u64_at(context + Context::STACK_POINTER);
+        if (next < stack_bottom || next > stack_top) { break; }
+        depth = depth + 1;
+    }
+}

@@ -815,8 +815,8 @@ run in CI on every push and pull request to `main`.
 
 ### The compiler's layers
 
-`make layers-check` (`cryogate layers`) reads `compiler/src` and `stdlib`, runs no
-compiler, and is part of `make check-fast`. The compiler's directories stand
+`make layers-check` (`cryogate layers`) reads `compiler/src`, `stdlib` and `runtime`,
+runs no compiler, and is part of `make check-fast`. The compiler's directories stand
 in layers, listed in `tools/CryoGate/src/layers/rules.cryo`: the source text
 first, then syntax, names, HIR, the type check, THIR, MIR, the interpreter,
 code generation, linking, the driver and the command line. It refuses
@@ -832,7 +832,9 @@ code generation, linking, the driver and the command line. It refuses
 - a file of `stdlib` that has a part for one system, `![windows]`,
   `![target(unix)]` and the like, outside `platform`, `sys`, `ffi` and
   `core/target.cryo`: put what the systems differ in behind a contract in
-  `stdlib/platform`, where each system fulfils it in a file of its own.
+  `stdlib/platform`, where each system fulfils it in a file of its own;
+- a file of `runtime` that has one outside `runtime/platform`, but for a
+  `module` line, which leaves a whole file out for a target with no system.
 
 It reads what a file spells. A call of a function that itself reports an
 error, declared in an earlier layer, is not seen.

@@ -1,9 +1,10 @@
 ///! runtime/debug_info/own_file: the program's own file, looked at in memory, and
 ///! the sections of it that hold debug information.
 ///!
-///! The system shows the file as memory that is only read (`mmap`,
-///! `MapViewOfFile`): nothing is allocated, since what is reported may be about
-///! memory, and a large file costs only what is read of it.
+///! The system shows the file as memory that is only read: nothing is allocated,
+///! since what is reported may be about memory, and a large file costs only what
+///! is read of it. How it does so, and the form of its files, is the platform
+///! layer's (`program_file`).
 
 namespace CryoRt::DebugInfo::OwnFile;
 
@@ -29,7 +30,7 @@ type struct Image {
     }
 
     /// Take note of `bytes`, the section `name`.
-    private keep(mut &this, name: string, bytes: Bytes) -> void {
+    keep(mut &this, name: string, bytes: Bytes) -> void {
         if (is_same(name, ".debug_info"))   { this.functions = bytes; }
         if (is_same(name, ".debug_abbrev")) { this.abbreviations = bytes; }
         if (is_same(name, ".debug_str"))    { this.texts = bytes; }
@@ -58,167 +59,4 @@ function number_at(bytes: Bytes, offset: u64, size: u64) -> u64 {
 function text_at(bytes: Bytes, offset: u64) -> string {
     mut reader: Reader = Reader::over(bytes, offset);
     return reader.text();
-}
-
-// --- Linux: an ELF file -----------------------------------------------------
-
-![config(linux)]
-extern "C" {
-    function open(path: string, flags: i32) -> i32;
-    function close(file: i32) -> i32;
-    function lseek(file: i32, offset: i64, from: i32) -> i64;
-    function mmap(address: i64, length: u64, protection: i32, flags: i32, file: i32, offset: i64) -> i64;
-    function munmap(address: i64, length: u64) -> i32;
-    function getauxval(kind: u64) -> u64;
-}
-
-/// The file the program was started from, which `/proc/self/exe` leads to also
-/// once it has been moved or deleted.
-![config(linux)]
-function open_image() -> Image {
-    const O_CLOEXEC:   i32 = 1 << 19;
-    const SEEK_END:    i32 = 2;
-    const PROT_READ:   i32 = 1;
-    const MAP_PRIVATE: i32 = 2;
-    mut image: Image = Image::none();
-    const file: i32 = open("/proc/self/exe", O_CLOEXEC);
-    if (file < 0) { return image; }
-    const length: i64 = lseek(file, 0, SEEK_END);
-    const start: i64 = if (length <= 0) { -1 } else { mmap(0, length as u64, PROT_READ, MAP_PRIVATE, file, 0) };
-    close(file);
-    if (start == -1) { return image; }
-    image.file = Bytes { start: start as u64, length: length as u64 };
-    read_elf(&image);
-    return image;
-}
-
-![config(linux)]
-function close_image(image: &Image) -> void {
-    if (!image.file.is_none()) { munmap(image.file.start as i64, image.file.length); }
-}
-
-/// Find the sections of `image` and how far its code was moved.
-![config(linux)]
-function read_elf(image: mut &Image) -> void {
-    const PT_PHDR:        u64 = 6;
-    const AT_PHDR:        u64 = 3;
-    const SHT_NOBITS:     u64 = 8;
-    const SHF_COMPRESSED: u64 = 1 << 11;
-    const file: Bytes = image.file;
-
-    // Where the program headers are in memory, less where they say they are.
-    const program_headers: u64 = number_at(file, 0x20, 8);
-    const program_header_size: u64 = number_at(file, 0x36, 2);
-    const program_header_count: u64 = number_at(file, 0x38, 2);
-    mut i: u64 = 0;
-    while (i < program_header_count) {
-        const header: u64 = program_headers + i * program_header_size;
-        if (number_at(file, header, 4) == PT_PHDR) { image.moved_by = getauxval(AT_PHDR) - number_at(file, header + 0x10, 8); }
-        i = i + 1;
-    }
-
-    const sections: u64 = number_at(file, 0x28, 8);
-    const section_size: u64 = number_at(file, 0x3A, 2);
-    const section_count: u64 = number_at(file, 0x3C, 2);
-    const names_section: u64 = sections + number_at(file, 0x3E, 2) * section_size;
-    const names: Bytes = file.part(number_at(file, names_section + 0x18, 8), number_at(file, names_section + 0x20, 8));
-    i = 0;
-    while (i < section_count) {
-        const header: u64 = sections + i * section_size;
-        // One that is compressed is as if it were not there.
-        if (number_at(file, header + 4, 4) != SHT_NOBITS && (number_at(file, header + 8, 8) & SHF_COMPRESSED) == 0) {
-            image.keep(text_at(names, number_at(file, header, 4)), file.part(number_at(file, header + 0x18, 8), number_at(file, header + 0x20, 8)));
-        }
-        i = i + 1;
-    }
-}
-
-// --- Windows: a PE file -----------------------------------------------------
-
-![config(windows)]
-extern "C" {
-    function GetModuleHandleW(name: i64) -> i64;
-    function GetModuleFileNameW(module_: i64, name: mut u16*, capacity: u32) -> u32;
-    function CreateFileW(name: u16*, access: u32, share: u32, security: i64, disposition: u32, attributes: u32, template: i64) -> i64;
-    function GetFileSizeEx(file: i64, size: mut i64*) -> i32;
-    function CreateFileMappingW(file: i64, security: i64, protection: u32, high: u32, low: u32, name: i64) -> i64;
-    function MapViewOfFile(mapping: i64, access: u32, high: u32, low: u32, length: u64) -> i64;
-    function UnmapViewOfFile(view: i64) -> i32;
-    function CloseHandle(handle: i64) -> i32;
-}
-
-/// The file the program was started from, where it is still there under the
-/// name it had: a program that is running may be given another name, and another
-/// be put in its place.
-![config(windows)]
-function open_image() -> Image {
-    const NAME_CAPACITY:      u32 = 4096;
-    const GENERIC_READ:       u32 = 0x80000000;
-    const SHARE_ALL:          u32 = 7;
-    const OPEN_EXISTING:      u32 = 3;
-    const PAGE_READONLY:      u32 = 2;
-    const FILE_MAP_READ:      u32 = 4;
-    mut image: Image = Image::none();
-    mut name: [u16; 4096] = [0; 4096];
-    const loaded: i64 = GetModuleHandleW(0);
-    const name_length: u32 = GetModuleFileNameW(loaded, &name[0], NAME_CAPACITY);
-    if (name_length == 0 || name_length >= NAME_CAPACITY) { return image; }
-    const file: i64 = CreateFileW(&name[0], GENERIC_READ, SHARE_ALL, 0, OPEN_EXISTING, 0, 0);
-    if (file == -1) { return image; }
-    mut length: i64 = 0;
-    const mapping: i64 = if (GetFileSizeEx(file, &length) == 0) { 0 } else { CreateFileMappingW(file, 0, PAGE_READONLY, 0, 0, 0) };
-    CloseHandle(file);
-    if (mapping == 0) { return image; }
-    const start: i64 = MapViewOfFile(mapping, FILE_MAP_READ, 0, 0, 0);
-    CloseHandle(mapping);
-    if (start == 0) { return image; }
-    image.file = Bytes { start: start as u64, length: length as u64 };
-    read_pe(&image, loaded as u64);
-    return image;
-}
-
-![config(windows)]
-function close_image(image: &Image) -> void {
-    if (!image.file.is_none()) { UnmapViewOfFile(image.file.start as i64); }
-}
-
-/// Find the sections of `image`, which the system put at `loaded`, and how far
-/// its code was moved.
-![config(windows)]
-function read_pe(image: mut &Image, loaded: u64) -> void {
-    const SYMBOL_SIZE:  u64 = 18;
-    const SECTION_SIZE: u64 = 40;
-    const file: Bytes = image.file;
-    const header: u64 = number_at(file, 0x3C, 4);
-    // The headers in memory are those of the file that is running.  The time
-    // it was linked at, its size and where it starts tell another one apart.
-    const running: Bytes = Bytes { start: loaded, length: 0x1000 };
-    if (number_at(running, 0x3C, 4) != header || number_at(running, header + 8, 4) != number_at(file, header + 8, 4)
-            || number_at(running, header + 24 + 16, 4) != number_at(file, header + 24 + 16, 4)
-            || number_at(running, header + 24 + 56, 4) != number_at(file, header + 24 + 56, 4)) { return; }
-    image.moved_by = loaded - number_at(file, header + 24 + 24, 8);
-
-    const count: u64 = number_at(file, header + 6, 2);
-    // The names longer than 8 bytes follow the symbols.
-    const symbols: u64 = number_at(file, header + 12, 4);
-    const long_names: Bytes = if (symbols == 0) { Bytes::none() } else { file.after(symbols + number_at(file, header + 16, 4) * SYMBOL_SIZE) };
-    const sections: u64 = header + 24 + number_at(file, header + 20, 2);
-    mut i: u64 = 0;
-    while (i < count) {
-        const section: u64 = sections + i * SECTION_SIZE;
-        // `/123` is the name at 123 among those; a debug section's is always there.
-        mut name: Reader = Reader::over(file.part(section, 8), 0);
-        if (name.number(1) == 47) {
-            mut offset: u64 = 0;
-            while (!name.is_done()) {
-                const digit: u64 = name.number(1);
-                if (digit < 48 || digit > 57) { break; }
-                offset = offset * 10 + (digit - 48);
-            }
-            const size: u64 = number_at(file, section + 8, 4);
-            const held: u64 = number_at(file, section + 16, 4);
-            image.keep(text_at(long_names, offset), file.part(number_at(file, section + 20, 4), if (size < held) { size } else { held }));
-        }
-        i = i + 1;
-    }
 }

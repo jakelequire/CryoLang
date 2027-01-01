@@ -88,7 +88,8 @@ the pin is for compatibility, not freshness.
 
 ### Where the runtime lands
 
-The runtime (`runtime/`) is one project, and nothing builds it ahead of time:
+The runtime (`runtime/`) is one project, whose code for one system is in
+`runtime/platform/<system>/`, and nothing builds it ahead of time:
 the compiler that links a program builds that program's configuration of it
 on first use - freestanding, hosted under abort, or hosted under unwind - into
 `runtime/.bin/<triple>/<configuration>/<key>/libcryort.a`.  The key is that

@@ -1,0 +1,178 @@
+///! How Windows tells a program of a crash: by an exception that no frame takes,
+///! and for a stack that is used up, by one shown before the frames are asked.
+
+namespace CryoRt::platform::windows::crashes;
+
+import CryoRt::Panic::Calls;
+import CryoRt::Panic::Calls::{ RecordedCalls };
+import CryoRt::Panic::Crash;
+import CryoRt::Panic::Crash::{ AccessKind };
+import CryoRt::platform::records::{ Field };
+import CryoRt::platform::windows::function_tables::{ Context };
+import CryoRt::platform::windows::function_tables;
+import CryoRt::Sys;
+
+extern "C" {
+    function SetUnhandledExceptionFilter(filter: (u64) -> i32) -> u64;
+    function AddVectoredExceptionHandler(first: u32, handler: (u64) -> i32) -> u64;
+    function SetThreadStackGuarantee(size: mut u32*) -> i32;
+    function CreateThread(attributes: u64, stack_size: u64, start: (u64) -> u32, given: u64, flags: u32, id: u64) -> u64;
+    function WaitForSingleObject(handle: u64, milliseconds: u32) -> u32;
+    function fflush(stream: mut void*) -> i32;
+}
+
+/// What an exception handler answers: go on with what the program did, or ask
+/// the next one.
+const EXCEPTION_CONTINUE_EXECUTION: i32 = -1;
+const EXCEPTION_CONTINUE_SEARCH:    i32 = 0;
+
+/// The exceptions that are reported, `STATUS_ACCESS_VIOLATION` and the like.
+const ACCESS_VIOLATION:       u32 = 0xC0000005;
+const IN_PAGE_ERROR:          u32 = 0xC0000006;
+const ILLEGAL_INSTRUCTION:    u32 = 0xC000001D;
+const DIVISION_BY_ZERO:       u32 = 0xC0000094;
+const DIVISION_OVERFLOW:      u32 = 0xC0000095;
+const PRIVILEGED_INSTRUCTION: u32 = 0xC0000096;
+
+/// Run first on every thread the program starts, the main one's too: keeps back
+/// the stack that the report of an overflow is written with. That is room for
+/// the exception's dispatch, one write and the flush of the C streams. The
+/// dispatch can save the processor's whole register state there, which is several
+/// KB larger on some processors than on others, so this leaves room well past any
+/// one's.
+![no_mangle]
+function __cryo_thread_start() -> void {
+    mut reserve: u32 = 0xC000;
+    SetThreadStackGuarantee(&reserve);
+}
+
+/// What is done about the exceptions of a crash. What the system hands over is
+/// an `EXCEPTION_POINTERS`: where the exception's record is, and where the
+/// registers are of the thread that made it.
+type struct Crashes {
+    /// Have the program's crashes reported. Called by the program's start, before
+    /// anything that can panic runs.
+    static report_from_here_on() -> void {
+        SetUnhandledExceptionFilter(Crashes::last_filter);
+        __cryo_thread_start();
+        AddVectoredExceptionHandler(1, Crashes::first_handler);
+    }
+
+    /// Reports a stack that is used up, for which the system would end the process
+    /// without a word. This is asked before the frames are searched, so it needs
+    /// only the stack that is kept back. Every other exception is passed on.
+    private static first_handler(pointers: u64) -> i32 {
+        const STACK_OVERFLOW: u32 = 0xC00000FD;
+        if (Field::u32_at(Field::u64_at(pointers)) == STACK_OVERFLOW) { Crashes::report_stack_overflow(Field::u64_at(pointers + 8)); }
+        return EXCEPTION_CONTINUE_SEARCH;
+    }
+
+    /// Asked about an exception that no frame takes. libgcc raises a GCC exception
+    /// (`STATUS_GCC_THROW`, `STATUS_GCC_FORCED`) so that it can be continued, which
+    /// returns from the raise. That is how `_Unwind_RaiseException` of a panic that
+    /// nothing catches comes back to `__cryo_panic`, which reports it; otherwise
+    /// the process would end with the exception's own status and no report. mingw's
+    /// own filter does this too, but its name differs from release to release.
+    ///
+    /// Any other is reported and left to the system, which ends the process without
+    /// `exit`: the C streams are written out first, so what the program printed to a
+    /// file or a pipe is not lost.
+    private static last_filter(pointers: u64) -> i32 {
+        const GCC_EXCEPTION:      u32 = 0x20474343;
+        const GCC_EXCEPTION_MASK: u32 = 0x20FFFFFF;
+        const NONCONTINUABLE:     u32 = 1;
+        const record: u64 = Field::u64_at(pointers);
+        if ((Field::u32_at(record) & GCC_EXCEPTION_MASK) == GCC_EXCEPTION && (Field::u32_at(record + 4) & NONCONTINUABLE) == 0) {
+            return EXCEPTION_CONTINUE_EXECUTION;
+        }
+        Crashes::report_exception(record, Field::u64_at(pointers + 8));
+        fflush(null);
+        return EXCEPTION_CONTINUE_SEARCH;
+    }
+
+    /// Fill `calls` with where the thread `context` is of was, and the calls that
+    /// led there.  `context` is copied: the system goes on with it.
+    private static record(calls: mut RecordedCalls*, context: u64) -> void {
+        mut room: [u64; 156] = [0; 156];
+        const walked: u64 = Context::place_in(&room[0]);
+        mut i: u64 = 0;
+        while (i < Context::SIZE) {
+            Field::set_u64(walked + i, Field::u64_at(context + i));
+            i = i + 8;
+        }
+        calls.is_crash = true;
+        mut is_first: boolean = true;
+        while (true) {
+            const instruction: u64 = Field::u64_at(walked + Context::INSTRUCTION);
+            const stack_pointer: u64 = Field::u64_at(walked + Context::STACK_POINTER);
+            if (instruction != 0) { calls.add(instruction); } else if (!is_first) { break; }
+            mut image: u64 = 0;
+            // Past a call that does not come back is the next function.
+            const function_: u64 = function_tables::RtlLookupFunctionEntry(if (is_first || instruction == 0) { instruction } else { instruction - 1 }, &image, 0);
+            if (function_ == 0) {
+                // Code that keeps nothing on the stack, or no code at all.
+                if (!is_first) { break; }
+                Field::set_u64(walked + Context::INSTRUCTION, Field::u64_at(stack_pointer));
+                Field::set_u64(walked + Context::STACK_POINTER, stack_pointer + 8);
+                // Where the program went to is no code: what called it is where it
+                // crashed.
+                if (instruction < Crash::NULL_POINTER_REACH) { calls.count = 0; calls.is_crash = false; }
+            } else {
+                mut handler_data: u64 = 0;
+                mut frame: u64 = 0;
+                function_tables::RtlVirtualUnwind(0, image, instruction, function_, walked, &handler_data, &frame, 0);
+                if (Field::u64_at(walked + Context::STACK_POINTER) <= stack_pointer) { break; }
+            }
+            is_first = false;
+        }
+        calls.shown = calls.count;
+    }
+
+    /// Report the exception that ends the program, which `record` and `context`
+    /// describe.
+    private static report_exception(record: u64, context: u64) -> void {
+        // None for a fault of memory, whose text says more.
+        const what: string = match (Field::u32_at(record)) {
+            ACCESS_VIOLATION                             => { null }
+            IN_PAGE_ERROR                                => { Crash::FILE_IS_SHORTER }
+            ILLEGAL_INSTRUCTION | PRIVILEGED_INSTRUCTION => { Crash::UNKNOWN_INSTRUCTION }
+            DIVISION_BY_ZERO | DIVISION_OVERFLOW         => { Crash::NO_QUOTIENT }
+            _                                            => { return; }
+        };
+        if (!Crash::may_report()) { return; }
+        mut calls: RecordedCalls = Calls::no_calls();
+        Crashes::record(&calls, context);
+        if (what != null) {
+            Calls::write_crash_report(Crash::OPENING, what, &calls);
+            return;
+        }
+        const address: u64 = Field::u64_at(record + 40);
+        if (address == 0xFFFFFFFFFFFFFFFF) {
+            Calls::write_crash_report(Crash::OPENING, Crash::NOT_AN_ADDRESS, &calls);
+            return;
+        }
+        Crash::report_access(match (Field::u64_at(record + 32)) {
+            0 => { AccessKind::Read }
+            1 => { AccessKind::Write }
+            _ => { AccessKind::Execute }
+        }, address, &calls);
+    }
+
+    /// Report a stack that is used up, by the thread whose it is: what it kept back
+    /// is room for a line.  The calls are written by a thread that is started for
+    /// it, which waits for the system's own lock where this one holds that, so it
+    /// is given two seconds.
+    private static report_stack_overflow(context: u64) -> void {
+        if (!Crash::may_report()) { return; }
+        Sys::write_cstr(Crash::STACK_OVERFLOW);
+        const writer: u64 = CreateThread(0, 0, Crashes::write_calls_of, context, 0, 0);
+        if (writer != 0) { WaitForSingleObject(writer, 2000); }
+    }
+
+    private static write_calls_of(context: u64) -> u32 {
+        mut calls: RecordedCalls = Calls::no_calls();
+        Crashes::record(&calls, context);
+        Calls::write_calls(&calls);
+        return 0;
+    }
+}
