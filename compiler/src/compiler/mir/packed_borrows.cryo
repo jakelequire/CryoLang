@@ -1,0 +1,159 @@
+/// What is refused because a reference would not lie where its type promises:
+/// one to a part of a `![repr(packed)]` type, whose fields follow each other
+/// with nothing between them.  Code that is given a reference reads the whole
+/// value at once, which a processor may do on the value's boundary alone.  So is
+/// a read or write of a volatile place there, which is one access.
+
+namespace compiler::mir::packed_borrows;
+
+import compiler::declarations::{ DeclarationRefusals };
+import compiler::diag::{ Diagnostic, ErrorCode, SourceSpan };
+import compiler::mir::{ MirBody, MirOperand, MirPlace, MirProjection, MirRvalue, MirStatementKind };
+import compiler::thir::{ ExpressionId, ThirBody, ThirExpressionKind };
+import compiler::typeck::{ CompilationContext };
+import compiler::types::{ Type, TypeKind, TypeRef };
+import std::collections::string::{ String };
+
+/// The field of a packed type that a place lies in.
+type struct PackedField {
+    owner:    TypeRef;
+    name:     string;
+    /// The type of the place.
+    held:     TypeRef;
+    /// Whether the place is the field, and no part of it.
+    is_whole: boolean;
+}
+
+type struct PackedBorrows {
+    ctx:     mut CompilationContext*;
+    source:  ThirBody*;
+    body:    MirBody*;
+    refused: mut &[Diagnostic];
+
+    /// Add to `refused` each reference that `body`, built from `source`, makes to
+    /// what may not lie on its boundary, and each volatile access it makes of such
+    /// a place.  A raw pointer promises none.
+    static check(ctx: mut CompilationContext*, source: ThirBody*, body: MirBody*, refused: mut &[Diagnostic]) -> void {
+        mut check: PackedBorrows = PackedBorrows { ctx: ctx, source: source, body: body, refused: refused };
+        mut reported: [SourceSpan] = [];
+        for (mut b: i64 = 0; b < body.blocks.length(); b++) {
+            for (mut s: i64 = 0; s < body.blocks[b].statements.length(); s++) {
+                match (&body.blocks[b].statements[s].kind) {
+                    MirStatementKind::Assign(holder, MirRvalue::AddressOf(place)) => {
+                        const reference: TypeRef = body.type_of_place(ctx, &holder);
+                        if (ctx.type_arena.kind_of(reference) != TypeKind::Reference) { continue; }
+                        match (PackedBorrows::field_around(ctx, body, &place)) {
+                            Option::Some(field) => {
+                                const borrow: Option<ExpressionId> = check.borrow_of(&place);
+                                const written: SourceSpan = match (borrow) {
+                                    Option::Some(made) => { source.expression(made).span }
+                                    Option::None       => { body.blocks[b].statements[s].origin.span }
+                                };
+                                if (reported.contains(&written)) { continue; }
+                                reported.push(written);
+                                check.refuse(&field, &place, written, reference);
+                            }
+                            Option::None => { }
+                        }
+                    }
+                    MirStatementKind::Assign(_, MirRvalue::VolatileRead(address)) | MirStatementKind::VolatileWrite(address, _) => {
+                        match (PackedBorrows::field_accessed(ctx, body, &address)) {
+                            // The types an open one is used with say whether it needs a boundary.
+                            Option::Some(field) if (!ctx.ownership.is_open(field.held)) => {
+                                refused.push(DeclarationRefusals { ctx: ctx }.packed_volatile(field.owner, field.name, field.is_whole, body.blocks[b].statements[s].origin.span));
+                            }
+                            _                                                          => { }
+                        }
+                    }
+                    _ => { }
+                }
+            }
+        }
+    }
+
+    /// The field of a packed type that `place`, in `body`, is or lies in, where
+    /// `place` may for that lie off its own boundary.
+    static field_around(ctx: mut CompilationContext*, body: MirBody*, place: &MirPlace) -> Option<PackedField> {
+        const lent: TypeRef = body.type_of_place(ctx, place);
+        mut found: Option<PackedField> = Option::None;
+        for (mut i: i64 = 0; i < place.projections.length(); i++) {
+            match (place.projections[i]) {
+                // What an address leads to lies where the address says.
+                MirProjection::Dereference  => { found = Option::None; }
+                MirProjection::Field(field) => {
+                    const owner: TypeRef = body.type_at(ctx, place, i);
+                    const held: Type* = ctx.type_arena.lookup(owner);
+                    if (held != null && held.kind == TypeKind::Struct && held.as_struct().repr_packed) {
+                        found = Option::Some(PackedField {
+                            owner: owner, name: ctx.intern_table.shown(held.as_struct().fields[field].decl_name()), held: lent, is_whole: i == place.projections.length() - 1,
+                        });
+                    }
+                }
+                _                           => { }
+            }
+        }
+        // A type that names a type parameter may be one of any alignment.
+        return if (found.is_some() && (ctx.ownership.is_open(lent) || ctx.type_arena.lookup(lent).alignment() > 1)) { found } else { Option::None };
+    }
+
+    /// The field of a packed type around the place in `body` that is read or
+    /// written at `address`; none where the address is one the body was given.
+    static field_accessed(ctx: mut CompilationContext*, body: MirBody*, address: &MirOperand) -> Option<PackedField> {
+        const holder: &MirPlace = match (address) {
+            MirOperand::Copy(from) | MirOperand::Move(from) | MirOperand::Take(from) => { &from }
+            MirOperand::Constant(_)                                                  => { return Option::None; }
+        };
+        for (block in body.blocks.iterate_references()) {
+            for (statement in block.statements.iterate_references()) {
+                match (&statement.kind) {
+                    MirStatementKind::Assign(made, MirRvalue::AddressOf(place)) if (made.local == holder.local) => { return PackedBorrows::field_around(ctx, body, &place); }
+                    _                                                                                          => { }
+                }
+            }
+        }
+        return Option::None;
+    }
+
+    /// The expression that borrows `place`; none where nothing written does.
+    private borrow_of(&this, place: &MirPlace) -> Option<ExpressionId> {
+        for (mut i: i64 = 0; i < this.source.expressions.length(); i++) {
+            match (&this.source.expressions[i].kind) {
+                ThirExpressionKind::Borrow(lent, _) if (place.expression == Option::Some(lent)) => { return Option::Some(ExpressionId { index: i as u32 }); }
+                _ => { }
+            }
+        }
+        return Option::None;
+    }
+
+    /// E0466: `place`, which lies in `field` of a packed type, is borrowed at
+    /// `written` as a `reference`.
+    private refuse(mut &this, field: &PackedField, place: &MirPlace, written: SourceSpan, reference: TypeRef) -> void {
+        const lent: TypeRef = this.body.type_of_place(this.ctx, place);
+        const needed: String = if (this.ctx.ownership.is_open(lent)) { f"on the boundary of `{this.shown(lent)}`" } else { f"that is a multiple of {this.ctx.type_arena.lookup(lent).alignment()}" };
+        const part: string = if (field.is_whole) { "" } else { "a part of " };
+        const refused: Diagnostic = Diagnostic::error(ErrorCode::E0466_PACKED_FIELD_BORROWED, f"cannot borrow {part}the field `{field.name}` of `{this.shown(field.owner)}`, which is packed")
+            .at_with_label(written, f"a `{this.shown(reference)}` is made here, which needs an address {needed}; a field of a packed type may lie at any");
+        this.refused.push(this.with_way_out(refused, field, place, this.ctx.type_arena.lookup(reference).as_reference().is_mutable()));
+    }
+
+    /// `refused`, with how to do without the borrow of `place`.
+    private with_way_out(&this, refused: Diagnostic, field: &PackedField, place: &MirPlace, is_writable: boolean) -> Diagnostic {
+        const lent: TypeRef = this.body.type_of_place(this.ctx, place);
+        const shown: string = this.shown(lent);
+        if (!this.ctx.is_copy_given(&this.body.copied, lent)) {
+            return refused.help(f"`{shown}` is not `Copy`, so it cannot be copied out of the field first: keep it in a type that is not packed");
+        }
+        const read: string = match (place.expression) {
+            Option::Some(named) => { this.ctx.source_text(this.source.expression(named).span) }
+            Option::None        => { field.name }
+        };
+        const name: string = if (field.is_whole && read != field.name) { field.name } else { "copied" };
+        if (is_writable) {
+            return refused.help_with_example("copy the value into a variable first, borrow that, and write it back afterwards",
+                f"mut {name}: {shown} = {read};\n// ... use `{name}` ...\n{read} = {name};");
+        }
+        return refused.help_with_example("copy the value into a variable first, and borrow that", f"const {name}: {shown} = {read};");
+    }
+
+    private shown(&this, t: TypeRef) -> string { return this.ctx.type_resolver.message_display(t); }
+}

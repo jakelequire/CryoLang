@@ -169,6 +169,8 @@ type struct OwnershipAnswers {
 /// What a value may have in itself that says how the whole of it is used.
 private type enum HeldPart {
     Volatile;
+    /// A volatile place that may not lie at any address.
+    BoundedVolatile;
     Atomic;
 }
 
@@ -973,6 +975,14 @@ type struct OwnershipQuery {
         return OwnershipQuery::holds_among(arena, registry, ty, HeldPart::Volatile, &asked);
     }
 
+    /// Whether a volatile place that needs a boundary is part of a value of type
+    /// `ty`, whose own boundary it then lies on.  One that holds a type parameter
+    /// is none until the type is known.
+    static holds_bounded_volatile(arena: mut TypeArena*, registry: GenericRegistry*, ty: TypeRef) -> boolean {
+        mut asked: AskedTypes = AskedTypes::new();
+        return OwnershipQuery::holds_among(arena, registry, ty, HeldPart::BoundedVolatile, &asked);
+    }
+
     /// Whether an atomic is part of a value of type `ty`, which then changes
     /// where a shared borrow of it is all there is: it lies where it may be
     /// written, `const` or not, and each value of the type is one of its own.
@@ -994,7 +1004,9 @@ type struct OwnershipQuery {
     private static holds_among(arena: mut TypeArena*, registry: GenericRegistry*, ty: TypeRef, sought: HeldPart, asked: mut &AskedTypes) -> boolean {
         const t: Type* = arena.lookup(ty);
         if (t == null) { return false; }
-        if (t.kind == TypeKind::Volatile) { return sought == HeldPart::Volatile; }
+        if (t.kind == TypeKind::Volatile) {
+            return sought == HeldPart::Volatile || sought == HeldPart::BoundedVolatile && arena.lookup(t.as_volatile().held).alignment() > 1;
+        }
         if (!asked.insert(ty.table_key())) { return false; }
         if (sought == HeldPart::Atomic && OwnershipQuery::is_atomic(arena, registry, ty)) { return true; }
         return match (t.kind) {
@@ -1003,6 +1015,8 @@ type struct OwnershipQuery {
             TypeKind::TypeAlias => { OwnershipQuery::holds_among(arena, registry, t.as_alias().target, sought, asked) }
             TypeKind::Tuple     => { OwnershipQuery::a_part_holds(arena, registry, &t.as_tuple().elements, sought, asked) }
             TypeKind::Struct    => {
+                // A packed type with such a place is refused itself.
+                if (sought == HeldPart::BoundedVolatile && t.as_struct().repr_packed) { return false; }
                 for (field in t.as_struct().fields.iterate_references()) {
                     if (OwnershipQuery::holds_among(arena, registry, field.field_type, sought, asked)) { return true; }
                 }

@@ -3,17 +3,17 @@
 
 namespace compiler::mir::build_expressions;
 
-import compiler::diag::{ SourceSpan };
+import compiler::diag::{ PastedFrom, SourceSpan };
 import compiler::thir::{
     BinaryOperation, ExpressionId, FieldValue, RepeatCount, ScopeId, ScopeKind, ThirCallee, ThirExpression, ThirExpressionKind, ThirLiteral, ThirScope,
 };
-import compiler::typeck::{ Conversion };
+import compiler::typeck::{ BorrowOrigin, Conversion };
 import compiler::mir::{
     MirAggregateKind, MirBuilder, MirCheck, MirConstantValue, MirInteger, MirLocalId, MirLocation, MirOperand, MirPlace, MirProjection, MirRvalue,
-    ScheduledKind,
+    PackedBorrows, ScheduledKind,
 };
 import compiler::names::{ IntrinsicKind };
-import compiler::types::{ ArrayType, RefMutability, StaticBlockId, Type, TypeKind, TypeRef };
+import compiler::types::{ ArrayType, StaticBlockId, Type, TypeKind, TypeRef };
 
 implement struct MirBuilder {
     // ---- Values ----
@@ -212,11 +212,11 @@ implement struct MirBuilder {
     rvalue(mut &this, id: ExpressionId) -> MirRvalue {
         const node: &ThirExpression = this.expression(id);
         return match (&node.kind) {
-            ThirExpressionKind::Borrow(source, _)     => { MirRvalue::AddressOf(this.borrowed(source, this.value_type(id))) }
+            ThirExpressionKind::Borrow(source, lent)  => { MirRvalue::AddressOf(this.borrowed(source, lent, this.value_type(id))) }
             ThirExpressionKind::Discriminant(source)  => { this.tag_number(source, this.value_type(id)) }
             ThirExpressionKind::VolatileRead(source)  => {
-                const reference: TypeRef = this.arena.get_reference_to(this.type_of(source), RefMutability::Immutable);
-                MirRvalue::VolatileRead(this.computed(reference, MirRvalue::AddressOf(this.place(source, false))))
+                const address: TypeRef = this.arena.get_pointer_to(this.type_of(source));
+                MirRvalue::VolatileRead(this.computed(address, MirRvalue::AddressOf(this.place(source, false))))
             }
             // Each reading of the bytes is a value nothing else holds.
             ThirExpressionKind::Constant(block)       => { MirRvalue::Use(MirOperand::Take(this.constant_place(id, block))) }
@@ -342,11 +342,11 @@ implement struct MirBuilder {
         return named;
     }
 
-    /// The place `source`, borrowed as a `reference`.  A constant, or a part of
+    /// The place `source`, borrowed as a `reference` for `origin`.  A constant, or a part of
     /// one, that is only read lies in the program, so its borrow is good for as
     /// long as the program runs; one that may be written is a copy's, as is one
     /// with an atomic in it.
-    private borrowed(mut &this, source: ExpressionId, reference: TypeRef) -> MirPlace {
+    private borrowed(mut &this, source: ExpressionId, origin: BorrowOrigin, reference: TypeRef) -> MirPlace {
         const around: Option<ExpressionId> = this.lent_constant;
         const is_read: boolean = this.arena.kind_of(reference) == TypeKind::Reference && !this.arena.lookup(reference).as_reference().is_mutable();
         this.lent_constant = match (this.constant_under(source)) {
@@ -355,7 +355,27 @@ implement struct MirBuilder {
         };
         const place: MirPlace = this.place(source, false);
         this.lent_constant = around;
-        return place;
+        return if (this.is_lent_as_a_copy(source, origin, &place)) { this.copy_of(source, place) } else { place };
+    }
+
+    /// Whether a copy of `place`, which `source` names, is borrowed for `origin`:
+    /// of a field of a packed type, which no reference may be to, where a
+    /// formatted text or what a `with` entry stands for only reads the value.
+    private is_lent_as_a_copy(&this, source: ExpressionId, origin: BorrowOrigin, place: &MirPlace) -> boolean {
+        const from: PastedFrom* = this.expression(source).span.pasted;
+        const is_shown: boolean = match (origin) {
+            BorrowOrigin::Shown => { true }
+            _                   => { false }
+        };
+        return (is_shown || from != null && from.is_of_entry()) && PackedBorrows::field_around(this.ctx, &this.body, place).is_some() && this.is_copied(this.type_of(source));
+    }
+
+    /// A copy of `place`, which `source` names, in a temporary that ends with the
+    /// scope of `source`.
+    private copy_of(mut &this, source: ExpressionId, place: MirPlace) -> MirPlace {
+        const made: MirPlace = MirPlace::of(this.temporary(this.type_of(source), this.expression(source).scope));
+        this.assign(made.same(), MirRvalue::Use(MirOperand::Copy(place)));
+        return made;
     }
 
     /// The constant that `id` is, or is a part of.

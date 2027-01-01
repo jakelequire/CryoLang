@@ -7465,7 +7465,7 @@ function main() -> i32 {
 
 **Where it stands.** `volatile T` is the type of a place, never of a value. It is written on a field, a `mut` global, the element of a fixed array (`[volatile u32; 4]`), and on what a pointer or a reference leads to. A local, a parameter, a result and a constant have no such type (`E0254`). A `*` binds after it: `volatile u32*` is a pointer to a volatile place, read-only as any `T*` is, `mut volatile u32*` one that is written through, and `volatile (u32*)` a volatile place holding a pointer.
 
-**What it is of.** One instruction reads or writes the place, so `T` is an integer of up to 64 bits, a float, a `boolean`, a `char`, a pointer, or an enum whose variants carry nothing. A struct, an array, a `u128` is refused (`E0254`); mark its fields or its elements. Of a type parameter, `volatile T` is judged for the types it is used with, at the read or write.
+**What it is of.** One instruction reads or writes the place, so `T` is an integer of up to 64 bits, a float, a `boolean`, a `char`, a pointer, or an enum whose variants carry nothing. A struct, an array, a `u128` is refused (`E0254`); mark its fields or its elements. Of a type parameter, `volatile T` is judged for the types it is used with, at the read or write. A field of a [`![repr(packed)]`](#1633-reprpacked) type may be volatile only where its type lies at any address, as a `u8` does (`E0467`).
 
 **What an access is.** Reading the place gives a plain `T`, by one load, made even where nothing uses the value: the statement `*register;` reads. Writing it is one store. `place += x` and `place++` are one load and one store. Volatile accesses are made in the order the program makes them. A value with volatile places inside it is made, and moved, as any other value is: only an access that names the place is one of these, so the first contents of a struct literal are written like ordinary memory. Such a struct is not `Copy`, and where it lies in a global or behind an address it is neither read nor written over whole (`E0254`): copying it says neither how often nor how wide each place in it is accessed. The functions that move any value, such as `mem::swap` and `pointer::read`, copy it as ordinary memory.
 
@@ -8136,7 +8136,7 @@ type struct Gauge {
 | `![constructor]` / `![destructor]`                        | function                           | Have the function called before `main` / when the program ends. See [section 16.1.2](#1612-before-and-after-main). |
 | `![allow(W0001)]` / `![warn(W0001)]` / `![deny(W0001)]`   | any decl, file, block              | Say how the warnings named are reported of what is in it: not at all, as warnings, or as errors. Each takes at most one `reason = "..."`, a non-empty string. See [section 16.9](#169-warnings-and-their-levels). |
 | `![implicit]`                                             | function / method                  | Two roles. On a **generic** function or method it lets a call omit the generic type arguments: the compiler recovers them by unifying the declared return type against the call's *expected* type (the type of the `const x: T = ...` it initialises). Every type parameter must appear in the return type. A call with no expected type reports `E0307`; write the arguments explicitly (`f::<T>(...)`) there. Used by `VariadicArguments::next` so `const n: i64 = va.next()` reads cleanly. On a **non-generic** function or static method of one parameter it makes the function a *converter*: a value of the parameter's type is converted to the return type where that type is declared. See [section 16.1.1](#1611-implicit-converters). |
-| `![config(<atom>)]` / `![target(<atom>)]` / `![<atom>]`   | any decl, `static_assert`, block, asm block | Platform / build-flavor gate. `<atom>` is a system, `windows`, `linux`, `macos` or `unix` (the last two), `custom` for one that a target file brings, a part of the system, `platform(files)` ([section 23.9](#239-target-files)), a processor, `x86_64` or `aarch64`, or `not(<atom>)`. The bare-atom form (`![windows]`) is sugar for `![config(windows)]`. The decl, `static_assert`, block or `asm` block is stripped from the AST when the gate doesn't match; an `import`, `export` or `module` line names no module then ([section 13.2](#132-module-aggregators)). A field or a variant takes none (`E0151`).                                                                                                                            |
+| `![config(<atom>)]` / `![target(<atom>)]` / `![<atom>]`   | any decl, `static_assert`, block, asm block | Platform / build-flavor gate. `<atom>` is a system, `windows`, `linux`, `macos` or `unix` (the last two), `musl` for Linux with musl as its C library, `custom` for one that a target file brings, a part of the system, `platform(files)` ([section 23.9](#239-target-files)), a processor, `x86_64` or `aarch64`, or `not(<atom>)`. The bare-atom form (`![windows]`) is sugar for `![config(windows)]`. The decl, `static_assert`, block or `asm` block is stripped from the AST when the gate doesn't match; an `import`, `export` or `module` line names no module then ([section 13.2](#132-module-aggregators)). A field or a variant takes none (`E0151`).                                                                                                                            |
 | `![repr(C)]` / `![repr(packed)]` / `![repr(transparent)]` | struct / union / enum              | Memory layout control. See [section 16.3](#163-memory-layout).                                                                                                                                                                                                                                                                                                                                                                  |
 | `![repr(u8)]`, any integer type                           | enum                               | The integer type the enum's numbers are stored in, as `: u8` after its name says it. See [section 16.3.6](#1636-enums). |
 | `![align(N)]`                                             | struct / union / enum / variable   | Minimum alignment in bytes; N must be a power of two. See [section 16.3](#163-memory-layout).                                                                                                                                                                                                                                                                                                                                   |
@@ -8393,7 +8393,46 @@ type struct PacketHeader {
 - The type's alignment is 1.
 - The size of the type equals the sum of its fields' sizes.
 
-A `repr(packed)` type may contain misaligned fields. Taking a Cryo reference (`&` or `mut &`) to a field of a `repr(packed)` type is a compile error: the reference would not be naturally aligned for its referent, which is undefined behaviour. Read or write the field by value instead; the compiler emits the unaligned load/store at the use site.
+A field of a `repr(packed)` type may lie at any address, whatever its type needs. A reference promises the address its type needs, so none is made to such a field or to a part of it (`E0466`), by a written `&` or by what borrows without one: a method that takes `&this` or `mut &this`, an argument for a `&T`, an operator of a type's own, a loop over an array, a pattern. Copy the value into a variable first, and borrow that:
+
+```cryo
+type struct Checksum with [Eq] {
+    value: u32;
+    is_empty(&this) -> boolean { return this.value == 0; }
+}
+implement trait Copy for struct Checksum { }
+
+![repr(packed)]
+type struct Frame with [Eq] {
+    kind:     u8;
+    checksum: Checksum;
+}
+
+function is_unchecked(frame: &Frame) -> boolean {
+    const checksum: Checksum = frame.checksum;  // `frame.checksum.is_empty()` is refused
+    return checksum.is_empty();
+}
+```
+
+What reads or writes the value itself needs no reference, and the compiler emits the unaligned load or store for it:
+
+- reading and writing the field, and computing with a number in it: `header.length += 1`, `header.length < 64`;
+- a method that takes `this` itself;
+- a formatted text that shows a `Copy` field, as `f"{header.length}"` does;
+- the methods that a [`with` list](#108-derived-implementations-with-) writes, where every field is `Copy`.
+
+A field whose type lies at any address, such as a `u8`, a `[u8; 6]` or another packed struct, is borrowed as any other. So is a raw pointer made of any field, by `&header.length` where a `u32*` is wanted or by `&header.length as u8*`: it promises nothing about its address. Reading a `u32` through that `u32*` is undefined behaviour where the address is not one for a `u32`; read its bytes through a `u8*`, or copy the field.
+
+A `volatile` field is the exception to what the compiler does for an unaligned read: each read and write of a volatile place is one access, and some processors make one only on the place's own boundary. So a packed type has no `volatile` field that needs a boundary, and no field with such a place inside it (`E0467`); `volatile u8` and `volatile boolean` lie anywhere. A device's registers are laid out with [`![repr(C)]`](#1632-reprc), which leaves no gap where each register is on its boundary already:
+
+```cryo
+![repr(C)]
+type struct Registers {
+    data:    volatile u32;
+    status:  volatile u16;
+    control: volatile u16;
+}
+```
 
 `![repr(packed)]` and `![align(N)]` are mutually exclusive on the same type.
 
