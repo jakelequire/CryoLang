@@ -10309,9 +10309,9 @@ stdlib_root   = ""                  # project-pinned stdlib root (see section 23
 
 `entry_point`, `source_dir` and a relative `output_dir` are paths in the project's directory, the one holding its cryoconfig, wherever the build is started from: `cryo build app/` writes `app/build/`. A single file built on its own (`cryo build app/main.cryo`) is a project rooted at the file's directory and writes `app/build/` the same way. A `--build-dir=PATH` given on the command line, for a project or a single file, replaces that directory and is read against the directory the command runs in.
 
-An executable starts at the `main` its `entry_point` file declares (`function main() -> i32`, or [`async`](#188-async-function-main)). A build that links one from an entry file declaring no `main` is refused (`E0366`). A library has no entry point, a build writing a single object (`-o x.o`) or stopping at its objects (`cryo build --no-link`) links nothing, so whoever links them names the entry, and `cryo test` supplies its own `main`. A build whose linker or archiver fails is refused with `E0706`, naming the command it ran and the file of objects it gave it, with the tool's own output as a note: a symbol declared in an `extern` block and defined in nothing the build links is reported there, by the linker. `llvm-config` answering no link flags for a static build is `E0706` too. A build that finds no C driver, or no archiver, is refused with `E0705`, and one whose LLD is missing with [`E0707`](#233-link). A file the build writes and cannot (a response file, IR text, the library manifest, a copy of the executable) is refused with `E0802`, naming the path.
+An executable starts at the `main` its `entry_point` file declares (`function main() -> i32`, or [`async`](#188-async-function-main)). A build that links one from an entry file declaring no `main` is refused (`E0366`). A library has no entry point, a build writing a single object (`-o x.o`) or stopping at its objects (`cryo build --no-link`) links nothing, so whoever links them names the entry, and `cryo test` supplies its own `main`. A build whose linker or archiver fails is refused with `E0706`, naming the command it ran and the file of objects it gave it, with the tool's own output as a note: a symbol declared in an `extern` block and defined in nothing the build links is reported there, by the linker. `llvm-config` answering no link flags for a static build is `E0706` too. A build that finds no C driver, or no archiver, is refused with `E0705`, and one whose LLD or musl is missing with [`E0707`](#233-link). A file the build writes and cannot (a response file, IR text, the library manifest, a copy of the executable) is refused with `E0802`, naming the path.
 
-`target_triple` (e.g. `"x86_64-pc-windows-gnu"`) cross-compiles: it is threaded into LLVM and selects the target ABI and toolchain. For `x86_64-pc-windows-gnu` the build drives a full mingw-w64 link to a `.exe`: from a Linux host with `clang-20 --target=x86_64-w64-mingw32` over the mingw-w64 sysroot, and the environment variable `CRYO_CC` names another driver.  The driver is found by searching `PATH`, not by starting it; what it answers about its toolchain (whether it unwinds through libgcc, and whether the linker it runs by itself is GNU ld) is kept in the stdlib's `.bin/<triple>/toolchain/` and asked again only for a driver that resolves to another program, or to the same program with another size or modification time.  For other triples without a known toolchain (windows-msvc, ...) the host link step is skipped and the object files are left for a manual link. Code is made for x86-64 and ARM64: a triple for another architecture (riscv64, ...) is refused with `E0647`, which gives LLVM's reason, and so are ARM64 Windows and macOS, whose calling conventions the compiler does not know, and an object file LLVM cannot write. The standard library beyond `std::core` is for x86-64 Linux and Windows. A program for no system at all, a UEFI program and every other choice about the code and the link is said in a target file ([section 23.9](#239-target-files)). The CLI `--target=TARGET` overrides it.
+`target_triple` (e.g. `"x86_64-pc-windows-gnu"`) cross-compiles: it is threaded into LLVM and selects the target ABI and toolchain. For `x86_64-pc-windows-gnu` the build drives a full mingw-w64 link to a `.exe`: from a Linux host with `clang-20 --target=x86_64-w64-mingw32` over the mingw-w64 sysroot, and the environment variable `CRYO_CC` names another driver.  The driver is found by searching `PATH`, not by starting it; what it answers about its toolchain (whether it unwinds through libgcc, and whether the linker it runs by itself is GNU ld) is kept in the stdlib's `.bin/<triple>/toolchain/` and asked again only for a driver that resolves to another program, or to the same program with another size or modification time.  For `x86_64-unknown-linux-musl` Cryo links alone, on Linux and on Windows ([section 23.9](#239-target-files)). For other triples without a known toolchain (windows-msvc, ...) the host link step is skipped and the object files are left for a manual link. Code is made for x86-64 and ARM64: a triple for another architecture (riscv64, ...) is refused with `E0647`, which gives LLVM's reason, and so are ARM64 Windows and macOS, whose calling conventions the compiler does not know, and an object file LLVM cannot write. The standard library beyond `std::core` is for x86-64 Linux and Windows. A program for no system at all, a UEFI program and every other choice about the code and the link is said in a target file ([section 23.9](#239-target-files)). The CLI `--target=TARGET` overrides it.
 
 With no `target_triple` and no `--target`, a build targets the host. On Windows the host's ABI follows the C driver the link will run: `x86_64-pc-windows-gnu` when `CRYO_CC` names a gcc (the program it starts, without its directory and `.exe`, is `gcc` or ends in `-gcc`), whether or not that gcc is on `PATH`; otherwise `x86_64-pc-windows-gnu` when `x86_64-w64-mingw32-gcc` is on `PATH`; otherwise `x86_64-pc-windows-msvc` when `lld-link` or `link` is on `PATH`, whose objects are left for a manual link; otherwise `x86_64-pc-windows-gnu`. `cryo version --triple` prints the answer.
 
@@ -10618,13 +10618,13 @@ system = ["ws2_32"]                  # winsock, windows targets only
 
 The link line names every section's `search` directories, then every section's `static` archives, then every section's `system` libraries. A linker reads each archive and library once, in order, keeping only what an earlier input needs, so a library an archive calls into is found after the archive that needs it. Every section's lists, and the bytes of every `static` archive, are inputs of the build: a build after one of them changes links the program again, though no source changed.
 
-A program is linked with the LLD that comes with Cryo, `lib/lld/ld.lld` (`ld.lld.exe` on Windows) of the install or checkout the compiler is in. The C driver starts it, with the start files and libraries of its toolchain, and no other LLD on the machine is used. The directory is looked for as the [runtime's](#232-compiler) is: below `$CRYO_HOME`, one and two directories above the compiler's, then beside the stdlib. A link that finds none is refused with `E0707`; it does not take another linker instead.
+A program is linked with the LLD that comes with Cryo, `lib/lld/ld.lld` (`ld.lld.exe` on Windows) of the install or checkout the compiler is in. The C driver starts it, with the start files and libraries of its toolchain, and no other LLD on the machine is used. The directory is looked for as the [runtime's](#232-compiler) is: below `$CRYO_HOME`, one and two directories above the compiler's, then beside the stdlib. A link that finds none is refused with `E0707`; it does not take another linker instead. `lib/musl`, the C library of a program for Linux with musl, is looked for in the same places and refused in the same way.
 
 A `CRYO_CC` that names a linker, with `-fuse-ld` or `--ld-path`, links with that one: `CRYO_CC="gcc -fuse-ld=bfd"` links with GNU ld. A static library built by gcc for link-time optimization (`-flto`, with no ordinary code beside it) needs it, since LLD cannot read one. On Linux to build for Windows, GNU ld is no choice: binutils' relocates thread-local offsets, so a program it links faults on its first thread-local access once Windows moves the image.
 
 A `static` list can name a linker script, which is written in GNU ld's language. LLD reads one that names inputs, symbols and versions for a Linux program. One that lays out sections (`SECTIONS`) or includes another file (`INCLUDE`), and any script for a Windows program, is linked by the linker the C driver runs by itself.
 
-A Windows program is linked with 8 MiB of stack for its main thread, and for each thread started with no stack size of its own, whichever linker links it. On Linux both are the system's to set, 8 MiB by default.
+A Windows program is linked with 8 MiB of stack for its main thread, and for each thread started with no stack size of its own, whichever linker links it. On Linux both are the system's to set, 8 MiB by default; a program with musl gives each such thread 8 MiB.
 
 A library's `[link]` sections are its own: a program that depends on it, directly or through another library, links what every one of them declares, with no `[link]` of its own for them. A relative `search` directory or `static` archive in a library's sections is read from the library's directory.
 
@@ -10775,7 +10775,7 @@ use = "bundled"     # build the packages' own source, whatever the system has
 
 **Building the bundled source.** The C compiler that links the program compiles each file with `-O2`, in the source directory, and the objects are kept as one archive in the machine's package cache, `native/<package>-<name>-<key>`, where the key is the source's content, the section's keys, the compiler and the target. It is built once for each, and any change of one builds it again. A build for another target compiles it with that target's compiler, the one its link uses. A build that links nothing (`cryo check`, `--no-link`) reads the headers and compiles no C.
 
-**What the lock records.** For each library and system built for, `cryoconfig.lock` records in its `native` array the `package`, the `library`, the `target` (`x86_64-linux`, `x86_64-windows`), the `source` that satisfied it (`system` or `bundled`) and its `version`: the system copy's as `pkg-config` gives it, empty when it knows none, or the bundled source's content hash. `cryo fetch` looks for each library, compiles the ones it has to and records them; a build records a library that is satisfied otherwise than before and says so; under `--locked` it refuses it instead.
+**What the lock records.** For each library and system built for, `cryoconfig.lock` records in its `native` array the `package`, the `library`, the `target` (`x86_64-linux`, `x86_64-linux-musl`, `x86_64-windows`), the `source` that satisfied it (`system` or `bundled`) and its `version`: the system copy's as `pkg-config` gives it, empty when it knows none, or the bundled source's content hash. `cryo fetch` looks for each library, compiles the ones it has to and records them; a build records a library that is satisfied otherwise than before and says so; under `--locked` it refuses it instead.
 
 Every library declared is linked, whether or not a file imports it. A program's C code has one namespace for all of its symbols, so two packages that bundle two versions of one library define the same functions twice, and the linker takes each from the first archive that has it: give both the system's copy, or the same version.
 
@@ -10830,6 +10830,7 @@ The registry reads the cryoconfig as TOML, so a library's has every text value i
 | -------------------------- | ------- | -------------------------------------------------------------------------------- |
 | `x86_64-pc-windows-gnu`    | tested  | Windows                                                                          |
 | `x86_64-unknown-linux-gnu` | tested  | Linux                                                                            |
+| `x86_64-unknown-linux-musl` | tested | Linux, with the C library in the program                                         |
 | `x86_64-unknown-none-elf`  | builds  | no system at all: a kernel, or anything else that runs first on the machine      |
 | `aarch64-unknown-none-elf` | builds  | the same on ARM64                                                                |
 
@@ -10845,6 +10846,7 @@ based_on   = "x86_64-unknown-none-elf"   # one of `cryo target list`
 
 [code]
 red_zone   = false                       # may a function keep data below the stack pointer
+fixed_address = true                     # does the program run only where it is linked for
 code_model = "kernel"                    # small | kernel | medium | large
 features   = "+popcnt"                   # processor features, added to the base's
 
@@ -10856,11 +10858,29 @@ entry      = "kernel_entry"              # the symbol the program starts at
 - The keys of `[target]` are needed; every other may be left out. A key, a section or a value that is not understood is an error, never a warning: a misspelt `red_zone` would be a kernel that fails now and then.
 - `code_model` says where the program may lie: `small` below 2 GiB, `kernel` in the topmost 2 GiB, `medium` with its large data anywhere, `large` anywhere. ARM64 has `small` and `large` only: a `small` program there may lie anywhere, as long as all of it is within 4 GiB.
 - `red_zone = true` is refused for ARM64, whose code never keeps data below the stack pointer.
+- `fixed_address = true` links a program for Linux with musl for one place in memory, for a system that loads no other. Without it the system puts the program somewhere else on each run, which makes an attack on it harder. A program for no system always has a fixed address, so `false` is refused there, and `true` is refused for Windows and for Linux with glibc.
 - `features` takes the names LLVM has for the processor's features, each with `+` or `-` before it and a comma between two. They are added to the base's, so one named in both is as the file says.
 - `script` is given to the linker as it is. Without `entry` the program starts where the script's `ENTRY` says; a symbol that nothing defines is refused.
 - `subsystem` stands in a file based on `x86_64-pc-windows-gnu`, and makes a program the UEFI firmware starts: `efi_application`, `efi_boot_service_driver` or `efi_runtime_driver`. The file it makes ends in `.efi`.
 
 The path in `target_triple` starts from the cryoconfig's directory, and the one in `--target=` from the working directory. Whatever the file says is part of what a build is reused for, and so is the text of the linker script: a build after a change of either is made again.
+
+**Linux with musl.** A program for `x86_64-unknown-linux-gnu` loads the C library of the system it runs on, glibc, and needs one at least as new as that of the machine it was linked on. A program for `x86_64-unknown-linux-musl` has its C library in it, [musl](https://musl.libc.org), which comes with Cryo: it is one file that runs on any x86-64 Linux, and in a container that holds nothing else.
+
+```sh
+cryo build --target=x86_64-unknown-linux-musl
+```
+
+Cryo's linker links it alone, so this works the same on Linux and on Windows, with no C compiler, no linker and no library of the machine's. What differs from a program with glibc:
+
+- Every library it links is a static one, `lib<name>.a`, built for musl. Those of a Linux system are built for glibc and do not fit. For a library of your own build, name its directory in `[link] search`. `std::net::tls` needs OpenSSL built that way.
+- A package's C library ([section 23.6](#236-nativename)) is compiled from the source the package bundles; the system's copy is not looked for, and a package that bundles none is refused. Its C source needs a C compiler: `cc` on Linux and `clang` on Windows, unless `CRYO_CC` names another.
+- C headers that the program imports are musl's.
+- It loads no shared library while it runs: `dlopen` always fails.
+- It has musl's behaviour where C libraries differ: the name of a host is looked up in `/etc/hosts` and DNS alone, whatever `nsswitch.conf` says, and text is always UTF-8, whatever the locale.
+- musl's license asks that its notice, `THIRD_PARTY_LICENSES/MUSL-LICENSE.txt` of an install, goes with a program that you give to others.
+
+ARM64 Linux has no musl here yet: a build for `aarch64-unknown-linux-musl` stops at its object files.
 
 **No system.** A program for `x86_64-unknown-none-elf` or `aarch64-unknown-none-elf`, or for a target based on one, is always built with `no_std`, without the C runtime and with `panic = "abort"`; the cryoconfig need not say so. On x86-64 its code keeps no red zone, since an interrupt may be taken on the stack in use, and uses no vector or floating-point register, since a kernel does not save them. `f32` and `f64` therefore need a target file that switches the registers on: `features = "-soft-float,+x87,+mmx,+sse,+sse2"`.
 
@@ -11647,8 +11667,8 @@ cannot pull the standard library in, and a freestanding program links without it
 
 ### 26.8 Platform Notes
 
-Cryo targets x86-64 Linux (ELF, linked against glibc by `cc`, or statically
-for a freestanding program), x86-64 Windows (`x86_64-pc-windows-gnu`, linked by the
+Cryo targets x86-64 Linux (ELF, linked against glibc by `cc`, or with musl
+in it, or statically for a freestanding program), x86-64 Windows (`x86_64-pc-windows-gnu`, linked by the
 mingw-w64 toolchain), and x86-64 and ARM64 with no system at all
 ([section 23.9](#239-target-files)). Where the runtime's behaviour differs:
 

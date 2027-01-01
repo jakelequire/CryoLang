@@ -171,8 +171,9 @@ A forced unwind will also release what the frame that catches it owns.
 
 ## Platforms and packaging
 
-- **Linux builds.** The Linux release needs glibc 2.34 or newer. A musl build
-  is planned.
+- **Linux builds.** The Linux release itself needs glibc 2.34 or newer. The
+  programs it builds need none when they are built for
+  `x86_64-unknown-linux-musl`.
 - **macOS, and ARM64 with a system.** ARM64 without one is there: `aarch64-unknown-none-elf`.
 - Two major versions of one library in one build.
 

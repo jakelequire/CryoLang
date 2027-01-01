@@ -321,7 +321,7 @@ try {
     }
     $top = $top[0]
     foreach ($required in @("bin\cryo.exe", "bin\cryoc.exe", "bin\cryolsp.exe", "bin\LLVM-C.dll", "bin\libclang.dll",
-                            "bin\libssl-4-x64.dll", "bin\libcrypto-4-x64.dll", "lib\lld\ld.lld.exe",
+                            "bin\libssl-4-x64.dll", "bin\libcrypto-4-x64.dll", "lib\lld\ld.lld.exe", "lib\musl\x86_64\libc.a",
                             "stdlib\lib.cryo", "stdlib\.bin\shipped", "runtime\lib.cryo",
                             "runtime\.bin\shipped", "install-dependencies.ps1", "user-setup.ps1", "VERSION")) {
         if (-not (Test-Path (Join-Path $top.FullName $required))) {

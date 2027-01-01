@@ -15,12 +15,12 @@ import std::process::command::{ Command, Output };
 import compiler::codegen::{ PhaseArtifacts };
 import compiler::typeck::{ CompilationContext };
 import compiler::options::{ System, Target };
-import compiler::project::{ Archiver, CompilerDriver, DriverFacts, ExecutablePath, Lld, PrebuiltStdlib, ProjectConfig, SourceTexts };
+import compiler::project::{ Archiver, CompilerDriver, DriverFacts, ExecutablePath, Lld, Musl, PrebuiltStdlib, ProjectConfig, SourceTexts };
 import compiler::modules::{ ModuleInfo, ModuleOrigin };
 import compiler::diag::{ ErrorCode, PassResult };
 import std::fmt;
 import compiler::utils::{ Log, LogArea };
-import compiler::link::{ LinkerConfig, OwnLink, ToolCommand };
+import compiler::link::{ LinkerConfig, ObjectArchive, OwnLink, ToolCommand };
 
 type struct Linker {
     /// Whether a program's build ends in a link: its output is not an
@@ -83,9 +83,9 @@ type struct Linker {
             return PassResult::ok();
         }
 
-        if (target.links_by_itself()) {
+        if (target.is_linked_by_cryo()) {
             const executable: PathBuf = Linker::profile_bin_path_for_target(cfg, ctx);
-            return if (OwnLink::run(ctx, &artifacts.object_files, executable.as_path())) { Linker::place_executable(ctx, executable.as_path()) }
+            return if (OwnLink::run(ctx, artifacts, executable.as_path())) { Linker::place_executable(ctx, executable.as_path()) }
                    else { PassResult::failure(1) };
         }
 
@@ -153,34 +153,7 @@ type struct Linker {
         cmd.append(Str::new(" -o "));
         cmd.append(ToolCommand::link_quote(exe_path.as_str()));
         cmd.append(ToolCommand::object_list(link_rsp_path.as_path(), uses_lld && ctx.options.target.is_windows()));
-        // The prebuilt stdlib archive (`prebuilt_stdlib`) supplies what the
-        // program's stdlib modules' objects no longer define.  It comes right
-        // after the objects, ahead of the libraries the project names: its
-        // members call into those (`std::net::tls` into the OpenSSL a
-        // project using it lists), and a library is searched only for what
-        // is undefined when the linker reaches it.  The members holding the
-        // startup code of a stdlib module the program reaches are named
-        // whole before it: nothing refers to startup code, so the linker
-        // would leave those members out.
-        if (ctx.prebuilt_stdlib != null) {
-            for (mut p: i64 = 0; p < ctx.module_graph.topo_order.length(); p++) {
-                const info: ModuleInfo* = &ctx.module_graph.modules[ctx.module_graph.topo_order[p]];
-                const is_stdlib_module: boolean = match (info.origin) {
-                    ModuleOrigin::Stdlib => { true }
-                    _ => { false }
-                };
-                if (!is_stdlib_module) { continue; }
-                const namespace_name: string = ctx.intern_table.shown(info.path().decl_name());
-                const at: i64 = ctx.prebuilt_stdlib.module_index(namespace_name);
-                if (at < 0 || !ctx.prebuilt_stdlib.modules[at].startup) { continue; }
-                artifacts.record_startup(namespace_name,
-                    PrebuiltStdlib::startup_priority(true, ctx.prebuilt_stdlib.modules[at].rank as i64));
-                cmd.append(Str::new(" "));
-                cmd.append(ToolCommand::link_quote(Str::new(ctx.prebuilt_stdlib.modules[at].object)));
-            }
-            cmd.append(Str::new(" "));
-            cmd.append(ToolCommand::link_quote(Str::new(ctx.prebuilt_stdlib.archive())));
-        }
+        for (file in Linker::prebuilt_library_files(ctx, artifacts).iter()) { cmd.append(f" {ToolCommand::link_quote(Str::new(file))}"); }
         // `no_runtime`: freestanding link.  `-nostartfiles` drops crt0 (the
         // runtime provides its own `_start`), `-nostdlib` drops the default
         // libc/libm and the compiler runtime.  The stdlib archive and
@@ -287,6 +260,36 @@ type struct Linker {
         ToolCommand::remove_tool_file(link_rsp_path.as_path());
 
         return Linker::place_executable(ctx, exe_path.as_path());
+    }
+
+    /// The files of the prebuilt stdlib a link names; none where the program has
+    /// no prebuilt one.  Its archive supplies what the program's stdlib modules'
+    /// objects no longer define.  It comes right after the objects, ahead of the
+    /// libraries the project names: its members call into those (`std::net::tls`
+    /// into the OpenSSL a project using it lists), and a library is searched only
+    /// for what is undefined when the linker reaches it.  The members holding the
+    /// startup code of a stdlib module the program reaches are named whole before
+    /// it: nothing refers to startup code, so the linker would leave those members
+    /// out.
+    static prebuilt_library_files(ctx: CompilationContext*, artifacts: mut PhaseArtifacts*) -> [string] {
+        mut files: [string] = [];
+        if (ctx.prebuilt_stdlib == null) { return files; }
+        for (mut p: i64 = 0; p < ctx.module_graph.topo_order.length(); p++) {
+            const info: ModuleInfo* = &ctx.module_graph.modules[ctx.module_graph.topo_order[p]];
+            const is_stdlib_module: boolean = match (info.origin) {
+                ModuleOrigin::Stdlib => { true }
+                _ => { false }
+            };
+            if (!is_stdlib_module) { continue; }
+            const namespace_name: string = ctx.intern_table.shown(info.path().decl_name());
+            const at: i64 = ctx.prebuilt_stdlib.module_index(namespace_name);
+            if (at < 0 || !ctx.prebuilt_stdlib.modules[at].startup) { continue; }
+            artifacts.record_startup(namespace_name,
+                PrebuiltStdlib::startup_priority(true, ctx.prebuilt_stdlib.modules[at].rank as i64));
+            files.push(ctx.prebuilt_stdlib.modules[at].object);
+        }
+        files.push(ctx.prebuilt_stdlib.archive());
+        return files;
     }
 
     /// Put the program linked at `linked` where it is asked for.
@@ -547,6 +550,11 @@ type struct Linker {
         mut files: [PathBuf] = Linker::runtime_archives(ctx);
         const script: string = ctx.options.target.link.script;
         if (script.length() > 0) { files.push(PathBuf::from(script)); }
+        const musl: String = OwnLink::musl_directory(ctx);
+        if (!musl.is_empty()) {
+            for (file in Musl::files(musl.as_str(), &Musl::before(&ctx.options.target))) { files.push(file); }
+            for (file in Musl::files(musl.as_str(), &Musl::AFTER)) { files.push(file); }
+        }
         return files;
     }
 
@@ -709,7 +717,9 @@ type struct Linker {
     }
 
     /// Archive an explicit object list into `archive_path`: the archiver
-    /// behind `bundle_archive` (the `[lib]` / stdlib deliverable).
+    /// behind `bundle_archive` (the `[lib]` / stdlib deliverable).  For a target
+    /// that no C toolchain of this machine's has a part in, it is written here
+    /// unless `CRYO_AR` names an archiver.
     static bundle_object_list(
         ctx: mut CompilationContext*, archive_path: Path, objs: &[string]
     ) -> PassResult {
@@ -742,6 +752,14 @@ type struct Linker {
         // honours double quotes.  The tool token is left unquoted (as
         // `c_header_import` leaves `cc`) so a quoted-path first token can't
         // trip cmd's outer-quote-stripping rule.
+        const target: &Target = &ctx.options.target;
+        if ((target.is_linked_by_cryo() || target.system == System::None) && target.writes_elf() && !Archiver::is_named()) {
+            Log::debug(LogArea::Link, f"archiving {objs.length()} objects into {archive_path.as_str()}");
+            const failure: String = ObjectArchive::write(archive_path, objs);
+            if (failure.is_empty()) { return PassResult::ok(); }
+            ctx.emit_error(ErrorCode::E0802_FILE_WRITE_ERROR, failure);
+            return PassResult::failure(1);
+        }
         const ar: string = Archiver::pick();
         if (ExecutablePath::of_command(ar).length() == 0) {
             ctx.emit_diagnostic(ToolCommand::missing_toolchain("no archiver to bundle the library with",

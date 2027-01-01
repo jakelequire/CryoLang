@@ -1,0 +1,130 @@
+/// The archive of a library for a target that Cryo's linker links alone, written
+/// without an archiver: such a build needs no C toolchain on the machine.
+///
+/// It is the archive of every ELF system: a line that says what the file is, then
+/// its members, each behind a header of 60 bytes of text and filled up to an even
+/// length.  The first member, `/`, lists the symbols the objects define, with where
+/// the object of each begins; `//` holds the file names too long for a header.
+
+namespace compiler::link::archive;
+
+import std::collections::string::{ String };
+import std::core::slice::{ Slice };
+import std::fmt;
+import std::fs::{ File, Path };
+
+type struct ObjectArchive {
+    /// The objects' headers and contents, as they follow the first two members.
+    members:    Array<u8>;
+    /// The names too long for a header, each ended by `/` and a new line.
+    long_names: String;
+    /// The symbols the objects define, each ended by a zero byte.
+    symbols:    Array<u8>;
+    /// Where in `members` the object of each symbol begins.
+    places:     [i64];
+
+    /// Write the archive of the files `objects` to `path`; what went wrong, or "".
+    static write(path: Path, objects: &[string]) -> String {
+        mut archive: ObjectArchive = ObjectArchive { members: [], long_names: String::new(), symbols: [], places: [] };
+        for (object in objects.iter()) {
+            match (File::read_bytes(Path::from(object))) {
+                Result::Ok(content) => { archive.add(Path::from(object).file_name().unwrap_or(object), &content); }
+                Result::Err(reason) => { return f"cannot read {object}: {reason}"; }
+            }
+        }
+        const text: Array<u8> = match (archive.assembled()) {
+            Option::Some(text) => { text }
+            Option::None       => { return f"{path.as_str()} would be larger than 4 GiB, the most an archive's list of symbols reaches"; }
+        };
+        return match (File::write_bytes(path, &text)) {
+            Result::Ok(_)       => { String::new() }
+            Result::Err(reason) => { f"cannot write {path.as_str()}: {reason}" }
+        };
+    }
+
+    private add(mut &this, name: Str, content: &Slice<u8>) -> void {
+        const begins: i64 = this.members.length();
+        // A `/` ends the name, so one of 15 bytes is the longest that fits.
+        mut written: String = f"{name}/";
+        if (written.length() > 16) {
+            const at: i64 = this.long_names.length();
+            this.long_names.append(f"{written}\n");
+            written = f"/{at}";
+        }
+        ObjectArchive::put(&this.members, written.as_str(), "100644", content);
+        this.list_symbols(content, begins);
+    }
+
+    /// Put a member behind what `text` holds.  It carries no time and no owner, so
+    /// the same objects are the same archive.
+    private static put(text: mut &Array<u8>, name: Str, mode: string, content: &Slice<u8>) -> void {
+        text.append(f"{name:<16}{0:<12}{0:<6}{0:<6}{mode:<8}{content.length():<10}`\n".as_bytes());
+        text.append(content);
+        if (content.length() % 2 != 0) { text.push('\n' as u8); }
+    }
+
+    /// List what the ELF file `object` defines for others, the object beginning at
+    /// `begins`.
+    private list_symbols(mut &this, object: &Slice<u8>, begins: i64) -> void {
+        const SYMBOL_TABLE: i64 = 2;
+        const LOCAL: i64 = 0;
+        const sections: i64 = ObjectArchive::number(object, 40, 8);
+        const section_size: i64 = ObjectArchive::number(object, 58, 2);
+        mut count: i64 = ObjectArchive::number(object, 60, 2);
+        // One with more sections than that number holds says how many in the first.
+        if (count == 0) { count = ObjectArchive::number(object, sections + 32, 8); }
+        for (mut s: i64 = 0; s < count; s++) {
+            const section: i64 = sections + s * section_size;
+            if (ObjectArchive::number(object, section + 4, 4) != SYMBOL_TABLE) { continue; }
+            const first: i64 = ObjectArchive::number(object, section + 24, 8);
+            const end: i64 = first + ObjectArchive::number(object, section + 32, 8);
+            const names: i64 = ObjectArchive::number(object, sections + ObjectArchive::number(object, section + 40, 4) * section_size + 24, 8);
+            for (mut symbol: i64 = first; symbol < end; symbol += 24) {
+                const binding: i64 = ObjectArchive::number(object, symbol + 4, 1) >> 4;
+                const defined_in: i64 = ObjectArchive::number(object, symbol + 6, 2);
+                if (binding == LOCAL || defined_in == 0) { continue; }
+                const name: i64 = names + ObjectArchive::number(object, symbol, 4);
+                mut after: i64 = name;
+                while (object[after] != 0) { after++; }
+                this.symbols.append(object.subslice(name, after + 1));
+                this.places.push(begins);
+            }
+        }
+    }
+
+    /// The number of `size` bytes at `at`, its lowest byte first.
+    private static number(bytes: &Slice<u8>, at: i64, size: i64) -> i64 {
+        mut value: i64 = 0;
+        for (mut i: i64 = size - 1; i >= 0; i--) { value = (value << 8) | (bytes[at + i] as i64); }
+        return value;
+    }
+
+    /// The whole file; none where an object begins past what the list of symbols
+    /// can say.
+    private assembled(&this) -> Option<Array<u8>> {
+        const START: string = "!<arch>\n";
+        const HEADER: i64 = 60;
+        const names: &Slice<u8> = this.long_names.as_bytes();
+        const list_size: i64 = 4 + 4 * this.places.length() + this.symbols.length();
+        mut before: i64 = START.length() as i64 + HEADER + list_size + list_size % 2;
+        if (names.length() > 0) { before += HEADER + names.length() + names.length() % 2; }
+        if (before + this.members.length() > 0xFFFFFFFF) { return Option::None; }
+
+        mut list: Array<u8> = [];
+        ObjectArchive::push_number(&list, this.places.length());
+        for (place in this.places.iter()) { ObjectArchive::push_number(&list, before + place); }
+        list.append(&this.symbols);
+
+        mut text: Array<u8> = [];
+        text.append(START.as_bytes());
+        ObjectArchive::put(&text, "/", "0", &list);
+        if (names.length() > 0) { ObjectArchive::put(&text, "//", "0", names); }
+        text.append(&this.members);
+        return Option::Some(text);
+    }
+
+    /// Put `value` behind `bytes` in four, its highest first.
+    private static push_number(bytes: mut &Array<u8>, value: i64) -> void {
+        for (shift in [24, 16, 8, 0]) { bytes.push(((value >> shift) & 0xFF) as u8); }
+    }
+}

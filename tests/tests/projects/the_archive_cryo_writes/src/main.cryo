@@ -1,0 +1,104 @@
+namespace Main;
+
+import compiler::link::{ ObjectArchive };
+import compiler::options::{ Target };
+import compiler::project::{ Musl };
+import std::env;
+import std::fmt;
+import std::collections::string::{ String };
+import std::fs::{ Directory, File, Path };
+import std::io::bytes::{ ByteWriter };
+
+mut g_failed: i32 = 0;
+
+function check(what: string, holds: boolean) -> void {
+    if (!holds) { fmt::println(f"FAIL {what}"); g_failed++; }
+}
+
+/// `name` with the zero byte that ends it.
+function put_name(bytes: mut &Array<u8>, name: string) -> void {
+    bytes.append(name.as_bytes());
+    bytes.push(0);
+}
+
+/// An ELF object whose symbols are, in order: the file's own `own`, `shown` and
+/// `weak`, which it defines for others, and `wanted`, which it only uses.
+function an_object() -> Array<u8> {
+    mut object: Array<u8> = [];
+    mut out: ByteWriter = ByteWriter::new(&object);
+    // The file's header says where its three sections are described, 64 bytes each.
+    for (mut i: i64 = 0; i < 5; i++) { out.write_little_endian::<u64>(0); }
+    out.write_little_endian::<u64>(64);
+    out.write_little_endian::<u64>(0);
+    out.write_little_endian::<u16>(0);
+    const described: [u16] = [64, 3, 2];
+    for (number in described.iter()) { out.write_little_endian::<u16>(number); }
+    // No section, the symbols, and their names: each with its kind, where it is,
+    // how long it is, and the section that belongs to it.
+    const sections: [(u32, u64, u64, u32)] = [(0, 0, 0, 0), (2, 256, 120, 2), (3, 376, 23, 0)];
+    for ((kind, at, size, other) in sections.iter()) {
+        out.write_little_endian::<u32>(0);
+        out.write_little_endian::<u32>(kind);
+        out.write_little_endian::<u64>(0);
+        out.write_little_endian::<u64>(0);
+        out.write_little_endian::<u64>(at);
+        out.write_little_endian::<u64>(size);
+        out.write_little_endian::<u32>(other);
+        out.write_little_endian::<u32>(0);
+        out.write_little_endian::<u64>(0);
+        out.write_little_endian::<u64>(24);
+    }
+    const symbols: [(u32, u8, u16)] = [(0, 0, 0), (1, 0, 1), (5, 1, 1), (11, 2, 1), (16, 1, 0)];
+    for ((name, binding, section) in symbols.iter()) {
+        out.write_little_endian::<u32>(name);
+        out.write_little_endian::<u8>(binding << 4);
+        out.write_little_endian::<u8>(0);
+        out.write_little_endian::<u16>(section);
+        out.write_little_endian::<u64>(0);
+        out.write_little_endian::<u64>(0);
+    }
+    for (name in ["", "own", "shown", "weak", "wanted"]) { put_name(&object, name); }
+    return object;
+}
+
+function main() -> i32 {
+    match (Directory::create_all(Path::from("build/made/lib/musl/x86_64"))) { _ => { } }
+    const object: Array<u8> = an_object();
+    const long: string = "build/made/a_name_past_15_bytes.o";
+    check("the objects are written", File::write_bytes(Path::from("build/made/short.o"), &object).is_ok() && File::write_bytes(Path::from(long), &object).is_ok());
+    check("the archive is written", ObjectArchive::write(Path::from("build/made/lib.a"), &["build/made/short.o", long]).is_empty());
+
+    // Its parts begin at 8, 110 and 194, and the second object at 654.
+    const size: i64 = object.length();
+    mut want: Array<u8> = [];
+    want.append("!<arch>\n/               0           0     0     0       42        `\n".as_bytes());
+    const index: [u32] = [4, 194, 194, 654, 654];
+    for (number in index.iter()) { ByteWriter::new(&want).write_big_endian::<u32>(number); }
+    for (name in ["shown", "weak", "shown", "weak"]) { put_name(&want, name); }
+    want.append("//              0           0     0     0       24        `\na_name_past_15_bytes.o/\n".as_bytes());
+    for (name in ["short.o/", "/0      "]) {
+        want.append(f"{name}        0           0     0     100644  {size}       `\n".as_bytes());
+        want.append(&object);
+        if (size % 2 == 1) { want.push('\n' as u8); }
+    }
+    const made: Array<u8> = File::read_bytes(Path::from("build/made/lib.a")).unwrap();
+    check(f"the archive is {want.length()} bytes, not {made.length()}".into_raw(), made.length() == want.length());
+    for (mut i: i64 = 0; i < made.length() && i < want.length(); i++) {
+        if (made[i] != want[i]) { check(f"byte {i} is {want[i]}, not {made[i]}".into_raw(), false); break; }
+    }
+    check("a missing object is named", ObjectArchive::write(Path::from("build/made/none.a"), &["build/made/gone.o"]).contains("cannot read build/made/gone.o"));
+
+    env::remove_var("CRYO_HOME");
+    const musl: Target = Target::of("x86_64-unknown-linux-musl");
+    check("only a program for musl has one", Musl::directory(&Target::of("x86_64-unknown-linux-gnu"), "").is_empty());
+    env::set_var("CRYO_HOME", "build/made");
+    // One that an earlier run wrote.
+    const _ = File::remove(Path::from("build/made/lib/musl/x86_64/libc.a"));
+    check("the directory without `libc.a` is none", !Musl::directory(&musl, "").contains("made"));
+    check("the one of CRYO_HOME is written", File::write_text(Path::from("build/made/lib/musl/x86_64/libc.a"), "").is_ok());
+    check("and comes first", Musl::directory(&musl, "").contains("made"));
+    check("the refusal says what is missing", Musl::missing(&musl).message == "the C library that comes with Cryo is missing");
+
+    if (g_failed == 0) { fmt::println("the archive is as it should be"); }
+    return g_failed;
+}

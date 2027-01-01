@@ -3,13 +3,14 @@
 ///! and what a driver answered is kept on disk for the next build.
 namespace compiler::project::toolchain;
 
+import compiler::diag::{ Diagnostic, ErrorCode };
 import compiler::options::{ Environment, Target };
 import compiler::project::{ ContentHasher, InstallTree, Manifest, PrebuiltCache };
 import compiler::utils::{ Log, LogArea };
 import std::env;
 import std::fmt;
 import std::process;
-import std::fs::{ Directory, File, Path };
+import std::fs::{ Directory, File, Path, PathBuf };
 import std::process::command::{ Command };
 import std::collections::string::{ String };
 import std::collections::str::{ Str };
@@ -121,7 +122,8 @@ type struct CompilerDriver {
     ///      target.
     ///   3. A cross driver (`*-mingw32-*`) that is missing has no host
     ///      substitute, so its name is kept and the error names the absent
-    ///      cross toolchain.
+    ///      cross toolchain.  Nor has one that is told its target, which only
+    ///      clang is.
     static or_default(default_driver: string) -> string {
         const named: string = CompilerDriver::named_by_environment("CRYO_CC");
         return if (named.length() > 0) { named } else { CompilerDriver::first_launchable(default_driver) };
@@ -141,7 +143,7 @@ type struct CompilerDriver {
     static first_launchable(default_driver_text: string) -> string {
         const default_driver: string = default_driver_text;
         if (ExecutablePath::of_command(default_driver_text).length() > 0) { return default_driver; }
-        if (!Str::new(default_driver).contains("mingw")) {
+        if (!Str::new(default_driver).contains("mingw") && !Str::new(default_driver).contains("--target=")) {
             if (ExecutablePath::find("gcc").length() > 0)   { return "gcc"; }
             if (ExecutablePath::find("clang").length() > 0) { return "clang"; }
             if (ExecutablePath::find("cc").length() > 0)    { return "cc"; }
@@ -161,12 +163,21 @@ type struct CompilerDriver {
         return "x86_64-w64-mingw32-gcc";
     }
 
+    /// The C driver that compiles for Linux with musl: the host's on Linux, where
+    /// its code is the same and only the headers differ.
+    ![target(unix)]
+    static musl_default() -> string { return "cc"; }
+
+    ![target(windows)]
+    static musl_default() -> string { return "clang --target=x86_64-linux-musl"; }
+
     /// The default driver for `target`: the host's C compiler for the host's own, the mingw-w64 driver for x86_64
-    /// windows-gnu in any spelling, and "" for a target no driver here
-    /// compiles for.
+    /// windows-gnu in any spelling, one that compiles for Linux where the
+    /// program has musl, and "" for a target no driver here compiles for.
     static default_for(target: &Target) -> string {
         const system: String = target.system_name();
         if (system == HostTriple::of_this_machine().system_name()) { return "cc"; }
+        if (target.has_musl()) { return CompilerDriver::musl_default(); }
         return if (system == "x86_64-windows") { CompilerDriver::windows_gnu_default() } else { "" };
     }
 
@@ -213,6 +224,9 @@ type struct CompilerDriver {
 
 /// The static archiver.
 type struct Archiver {
+    /// Whether `CRYO_AR` names one.
+    static is_named() -> boolean { return CompilerDriver::named_by_environment("CRYO_AR").length() > 0; }
+
     /// The archiver's command.  `CRYO_AR` overrides everything, as `CRYO_CC`
     /// does a driver: a Windows-hosted compiler under wine points it at an
     /// `llvm-ar.exe` it can launch, since the host's ELF `ar` cannot run
@@ -298,6 +312,54 @@ type struct Lld {
 
     /// The name of its file.
     static file_name() -> String { return f"{Lld::PROGRAM}{ExecutablePath::implied_suffix()}"; }
+}
+
+/// The C library that comes with Cryo: musl, which is put whole into a program for
+/// Linux, with what starts the program, what unwinds its stack, and what computes
+/// where its processor has no instruction for it.
+type struct Musl {
+    /// The directory below an install's root that holds it, a directory for each
+    /// processor in it.
+    const DIRECTORY: string = "lib/musl";
+    /// What stands after a program's own objects and every library.
+    const AFTER: [string] = ["libunwind.a", "libc.a", "libbuiltins.a", "crtn.o"];
+
+    /// The directory of the one for `target` that came with this compiler; "" when
+    /// it is not there, or a program for `target` has none in it.
+    static directory(target: &Target, stdlib_root: string) -> String {
+        if (!target.has_musl()) { return String::new(); }
+        return InstallTree::directory_holding(Musl::place(target).into_raw(), "libc.a", stdlib_root);
+    }
+
+    /// What stands before a program's own objects, in the order it is linked in.
+    /// The first starts the program; one that is loaded anywhere has to put its own
+    /// addresses right before all else.
+    static before(target: &Target) -> [string] { return [if (target.code.fixed_address) { "crt1.o" } else { "rcrt1.o" }, "crti.o"]; }
+
+    /// Where the one for `target` is in an install.
+    static place(target: &Target) -> String { return f"{Musl::DIRECTORY}/{target.processor_name()}"; }
+
+    /// What makes clang, or a C driver, read musl's headers before any other of the
+    /// system's; none where a program for `target` has no musl in it.
+    static header_arguments(target: &Target, stdlib_root: string) -> [String] {
+        const directory: String = Musl::directory(target, stdlib_root);
+        return if (directory.is_empty()) { [] } else { [String::from("-isystem"), f"{directory}/include"] };
+    }
+
+    /// The refusal of a build that needs the one for `target`, where it is not there.
+    static missing(target: &Target) -> Diagnostic {
+        const executable: String = env::current_executable().unwrap_or(String::new());
+        return Diagnostic::error(ErrorCode::E0707_INSTALL_INCOMPLETE, "the C library that comes with Cryo is missing")
+            .with_note(f"no `{Musl::place(target)}/libc.a` was found beside the compiler {executable}")
+            .help("install Cryo again, or in a checkout of Cryo build it with `sh scripts/build-musl.sh`");
+    }
+
+    /// The files of `names` in `directory`.
+    static files(directory: Str, names: &[string]) -> [PathBuf] {
+        mut files: [PathBuf] = [];
+        for (name in names.iter()) { files.push(Path::from(directory).join(name)); }
+        return files;
+    }
 }
 
 /// What a C driver answered about its toolchain, kept on disk beside the
