@@ -1,0 +1,61 @@
+///! `PlatformSignals` of Windows: what the console tells a program, on a thread
+///! that it starts for that, and a semaphore to wake who waits.
+
+namespace std::platform::windows::signals;
+
+import std::core::cmp::{ min };
+import std::core::result::{ Result };
+import std::io::error::{ IoError };
+import std::platform::signals::{ PlatformSignals };
+import std::sys::syscall;
+
+/// How long the program is held open after a terminate: the longest that
+/// Windows allows by default, which is for a service at shutdown, so that this
+/// never cuts the cleanup short.
+private const TERMINATE_HOLD_MILLISECONDS: u32 = 20000;
+
+// What `prepare` was given, which comes before the handler can be called.
+private mut g_receive: (boolean) -> boolean;
+private mut g_wake: u8* = null;
+
+/// The handler. 0 has the next one asked, which ends the process.
+private function handle(event: u32) -> i32 {
+    const is_terminate: boolean = match (event) {
+        syscall::CTRL_C_EVENT        => { false }
+        syscall::CTRL_BREAK_EVENT    => { false }
+        syscall::CTRL_CLOSE_EVENT    => { true }
+        syscall::CTRL_LOGOFF_EVENT   => { true }
+        syscall::CTRL_SHUTDOWN_EVENT => { true }
+        _                            => { return 0; }
+    };
+    if (!g_receive(is_terminate)) { return 0; }
+    syscall::ReleaseSemaphore(g_wake, 1, null);
+    // Windows ends the process as soon as the handler of a terminate returns,
+    // whatever it answers, so the time to clean up is what this waits. The
+    // program's own end, or Windows, ends it sooner.
+    if (is_terminate) { syscall::Sleep(TERMINATE_HOLD_MILLISECONDS); }
+    return 1;
+}
+
+/// The signals of Windows.
+internal type struct SystemSignals { }
+
+implement trait PlatformSignals for struct SystemSignals {
+    static prepare(receive: (boolean) -> boolean) -> Result<(), IoError> {
+        const wake: u8* = syscall::CreateSemaphoreA(null, 0, 0x7FFFFFFF, null);
+        if (wake == null) { return Result::Err(IoError::last_os_error()); }
+        g_receive = receive;
+        g_wake = wake;
+        if (syscall::SetConsoleCtrlHandler(handle as void*, 1) == 0) {
+            const error: IoError = IoError::last_os_error();
+            syscall::CloseHandle(wake);
+            return Result::Err(error);
+        }
+        return Result::Ok(());
+    }
+
+    static wait(milliseconds: i64) -> void {
+        // All ones is a wait without an end.
+        syscall::WaitForSingleObject(g_wake, if (milliseconds < 0) { 0xFFFFFFFF } else { min(milliseconds, 0xFFFFFFFE) as u32 });
+    }
+}

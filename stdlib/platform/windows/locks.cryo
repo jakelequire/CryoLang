@@ -1,0 +1,159 @@
+///! The locks of Windows: an SRW lock, which is one word, for a mutex and for a
+///! lock of readers and writers alike. None of them has to be destroyed but the
+///! barrier.
+
+namespace std::platform::windows::locks;
+
+import std::core::atomic::{ Atomic, MemoryOrder };
+import std::core::option::{ Option };
+import std::core::result::{ Result };
+import std::platform::locks::{ PlatformBarrier, PlatformCondition, PlatformMutex, PlatformOnce, PlatformReadWriteLock };
+import std::sys::syscall;
+import std::time::clock::{ Instant };
+import std::time::duration::{ Duration };
+
+/// An `SRWLOCK` held exclusively.
+internal type struct SystemMutex {
+    private word: u64;
+
+    private place(mut &this) -> mut u8* { return &this.word as mut u8*; }
+}
+
+implement trait PlatformMutex for struct SystemMutex {
+    initialize(mut &this) -> boolean {
+        syscall::InitializeSRWLock(this.place());
+        return true;
+    }
+
+    lock(mut &this) -> boolean {
+        syscall::AcquireSRWLockExclusive(this.place());
+        return true;
+    }
+
+    try_lock(mut &this) -> boolean { return syscall::TryAcquireSRWLockExclusive(this.place()) != 0; }
+
+    unlock(mut &this) -> void { syscall::ReleaseSRWLockExclusive(this.place()); }
+}
+
+/// A `CONDITION_VARIABLE`, which is one word.
+internal type struct SystemCondition {
+    private word: u64;
+
+    private place(mut &this) -> mut u8* { return &this.word as mut u8*; }
+}
+
+implement trait PlatformCondition for struct SystemCondition {
+    type Mutex = SystemMutex;
+
+    initialize(mut &this) -> boolean {
+        syscall::InitializeConditionVariable(this.place());
+        return true;
+    }
+
+    wait(mut &this, mutex: mut &SystemMutex) -> boolean {
+        return syscall::SleepConditionVariableSRW(this.place(), mutex.place(), syscall::INFINITE, 0) != 0;
+    }
+
+    /// The system counts a wait in timer ticks and can say that its time ran
+    /// out before all of it has passed. What is left then, read on the
+    /// monotonic clock, is waited for again.
+    wait_for(mut &this, mutex: mut &SystemMutex, duration: &Duration) -> Option<boolean> {
+        const deadline: Instant = Instant::now().saturating_add(duration);
+        mut remaining: Duration = *duration;
+        loop {
+            // INFINITE would never time out, so the longest finite wait is one less.
+            mut milliseconds: u32 = syscall::INFINITE - 1;
+            match (u32::try_from(remaining.as_milliseconds_ceiling())) {
+                Result::Ok(whole) => { if (whole < milliseconds) { milliseconds = whole; } }
+                Result::Err(_) => { }
+            }
+            if (syscall::SleepConditionVariableSRW(this.place(), mutex.place(), milliseconds, 0) != 0) { return Option::Some(false); }
+            if (syscall::GetLastError() != syscall::ERROR_TIMEOUT) { return Option::None; }
+            const now: Instant = Instant::now();
+            if (now >= deadline) { return Option::Some(true); }
+            remaining = deadline.saturating_duration_since(&now);
+        }
+    }
+
+    wake_one(mut &this) -> void { syscall::WakeConditionVariable(this.place()); }
+
+    wake_all(mut &this) -> void { syscall::WakeAllConditionVariable(this.place()); }
+}
+
+/// An `SRWLOCK` held shared or exclusively, each given back by its own call.
+internal type struct SystemReadWriteLock {
+    private word: u64;
+
+    private place(mut &this) -> mut u8* { return &this.word as mut u8*; }
+}
+
+implement trait PlatformReadWriteLock for struct SystemReadWriteLock {
+    initialize(mut &this) -> boolean {
+        syscall::InitializeSRWLock(this.place());
+        return true;
+    }
+
+    lock_shared(mut &this) -> boolean {
+        syscall::AcquireSRWLockShared(this.place());
+        return true;
+    }
+
+    try_lock_shared(mut &this) -> boolean { return syscall::TryAcquireSRWLockShared(this.place()) != 0; }
+
+    unlock_shared(mut &this) -> void { syscall::ReleaseSRWLockShared(this.place()); }
+
+    lock_exclusive(mut &this) -> boolean {
+        syscall::AcquireSRWLockExclusive(this.place());
+        return true;
+    }
+
+    try_lock_exclusive(mut &this) -> boolean { return syscall::TryAcquireSRWLockExclusive(this.place()) != 0; }
+
+    unlock_exclusive(mut &this) -> void { syscall::ReleaseSRWLockExclusive(this.place()); }
+}
+
+/// A `SYNCHRONIZATION_BARRIER`.
+internal type struct SystemBarrier {
+    private words: [u64; 4];
+
+    private place(mut &this) -> mut u8* { return &this.words[0] as mut u8*; }
+}
+
+implement trait PlatformBarrier for struct SystemBarrier {
+    /// A spin count of -1 is the system's own.
+    initialize(mut &this, count: u32) -> boolean {
+        return syscall::InitializeSynchronizationBarrier(this.place(), count as i32, -1) != 0;
+    }
+
+    wait(mut &this) -> boolean { return syscall::EnterSynchronizationBarrier(this.place(), 0) != 0; }
+
+    destroy(mut &this) -> void { syscall::DeleteSynchronizationBarrier(this.place()); }
+}
+
+// What `SystemOnce.state` says.
+private const NOT_RUN: u32 = 0;
+private const RUNNING: u32 = 1;
+private const RUN:     u32 = 2;
+
+/// The state in one word. The system's `InitOnceExecuteOnce` calls a function
+/// of another shape.
+internal type struct SystemOnce {
+    private state: Atomic<u32>;
+}
+
+implement trait PlatformOnce for struct SystemOnce {
+    initialize(mut &this) -> void { this.state = Atomic::new(NOT_RUN); }
+
+    /// A thread that comes while another runs it lets others go first until
+    /// that is over.
+    call(mut &this, run: () -> void) -> void {
+        while (this.state.load(MemoryOrder::Acquire) != RUN) {
+            if (this.state.compare_exchange(NOT_RUN, RUNNING, MemoryOrder::AcqRel, MemoryOrder::Acquire).is_ok()) {
+                run();
+                this.state.store(RUN, MemoryOrder::Release);
+                return;
+            }
+            syscall::SwitchToThread();
+        }
+    }
+}

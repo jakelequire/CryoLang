@@ -1,0 +1,90 @@
+///! `PlatformReadiness` of Linux: `epoll`, which an `eventfd` wakes.
+///!
+///! What `epoll` is given for each descriptor is its number, and no address: an
+///! event that comes late names at worst a descriptor nobody waits for.
+
+namespace std::platform::unix::readiness;
+
+import std::core::cmp::{ min };
+import std::core::option::{ Option };
+import std::core::slice::{ Slice };
+import std::ffi::libc;
+import std::platform::readiness::{ INTEREST_READ, INTEREST_WRITE, PlatformReadiness, ReadyDescriptor };
+
+/// The size of a `struct epoll_event` on x86_64, where it has no gap: the
+/// events, and 8 bytes that are the caller's.
+private const EVENT_SIZE: i64 = 12;
+
+/// How many events one wait takes.
+private const MOST_EVENTS: i64 = 64;
+
+/// What `epoll` tells through.
+internal type struct Readiness {
+    /// The `epoll` descriptor.
+    events: i32;
+    /// The `eventfd` that is written to for a wake. It is watched all the time.
+    wakes:  i32;
+
+    /// Tell `epoll` the `operation`, with a `struct epoll_event` that asks for
+    /// `events`.
+    private control(&this, operation: libc::EpollOp, descriptor: i32, events: u32) -> boolean {
+        mut event: [u32; 3] = [events, descriptor as u32, 0];
+        return libc::epoll_ctl(this.events, operation, descriptor, &event[0] as u8*) == 0;
+    }
+}
+
+implement trait PlatformReadiness for struct Readiness {
+    static open() -> Option<Readiness> {
+        const events: i32 = libc::epoll_create1(libc::EPOLL_CLOEXEC);
+        if (events < 0) { return Option::None; }
+        const wakes: i32 = libc::eventfd(0, libc::EFD_CLOEXEC | libc::EFD_NONBLOCK);
+        const made: Readiness = Readiness { events: events, wakes: wakes };
+        if (wakes >= 0 && made.control(libc::EpollOp::EPOLL_CTL_ADD, wakes, libc::EPOLLIN)) { return Option::Some(made); }
+        if (wakes >= 0) { libc::close(wakes); }
+        libc::close(events);
+        return Option::None;
+    }
+
+    close(mut &this) -> void {
+        libc::close(this.wakes);
+        libc::close(this.events);
+    }
+
+    watch(&this, descriptor: i32, interest: u32, is_watched: boolean) -> boolean {
+        mut events: u32 = libc::EPOLLONESHOT;
+        if ((interest & INTEREST_READ) != 0) { events = events | libc::EPOLLIN | libc::EPOLLRDHUP; }
+        if ((interest & INTEREST_WRITE) != 0) { events = events | libc::EPOLLOUT; }
+        return this.control(if (is_watched) { libc::EpollOp::EPOLL_CTL_MOD } else { libc::EpollOp::EPOLL_CTL_ADD }, descriptor, events);
+    }
+
+    forget(&this, descriptor: i32) -> void { this.control(libc::EpollOp::EPOLL_CTL_DEL, descriptor, 0); }
+
+    wake(&this) -> void {
+        const one: u64 = 1;
+        libc::write(this.wakes, &one as u8*, 8);
+    }
+
+    wait(&this, ready: mut &Slice<ReadyDescriptor>, milliseconds: i32) -> i64 {
+        mut events: [u32; 192] = [0; 192];      // MOST_EVENTS of EVENT_SIZE
+        const count: i32 = libc::epoll_wait(this.events, &events[0] as mut u8*, min(ready.length(), MOST_EVENTS) as i32, milliseconds);
+        mut found: i64 = 0;
+        for (mut i: i64 = 0; i < count; i++) {
+            const event: u32* = (&events[0] as u8* + i * EVENT_SIZE) as u32*;
+            const told: u32 = event[0];
+            const descriptor: i32 = event[1] as i32;
+            if (descriptor == this.wakes) {
+                mut wakes: u64 = 0;
+                libc::read(this.wakes, &wakes as mut u8*, 8);
+                continue;
+            }
+            // One that failed is ready for both: whoever waits calls again and
+            // is told the reason.
+            mut interest: u32 = 0;
+            if ((told & (libc::EPOLLIN | libc::EPOLLRDHUP | libc::EPOLLHUP | libc::EPOLLERR)) != 0) { interest = interest | INTEREST_READ; }
+            if ((told & (libc::EPOLLOUT | libc::EPOLLHUP | libc::EPOLLERR)) != 0) { interest = interest | INTEREST_WRITE; }
+            ready[found] = ReadyDescriptor { descriptor: descriptor, interest: interest };
+            found++;
+        }
+        return found;
+    }
+}

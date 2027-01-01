@@ -3,7 +3,10 @@
 ///! `TcpStream::connect`, `read_some` and `write_all`, two connections through
 ///! one listener (so `accept` hands the listener back), the empty read that
 ///! says the peer closed, and `UdpSocket`'s `send_to`/`receive_from` and, once
-///! connected, `send`/`receive`.
+///! connected, `send`/`receive`. Then what a socket promises at its edges: a
+///! datagram is cut to the limit, a write to a closed stream is a failure, no
+///! process gets its parent's sockets, a listener keeps its address to itself
+///! while it is open and no longer, and a connect that cannot begin fails.
 ///!
 ///! Every socket binds port 0 and reads the system's choice back with
 ///! `local_address`, so concurrent runs never collide.
@@ -14,13 +17,18 @@ namespace CryoTests::Tests::Stdlib::NetSocketMethods;
 import std::core::result::{ Result };
 import std::collections::array::{ Array };
 import std::collections::str::{ Str };
-import std::io::error::{ IoError };
+import std::core::mem;
+import std::io::error::{ IoError, IoErrorKind };
+import std::process::child::{ Child };
+import std::process::command::{ Command, Stdio };
+import std::time::duration::{ Duration };
 import std::net::address::socket_address::{ SocketAddress };
 import std::net::socket::tcp::{ TcpListener, TcpStream };
 import std::net::socket::udp::{ UdpSocket };
 import std::future::combinator::{ Futures };
 import std::core::pair::{ Pair };
 import std::future::executor::{ Executor };
+import std::future::timer::{ Sleep };
 import std::test::error::{ TestError };
 import std::test::assert::{ expect, expect_equal };
 
@@ -136,4 +144,130 @@ function udp_methods_send_and_receive_datagrams() -> Result<(), TestError> {
     const outcome: Result<i64, IoError> = executor.block_on(exchange(sender, receiver, receiver_port, sender_port));
     expect(outcome.is_ok(), Str::new("the datagrams moved without an error"))?;
     return expect_equal(outcome.unwrap_or(0), 9);
+}
+
+/// Send a datagram of ten bytes and receive four of it, by both forms: how many
+/// came each time.
+async function receive_less(sender: UdpSocket, receiver: UdpSocket, to: SocketAddress, from: SocketAddress)
+        -> Result<Pair<i64, i64>, IoError> {
+    mut out: UdpSocket = sender;
+    mut back: UdpSocket = receiver;
+    (await out.send_to(pattern(10, 1), to))?;
+    const first: Pair<Array<u8>, SocketAddress> = (await back.receive_from(4))?;
+    back.connect(from)?;
+    (await out.send_to(pattern(10, 1), to))?;
+    const second: Array<u8> = (await back.receive(4))?;
+    return Result::Ok(Pair::new(first.first.length(), second.length()));
+}
+
+![test]
+function a_datagram_longer_than_the_limit_is_cut_to_it() -> Result<(), TestError> {
+    const sender: UdpSocket = UdpSocket::bind(SocketAddress::localhost_v4(0))?;
+    const receiver: UdpSocket = UdpSocket::bind(SocketAddress::localhost_v4(0))?;
+    const from: SocketAddress = sender.local_address()?;
+    const to: SocketAddress = receiver.local_address()?;
+    mut executor: Executor = Executor::new();
+    const lengths: Pair<i64, i64> = executor.block_on(receive_less(sender, receiver, to, from))?;
+    expect_equal(lengths.first, 4)?;
+    return expect_equal(lengths.second, 4);
+}
+
+/// Connect to `listener`: this end, and the end that it accepted.
+async function connected(listener: TcpListener, port: u16) -> Result<(TcpStream, TcpStream), IoError> {
+    mut server: TcpListener = listener;
+    const near: TcpStream = (await TcpStream::connect(SocketAddress::localhost_v4(port)))?;
+    const far: TcpStream = (await server.accept())?;
+    return Result::Ok((near, far));
+}
+
+/// Write to a stream whose other end is closed until that fails.
+async function write_to_closed(listener: TcpListener, port: u16) -> Result<IoErrorKind, IoError> {
+    const (opened, closed): (TcpStream, TcpStream) = (await connected(listener, port))?;
+    mut near: TcpStream = opened;
+    mem::drop(closed);
+    // The first writes still go: only their answer says that nobody reads.
+    for (mut i: i64 = 0; i < 200; i++) {
+        match (await near.write_all(pattern(1000, i))) {
+            Result::Ok(_)      => { }
+            Result::Err(error) => { return Result::Ok(error.kind); }
+        }
+        await Sleep::new(Duration::from_milliseconds(5));
+    }
+    return Result::Ok(IoErrorKind::Other);
+}
+
+![test]
+function a_write_to_a_closed_stream_fails() -> Result<(), TestError> {
+    const listener: TcpListener = TcpListener::bind(SocketAddress::localhost_v4(0))?;
+    const port: u16 = listener.local_address()?.port;
+    mut executor: Executor = Executor::new();
+    const kind: IoErrorKind = executor.block_on(write_to_closed(listener, port))?;
+    return expect(kind == IoErrorKind::BrokenPipe || kind == IoErrorKind::ConnectionReset || kind == IoErrorKind::ConnectionAborted,
+                  Str::new("the failure says that the connection is gone"));
+}
+
+/// Close one end of a connection while a process runs that was started
+/// meanwhile, and tell whether the other end hears of it. `closes_far` is which
+/// end is closed.
+async function closes_beside_a_process(listener: TcpListener, port: u16, closes_far: boolean) -> Result<boolean, IoError> {
+    const (near, far): (TcpStream, TcpStream) = (await connected(listener, port))?;
+    // It waits for its input.
+    mut command: Command = Command::new("sort");
+    command.stdin(Stdio::Piped);
+    command.stdout(Stdio::Null);
+    mut sorts: Child = command.spawn()?;
+    mut kept: TcpStream = near;
+    mut closed: TcpStream = far;
+    if (!closes_far) { mem::swap(&kept, &closed); }
+    mem::drop(closed);
+    const hears: boolean = match (await Futures::timeout(Duration::from_seconds(5), kept.read_some(1))) {
+        Result::Ok(Result::Ok(bytes)) => { bytes.is_empty() }
+        _                             => { false }
+    };
+    mem::drop(sorts.stdin.take());
+    sorts.wait()?;
+    return Result::Ok(hears);
+}
+
+![test]
+function a_process_gets_no_socket_of_its_parent() -> Result<(), TestError> {
+    mut executor: Executor = Executor::new();
+    for (mut i: i32 = 0; i < 2; i++) {
+        const listener: TcpListener = TcpListener::bind(SocketAddress::localhost_v4(0))?;
+        const port: u16 = listener.local_address()?.port;
+        expect(executor.block_on(closes_beside_a_process(listener, port, i == 0))?, Str::new("the connection ends with its stream"))?;
+    }
+    return Result::Ok(());
+}
+
+![test]
+function an_address_belongs_to_one_listener_at_a_time() -> Result<(), TestError> {
+    mut executor: Executor = Executor::new();
+    const listener: TcpListener = TcpListener::bind(SocketAddress::localhost_v4(0)).unwrap();
+    const address: SocketAddress = listener.local_address().unwrap();
+    match (TcpListener::bind(address)) {
+        Result::Ok(_)      => { return Result::Err(TestError::failed(Str::new("a second listener got the address of an open one"))); }
+        Result::Err(error) => { expect(error.kind == IoErrorKind::AddrInUse, Str::new("the address is in use"))?; }
+    }
+    // The server's end closes first, so the connection still holds the address
+    // for a while after it has ended.
+    expect_equal(executor.block_on(accept_and_close(listener, address.port)).unwrap(), 0 as i64)?;
+    return expect(TcpListener::bind(address).is_ok(), Str::new("a server that starts again gets its address back"));
+}
+
+/// Connect to `listener` at `port`, and close the accepted end and the listener
+/// first; answers how many bytes the other end then read.
+async function accept_and_close(listener: TcpListener, port: u16) -> Result<i64, IoError> {
+    mut server: TcpListener = listener;
+    mut client: TcpStream = (await TcpStream::connect(SocketAddress::localhost_v4(port)))?;
+    const accepted: TcpStream = (await server.accept())?;
+    mem::drop(accepted);
+    mem::drop(server);
+    return Result::Ok((await client.read_some(16))?.length());
+}
+
+![test]
+function a_connect_that_cannot_begin_fails() -> Result<(), TestError> {
+    mut executor: Executor = Executor::new();
+    return expect(executor.block_on(TcpStream::connect(SocketAddress::localhost_v4(0))).is_err(), Str::new("nothing listens at port 0"));
 }

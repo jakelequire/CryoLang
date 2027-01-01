@@ -1,0 +1,375 @@
+///! `PlatformProcesses` of Linux and its like: `fork` and `exec`, and a
+///! process named by its number until somebody has waited for it.
+
+namespace std::platform::unix::processes;
+
+import std::core::drop::{ Drop };
+import std::core::option::{ Option };
+import std::core::result::{ Result };
+import std::core::slice::{ Slice };
+import std::collections::array::{ Array };
+import std::collections::str::{ Str };
+import std::collections::string::{ String };
+import std::ffi::libc;
+import std::ffi::system_structure::{ SystemStructure };
+import std::fs::file::{ File };
+import std::fs::path::{ Path };
+import std::io::error::{ IoError, IoErrorKind };
+import std::io::file_descriptor::{ BorrowedFileDescriptor };
+import std::io::traits::{ Read };
+import std::platform::files::{ Files };
+import std::platform::processes::{
+    EnvironmentChange, MachineMemory, PlatformProcesses, ProcessEnd, ProcessReference, ProcessRequest, StartedProcess, StartFailure,
+};
+import std::process::command::{ Stdio };
+import std::process::signal::{ Signal };
+![linux] import std::sys::syscall;
+
+/// A `sigset_t` is 128 bytes.
+private const SIGNAL_SET_WORDS: i64 = 16;
+
+/// The unit of `ru_maxrss`.
+![linux]
+private const PEAK_UNIT: u64 = 1024;
+![not(linux)]
+private const PEAK_UNIT: u64 = 1;
+
+// What a child failed at, which it writes to its parent before `errno`.
+private const STEP_SETUP:     i32 = 0;
+private const STEP_DIRECTORY: i32 = 1;
+private const STEP_PROGRAM:   i32 = 2;
+
+/// Texts as `exec` takes them: addresses with a null after the last.
+private type struct TextList {
+    texts:     Array<String>;
+    addresses: Array<u8*>;
+
+    private static new() -> TextList { return TextList { texts: Array::new(), addresses: Array::new() }; }
+
+    private add(mut &this, text: Str) -> void { this.texts.push(String::with_null(text)); }
+
+    /// Take the address of each text. None is added after this.
+    private finish(mut &this) -> void {
+        for (mut i: i64 = 0; i < this.texts.length(); i++) { this.addresses.push(this.texts[i].as_pointer()); }
+        this.addresses.push(null);
+    }
+}
+
+/// One standard stream of a child: the two ends of its pipe, or the descriptor
+/// it is given. Both are closed when this is dropped.
+private type struct Stream {
+    setting:    Stdio;
+    child_end:  i32;
+    parent_end: i32;
+
+    /// Make what `setting` asks for. A pipe is closed by `exec`, so that a
+    /// child another thread starts meanwhile does not hold it open, which would
+    /// keep its reader from ever seeing the end.
+    private static of(setting: Stdio, is_input: boolean) -> Result<Stream, IoError> {
+        return match (setting) {
+            Stdio::Piped => {
+                mut ends: [i32; 2] = [0; 2];
+                if (libc::pipe2(&ends[0], libc::O_CLOEXEC) < 0) { return Result::Err(IoError::from_errno(libc::errno())); }
+                const child: i32 = if (is_input) { 0 } else { 1 };
+                Result::Ok(Stream { setting: setting, child_end: ends[child], parent_end: ends[1 - child] })
+            }
+            Stdio::Fd(given) => { Result::Ok(Stream { setting: setting, child_end: given, parent_end: -1 }) }
+            _                => { Result::Ok(Stream { setting: setting, child_end: -1, parent_end: -1 }) }
+        };
+    }
+
+    /// In the child: make this its descriptor `target`, and answer whether that
+    /// worked. Output is connected before errors, so 1 is the child's output by
+    /// then.
+    private connect(&this, target: i32) -> boolean {
+        return match (this.setting) {
+            Stdio::Inherit      => { true }
+            Stdio::SameAsStdout => { libc::dup2(1, target) >= 0 }
+            Stdio::Null         => {
+                const nothing: i32 = libc::open("/dev/null", if (target == 0) { libc::O_RDONLY } else { libc::O_WRONLY }, 0);
+                Stream::move_to(nothing, target)
+            }
+            _                   => { Stream::move_to(this.child_end, target) }
+        };
+    }
+
+    /// Have `target` be what `descriptor` is, which is closed unless it is
+    /// `target` itself: that one has to outlive `exec` then.
+    private static move_to(descriptor: i32, target: i32) -> boolean {
+        if (descriptor == target) { return libc::fcntl(target, libc::F_SETFD, 0) >= 0; }
+        if (libc::dup2(descriptor, target) < 0) { return false; }
+        libc::close(descriptor);
+        return true;
+    }
+
+    /// Hand over this process's end.
+    private take_parent_end(mut &this) -> i32 {
+        const end: i32 = this.parent_end;
+        this.parent_end = -1;
+        return end;
+    }
+}
+
+implement trait Drop for struct Stream {
+    drop(mut &this) -> void {
+        if (this.child_end >= 0) { libc::close(this.child_end); }
+        if (this.parent_end >= 0) { libc::close(this.parent_end); }
+    }
+}
+
+/// The processes of Linux and its like.
+internal type struct Processes {
+    /// In the child: tell the parent that `step` failed, and why, and end.
+    private static report(failures: i32, step: i32) -> void {
+        mut report: [i32; 2] = [step, libc::errno()];
+        libc::write(failures, &report[0] as u8*, 8);
+        libc::_exit(127);
+    }
+
+    /// The child's part, from `fork` to `exec`. Other threads are gone from it,
+    /// and with them whoever held a lock, so it calls only what may be called in
+    /// a signal handler: it allocates nothing and uses what the parent made.
+    private static become(request: &ProcessRequest, input: &Stream, output: &Stream, errors: &Stream, failures: i32,
+                          directory: u8*, arguments: &TextList, set: &TextList, removed: &TextList) -> void {
+        // A group of its own, so that a signal to it reaches all it starts.
+        if (request.roots_tree && libc::setpgid(0, 0) < 0) { Processes::report(failures, STEP_SETUP); }
+        if (!input.connect(0) || !output.connect(1) || !errors.connect(2)) { Processes::report(failures, STEP_SETUP); }
+        if (directory != null && libc::chdir(directory) < 0) { Processes::report(failures, STEP_DIRECTORY); }
+        const program: u8* = arguments.addresses[0];
+        if (request.clears_environment) {
+            libc::execvpe(program, arguments.addresses.as_pointer(), set.addresses.as_pointer());
+        } else {
+            // `putenv` keeps the address and copies nothing. It may make the
+            // list of variables longer, which cannot be helped without reading
+            // the whole environment beforehand.
+            for (mut i: i64 = 0; i < removed.texts.length(); i++) { libc::unsetenv(removed.addresses[i]); }
+            for (mut i: i64 = 0; i < set.texts.length(); i++) { libc::putenv(set.addresses[i]); }
+            libc::execvp(program, arguments.addresses.as_pointer());
+        }
+        Processes::report(failures, STEP_PROGRAM);
+    }
+
+    /// Ask for the end of a process, with `options`; `None` while it runs.
+    private static ask(process: &ProcessReference, options: i32) -> Result<Option<ProcessEnd>, IoError> {
+        mut status: i32 = 0;
+        mut usage: libc::rusage;
+        loop {
+            const found: i32 = libc::wait4(process.id, &status, options, &usage);
+            if (found == 0) { return Result::Ok(Option::None); }
+            if (found > 0) { break; }
+            const error: IoError = IoError::from_errno(libc::errno());
+            if (error.kind != IoErrorKind::Interrupted) { return Result::Err(error); }
+        }
+        // The low 7 bits are the signal that ended it, or 0. All of them set
+        // mean that it was stopped or goes on again, and has not ended.
+        const signal: i32 = status & 0x7F;
+        if (signal == 0x7F) { return Result::Ok(Option::None); }
+        return Result::Ok(Option::Some(ProcessEnd {
+            code:        if (signal == 0) { (status >> 8) & 0xFF } else { 0 },
+            signal:      if (signal == 0) { Option::None } else { Option::Some(signal) },
+            peak_memory: if (usage.ru_maxrss == 0) { Option::None } else { Option::Some(usage.ru_maxrss as u64 * PEAK_UNIT) },
+        }));
+    }
+
+    /// Send the signal `number` to `target`, a process or, as a negative
+    /// number, a group of them.
+    private static kill(target: i32, number: i32) -> Result<(), IoError> {
+        if (libc::kill(target, number) < 0) { return Result::Err(IoError::from_errno(libc::errno())); }
+        return Result::Ok(());
+    }
+
+    /// Read what a pipe that does not wait has now, and answer whether that was
+    /// the end of it.
+    private static read_available(descriptor: i32, found: mut &Array<u8>) -> Result<boolean, IoError> {
+        mut pipe: BorrowedFileDescriptor = BorrowedFileDescriptor::new(descriptor);
+        return match (pipe.read_to_end(found)) {
+            Result::Ok(_)      => { Result::Ok(true) }
+            Result::Err(error) => { if (error.kind == IoErrorKind::WouldBlock) { Result::Ok(false) } else { Result::Err(error) } }
+        };
+    }
+
+    /// The numbers, in bytes, of the lines `names` of a file of `/proc`, which
+    /// are written as `MemTotal:   16303512 kB`. `InvalidData` where one is
+    /// missing.
+    ![linux]
+    private static proc_numbers<const N: i64>(path: Str, names: [string; N]) -> Result<[u64; N], IoError> {
+        const text: String = File::read_text(Path::from(path))?;
+        mut found: [u64; N] = [0; N];
+        mut count: i64 = 0;
+        for (line in text.as_str().lines()) {
+            for (mut i: i64 = 0; i < N; i++) {
+                match (line.split_once(":")) {
+                    Option::Some(pair) if (pair.first == Str::new(names[i])) => {
+                        const number: Option<Str> = pair.second.split_whitespace().next();
+                        found[i] = match (u64::try_from(number.unwrap_or(""))) {
+                            Result::Ok(kibibytes) => { kibibytes * 1024 }
+                            Result::Err(_)        => { return Result::Err(IoError::new(IoErrorKind::InvalidData, 0)); }
+                        };
+                        count++;
+                    }
+                    _ => { }
+                }
+            }
+        }
+        if (count != N) { return Result::Err(IoError::new(IoErrorKind::InvalidData, 0)); }
+        return Result::Ok(found);
+    }
+}
+
+implement trait PlatformProcesses for struct Processes {
+    const PIPES_ARE_WATCHED: boolean = true;
+    const ENDS_ITSELF: boolean = true;
+
+    /// The child reports a failure through a pipe that `exec` closes, so the
+    /// end of that pipe says that the program runs.
+    static start(request: &ProcessRequest) -> Result<StartedProcess, StartFailure> {
+        mut input: Stream = Stream::of(request.input, true)?;
+        mut output: Stream = Stream::of(request.output, false)?;
+        mut errors: Stream = Stream::of(request.errors, false)?;
+
+        mut arguments: TextList = TextList::new();
+        arguments.add(request.program.as_str());
+        for (mut i: i64 = 0; i < request.arguments.length(); i++) { arguments.add(request.arguments[i].as_str()); }
+        arguments.finish();
+        mut set: TextList = TextList::new();
+        mut removed: TextList = TextList::new();
+        for (mut i: i64 = 0; i < request.environment.length(); i++) {
+            const change: &EnvironmentChange = &request.environment[i];
+            match (&change.value) {
+                Option::Some(value) => { set.add(f"{change.name}={value}".as_str()); }
+                Option::None        => { removed.add(change.name.as_str()); }
+            }
+        }
+        set.finish();
+        removed.finish();
+        const directory: Option<String> = match (&request.directory) {
+            Option::Some(path) => { Option::Some(String::with_null(path.as_str())) }
+            Option::None       => { Option::None }
+        };
+        const directory_text: u8* = match (&directory) { Option::Some(path) => { path.as_pointer() } Option::None => { null } };
+
+        mut failures: [i32; 2] = [0; 2];
+        if (libc::pipe2(&failures[0], libc::O_CLOEXEC) < 0) { return Result::Err(StartFailure::from(IoError::from_errno(libc::errno()))); }
+        const id: i32 = libc::fork();
+        if (id == 0) { Processes::become(request, &input, &output, &errors, failures[1], directory_text, &arguments, &set, &removed); }
+        const fork_error: i32 = libc::errno();
+        libc::close(failures[1]);
+        if (id < 0) {
+            libc::close(failures[0]);
+            return Result::Err(StartFailure::from(IoError::from_errno(fork_error)));
+        }
+
+        mut report: [i32; 2] = [0; 2];
+        const length: Result<i64, IoError> = Files::read(failures[0], Slice::<u8>::from_raw_mutable(&report[0] as mut u8*, 8));
+        libc::close(failures[0]);
+        const process: ProcessReference = ProcessReference { id: id, handle: 0, tree: if (request.roots_tree) { id as u64 } else { 0 } };
+        if (length.unwrap_or(0) == 8) {
+            // It has ended already, and somebody has to wait for it.
+            const _end: Result<ProcessEnd, IoError> = Processes::wait(&process);
+            return Result::Err(StartFailure { error: IoError::from_errno(report[1]), in_directory: report[0] == STEP_DIRECTORY });
+        }
+        return Result::Ok(StartedProcess {
+            process: process, input: input.take_parent_end(), output: output.take_parent_end(), errors: errors.take_parent_end(),
+        });
+    }
+
+    static shell(command: Str) -> ProcessRequest {
+        mut request: ProcessRequest = ProcessRequest::of(String::from("/bin/sh"));
+        request.arguments.push(String::from("-c"));
+        request.arguments.push(String::from(command));
+        return request;
+    }
+
+    static wait(process: &ProcessReference) -> Result<ProcessEnd, IoError> {
+        loop {
+            match (Processes::ask(process, 0)?) {
+                Option::Some(end) => { return Result::Ok(end); }
+                Option::None      => { }
+            }
+        }
+    }
+
+    static try_wait(process: &ProcessReference) -> Result<Option<ProcessEnd>, IoError> { return Processes::ask(process, libc::WNOHANG); }
+
+    /// Kernels before 5.3 have none.
+    ![linux]
+    static end_descriptor(process: &ProcessReference) -> Option<i32> {
+        const descriptor: i32 = syscall::sys_pidfd_open(process.id, 0);
+        return if (descriptor < 0) { Option::None } else { Option::Some(descriptor) };
+    }
+
+    /// One that has ended keeps its number until somebody asks.
+    static release(process: &ProcessReference, has_ended: boolean) -> void {
+        if (!has_ended) { const _end: Result<Option<ProcessEnd>, IoError> = Processes::ask(process, libc::WNOHANG); }
+    }
+
+    static send(process: &ProcessReference, signal: Signal) -> Result<(), IoError> { return Processes::kill(process.id, signal.as_i32()); }
+
+    static end_tree(process: &ProcessReference) -> Result<(), IoError> { return Processes::kill(-(process.tree as i32), libc::SIGKILL); }
+
+    /// What of it is in physical memory.
+    ![linux]
+    static memory(process: &ProcessReference) -> Result<u64, IoError> {
+        return Result::Ok(Processes::proc_numbers(f"/proc/{process.id}/status".as_str(), ["VmRSS"])?[0]);
+    }
+
+    /// That a pipe does not wait is set where it can be: one that refuses it is
+    /// read only once the system says that it has something.
+    static read_both(first: i32, second: i32, from_first: mut &Array<u8>, from_second: mut &Array<u8>) -> Result<(), IoError> {
+        const _first: Result<(), IoError> = Files::set_nonblocking(first, true);
+        const _second: Result<(), IoError> = Files::set_nonblocking(second, true);
+        // `poll` passes over a negative descriptor, which is one read to its end.
+        mut pipes: [libc::pollfd; 2] = [
+            libc::pollfd { fd: first, events: libc::POLLIN, revents: 0 }, libc::pollfd { fd: second, events: libc::POLLIN, revents: 0 },
+        ];
+        while (pipes[0].fd >= 0 || pipes[1].fd >= 0) {
+            if (libc::poll(&pipes[0], 2, -1) < 0) {
+                const error: IoError = IoError::from_errno(libc::errno());
+                if (error.kind == IoErrorKind::Interrupted) { continue; }
+                return Result::Err(error);
+            }
+            if (pipes[0].revents != 0 && Processes::read_available(first, from_first)?) { pipes[0].fd = -1; }
+            if (pipes[1].revents != 0 && Processes::read_available(second, from_second)?) { pipes[1].fd = -1; }
+        }
+        return Result::Ok(());
+    }
+
+    /// Such a write raises SIGPIPE, which would end the process, so it is made
+    /// with that signal blocked in this thread. The one it left waiting is taken
+    /// away before the thread's own mask returns - unless one waited before,
+    /// which is left for its owner.
+    static write_pipe(descriptor: i32, bytes: &Slice<u8>) -> Result<i64, IoError> {
+        mut pipe_signal: SystemStructure<SIGNAL_SET_WORDS> = SystemStructure::zeroed();
+        mut previous_mask: SystemStructure<SIGNAL_SET_WORDS> = SystemStructure::zeroed();
+        mut pending: SystemStructure<SIGNAL_SET_WORDS> = SystemStructure::zeroed();
+        libc::sigemptyset(pipe_signal.as_mutable_pointer());
+        libc::sigaddset(pipe_signal.as_mutable_pointer(), libc::SIGPIPE);
+        libc::pthread_sigmask(libc::SigprocmaskHow::SIG_BLOCK, pipe_signal.as_pointer(), previous_mask.as_mutable_pointer());
+        libc::sigemptyset(pending.as_mutable_pointer());
+        libc::sigpending(pending.as_mutable_pointer());
+        const already_pending: boolean = libc::sigismember(pending.as_pointer(), libc::SIGPIPE) == 1;
+        const written: Result<i64, IoError> = Files::write(descriptor, bytes);
+        if (!already_pending) {
+            libc::sigpending(pending.as_mutable_pointer());
+            if (libc::sigismember(pending.as_pointer(), libc::SIGPIPE) == 1) {
+                mut taken: i32 = 0;
+                libc::sigwait(pipe_signal.as_pointer(), &taken);
+            }
+        }
+        libc::pthread_sigmask(libc::SigprocmaskHow::SIG_SETMASK, previous_mask.as_pointer(), null);
+        return written;
+    }
+
+    static wait_for_pipe(descriptor: i32, is_write: boolean) -> void {
+        mut pipe: libc::pollfd = libc::pollfd { fd: descriptor, events: if (is_write) { libc::POLLOUT } else { libc::POLLIN }, revents: 0 };
+        libc::poll(&pipe, 1, -1);
+    }
+
+    static end_after(seconds: u32) -> void { libc::alarm(seconds); }
+
+    ![linux]
+    static machine_memory() -> Result<MachineMemory, IoError> {
+        const found: [u64; 4] = Processes::proc_numbers("/proc/meminfo", ["MemTotal", "MemAvailable", "Committed_AS", "CommitLimit"])?;
+        return Result::Ok(MachineMemory { total: found[0], available: found[1], committed: found[2], commit_limit: found[3] });
+    }
+}

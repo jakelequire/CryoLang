@@ -1,0 +1,89 @@
+///! `PlatformThreads` of Windows.
+
+namespace std::platform::windows::threads;
+
+import std::core::option::{ Option };
+import std::core::result::{ Result };
+import std::platform::threads::{ PlatformThreads, ThreadEntry };
+import std::sys::syscall;
+import std::sys::syscall::{ SYSTEM_INFO_PARTIAL };
+import std::thread::{ SpawnError };
+
+/// Gives this thread the stack a stack overflow's report needs, as the
+/// runtime's start does for the main thread. Defined in
+/// `runtime/core/entry.cryo`.
+private extern "C" {
+    function __cryo_thread_start() -> void;
+}
+
+/// The threads of Windows, each known by its handle.
+internal type struct Threads {
+    /// What `CreateThread` calls.
+    private static begin(given: mut u8*) -> u32 {
+        __cryo_thread_start();
+        ((given as ThreadEntry*).run)(given);
+        return 0;
+    }
+}
+
+implement trait PlatformThreads for struct Threads {
+    /// A size asked for is how much address space the stack has; it takes
+    /// memory only as the thread touches it.
+    static start(entry: mut ThreadEntry*, stack_bytes: u64) -> Result<u64, SpawnError> {
+        const flags: u32 = if (stack_bytes == 0) { 0 } else { syscall::STACK_SIZE_PARAM_IS_A_RESERVATION };
+        const handle: u8* = syscall::CreateThread(null, stack_bytes, Threads::begin as void*, entry as u8*, flags, null);
+        if (handle != null) { return Result::Ok(handle as u64); }
+        return Result::Err(match (syscall::GetLastError()) {
+            syscall::ERROR_NOT_ENOUGH_MEMORY | syscall::ERROR_OUTOFMEMORY => { SpawnError::OutOfMemory }
+            syscall::ERROR_ACCESS_DENIED                                  => { SpawnError::PermissionDenied }
+            syscall::ERROR_MAX_THRDS_REACHED                              => { SpawnError::ResourceLimit }
+            _                                                             => { SpawnError::Other }
+        });
+    }
+
+    static join(thread: u64) -> void {
+        syscall::WaitForSingleObject(thread as u8*, syscall::INFINITE);
+        syscall::CloseHandle(thread as u8*);
+    }
+
+    static detach(thread: u64) -> void { syscall::CloseHandle(thread as u8*); }
+
+    /// The thread's number, which is not its handle.
+    static current() -> u64 { return syscall::GetCurrentThreadId() as u64; }
+
+    /// `SetThreadDescription`, which takes UTF-16: 16 units hold 15 bytes of
+    /// UTF-8 and the end.
+    static set_name(thread: u64, name: u8*) -> void {
+        mut wide: [u16; 16] = [0; 16];
+        if (syscall::MultiByteToWideChar(syscall::CP_UTF8, 0, name, -1, &wide[0], 16) <= 0) { return; }
+        syscall::SetThreadDescription(thread as u8*, &wide[0]);
+    }
+
+    /// The processors of this thread's group; a machine with more than 64 has
+    /// several groups.
+    static parallelism() -> u32 {
+        mut system: SYSTEM_INFO_PARTIAL = SYSTEM_INFO_PARTIAL {
+            wProcessorArchitecture: 0, wReserved: 0, dwPageSize: 0,
+            lpMinimumApplicationAddress: null, lpMaximumApplicationAddress: null,
+            dwActiveProcessorMask: 0, dwNumberOfProcessors: 0,
+            dwProcessorType: 0, dwAllocationGranularity: 0,
+            wProcessorLevel: 0, wProcessorRevision: 0,
+        };
+        syscall::GetSystemInfo(&system as mut u8*);
+        return if (system.dwNumberOfProcessors == 0) { 1 } else { system.dwNumberOfProcessors };
+    }
+
+    /// A fiber-local slot, the kind that calls back.
+    static make_key(ends: (mut u8*) -> void) -> Option<u32> {
+        const key: u32 = syscall::FlsAlloc(ends as void*);
+        return if (key == syscall::FLS_OUT_OF_INDEXES) { Option::None } else { Option::Some(key) };
+    }
+
+    static keep(key: u32, kept: mut u8*) -> void { syscall::FlsSetValue(key, kept); }
+
+    static drop_key(key: u32) -> void { syscall::FlsFree(key); }
+
+    /// The function of a slot is called for the thread that ends the program
+    /// too.
+    static program_ends() -> boolean { return syscall::RtlDllShutdownInProgress() != 0; }
+}

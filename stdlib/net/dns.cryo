@@ -1,17 +1,8 @@
 ///! DNS resolution via `getaddrinfo`.
 ///!
-///! `getaddrinfo` returns a heap-allocated linked list of
-///! `struct addrinfo`; this module walks it by field offset (cryoc
-///! doesn't model the C struct layout), copies out the addresses, and
-///! calls `freeaddrinfo` before returning - the borrowed C memory never
-///! escapes. Both IPv4 (`AF_INET`) and IPv6 (`AF_INET6`) results are
-///! surfaced as `IpAddress`; the TCP socket layer (`net::socket::tcp`) dials both
-///! families, so a v6 result is directly connectable.
-///!
-///! `struct addrinfo` offsets (Linux x86_64, from `man getaddrinfo`):
-///!   ai_flags @0  ai_family @4  ai_socktype @8  ai_protocol @12
-///!   ai_addrlen @16  ai_addr @24 (sockaddr*)  ai_canonname @32
-///!   ai_next @40 (addrinfo*).
+///! Both IPv4 and IPv6 results are surfaced as `IpAddress`; the TCP socket layer
+///! (`net::socket::tcp`) dials both families, so a v6 result is directly
+///! connectable.
 ///!
 ///! ## Blocking and async
 ///!
@@ -38,25 +29,13 @@ import std::collections::string::{ String };
 import std::collections::array::{ Array };
 import std::core::slice::{ Slice };
 import std::io::error::{ IoError, IoErrorKind };
-import std::io::bytes::{ ByteReader, ByteWriter };
-import std::ffi::libc;
-import std::ffi::system_structure::{ SystemStructure };
-import std::net::address::ip::{ IpAddress, IpV4Address, IpV6Address };
+import std::net::address::ip::{ IpAddress };
 import std::net::address::socket_address::{ SocketAddress };
-import std::net::sys;
+import std::platform::network::{ Network };
 import std::future::poll::{ Poll };
 import std::future::waker::{ Context };
 import std::future::traits::{ Future };
 import std::future::blocking::{ BlockingWork, Offloaded, OffloadedEnd };
-
-// AF_INET is 2 on every platform; AF_INET6 differs (Linux/BSD = 10,
-// Windows = 23). `getaddrinfo` reports the OS family value in `ai_family`,
-// so the Windows value must match or every IPv6/AAAA result is dropped.
-private const AF_INET:  u32 = 2;
-![target(unix)]
-private const AF_INET6: u32 = 10;
-![target(windows)]
-private const AF_INET6: u32 = 23;
 
 /// The addresses a hostname resolved to. Owns the backing `Array`,
 /// released when the value goes out of scope.
@@ -103,66 +82,9 @@ implement trait Drop for struct ResolvedAddresses {
 /// numeric address resolves to itself. Fails with `NotFound` for an
 /// unknown name, `WouldBlock` for a temporary resolver failure.
 public function resolve(host: Str) -> Result<ResolvedAddresses, IoError> {
-    // getaddrinfo needs a NUL-terminated node string.
-    mut host_c: String = String::with_null(host);
-
-    // `struct addrinfo` hints: AF_UNSPEC (both families), SOCK_STREAM to
-    // collapse the per-socktype duplicate entries, AI_ADDRCONFIG to skip
-    // families with no configured interface. Four 32-bit fields, then
-    // four zeroed 8-byte slots (address length, address, canonical name
-    // and next, in either platform's order).
-    mut hints: SystemStructure<6> = SystemStructure::zeroed();
-    mut fields: ByteWriter = ByteWriter::over(hints.as_mutable_slice());
-    fields.write_little_endian::<u32>(sys::dns_hint_flags());       // ai_flags
-    fields.write_little_endian::<u32>(0);                           // ai_family
-    fields.write_little_endian::<u32>(libc::SOCK_STREAM as u32);    // ai_socktype
-    fields.write_little_endian::<u32>(0);                           // ai_protocol
-
-    mut res: mut u8* = null;
-    const rc: i32 = sys::os_getaddrinfo(host_c.as_pointer(), null, hints.as_pointer(), &res);
-    if (rc != 0) {
-        const err: IoError = eai_to_io(rc);
-        mem::drop(host_c);
-        return Result::Err(err);
-    }
-
-    mut addrs: Array<IpAddress> = Array::<IpAddress>::new();
-    mut cur: u8* = res;
-    while (cur != null) {
-        // The entry is a whole `struct addrinfo`, so none of these reads
-        // can run short. Its fields are in host order, little-endian on
-        // every supported target.
-        mut entry: ByteReader = ByteReader::new(
-            Slice::from_raw(cur, libc::SIZEOF_ADDRINFO as i64));
-        entry.set_position(4);
-        const family: u32 = entry.read_little_endian::<u32>().unwrap();
-        entry.set_position(sys::ai_addr_offset() as i64);
-        const sa: u8* = entry.read_little_endian::<u64>().unwrap() as u8*;
-        if (sa != null) {
-            if (family == AF_INET) {
-                // sockaddr_in: sin_addr at offset 4, network order.
-                addrs.push(IpAddress::V4(IpV4Address::new(sa[4], sa[5], sa[6], sa[7])));
-            }
-            if (family == AF_INET6) {
-                // sockaddr_in6: sin6_addr (16 bytes) at offset 8.
-                mut seg: [u8; 16] = [0; 16];
-                mut j: u64 = 0;
-                while (j < 16) { seg[j] = sa[8 + j]; j++; }
-                addrs.push(IpAddress::V6(IpV6Address { segments: seg }));
-            }
-        }
-        entry.set_position(40);   // ai_next
-        cur = entry.read_little_endian::<u64>().unwrap() as u8*;
-    }
-
-    sys::os_freeaddrinfo(res);
-    mem::drop(host_c);
-
-    if (addrs.is_empty()) {
-        mem::drop(addrs);
-        return Result::Err(IoError::new(IoErrorKind::NotFound, 0));
-    }
-    return Result::Ok(ResolvedAddresses { addrs: addrs });
+    const found: Array<IpAddress> = Network::resolve(host)?;
+    if (found.is_empty()) { return Result::Err(IoError::new(IoErrorKind::NotFound, 0)); }
+    return Result::Ok(ResolvedAddresses { addrs: found });
 }
 
 /// Resolve `host` and pair every address with `port`, ready to hand to
@@ -257,29 +179,4 @@ implement trait Future for struct Resolve {
         const done: ResolveWork = this.work.take().unwrap().take();
         return Poll::Ready(done.found);
     }
-}
-
-/// Map a `getaddrinfo` `EAI_*` code to an `IoError`. `EAI_SYSTEM`
-/// defers to the live `errno`; everything else folds to the nearest
-/// kind with the raw code preserved.
-private function eai_to_io(code: i32) -> IoError {
-    // If-chain rather than `match`: `EAI_*` are cross-module constants
-    // (`ffi::libc`), and `match` patterns require local constants, so an
-    // arm on `libc::EAI_NONAME` would silently never fire.
-    if (code == libc::EAI_NONAME || code == libc::EAI_NODATA) {
-        return IoError::new(IoErrorKind::NotFound, code);
-    }
-    if (code == libc::EAI_AGAIN) {
-        return IoError::new(IoErrorKind::WouldBlock, code);
-    }
-    if (code == libc::EAI_MEMORY) {
-        return IoError::new(IoErrorKind::OutOfMemory, code);
-    }
-    if (code == libc::EAI_FAMILY || code == libc::EAI_SOCKTYPE || code == libc::EAI_SERVICE) {
-        return IoError::new(IoErrorKind::Unsupported, code);
-    }
-    if (code == libc::EAI_SYSTEM) {
-        return sys::last_io_error();
-    }
-    return IoError::new(IoErrorKind::Other, code);
 }

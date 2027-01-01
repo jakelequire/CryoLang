@@ -15,75 +15,52 @@ namespace std::process::async_pipe;
 
 import std::core::result::{ Result };
 import std::core::convert::{ From };
-import std::core::drop::{ Drop };
 import std::core::mem;
 import std::collections::array::{ Array };
-import std::ffi::libc;
 import std::fs::async_file::{ AsyncFile };
 import std::future::poll::{ Poll };
-import std::future::reactor::{ INTEREST_READ, INTEREST_WRITE, Parked, Reactor };
+import std::future::reactor::{ Parked, Reactor };
+import std::platform::readiness::{ INTEREST_READ, INTEREST_WRITE };
 import std::future::traits::{ Future };
 import std::future::waker::{ Context };
 import std::io::error::{ IoError, IoErrorKind };
 import std::io::file_descriptor;
 import std::io::traits::{ AsyncTransport, Transfer };
+import std::platform::processes::{ Processes };
 import std::process::child::{ ChildStderr, ChildStdin, ChildStdout };
 
 /// How many bytes `read_to_end` asks for at a time.
 private const READ_CHUNK: i64 = 65536;
 
-/// This process's end of a pipe, which it closes when it is dropped.
-![target(unix)]
+/// This process's end of a pipe, which it closes when it is dropped. Where the
+/// system does not tell when a pipe is ready, a thread reads and writes it, as
+/// it does a file.
 internal type struct AsyncPipe {
-    private fd: i32;
+    private file: AsyncFile;
+    private fd:   i32;
 
     /// Take over the pipe end `file_descriptor`; one of -1 is no pipe, and gives
     /// nothing to read.
     internal static over(file_descriptor: i32) -> AsyncPipe {
-        // Best effort: a descriptor that refuses the mode still works, and holds
-        // the worker while it waits.
-        if (file_descriptor >= 0) { mem::drop(file_descriptor::set_nonblocking(file_descriptor, true)); }
-        return AsyncPipe { fd: file_descriptor };
+        // A descriptor that refuses the mode still works, and holds the worker
+        // while it waits.
+        if (Processes::PIPES_ARE_WATCHED && file_descriptor >= 0) { mem::drop(file_descriptor::set_nonblocking(file_descriptor, true)); }
+        return AsyncPipe { file: AsyncFile::from_pipe(file_descriptor), fd: file_descriptor };
     }
 
     /// Read into `buffer` once; zero bytes mean that every writer has closed the
     /// pipe.
     internal async read_into(mut &this, buffer: Array<u8>) -> Transfer {
+        if (!Processes::PIPES_ARE_WATCHED) { return await this.file.read_into(buffer); }
         return await PipeTransfer { parked: Parked::nowhere(), fd: this.fd, is_write: false, bytes: buffer };
     }
 
     /// Write from `buffer` once, as much as the pipe takes.
     internal async write_from(mut &this, buffer: Array<u8>) -> Transfer {
+        if (!Processes::PIPES_ARE_WATCHED) { return await this.file.write_from(buffer); }
         return await PipeTransfer { parked: Parked::nowhere(), fd: this.fd, is_write: true, bytes: buffer };
     }
-}
-/// This process's end of a pipe, which it closes when it is dropped.
-![target(windows)]
-internal type struct AsyncPipe {
-    private file: AsyncFile;
 
-    /// Take over the pipe end `file_descriptor`; one of -1 is no pipe.
-    internal static over(file_descriptor: i32) -> AsyncPipe {
-        return AsyncPipe { file: AsyncFile::from_pipe(file_descriptor) };
-    }
-
-    /// Read into `buffer` once; zero bytes mean that every writer has closed the
-    /// pipe.
-    internal async read_into(mut &this, buffer: Array<u8>) -> Transfer { return await this.file.read_into(buffer); }
-
-    /// Write from `buffer` once, as much as the pipe takes.
-    internal async write_from(mut &this, buffer: Array<u8>) -> Transfer { return await this.file.write_from(buffer); }
-}
-
-![target(unix)]
-implement trait Drop for struct AsyncPipe {
-    drop(mut &this) -> void {
-        if (this.fd >= 0) { file_descriptor::close_file_descriptor(this.fd); }
-        this.fd = -1;
-    }
-}
-
-implement struct AsyncPipe {
     /// Read what the pipe has, at most `limit` bytes.
     internal async read_some(mut &this, limit: i64) -> Result<Array<u8>, IoError> {
         mut buffer: Array<u8> = Array::<u8>::new();
@@ -130,7 +107,6 @@ implement struct AsyncPipe {
 /// One read or write of a pipe the system tells the readiness of. It owns the
 /// buffer until it is over; the descriptor stays with the pipe, so giving this up
 /// takes nothing from it.
-![target(unix)]
 private type struct PipeTransfer {
     parked:   Parked;
     fd:       i32;
@@ -139,19 +115,12 @@ private type struct PipeTransfer {
 
     /// Read or write once: as much as the pipe takes or gives now.
     private attempt(mut &this) -> Result<i64, IoError> {
-        if (this.is_write) { return file_descriptor::write_pipe(this.fd, this.bytes.as_slice()); }
+        if (this.is_write) { return Processes::write_pipe(this.fd, this.bytes.as_slice()); }
         return if (this.fd < 0) { Result::Ok(0) } else { file_descriptor::read_file_descriptor(this.fd, this.bytes.as_mutable_slice()) };
     }
 
-    /// Wait on this thread until the pipe is ready, for a poll that no executor
-    /// makes: there is no reactor to wait on.
-    private wait_here(&this) -> void {
-        mut slot: libc::pollfd = libc::pollfd { fd: this.fd, events: if (this.is_write) { libc::POLLOUT } else { libc::POLLIN }, revents: 0 };
-        libc::poll(&slot, 1, -1);
-    }
 }
 
-![target(unix)]
 implement trait Future for struct PipeTransfer {
     type Output = Transfer;
 
@@ -164,7 +133,8 @@ implement trait Future for struct PipeTransfer {
                 if (!this.is_write) { this.bytes.truncate(match (&outcome) { Result::Ok(count) => { count } Result::Err(_) => { 0 } }); }
                 return Poll::Ready(Transfer { buf: mem::replace(&this.bytes, Array::<u8>::new()), result: outcome });
             }
-            if (Reactor::current() == null) { this.wait_here(); continue; }
+            // A poll that no executor makes has no reactor to wait on.
+            if (Reactor::current() == null) { Processes::wait_for_pipe(this.fd, this.is_write); continue; }
             // Armed after the attempt that found nothing: what came in between is
             // still reported, since the reactor reports a state and not a change.
             this.parked.wait_for(this.fd, if (this.is_write) { INTEREST_WRITE } else { INTEREST_READ }, context);

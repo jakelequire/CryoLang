@@ -6,11 +6,8 @@
 ///! initializer has finished (every subsequent caller).  After the
 ///! initializer returns, every `call_once()` returns immediately.
 ///!
-///! On unix, backed by POSIX `pthread_once_t` (4 bytes on Linux x86_64;
-///! Windows uses an atomic state word in the same 4 bytes).  The
-///! initial state is all-zero, so a `pthread_once_t` zeroed buffer
-///! IS the `PTHREAD_ONCE_INIT` constant: no separate `pthread_*_init`
-///! call is needed.
+///! Backed by a `pthread_once_t` on unix and by an atomic state word on
+///! Windows.
 ///!
 ///! The initializer is a `() -> void` function pointer.  Cryo lambdas
 ///! without captures are valid function pointers, so the typical use is a
@@ -33,47 +30,13 @@ import std::core::result::{ Result };
 import std::core::drop::{ Drop };
 import std::core::layout::{ Layout };
 import std::alloc::allocator::{ GlobalAllocator };
-import std::ffi::libc::{ pthread_once };
-import std::sys::syscall;
+import std::platform::locks::{ SystemOnce };
 
 
-// Per-OS one-shot run.  POSIX has `pthread_once`; Windows' `InitOnceExecuteOnce`
-// is unusable here (its INIT_ONCE is 8 bytes - too big for the 4-byte
-// pthread_once_t-sized buffer - and its callback ABI is not `() -> void`).
-// The Windows path instead drives a 3-state machine over the buffer's first
-// 4 bytes with the compiler's atomic intrinsics (cross-platform, no OS
-// symbols): 0 = idle, 1 = running, 2 = done.  The thread that wins the
-// 0 -> 1 compare-exchange runs the initializer and publishes 2 with a
-// Release store; concurrent late arrivals spin-yield (SwitchToThread) until
-// they observe 2.  ConfigGating only sees file-scope declarations, so this
-// lives in a free function the `call_once` method delegates to.
-
-![target(unix)]
-private function once_run_raw(buffer: mut u8*, initialize: () -> void) -> void {
-    pthread_once(buffer, initialize as void*);
-}
-
-![target(windows)]
-private function once_run_raw(buffer: mut u8*, initialize: () -> void) -> void {
-    const state: mut u32* = buffer as mut u32*;
-    while (true) {
-        mut ok: boolean = false;
-        // SeqCst (7) on success and failure; out_ok set when 0 -> 1 wins.
-        const prev: u32 = intrinsics::atomic_cmpxchg_u32(state, 0, 1, 7, 7, &ok);
-        if (prev == 2) { return; }            // already initialized
-        if (ok) {                                // we won the race
-            initialize();
-            intrinsics::atomic_store_u32(state, 2, 5); // publish "done" (Release)
-            return;
-        }
-        // prev == 1: another thread is initializing; yield and re-check.
-        syscall::SwitchToThread();
-    }
-}
-
-
+// In a block of its own: the system's word has to stay where threads wait on
+// it.
 private type struct OnceInner {
-    private pthread_buf: [u32; 1];
+    private gate: SystemOnce;
 }
 
 
@@ -96,10 +59,7 @@ public type struct Once {
             Result::Ok(raw) => {
                 const typed: NonNull<OnceInner> = raw.cast::<OnceInner>();
                 const inner_ptr: mut OnceInner* = typed.as_pointer();
-                // PTHREAD_ONCE_INIT is an all-zero buffer; explicit
-                // memset to keep the initial state portable in case
-                // the allocator hands back uninitialized bytes.
-                libc::memset(inner_ptr, 0, header.size());
+                inner_ptr.gate.initialize();
                 return Once { inner: inner_ptr };
             }
             Result::Err(_) => {
@@ -112,16 +72,13 @@ public type struct Once {
     /// `call_once` on this `Once`.  Threads calling concurrently
     /// block until the initializer completes.
     public call_once(&this, initialize: () -> void) -> void {
-        const buf_ptr: mut u8* = &this.inner.pthread_buf[0] as mut u8*;
-        once_run_raw(buf_ptr, initialize);
+        this.inner.gate.call(initialize);
     }
 }
 
 implement trait Drop for struct Once {
     drop(mut &this) -> void {
         if (this.inner == null) { return; }
-        // pthread_once_t has no _destroy entry-point; the buffer is
-        // just data.  Free the inner and we're done.
         mut alloc: GlobalAllocator = GlobalAllocator::new();
         const header: Layout = Layout::of::<OnceInner>();
         alloc.deallocate(NonNull::new(this.inner as mut u8*), header);

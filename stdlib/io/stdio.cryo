@@ -75,8 +75,7 @@ import std::collections::string::{ String };
 import std::io::error::{ IoError };
 import std::io::traits::{ Read, Write };
 import std::platform::console::{ Console };
-import std::ffi::libc;
-import std::sys::syscall;
+import std::sync::static_lock::{ StaticLock };
 
 // FD constants
 
@@ -89,46 +88,13 @@ public const STDERR_FILE_DESCRIPTOR: i32 = 2;
 
 // Process-global locks for the three standard streams.
 //
-// 40-byte buffer is `sizeof(pthread_mutex_t)` on Linux x86_64 (also
-// matches `sync::mutex::MutexInner.pthread_buf`).  On Windows a
-// `SRWLOCK` is one pointer (8 bytes), so the same buffer holds it
-// with room to spare.  A zero-filled buffer is the valid initial
-// state on BOTH platforms - `PTHREAD_MUTEX_INITIALIZER` and
-// `SRWLOCK_INIT` are both all-zero - so the BSS-zeroed globals are
-// ready to use without an explicit init call.
-//
 // Each stream has its own lock so that a thread blocked in a `Stdin`
 // read does not stall `Stdout` writers. The locks guard only the
 // `lock()`-based API; the bare handles still issue one unsynchronized
 // `write(2)`/`WriteFile` per call (see the module doc).
-private mut g_stdin_lock:  [u64; 5];
-private mut g_stdout_lock: [u64; 5];
-private mut g_stderr_lock: [u64; 5];
-
-// Per-OS lock/unlock helpers - the lock primitives differ between
-// platforms, and the public `lock()` methods delegate to these.
-
-![target(unix)]
-private function stream_lock(slot: mut u8*) -> void {
-    if (libc::pthread_mutex_lock(slot) != 0) {
-        panic("stdio: pthread_mutex_lock failed", intrinsics::location());
-    }
-}
-
-![target(unix)]
-private function stream_unlock(slot: mut u8*) -> void {
-    libc::pthread_mutex_unlock(slot);
-}
-
-![target(windows)]
-private function stream_lock(slot: mut u8*) -> void {
-    syscall::AcquireSRWLockExclusive(slot);
-}
-
-![target(windows)]
-private function stream_unlock(slot: mut u8*) -> void {
-    syscall::ReleaseSRWLockExclusive(slot);
-}
+private mut g_stdin_lock:  StaticLock;
+private mut g_stdout_lock: StaticLock;
+private mut g_stderr_lock: StaticLock;
 
 // Line-ending primitives
 
@@ -170,8 +136,8 @@ public type struct Stdin {
     /// free. The returned `StdinLock` reads through fd 0 and releases
     /// the lock on `drop`. See the module doc for the ownership rules.
     public lock(&this) -> StdinLock {
-        stream_lock(&g_stdin_lock[0] as mut u8*);
-        return StdinLock { slot: &g_stdin_lock[0] as mut u8* };
+        g_stdin_lock.lock();
+        return StdinLock { slot: &g_stdin_lock };
     }
 
     /// Read one line of input and return it as an owned `String`
@@ -259,8 +225,8 @@ public type struct Stdout {
     /// free. The returned `StdoutLock` writes through fd 1 and releases
     /// the lock on `drop`. See the module doc for the ownership rules.
     public lock(&this) -> StdoutLock {
-        stream_lock(&g_stdout_lock[0] as mut u8*);
-        return StdoutLock { slot: &g_stdout_lock[0] as mut u8* };
+        g_stdout_lock.lock();
+        return StdoutLock { slot: &g_stdout_lock };
     }
 }
 
@@ -303,8 +269,8 @@ public type struct Stderr {
     /// free. The returned `StderrLock` writes through fd 2 and releases
     /// the lock on `drop`. See the module doc for the ownership rules.
     public lock(&this) -> StderrLock {
-        stream_lock(&g_stderr_lock[0] as mut u8*);
-        return StderrLock { slot: &g_stderr_lock[0] as mut u8* };
+        g_stderr_lock.lock();
+        return StderrLock { slot: &g_stderr_lock };
     }
 }
 
@@ -338,7 +304,7 @@ implement trait Write for struct Stderr {
 /// `stdin().lock()`. Inherits the `Read` trait defaults (`read_line`,
 /// `read_to_string`, ...).
 public type struct StdinLock {
-    private slot: mut u8*;
+    private slot: mut StaticLock*;
 }
 
 implement trait Read for struct StdinLock {
@@ -349,7 +315,7 @@ implement trait Read for struct StdinLock {
 
 implement trait Drop for struct StdinLock {
     drop(mut &this) -> void {
-        stream_unlock(this.slot);
+        this.slot.unlock();
     }
 }
 
@@ -357,7 +323,7 @@ implement trait Drop for struct StdinLock {
 /// `stdout().lock()`. Inherits the `Write` trait default `write` (generic
 /// over the payload).
 public type struct StdoutLock {
-    private slot: mut u8*;
+    private slot: mut StaticLock*;
 }
 
 implement trait Write for struct StdoutLock {
@@ -372,14 +338,14 @@ implement trait Write for struct StdoutLock {
 
 implement trait Drop for struct StdoutLock {
     drop(mut &this) -> void {
-        stream_unlock(this.slot);
+        this.slot.unlock();
     }
 }
 
 /// RAII guard over the stderr lock; writes through fd 2. Get one from
 /// `stderr().lock()`.
 public type struct StderrLock {
-    private slot: mut u8*;
+    private slot: mut StaticLock*;
 }
 
 implement trait Write for struct StderrLock {
@@ -394,6 +360,6 @@ implement trait Write for struct StderrLock {
 
 implement trait Drop for struct StderrLock {
     drop(mut &this) -> void {
-        stream_unlock(this.slot);
+        this.slot.unlock();
     }
 }

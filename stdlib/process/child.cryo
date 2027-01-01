@@ -41,379 +41,52 @@
 
 namespace std::process::child;
 
-import std::core::intrinsics;
 import std::core::option::{ Option };
 import std::core::result::{ Result };
 import std::core::slice::{ Slice };
 import std::core::drop::{ Drop };
 import std::core::mem;
-import std::core::cmp::{ min };
 import std::time::duration::{ Duration };
-import std::time::clock;
-import std::time::clock::{ Instant };
 import std::io::error::{ IoError, IoErrorKind };
 import std::io::file_descriptor;
 import std::io::traits::{ Read, Write };
-import std::ffi::libc;
-import std::sys::syscall;
+import std::platform::processes::{ ProcessEnd, Processes, ProcessReference, StartedProcess };
 import std::process::signal::{ Signal };
-import std::collections::str::{ Str };
-import std::collections::string::{ String };
-import std::fs::file::{ File };
-import std::fs::path::{ Path };
-import std::process::memory;
 import std::future::poll::{ Poll };
 import std::future::waker::{ Context };
 import std::future::traits::{ Future };
-import std::future::reactor::{ INTEREST_READ, Parked, Reactor };
+import std::future::reactor::{ Parked, Reactor };
+import std::platform::readiness::{ INTEREST_READ };
 import std::future::blocking::{ BlockingWork, Offloaded, OffloadedEnd };
 
 
-// ---------------------------------------------------------------------------
-// Per-OS process control.  POSIX uses waitpid/kill on a pid; Windows uses
-// WaitForSingleObject/GetExitCodeProcess/TerminateProcess on a process HANDLE.
-// `Child` carries both `pid` (the OS pid on POSIX, dwProcessId on Windows -
-// what `id()` returns) and `handle` (0 on POSIX, the HANDLE on Windows).
-// ConfigGating only sees file-scope declarations, so the OS calls live here.
-//
-// Windows has no signals and no zombie table: there is nothing to "reap", but
-// the process HANDLE must be closed exactly once - done in `Child::drop` via
-// `os_process_reap`, regardless of whether `wait` already read the exit code.
-// ---------------------------------------------------------------------------
-
-![target(unix)]
-private function os_process_wait(pid: i32, handle: u64) -> Result<ExitStatus, IoError> {
-    mut status: i32 = 0;
-    mut usage: libc::rusage;
-    loop {
-        const rc: i32 = libc::wait4(pid, &status, 0, &usage);
-        if (rc >= 0) {
-            // A stop/continue notification isn't a termination; keep blocking
-            // until the child actually exits or is killed.
-            if (wstatus_is_alive(status)) { continue; }
-            return Result::Ok(decode_wstatus(status, &usage));
-        }
-        const err: IoError = IoError::last_os_error();
-        match (err.kind) {
-            IoErrorKind::Interrupted => { }
-            _ => { return Result::Err(err); }
-        }
-    }
-}
-![target(windows)]
-private function os_process_wait(pid: i32, handle: u64) -> Result<ExitStatus, IoError> {
-    const h: u8* = handle as u8*;
-    if (syscall::WaitForSingleObject(h, 0xFFFFFFFF) == 0xFFFFFFFF) {   // INFINITE; WAIT_FAILED
-        return Result::Err(IoError::last_os_error());
-    }
-    return os_process_exit_status(h);
-}
-
-/// The status of the exited process `h`: its exit code, and the largest
-/// working set it reached, which the system keeps for as long as a HANDLE
-/// to the process is open.
-![target(windows)]
-private function os_process_exit_status(h: u8*) -> Result<ExitStatus, IoError> {
-    mut code: u32 = 0;
-    if (syscall::GetExitCodeProcess(h, &code) == 0) {
-        return Result::Err(IoError::last_os_error());
-    }
-    mut counters: syscall::PROCESS_MEMORY_COUNTERS;
-    counters.cb = 72;
-    mut peak: u64 = 0;
-    if (syscall::K32GetProcessMemoryInfo(h, &counters, 72) != 0) {
-        peak = counters.PeakWorkingSetSize;
-    }
-    return Result::Ok(ExitStatus { code: code as i32, signal: 0, signaled: false, peak_memory: peak });
-}
-
-/// The memory the process holds now: `VmRSS` in `/proc/<pid>/status`.
-/// Fails with the error reading the file gave, or `InvalidData` when the
-/// line is missing or not a number.
-![target(linux)]
-private function os_process_memory(pid: i32, handle: u64) -> Result<u64, IoError> {
-    const text: String = File::read_text(Path::from(f"/proc/{pid}/status".as_str()))?;
-    for (line in text.as_str().lines()) {
-        match (line.split_once(":")) {
-            Option::Some(pair) => {
-                if (pair.first == Str::new("VmRSS")) {
-                    return match (memory::kibibytes(pair.second)) {
-                        Option::Some(bytes) => { Result::Ok(bytes) }
-                        Option::None        => { Result::Err(IoError::new(IoErrorKind::InvalidData, 0)) }
-                    };
-                }
-            }
-            Option::None => { }
-        }
-    }
-    return Result::Err(IoError::new(IoErrorKind::InvalidData, 0));
-}
-/// The memory the process `handle` holds now: the private memory committed
-/// to it (`PagefileUsage`).
-![target(windows)]
-private function os_process_memory(pid: i32, handle: u64) -> Result<u64, IoError> {
-    mut counters: syscall::PROCESS_MEMORY_COUNTERS;
-    counters.cb = 72;
-    if (syscall::K32GetProcessMemoryInfo(handle as u8*, &counters, 72) == 0) {
-        return Result::Err(IoError::last_os_error());
-    }
-    return Result::Ok(counters.PagefileUsage);
-}
-
-/// True when a waitpid `wstatus` reports a state change that is NOT a real
-/// termination: a stopped child (`WIFSTOPPED`, low byte `0x7F`) or a continued
-/// one (`WIFCONTINUED`, `0xFFFF`). `Child` exposes only exited/signaled, so such
-/// a status must be treated as "still alive" rather than decoded - otherwise a
-/// stopped child reads as a clean exit-0 (`decode_wstatus`'s stop branch).
-/// Reachable only if a future change passes `WUNTRACED`/`WCONTINUED`; guarded
-/// here so the contract holds regardless.
-![target(unix)]
-private function wstatus_is_alive(wstatus: i32) -> boolean {
-    return (wstatus & 0xFF) == 0x7F || wstatus == 0xFFFF;
-}
-
-![target(unix)]
-private function os_process_try_wait(pid: i32, handle: u64) -> Result<Option<ExitStatus>, IoError> {
-    mut status: i32 = 0;
-    mut usage: libc::rusage;
-    loop {
-        const rc: i32 = libc::wait4(pid, &status, libc::WNOHANG, &usage);
-        if (rc > 0) {
-            if (wstatus_is_alive(status)) { return Result::Ok(Option::None); }
-            return Result::Ok(Option::Some(decode_wstatus(status, &usage)));
-        }
-        if (rc == 0) { return Result::Ok(Option::None); }
-        const err: IoError = IoError::last_os_error();
-        match (err.kind) {
-            IoErrorKind::Interrupted => { }
-            _ => { return Result::Err(err); }
-        }
-    }
-}
-![target(windows)]
-private function os_process_try_wait(pid: i32, handle: u64) -> Result<Option<ExitStatus>, IoError> {
-    const h: u8* = handle as u8*;
-    const waited: u32 = syscall::WaitForSingleObject(h, 0);
-    if (waited == 0x102) {   // WAIT_TIMEOUT
-        return Result::Ok(Option::None);
-    }
-    if (waited == 0xFFFFFFFF) {   // WAIT_FAILED
-        return Result::Err(IoError::last_os_error());
-    }
-    return Result::Ok(Option::Some(os_process_exit_status(h)?));
-}
-
-// POSIX has no timed waitpid, so the wait polls `WNOHANG`, pausing between
-// tries for 1 ms at first and doubling up to 50 ms: a short-lived child is
-// seen promptly and a long-lived one costs few wakeups.
-![target(unix)]
-private function os_process_wait_timeout(pid: i32, handle: u64, timeout: Duration) -> Result<Option<ExitStatus>, IoError> {
-    const started: Instant = Instant::now();
-    const longest_pause: Duration = Duration::from_milliseconds(50);
-    mut pause: Duration = Duration::from_milliseconds(1);
-    loop {
-        match (os_process_try_wait(pid, handle)?) {
-            Option::Some(status) => { return Result::Ok(Option::Some(status)); }
-            Option::None         => { }
-        }
-        const remaining: Duration = timeout.saturating_subtract(&started.elapsed());
-        if (remaining.is_zero()) { return Result::Ok(Option::None); }
-        clock::sleep(min(pause, remaining));
-        const doubling: u64 = 2;
-        pause = min(pause * doubling, longest_pause);
-    }
-}
-![target(windows)]
-private function os_process_wait_timeout(pid: i32, handle: u64, timeout: Duration) -> Result<Option<ExitStatus>, IoError> {
-    const h: u8* = handle as u8*;
-    // INFINITE is 0xFFFFFFFF, so the longest finite wait is one below it.
-    const milliseconds: u32 = min(timeout.as_milliseconds_ceiling(), 0xFFFFFFFE) as u32;
-    const waited: u32 = syscall::WaitForSingleObject(h, milliseconds);
-    if (waited == 0x102) {   // WAIT_TIMEOUT
-        return Result::Ok(Option::None);
-    }
-    if (waited == 0xFFFFFFFF) {   // WAIT_FAILED
-        return Result::Err(IoError::last_os_error());
-    }
-    return Result::Ok(Option::Some(os_process_exit_status(h)?));
-}
-
-![target(unix)]
-private function os_process_signal(pid: i32, handle: u64, tree: u64, signal: i32) -> Result<(), IoError> {
-    if (libc::kill(pid, signal) < 0) {
-        return Result::Err(IoError::last_os_error());
-    }
-    return Result::Ok(());
-}
-![target(windows)]
-private function os_process_signal(pid: i32, handle: u64, tree: u64, signal: i32) -> Result<(), IoError> {
-    // No POSIX signals on Windows. Termination is delivered as itself, and
-    // the interrupt as Ctrl-Break to a child rooting a console process group
-    // of its own - the one event that reaches that child's group alone. Any
-    // other signal is refused, never turned into something the caller did
-    // not ask for.
-    if (signal == Signal::interrupt().as_i32() && tree != 0) {
-        if (syscall::GenerateConsoleCtrlEvent(syscall::CTRL_BREAK_EVENT, pid as u32) == 0) {
-            return Result::Err(IoError::last_os_error());
-        }
-        return Result::Ok(());
-    }
-    if (signal != Signal::kill().as_i32()) {
-        return Result::Err(IoError::new(IoErrorKind::Unsupported, 0));
-    }
-    if (syscall::TerminateProcess(handle as u8*, 1) == 0) {
-        return Result::Err(IoError::last_os_error());
-    }
-    return Result::Ok(());
-}
-
-![target(unix)]
-private function os_process_kill_tree(tree: u64) -> Result<(), IoError> {
-    // A negative pid names the process group.
-    if (libc::kill(-(tree as i32), Signal::kill().as_i32()) < 0) {
-        return Result::Err(IoError::last_os_error());
-    }
-    return Result::Ok(());
-}
-![target(windows)]
-private function os_process_kill_tree(tree: u64) -> Result<(), IoError> {
-    if (syscall::TerminateJobObject(tree as u8*, 1) == 0) {
-        return Result::Err(IoError::last_os_error());
-    }
-    return Result::Ok(());
-}
-
-// A tree's job object is a HANDLE the `Child` owns; closing it leaves the
-// processes in the job running. A process group needs no release.
-![target(unix)]
-private function os_process_release_tree(tree: u64) -> void { }
-![target(windows)]
-private function os_process_release_tree(tree: u64) -> void {
-    if (tree != 0) { syscall::CloseHandle(tree as u8*); }
-}
-
-// Best-effort cleanup at `Child` drop.  POSIX: a non-blocking reap so an
-// already-exited child's zombie is released.  Windows: close the process
-// HANDLE (nothing to reap).
-![target(unix)]
-private function os_process_reap(pid: i32, handle: u64, waited: boolean) -> void {
-    if (waited) { return; }
-    mut status: i32 = 0;
-    loop {
-        const rc: i32 = libc::waitpid(pid, &status, libc::WNOHANG);
-        if (rc < 0) {
-            const err: IoError = IoError::last_os_error();
-            match (err.kind) {
-                IoErrorKind::Interrupted => { }
-                _ => { return; }
-            }
-        } else {
-            return;
-        }
-    }
-}
-![target(windows)]
-private function os_process_reap(pid: i32, handle: u64, waited: boolean) -> void {
-    if (handle != 0) { syscall::CloseHandle(handle as u8*); }
-}
-
-/// A descriptor that becomes read-ready when `pid` exits, or -1 when this
-/// platform has none. `-1` is the signal to `ChildWait` that it must offload the
-/// wait to a thread instead of parking on the reactor.
-///
-/// Linux `pidfd_open` is 5.3+ and is a raw syscall with no libc fallback, so on
-/// an older kernel it returns `-ENOSYS` and this reports "no descriptor" — the
-/// same answer every other platform gives, and the same route out.
-![target(linux)]
-private function os_process_exit_fd(pid: i32) -> i32 {
-    const fd: i32 = syscall::sys_pidfd_open(pid, 0);
-    if (fd < 0) { return -1; }
-    return fd;
-}
-/// No pidfd equivalent: a Windows process HANDLE is not a socket, so it cannot
-/// be armed on the AFD-based reactor, and macOS has no readiness backend here at
-/// all. Both wait on a thread.
-![not(linux)]
-private function os_process_exit_fd(pid: i32) -> i32 {
-    return -1;
-}
-
-![target(linux)]
-private function os_process_close_exit_fd(file_descriptor: i32) -> void {
-    libc::close(file_descriptor);
-}
-![not(linux)]
-private function os_process_close_exit_fd(file_descriptor: i32) -> void { }
-
-/// A process reference the caller owns outright, for handing to a thread that
-/// may still be using it after the `Child` is gone. `None` means the OS refused
-/// and the wait cannot be offloaded.
-///
-/// On POSIX the child's identity is its pid, which stays valid until somebody
-/// reaps it, and `handle` is an unused 0 — there is nothing to duplicate and
-/// nothing that can fail. On Windows it is a HANDLE that `Child::drop` closes
-/// exactly once, so a pool thread left inside `WaitForSingleObject` on that same
-/// HANDLE would be waiting on a closed object. The job gets a duplicate whose
-/// lifetime it controls instead.
-![target(unix)]
-private function os_process_dup(handle: u64) -> Option<u64> {
-    return Option::Some(handle);
-}
-![target(windows)]
-private function os_process_dup(handle: u64) -> Option<u64> {
-    mut dup: u8* = null;
-    const me: u8* = syscall::GetCurrentProcess();
-    if (syscall::DuplicateHandle(me, handle as u8*, me, &dup, 0, 0,
-                                 syscall::DUPLICATE_SAME_ACCESS) == 0) {
-        return Option::None;
-    }
-    return Option::Some(dup as u64);
-}
-
-/// Release what `os_process_dup` handed out. A no-op on POSIX, where the duplicate
-/// is the pid itself and reaping is `Child`'s job, not the borrower's.
-![target(unix)]
-private function os_process_close_dup(handle: u64) -> void { }
-![target(windows)]
-private function os_process_close_dup(handle: u64) -> void {
-    if (handle != 0) { syscall::CloseHandle(handle as u8*); }
-}
-
 /// Result of a child's termination. Either it exited normally with
-/// a code, or it was killed by a signal. POSIX encodes both into a
-/// single `wstatus` word; `ExitStatus` is the decoded form.
+/// a code, or it was killed by a signal.
 public type struct ExitStatus {
-    private code: i32;
-    private signal: i32;
-    private signaled: boolean;
-    // In bytes; 0 when the system reported none.
-    private peak_memory: u64;
+    private end: ProcessEnd;
 
     /// The most physical memory the child held at once, in bytes: its
     /// peak resident set on POSIX, its peak working set on Windows. It
     /// covers the child alone, not the processes it started. `None` when
     /// the system did not report it.
     public peak_memory_bytes(&this) -> Option<u64> {
-        if (this.peak_memory == 0) { return Option::None; }
-        return Option::Some(this.peak_memory);
+        return this.end.peak_memory;
     }
 
     /// Convenience: did the child exit with status 0?
     public success(&this) -> boolean {
-        return !this.signaled && this.code == 0;
+        return this.end.signal.is_none() && this.end.code == 0;
     }
 
     /// `Some(code)` for a normal exit, `None` if the child was
     /// killed by a signal.
     public exit_code(&this) -> Option<i32> {
-        if (this.signaled) { return Option::None; }
-        return Option::Some(this.code);
+        return if (this.end.signal.is_some()) { Option::None } else { Option::Some(this.end.code) };
     }
 
     /// `Some(signal)` if the child was killed by a signal.
     public terminating_signal(&this) -> Option<i32> {
-        if (this.signaled) { return Option::Some(this.signal); }
-        return Option::None;
+        return this.end.signal;
     }
 
     /// The status a POSIX shell gives the child: its exit code, or for a
@@ -421,50 +94,16 @@ public type struct ExitStatus {
     /// the same whether the shell or the program it started received it.
     /// On Windows it is the exit code, a crash's own status included.
     public shell_status(&this) -> i32 {
-        if (this.signaled) { return SIGNAL_STATUS_BASE + this.signal; }
-        return this.code;
+        return match (this.end.signal) {
+            Option::Some(signal) => { SIGNAL_STATUS_BASE + signal }
+            Option::None         => { this.end.code }
+        };
     }
 }
 
 /// What a POSIX shell adds to the signal that ended a process to make its
 /// exit status.
 private const SIGNAL_STATUS_BASE: i32 = 128;
-
-/// Decode a POSIX `wstatus` word. The low 7 bits are the terminating
-/// signal (or 0 for normal exit); bits 8..15 are the exit code when
-/// bits 0..6 are zero. `usage` is what `wait4` reported with it.
-![target(unix)]
-private function decode_wstatus(wstatus: i32, usage: &libc::rusage) -> ExitStatus {
-    const peak: u64 = usage.ru_maxrss as u64 * MAXRSS_UNIT;
-    const termsig: i32 = wstatus & 0x7F;
-    if (termsig == 0) {
-        // Normal exit.
-        return ExitStatus {
-            code: (wstatus >> 8) & 0xFF,
-            signal: 0,
-            signaled: false,
-            peak_memory: peak
-        };
-    }
-    if (termsig == 0x7F) {
-        // Stopped (WIFSTOPPED). Treated as
-        // "still running"; callers who want ptrace semantics
-        // need more than Child can offer.
-        return ExitStatus { code: 0, signal: 0, signaled: false, peak_memory: 0 };
-    }
-    return ExitStatus {
-        code: 0,
-        signal: termsig,
-        signaled: true,
-        peak_memory: peak
-    };
-}
-
-// The unit `ru_maxrss` counts in: kibibytes on Linux, bytes on macOS.
-![target(linux)]
-private const MAXRSS_UNIT: u64 = 1024;
-![target(macos)]
-private const MAXRSS_UNIT: u64 = 1;
 
 // ChildStdin / Stdout / Stderr: fd wrappers with Write / Read
 
@@ -492,7 +131,7 @@ public type struct ChildStdin {
 
 implement trait Write for struct ChildStdin {
     write_some(mut &this, bytes: &Slice<u8>) -> Result<i64, IoError> {
-        return file_descriptor::write_pipe(this.fd, bytes);
+        return Processes::write_pipe(this.fd, bytes);
     }
 
     flush(mut &this) -> Result<(), IoError> {
@@ -510,6 +149,9 @@ public type struct ChildStdout {
     public static from_file_descriptor(raw_file_descriptor: i32) -> ChildStdout {
         return ChildStdout { fd: raw_file_descriptor };
     }
+
+    /// The pipe's descriptor, which stays this handle's.
+    internal raw_descriptor(&this) -> i32 { return this.fd; }
 
     /// Hand the pipe's descriptor over to the caller, who must close it, and
     /// leave this handle empty: its drop no longer closes anything.
@@ -537,6 +179,9 @@ public type struct ChildStderr {
         return ChildStderr { fd: raw_file_descriptor };
     }
 
+    /// The pipe's descriptor, which stays this handle's.
+    internal raw_descriptor(&this) -> i32 { return this.fd; }
+
     /// Hand the pipe's descriptor over to the caller, who must close it, and
     /// leave this handle empty: its drop no longer closes anything.
     public into_descriptor(mut &this) -> i32 {
@@ -559,37 +204,28 @@ implement trait Read for struct ChildStderr {
 /// leaves it running, detached.
 public type struct Child {
 private:
-    pid: i32;
-    // OS process HANDLE on Windows (for wait/kill/close); 0 on POSIX, where
-    // `pid` is the joinable identity.
-    handle: u64;
-    // The child's process tree when `Command.group_descendants` asked for
-    // one: the process group's id on POSIX, the job object's HANDLE on
-    // Windows; 0 otherwise.
-    tree: u64;
+    process: ProcessReference;
     waited: boolean;
 public:
     stdin: Option<ChildStdin>;
     stdout: Option<ChildStdout>;
     stderr: Option<ChildStderr>;
 
-    /// The constructor `Command::spawn` uses. `handle` is 0 on POSIX and the
-    /// Win32 process HANDLE on Windows; `tree` is the process group id on
-    /// POSIX or the job HANDLE on Windows, and 0 for a child with no tree.
-    internal static new(pid: i32,
-               handle: u64,
-               tree: u64,
-               stdin: Option<ChildStdin>,
-               stdout: Option<ChildStdout>,
-               stderr: Option<ChildStderr>) -> Child {
+    /// The child that `started` is, which owns it from here on.
+    internal static of(started: &StartedProcess) -> Child {
         return Child {
-            pid: pid,
-            handle: handle,
-            tree: tree,
-            stdin: stdin,
-            stdout: stdout,
-            stderr: stderr,
-            waited: false
+            process: started.process, waited: false,
+            stdin:  if (started.input < 0) { Option::None } else { Option::Some(ChildStdin::from_file_descriptor(started.input)) },
+            stdout: if (started.output < 0) { Option::None } else { Option::Some(ChildStdout::from_file_descriptor(started.output)) },
+            stderr: if (started.errors < 0) { Option::None } else { Option::Some(ChildStderr::from_file_descriptor(started.errors)) },
+        };
+    }
+
+    /// `end` as the caller reads it, which is noted once it has come.
+    private seen(mut &this, end: Option<ProcessEnd>) -> Option<ExitStatus> {
+        return match (end) {
+            Option::Some(found) => { this.waited = true; Option::Some(ExitStatus { end: found }) }
+            Option::None        => { Option::None }
         };
     }
 
@@ -597,7 +233,7 @@ public:
     /// Windows. Once the child has been waited for, the system may give the
     /// same number to an unrelated process.
     id(&this) -> i32 {
-        return this.pid;
+        return this.process.id;
     }
 
     /// Block until the child exits. Closes stdin first so the child
@@ -605,12 +241,9 @@ public:
     /// stdin before writing to stdout.
     wait(mut &this) -> Result<ExitStatus, IoError> {
         this.close_stdin();
-        const r: Result<ExitStatus, IoError> = os_process_wait(this.pid, this.handle);
-        match (r) {
-            Result::Ok(_)  => { this.waited = true; }
-            Result::Err(_) => { }
-        }
-        return r;
+        const end: ProcessEnd = Processes::wait(&this.process)?;
+        this.waited = true;
+        return Result::Ok(ExitStatus { end: end });
     }
 
     /// Await the child's exit without blocking the calling thread: the async
@@ -629,30 +262,17 @@ public:
     /// the reason `Command::output` drains before it waits.
     async join(mut &this) -> Result<ExitStatus, IoError> {
         this.close_stdin();
-        // `pid` / `handle` are read before the suspension; the future carries
-        // its own copies, so nothing borrows the `Child` across the await.
-        mut r: Result<ExitStatus, IoError> = await ChildWait::start(this.pid, this.handle);
-        match (r) {
-            Result::Ok(_)  => { this.waited = true; }
-            Result::Err(_) => { }
-        }
-        return r;
+        // The future carries its own copy of what names the child, so nothing
+        // borrows the `Child` across the await.
+        const end: ProcessEnd = (await ChildWait::start(this.process))?;
+        this.waited = true;
+        return Result::Ok(ExitStatus { end: end });
     }
 
     /// Non-blocking check. `Ok(Some(status))` means the child has
     /// exited; `Ok(None)` means it's still running.
     try_wait(mut &this) -> Result<Option<ExitStatus>, IoError> {
-        const r: Result<Option<ExitStatus>, IoError> = os_process_try_wait(this.pid, this.handle);
-        match (r) {
-            Result::Ok(opt) => {
-                match (opt) {
-                    Option::Some(_) => { this.waited = true; }
-                    Option::None    => { }
-                }
-            }
-            Result::Err(_) => { }
-        }
-        return r;
+        return Result::Ok(this.seen(Processes::try_wait(&this.process)?));
     }
 
     /// Wait at most `timeout` for the child to exit.  `Ok(Some(status))`
@@ -660,17 +280,7 @@ public:
     /// is up, and is left running.  Like `wait`, it closes stdin first.
     wait_timeout(mut &this, timeout: Duration) -> Result<Option<ExitStatus>, IoError> {
         this.close_stdin();
-        const r: Result<Option<ExitStatus>, IoError> = os_process_wait_timeout(this.pid, this.handle, timeout);
-        match (r) {
-            Result::Ok(opt) => {
-                match (opt) {
-                    Option::Some(_) => { this.waited = true; }
-                    Option::None    => { }
-                }
-            }
-            Result::Err(_) => { }
-        }
-        return r;
+        return Result::Ok(this.seen(Processes::wait_for(&this.process, timeout)?));
     }
 
     /// Send SIGKILL (POSIX) / terminate the process (Windows). Does not
@@ -692,7 +302,7 @@ public:
         if (this.waited) {
             return Result::Err(IoError::new(IoErrorKind::InvalidInput, 0));
         }
-        return os_process_signal(this.pid, this.handle, this.tree, signal.as_i32());
+        return Processes::send(&this.process, signal);
     }
 
     /// End the child and every process in its tree at once: SIGKILL to
@@ -703,10 +313,10 @@ public:
     /// `Command.group_descendants`; for any other, and for a child already
     /// waited for, this is `InvalidInput`.
     kill_tree(&this) -> Result<(), IoError> {
-        if (this.tree == 0 || this.waited) {
+        if (this.process.tree == 0 || this.waited) {
             return Result::Err(IoError::new(IoErrorKind::InvalidInput, 0));
         }
-        return os_process_kill_tree(this.tree);
+        return Processes::end_tree(&this.process);
     }
 
     /// The memory the child holds now, in bytes: the private memory
@@ -719,7 +329,7 @@ public:
         if (this.waited) {
             return Result::Err(IoError::new(IoErrorKind::InvalidInput, 0));
         }
-        return os_process_memory(this.pid, this.handle);
+        return Processes::memory(&this.process);
     }
 
     /// Close the child's stdin now, if it is still held, so the child sees
@@ -733,20 +343,19 @@ public:
 }
 
 /// The wait for a process, as work for the pool. It holds a process reference of
-/// its own (`os_process_dup`) rather than the `Child`'s: the `Child` may be gone,
+/// its own (`Processes::share`) rather than the `Child`'s: the `Child` may be gone,
 /// and on Windows its HANDLE closed, long before a thread stops waiting on it.
 private type struct ChildWaitWork {
-    pid:    i32;
-    handle: u64;
-    status: Result<ExitStatus, IoError>;
+    process: ProcessReference;
+    end:     Result<ProcessEnd, IoError>;
 }
 
 implement trait BlockingWork for struct ChildWaitWork {
-    run(mut &this) -> void { this.status = os_process_wait(this.pid, this.handle); }
+    run(mut &this) -> void { this.end = Processes::wait(&this.process); }
 }
 
 implement trait Drop for struct ChildWaitWork {
-    drop(mut &this) -> void { os_process_close_dup(this.handle); }
+    drop(mut &this) -> void { Processes::give_back(&this.process); }
 }
 
 /// Wait for a child to exit without stalling the executor. The machinery behind
@@ -774,8 +383,7 @@ implement trait Drop for struct ChildWaitWork {
 ///
 /// A pidfd going ready says only that the child has become waitable. The status
 /// still comes from `waitpid`, which is also what releases the zombie, so every
-/// poll reaps first via `os_process_try_wait` — that decoder already handles the
-/// stop/continue statuses a naive read of the exit code gets wrong.
+/// poll asks for the end first, with `Processes::try_wait`.
 ///
 /// ## Cancellation
 ///
@@ -797,20 +405,18 @@ implement trait Drop for struct ChildWaitWork {
 /// works. That is a blocking call on the polling thread, which is exactly what
 /// that driver already is.
 private type struct ChildWait {
-    private pid:     i32;
-    private handle:  u64;            // the `Child`'s reference, valid while it is polled
+    private process: ProcessReference;   // the `Child`'s, valid while this is polled
     private exit_fd: i32;            // >= 0 once a pidfd is open; owned by this future
     private parked:  Parked;         // the live registration, if there is one
     private work:    Option<Offloaded<ChildWaitWork>>;  // what a pool thread waits with
     private end:     Option<OffloadedEnd>;              // the wait for that
     private routed:  boolean;        // true once the first poll chose a route
 
-    /// Begin waiting on `pid` / `handle`. Nothing is opened or submitted until
+    /// Begin waiting on `process`. Nothing is opened or submitted until
     /// the first poll, so a `ChildWait` that is never awaited costs nothing.
-    private static start(pid: i32, handle: u64) -> ChildWait {
+    private static start(process: ProcessReference) -> ChildWait {
         return ChildWait {
-            pid: pid,
-            handle: handle,
+            process: process,
             exit_fd: -1,
             parked: Parked::nowhere(),
             work: Option::None,
@@ -825,48 +431,33 @@ private type struct ChildWait {
     private disarm(mut &this) -> void {
         this.parked.release();
         if (this.exit_fd >= 0) {
-            os_process_close_exit_fd(this.exit_fd);
+            file_descriptor::close_file_descriptor(this.exit_fd);
             this.exit_fd = -1;
         }
     }
 }
 
 implement trait Future for struct ChildWait {
-    type Output = Result<ExitStatus, IoError>;
+    type Output = Result<ProcessEnd, IoError>;
 
-    poll(mut &this, context: Context*) -> Poll<Result<ExitStatus, IoError>> {
+    poll(mut &this, context: Context*) -> Poll<Result<ProcessEnd, IoError>> {
         if (this.work.is_none()) {
             // Reap first, on every poll of the pidfd route: readiness says only
             // that the child became waitable, and the status has to come from
             // `waitpid` regardless. On the first poll this also short-circuits a
             // child that had already exited, which then needs no route at all.
-            const early: Result<Option<ExitStatus>, IoError> =
-                os_process_try_wait(this.pid, this.handle);
-            match (early) {
-                Result::Ok(opt) => {
-                    match (opt) {
-                        Option::Some(st) => {
-                            this.disarm();
-                            return Poll::Ready(Result::Ok(st));
-                        }
-                        Option::None => { }
-                    }
-                }
-                Result::Err(e) => {
-                    this.disarm();
-                    return Poll::Ready(Result::Err(e));
-                }
+            match (Processes::try_wait(&this.process)) {
+                Result::Ok(Option::Some(end)) => { this.disarm(); return Poll::Ready(Result::Ok(end)); }
+                Result::Ok(Option::None)      => { }
+                Result::Err(error)            => { this.disarm(); return Poll::Ready(Result::Err(error)); }
             }
 
             // Route 1: a descriptor the reactor can watch. Opened once; a
-            // platform without one, or a kernel too old for it, reports -1 and
-            // falls through to the pool.
+            // platform without one, or a kernel too old for it, has none, and
+            // this falls through to the pool.
             if (!this.routed) {
                 this.routed = true;
-                mut rt0: Reactor* = Reactor::current();
-                if (rt0 != null) {
-                    this.exit_fd = os_process_exit_fd(this.pid);
-                }
+                if (Reactor::current() != null) { this.exit_fd = Processes::end_descriptor(&this.process).unwrap_or(-1); }
             }
             if (this.exit_fd >= 0) {
                 // Re-armed on every park: the backend is one-shot, so a
@@ -881,14 +472,14 @@ implement trait Future for struct ChildWait {
             // Route 2: a pool thread, with a reference to the process that is its
             // own. Without one the wait is made here: slow, but an answer rather
             // than a hang.
-            const owned: u64 = match (os_process_dup(this.handle)) {
-                Option::Some(handle) => { handle }
-                Option::None         => { return Poll::Ready(os_process_wait(this.pid, this.handle)); }
+            const owned: ProcessReference = match (Processes::share(&this.process)) {
+                Option::Some(shared) => { shared }
+                Option::None         => { return Poll::Ready(Processes::wait(&this.process)); }
             };
             // `Interrupted` stands for "the pool shut down before a thread
             // reached this".
             const work: Offloaded<ChildWaitWork> = Offloaded::start(ChildWaitWork {
-                pid: this.pid, handle: owned, status: Result::Err(IoError::new(IoErrorKind::Interrupted, 0)),
+                process: owned, end: Result::Err(IoError::new(IoErrorKind::Interrupted, 0)),
             });
             this.end = Option::Some(work.finished());
             this.work = Option::Some(work);
@@ -899,7 +490,7 @@ implement trait Future for struct ChildWait {
         }
         this.end = Option::None;
         mut done: ChildWaitWork = this.work.take().unwrap().take();
-        return Poll::Ready(mem::replace(&done.status, Result::Err(IoError::new(IoErrorKind::Other, 0))));
+        return Poll::Ready(mem::replace(&done.end, Result::Err(IoError::new(IoErrorKind::Other, 0))));
     }
 }
 
@@ -952,14 +543,6 @@ implement trait Drop for struct ChildStderr {
 /// finishes, drop without wait" zombie leak without ever blocking.
 implement trait Drop for struct Child {
     drop(mut &this) -> void {
-        // POSIX: non-blocking reap of an already-exited child (skipped if
-        // `wait`/`try_wait` already reaped it). Windows: close the process
-        // HANDLE exactly once (always, even after `wait`, which does not
-        // close it). `os_process_reap` encapsulates both; null the handle after
-        // so a second drop is a no-op.
-        os_process_reap(this.pid, this.handle, this.waited);
-        this.handle = 0;
-        os_process_release_tree(this.tree);
-        this.tree = 0;
+        Processes::release(&this.process, this.waited);
     }
 }

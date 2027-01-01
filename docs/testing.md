@@ -815,7 +815,7 @@ run in CI on every push and pull request to `main`.
 
 ### The compiler's layers
 
-`make layers-check` (`cryogate layers`) reads `compiler/src`, runs no
+`make layers-check` (`cryogate layers`) reads `compiler/src` and `stdlib`, runs no
 compiler, and is part of `make check-fast`. The compiler's directories stand
 in layers, listed in `tools/CryoGate/src/layers/rules.cryo`: the source text
 first, then syntax, names, HIR, the type check, THIR, MIR, the interpreter,
@@ -828,7 +828,11 @@ code generation, linking, the driver and the command line. It refuses
 - a file of `codegen` that reports an error of the program: a stage before it
   refuses the program, and the emitter reports only the compiler's own faults,
   with `ice_at`;
-- a directory no layer holds: add it to the list, in the layer it belongs to.
+- a directory no layer holds: add it to the list, in the layer it belongs to;
+- a file of `stdlib` that has a part for one system, `![windows]`,
+  `![target(unix)]` and the like, outside `platform`, `sys`, `ffi` and
+  `core/target.cryo`: put what the systems differ in behind a contract in
+  `stdlib/platform`, where each system fulfils it in a file of its own.
 
 It reads what a file spells. A call of a function that itself reports an
 error, declared in an earlier layer, is not seen.
@@ -862,6 +866,8 @@ the comparison reads:
   host the run is made on, so a project whose stdlib fix is gated to one OS
   fails that run on the others, where the baseline's stdlib already passed
   it.
+  `stdlib:negative/<file>.cryo` says the same of a compile-fail file, such as
+  one whose errors name what the change renames in the library.
 - `moved:<project>` in `tests/started-passing` - a project both compilers
   build and pass whose objects the change moves on purpose (a codegen
   correction no assertion of the project observes).  The baseline's census
@@ -881,8 +887,9 @@ the comparison reads:
   change that alters what the library's own source compiles to.  The
   module's object in every archive both runs built is left out of the
   archive comparison, and at least one of them must have moved; a declared
-  module whose archive objects are all unchanged fails, and so does a name
-  that is no module of the standard library.  An edit of the library's
+  module whose archive objects are all unchanged fails.  A module that the
+  tree no longer has is one the change deletes: its objects must be in the
+  baseline's archives and in none of the tree's.  An edit of the library's
   SOURCE moves nothing there in the default run, which builds this tree's
   stdlib with both compilers; a run against the baseline's own stdlib (below)
   shows what it moves.

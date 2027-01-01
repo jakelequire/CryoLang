@@ -1,0 +1,145 @@
+///! The locks of Linux and its like: those of its C library, each as large as
+///! Linux's is on x86_64, in words for its alignment. All zeros is what
+///! `PTHREAD_MUTEX_INITIALIZER` and `PTHREAD_COND_INITIALIZER` are there.
+
+namespace std::platform::unix::locks;
+
+import std::core::option::{ Option };
+import std::core::result::{ Result };
+import std::ffi::libc;
+import std::ffi::libc::{ ClockId, timespec };
+import std::platform::locks::{ PlatformBarrier, PlatformCondition, PlatformMutex, PlatformOnce, PlatformReadWriteLock };
+import std::time::duration::{ Duration };
+
+/// A `pthread_mutex_t`.
+internal type struct SystemMutex {
+    private words: [u64; 5];
+
+    private place(mut &this) -> mut u8* { return &this.words[0] as mut u8*; }
+}
+
+implement trait PlatformMutex for struct SystemMutex {
+    initialize(mut &this) -> boolean { return libc::pthread_mutex_init(this.place(), null) == 0; }
+
+    lock(mut &this) -> boolean { return libc::pthread_mutex_lock(this.place()) == 0; }
+
+    try_lock(mut &this) -> boolean { return libc::pthread_mutex_trylock(this.place()) == 0; }
+
+    unlock(mut &this) -> void { libc::pthread_mutex_unlock(this.place()); }
+
+    destroy(mut &this) -> void { libc::pthread_mutex_destroy(this.place()); }
+}
+
+private const NANOSECONDS_PER_SECOND: i64 = 1000000000;
+
+/// The longest wait that is stated as a deadline: about 34,000 years, far
+/// inside what `tv_sec` holds from any present time.
+private const LONGEST_WAIT_SECONDS: i64 = 1099511627776;
+
+/// A `pthread_cond_t`.
+internal type struct SystemCondition {
+    private words: [u64; 6];
+
+    private place(mut &this) -> mut u8* { return &this.words[0] as mut u8*; }
+}
+
+implement trait PlatformCondition for struct SystemCondition {
+    type Mutex = SystemMutex;
+
+    /// A wait with an end is measured on the monotonic clock. The one it is
+    /// measured on otherwise is the time of day, and setting that during a wait
+    /// would end it early or late.
+    initialize(mut &this) -> boolean {
+        mut words: u64 = 0;   // room for a `pthread_condattr_t`
+        const attributes: mut u8* = &words as mut u8*;
+        if (libc::pthread_condattr_init(attributes) != 0) { return false; }
+        const made: boolean = libc::pthread_condattr_setclock(attributes, ClockId::CLOCK_MONOTONIC) == 0
+                           && libc::pthread_cond_init(this.place(), attributes) == 0;
+        libc::pthread_condattr_destroy(attributes);
+        return made;
+    }
+
+    wait(mut &this, mutex: mut &SystemMutex) -> boolean { return libc::pthread_cond_wait(this.place(), mutex.place()) == 0; }
+
+    wait_for(mut &this, mutex: mut &SystemMutex, duration: &Duration) -> Option<boolean> {
+        mut deadline: timespec = timespec { tv_sec: 0, tv_nsec: 0 };
+        libc::clock_gettime(ClockId::CLOCK_MONOTONIC, &deadline);
+        mut seconds: i64 = LONGEST_WAIT_SECONDS;
+        match (i64::try_from(duration.as_seconds())) {
+            Result::Ok(whole) => { if (whole < seconds) { seconds = whole; } }
+            Result::Err(_) => { }
+        }
+        deadline.tv_sec += seconds;
+        deadline.tv_nsec += duration.subsecond_nanoseconds();
+        if (deadline.tv_nsec >= NANOSECONDS_PER_SECOND) {
+            deadline.tv_sec += 1;
+            deadline.tv_nsec -= NANOSECONDS_PER_SECOND;
+        }
+        return match (libc::pthread_cond_timedwait(this.place(), mutex.place(), &deadline)) {
+            0               => { Option::Some(false) }
+            libc::ETIMEDOUT => { Option::Some(true) }
+            _               => { Option::None }
+        };
+    }
+
+    wake_one(mut &this) -> void { libc::pthread_cond_signal(this.place()); }
+
+    wake_all(mut &this) -> void { libc::pthread_cond_broadcast(this.place()); }
+
+    destroy(mut &this) -> void { libc::pthread_cond_destroy(this.place()); }
+}
+
+/// A `pthread_rwlock_t`, which one call gives back however it is held.
+internal type struct SystemReadWriteLock {
+    private words: [u64; 7];
+
+    private place(mut &this) -> mut u8* { return &this.words[0] as mut u8*; }
+}
+
+implement trait PlatformReadWriteLock for struct SystemReadWriteLock {
+    initialize(mut &this) -> boolean { return libc::pthread_rwlock_init(this.place(), null) == 0; }
+
+    lock_shared(mut &this) -> boolean { return libc::pthread_rwlock_rdlock(this.place()) == 0; }
+
+    try_lock_shared(mut &this) -> boolean { return libc::pthread_rwlock_tryrdlock(this.place()) == 0; }
+
+    unlock_shared(mut &this) -> void { libc::pthread_rwlock_unlock(this.place()); }
+
+    lock_exclusive(mut &this) -> boolean { return libc::pthread_rwlock_wrlock(this.place()) == 0; }
+
+    try_lock_exclusive(mut &this) -> boolean { return libc::pthread_rwlock_trywrlock(this.place()) == 0; }
+
+    unlock_exclusive(mut &this) -> void { libc::pthread_rwlock_unlock(this.place()); }
+
+    destroy(mut &this) -> void { libc::pthread_rwlock_destroy(this.place()); }
+}
+
+/// What `pthread_barrier_wait` gives one of the threads, and 0 the others.
+private const PTHREAD_BARRIER_SERIAL_THREAD: i32 = -1;
+
+/// A `pthread_barrier_t`.
+internal type struct SystemBarrier {
+    private words: [u64; 4];
+
+    private place(mut &this) -> mut u8* { return &this.words[0] as mut u8*; }
+}
+
+implement trait PlatformBarrier for struct SystemBarrier {
+    initialize(mut &this, count: u32) -> boolean { return libc::pthread_barrier_init(this.place(), null, count) == 0; }
+
+    wait(mut &this) -> boolean { return libc::pthread_barrier_wait(this.place()) == PTHREAD_BARRIER_SERIAL_THREAD; }
+
+    destroy(mut &this) -> void { libc::pthread_barrier_destroy(this.place()); }
+}
+
+/// A `pthread_once_t`.
+internal type struct SystemOnce {
+    private word: u32;
+}
+
+implement trait PlatformOnce for struct SystemOnce {
+    /// `PTHREAD_ONCE_INIT`.
+    initialize(mut &this) -> void { this.word = 0; }
+
+    call(mut &this, run: () -> void) -> void { libc::pthread_once(&this.word as mut u8*, run as void*); }
+}

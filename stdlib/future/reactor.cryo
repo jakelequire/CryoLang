@@ -65,34 +65,25 @@ import std::core::atomic::{ Atomic, MemoryOrder };
 import std::sync::mutex::{ Mutex, MutexGuard };
 import std::thread;
 import std::thread::{ JoinHandle as ThreadJoinHandle };
-import std::ffi::libc::{ EpollOp };
-import std::ffi::system_structure::{ SystemStructure };
-import std::sys::syscall;
 import std::core::mem;
 import std::future::waker::{ Context, Waker };
+import std::platform::readiness::{ INTEREST_READ, INTEREST_WRITE, Readiness, ReadyDescriptor };
 import std::time::clock::{ Instant };
 import std::time::duration::{ Duration };
 import std::core::intrinsics;
 
 
-/// Interest/readiness bits. One `register` call arms exactly one direction;
-/// a descriptor may have both armed at once (by two futures, or one future
-/// waiting on each half of a socket).
-internal const INTEREST_READ:  u32 = 1 << 0;
-internal const INTEREST_WRITE: u32 = 1 << 1;
-
 /// Registration hash buckets. A power of two: the bucket index is `fd & 63`,
 /// which is near-perfect for descriptors (small, densely allocated integers).
 private const REG_BUCKETS: i32 = 64;
 
-/// Readiness events drained from the OS per wait call.
-private const RT_MAX_EVENTS: i32 = 64;
+/// How many ready descriptors one wait takes.
+private const MOST_READY: u64 = 64;
 
 
 /// One descriptor's slot in the reactor's table: which directions are armed,
 /// and the waker to fire for each. Heap-allocated and owned by the reactor
-/// (never by a future — futures move, and a backend may hand the OS a pointer
-/// into this block that must stay put until the operation completes).
+/// (never by a future, which moves).
 ///
 /// A registration exists exactly while at least one direction is armed: it is
 /// created by the first `register` for a descriptor and freed when the last
@@ -105,8 +96,7 @@ private type struct Registration {
     private read_waker:    Waker;    // fired on readable; `Waker::noop()` when unarmed
     private write_waker:   Waker;    // fired on writable; `Waker::noop()` when unarmed
     private next:          mut Registration*;
-    private backend_added: boolean;  // the OS knows this descriptor (epoll set membership)
-    private os_state:      u8*;      // backend-owned per-registration block; null on Linux
+    private is_watched:    boolean;  // the system was asked to watch this descriptor
 }
 
 /// One armed timer: fire `waker` once the monotonic clock reaches `deadline`.
@@ -170,8 +160,7 @@ private type struct ReactorTable {
         reg.read_waker    = Waker::noop();
         reg.write_waker   = Waker::noop();
         reg.next          = null;
-        reg.backend_added = false;
-        reg.os_state      = null;
+        reg.is_watched    = false;
         const b: i32 = file_descriptor & (REG_BUCKETS - 1);
         reg.next = this.buckets[b];
         this.buckets[b] = reg;
@@ -201,9 +190,7 @@ private type struct ReactorTable {
 internal type struct Reactor {
 private:
     table:    Mutex<ReactorTable>;
-    poll_h:   i64;                 // epoll fd (Linux) / completion port (Windows)
-    kick_h:   i64;                 // eventfd (Linux) / unused (Windows)
-    aux_h:    i64;                 // unused (Linux) / AFD helper handle (Windows)
+    readiness: Readiness;          // what the system tells readiness with
     shutdown: Atomic<u8>;          // 1 once teardown has been signaled
     io_thread: Option<ThreadJoinHandle<()>>;   // the reactor thread, once started
 
@@ -220,14 +207,12 @@ internal:
             Result::Err(_)  => { panic("Reactor::start: allocation failed", intrinsics::location()); }
         }
         rt.table = Mutex::new(ReactorTable { buckets: [null; 64], timers: null, timer_seq: 0 });
-        rt.poll_h   = -1;
-        rt.kick_h   = -1;
-        rt.aux_h    = -1;
+        rt.readiness = match (Readiness::open()) {
+            Option::Some(opened) => { opened }
+            Option::None         => { panic("Reactor::start: I/O readiness backend unavailable", intrinsics::location()); }
+        };
         rt.shutdown = Atomic::<u8>::new(0);
         rt.io_thread = Option::None;
-        if (!rt_backend_open(rt)) {
-            panic("Reactor::start: I/O readiness backend unavailable", intrinsics::location());
-        }
         rt.io_thread = Option::Some(thread::spawn(move () -> () { rt.run_until_shutdown(); return (); }));
         return rt;
     }
@@ -247,7 +232,7 @@ internal:
     static stop(rt: mut Reactor*) -> void {
         if (rt == null) { return; }
         rt.shutdown.store(1, MemoryOrder::Release);
-        rt_kick(rt);
+        rt.readiness.wake();
         match (rt.io_thread.take()) {
             Option::Some(io) => { io.join().unwrap(); }
             Option::None     => {}
@@ -294,7 +279,7 @@ internal:
             alloc.deallocate(NonNull::new(t as mut u8*), Layout::of::<Timer>());
             // `tw` drops here, outside the lock.
         }
-        rt_backend_close(rt);
+        rt.readiness.close();
     }
 
     /// Release the reactor block. Must run only after every future that could
@@ -354,7 +339,7 @@ internal:
         // park its future forever. Take the waker straight back out and fire it
         // below: the future re-polls, its syscall reports the real error, and it
         // fails instead of hanging.
-        if (!rt_arm(&this, reg)) {
+        if (!this.arm(reg)) {
             if ((direction & INTEREST_READ) != 0) { failed = Waker::take(&reg.read_waker); }
             else                                     { failed = Waker::take(&reg.write_waker); }
             reg.interest = reg.interest & ~direction;
@@ -385,7 +370,7 @@ internal:
             else                                     { taken = Waker::take(&reg.write_waker); }
             reg.interest = reg.interest & ~direction;
             if (reg.interest == 0) { this.remove(table, reg); }
-            else                      { rt_arm(&this, reg); }
+            else                      { this.arm(reg); }
         }
         mem::drop(held);
         // `taken` drops here, outside the lock.
@@ -395,12 +380,9 @@ internal:
     /// fire the wakers of every descriptor that became ready. The reactor thread
     /// calls this in a loop.
     private poll_once(mut &this, timeout_ms: i32) -> void {
-        mut fds:   [i32; 64] = [0; 64];
-        mut ready: [u32; 64] = [0; 64];
-        const n: i32 = rt_wait(&this, &fds[0], &ready[0], RT_MAX_EVENTS, timeout_ms);
-        for (mut i: i32 = 0; i < n; i = i + 1) {
-            this.dispatch(fds[i], ready[i]);
-        }
+        mut ready: [ReadyDescriptor; MOST_READY] = [ReadyDescriptor { descriptor: -1, interest: 0 }; MOST_READY];
+        const count: i64 = this.readiness.wait(ready.as_mutable_slice(), timeout_ms);
+        for (mut i: i64 = 0; i < count; i++) { this.dispatch(ready[i].descriptor, ready[i].interest); }
     }
 
     /// One iteration of the reactor thread: wait for readiness, but no longer
@@ -448,7 +430,7 @@ internal:
         if (prev == null) { table.timers = t; is_head = true; }
         else              { prev.next   = t; }
         mem::drop(held);
-        if (is_head) { rt_kick(&this); }
+        if (is_head) { this.readiness.wake(); }
         return id;
     }
 
@@ -553,13 +535,21 @@ internal:
                 reg.interest = reg.interest & ~INTEREST_WRITE;
             }
             if (reg.interest == 0) { this.remove(table, reg); }
-            else                      { rt_arm(&this, reg); }
+            else                      { this.arm(reg); }
         }
         mem::drop(held);
         wr.wake();
         ww.wake();
         // Both wakers drop here, releasing the task references they held; the
         // wake above already handed the ready queue a fresh reference.
+    }
+
+    /// Have the system watch `reg`'s descriptor for what is armed, and answer
+    /// whether it does.
+    private arm(&this, reg: mut Registration*) -> boolean {
+        if (!this.readiness.watch(reg.fd, reg.interest, reg.is_watched)) { return false; }
+        reg.is_watched = true;
+        return true;
     }
 
     /// Unlink `reg` from `table`, tell the OS to stop watching it, and free
@@ -572,13 +562,13 @@ internal:
     /// its own first, so they are released after the lock, never under it.
     private remove(mut &this, table: mut ReactorTable*, reg: mut Registration*) -> void {
         table.unlink(reg);
-        rt_disarm(&this, reg);
+        if (reg.is_watched) { this.readiness.forget(reg.fd); }
         mut alloc: GlobalAllocator = GlobalAllocator::new();
         alloc.deallocate(NonNull::new(reg as mut u8*), Layout::of::<Registration>());
     }
 
     /// The reactor thread's body: wait for readiness or a deadline and fire
-    /// wakers until teardown. A kick (see `rt_kick`) breaks the wait so
+    /// wakers until teardown. A kick (`Readiness.wake`) breaks the wait so
     /// shutdown — and a newly armed earliest timer — is observed promptly.
     private run_until_shutdown(mut &this) -> void {
         while (this.shutdown.load(MemoryOrder::Acquire) == 0) {
@@ -634,427 +624,4 @@ internal:
 
 implement trait Drop for struct Parked {
     drop(mut &this) -> void { this.release(); }
-}
-
-// ---------------------------------------------------------------------------
-// Linux backend: epoll + eventfd.
-//
-// The interest set is level-triggered and one-shot (`EPOLLONESHOT`): the kernel
-// disarms a descriptor as it delivers, so a consumed interest can never be
-// delivered twice, and re-arming is an explicit `EPOLL_CTL_MOD`. The user-data
-// word carries the descriptor number rather than a pointer, so an event that
-// outlives its registration cannot be turned into a dangling dereference.
-// ---------------------------------------------------------------------------
-
-/// Write a `struct epoll_event` into `slot`. The struct is packed on x86_64 (a
-/// u32 mask followed by an 8-byte union at offset 4), and Cryo does not model
-/// packed layout, so the 12 bytes are written by hand. The union carries a
-/// descriptor number, so both of its halves are written as u32s — a u64 store
-/// at offset 4 would be misaligned.
-![target(unix)]
-private function epoll_event_pack(slot: u8*, events: u32, file_descriptor: u32) -> void {
-    *(slot as mut u32*)       = events;
-    *((slot + 4) as mut u32*) = file_descriptor;
-    *((slot + 8) as mut u32*) = 0;
-}
-
-![target(unix)]
-private function rt_backend_open(rt: mut Reactor*) -> boolean {
-    const ep: i32 = libc::epoll_create1(libc::EPOLL_CLOEXEC);
-    if (ep < 0) { return false; }
-    // Counting eventfd, non-blocking so draining a kick never stalls the
-    // reactor. Armed level-triggered WITHOUT one-shot: it stays armed for the
-    // reactor's life, so any kick at any time breaks the wait.
-    const ev: i32 = libc::eventfd(0, libc::EFD_CLOEXEC | libc::EFD_NONBLOCK);
-    if (ev < 0) {
-        libc::close(ep);
-        return false;
-    }
-    mut slot: [u8; 12] = [0; 12];
-    epoll_event_pack(&slot[0], libc::EPOLLIN, ev as u32);
-    if (libc::epoll_ctl(ep, libc::EpollOp::EPOLL_CTL_ADD, ev, &slot[0]) != 0) {
-        libc::close(ev);
-        libc::close(ep);
-        return false;
-    }
-    rt.poll_h = ep as i64;
-    rt.kick_h = ev as i64;
-    return true;
-}
-
-![target(unix)]
-private function rt_backend_close(rt: mut Reactor*) -> void {
-    if (rt.kick_h >= 0) { libc::close(rt.kick_h as i32); rt.kick_h = -1; }
-    if (rt.poll_h >= 0) { libc::close(rt.poll_h as i32); rt.poll_h = -1; }
-}
-
-/// Arm `reg`'s current interest set. Adds the descriptor on first use and
-/// modifies it thereafter; `EPOLLONESHOT` means every delivery must be followed
-/// by another arm before more events arrive.
-![target(unix)]
-private function rt_arm(rt: Reactor*, reg: mut Registration*) -> boolean {
-    mut events: u32 = libc::EPOLLONESHOT;
-    if ((reg.interest & INTEREST_READ) != 0) {
-        events = events | libc::EPOLLIN | libc::EPOLLRDHUP;
-    }
-    if ((reg.interest & INTEREST_WRITE) != 0) {
-        events = events | libc::EPOLLOUT;
-    }
-    mut slot: [u8; 12] = [0; 12];
-    epoll_event_pack(&slot[0], events, reg.fd as u32);
-    mut op: EpollOp = libc::EpollOp::EPOLL_CTL_MOD;
-    if (!reg.backend_added) { op = libc::EpollOp::EPOLL_CTL_ADD; }
-    if (libc::epoll_ctl(rt.poll_h as i32, op, reg.fd, &slot[0]) != 0) {
-        return false;
-    }
-    reg.backend_added = true;
-    return true;
-}
-
-![target(unix)]
-private function rt_disarm(rt: Reactor*, reg: mut Registration*) -> void {
-    if (!reg.backend_added) { return; }
-    // Pre-2.6.9 kernels reject a null event on DEL; pass a scratch one.
-    mut slot: [u8; 12] = [0; 12];
-    libc::epoll_ctl(rt.poll_h as i32, libc::EpollOp::EPOLL_CTL_DEL, reg.fd, &slot[0]);
-    reg.backend_added = false;
-}
-
-/// Break the reactor out of its wait (for shutdown, or so a fresh registration
-/// takes effect promptly). Writing to the eventfd makes it readable, which the
-/// wait reports and `rt_wait` drains.
-![target(unix)]
-private function rt_kick(rt: Reactor*) -> void {
-    if (rt.kick_h < 0) { return; }
-    mut one: u64 = 1;
-    libc::write(rt.kick_h as i32, &one as u8*, 8);
-}
-
-/// Wait for readiness and translate what the OS reports into (descriptor,
-/// readiness-bits) pairs. Returns how many pairs were written; kick events are
-/// consumed here and never reported. A timeout, an interrupted call, or an
-/// error all report zero — the caller simply waits again.
-![target(unix)]
-private function rt_wait(rt: Reactor*, out_fds: mut i32*, out_ready: mut u32*,
-                         maximum: i32, timeout_ms: i32) -> i32 {
-    mut buf: [u8; 768] = [0; 768];   // RT_MAX_EVENTS * sizeof(struct epoll_event)
-    mut cap: i32 = maximum;
-    if (cap > RT_MAX_EVENTS) { cap = RT_MAX_EVENTS; }
-    const n: i32 = libc::epoll_wait(rt.poll_h as i32, &buf[0], cap, timeout_ms);
-    if (n <= 0) { return 0; }
-    mut out: i32 = 0;
-    for (mut i: i32 = 0; i < n; i = i + 1) {
-        const p: u8* = &buf[0] + ((i as i64) * 12);
-        const events: u32 = *(p as u32*);
-        const fd: i32 = *((p + 4) as u32*) as i32;
-        if (fd == rt.kick_h as i32) {
-            mut sink: u64 = 0;
-            libc::read(rt.kick_h as i32, &sink as mut u8*, 8);
-            continue;
-        }
-        // A hangup or error wakes BOTH directions: the future retries its
-        // syscall and reports the real error rather than parking again.
-        mut ready: u32 = 0;
-        const rd: u32 = libc::EPOLLIN | libc::EPOLLRDHUP | libc::EPOLLHUP | libc::EPOLLERR;
-        const wr: u32 = libc::EPOLLOUT | libc::EPOLLHUP | libc::EPOLLERR;
-        if ((events & rd) != 0) { ready = ready | INTEREST_READ; }
-        if ((events & wr) != 0) { ready = ready | INTEREST_WRITE; }
-        out_fds[out]   = fd;
-        out_ready[out] = ready;
-        out = out + 1;
-    }
-    return out;
-}
-
-
-// ---------------------------------------------------------------------------
-// Windows backend: IOCP + AFD polling.
-//
-// Windows has no readiness API, so readiness is built out of completion
-// machinery the way `wepoll` and `mio` do it. A helper handle is opened on the
-// `\Device\Afd` driver that sits under every Winsock socket and is associated
-// with an I/O completion port. Arming a descriptor issues `IOCTL_AFD_POLL`
-// against that helper, naming the socket and the events of interest; when one
-// of them occurs the IOCTL completes and its packet arrives on the port. That
-// is a readiness notification in everything but spelling.
-//
-// AFD polls are inherently one-shot — exactly the contract the shared interface
-// requires — so re-arming is simply issuing another one. Each in-flight poll
-// owns an `AfdOp` block, because the OS writes into its buffers after the
-// arming call returns; the block therefore cannot live in the registration (or
-// in a future), which may be freed while the poll is still in flight. The block
-// is freed when its completion arrives, and closing the helper handle at
-// teardown cancels every outstanding poll so that all of them do arrive.
-//
-// Extra completions are harmless: a poll for an interest that has since been
-// consumed dispatches to a descriptor whose direction is no longer armed, and
-// the shared core ignores it. That is the same spurious-wake tolerance the
-// Linux path relies on, which is why arming never has to cancel a previous poll.
-// ---------------------------------------------------------------------------
-
-/// One in-flight AFD poll. `ovl` must be the first field: the completion packet
-/// hands back a pointer to it, which is cast straight back to this block.
-///
-/// An `OVERLAPPED`'s first 16 bytes ARE an `IO_STATUS_BLOCK` (`Internal` /
-/// `InternalHigh` overlay `Status` / `Information`), so one buffer serves as
-/// both, matching how the NT call wants them passed.
-///
-/// The buffers are `u64` arrays, not `u8` arrays, so the block is 8-byte
-/// aligned: the NT layer rejects a misaligned `IO_STATUS_BLOCK`, and a struct of
-/// byte arrays would only be byte-aligned when it comes off the heap.
-![target(windows)]
-private type struct AfdOp {
-    private ovl:  [u64; 4];   // OVERLAPPED (32 bytes), doubling as the IO_STATUS_BLOCK
-    private info: [u64; 4];   // AFD_POLL_INFO (32 bytes) carrying exactly one handle
-    private fd:   i32;      // descriptor this poll was armed for
-}
-
-/// The op's OVERLAPPED / IO_STATUS_BLOCK bytes.
-![target(windows)]
-private function afd_ovl(operation: mut AfdOp*) -> mut u8* { return &operation.ovl[0] as mut u8*; }
-
-/// The op's AFD_POLL_INFO bytes.
-![target(windows)]
-private function afd_info(operation: mut AfdOp*) -> mut u8* { return &operation.info[0] as mut u8*; }
-
-/// Write the UTF-16 device path `\Device\Afd\Cryo` into `output` and return its
-/// length in characters. Written out character by character because Cryo string
-/// literals are UTF-8 and the NT object manager takes UTF-16.
-![target(windows)]
-private function afd_device_path(output: mut u16*) -> u32 {
-    const ascii: string = "\\Device\\Afd\\Cryo";
-    mut i: u32 = 0;
-    while (ascii[i as u64] != 0u8) {
-        output[i as i64] = ascii[i as u64] as u16;
-        i = i + 1;
-    }
-    return i;
-}
-
-/// The base socket underneath `file_descriptor`. A layered service provider can wrap a
-/// socket, and AFD has to be pointed at the real handle beneath. Falls back to
-/// the socket itself when the query is unsupported, which is the common case for
-/// a plain Winsock socket.
-![target(windows)]
-private function afd_base_socket(file_descriptor: i32) -> u64 {
-    mut base:  u64 = 0;
-    mut bytes: u32 = 0;
-    if (syscall::WSAIoctl(file_descriptor as u64, syscall::SIO_BASE_HANDLE, null, 0,
-                          &base as mut u8*, 8, &bytes, null, null) == 0) {
-        return base;
-    }
-    return file_descriptor as u64;
-}
-
-![target(windows)]
-private function rt_backend_open(rt: mut Reactor*) -> boolean {
-    // INVALID_HANDLE_VALUE with no existing port creates a fresh port. It must
-    // be the full-width all-ones pointer: a narrower -1 widens to a merely
-    // invalid handle, which the call rejects instead of treating as "create".
-    const invalid: u8* = syscall::INVALID_HANDLE_VALUE as u8*;
-    const iocp: u8* = syscall::CreateIoCompletionPort(invalid, null, 0, 0);
-    if (iocp == null) { return false; }
-
-    mut path: [u16; 64] = [0; 64];
-    const chars: u32 = afd_device_path(&path[0]);
-
-    // UNICODE_STRING { u16 Length; u16 MaximumLength; u8* Buffer } — Length is
-    // in BYTES, not characters.
-    mut uni_buf: [u64; 2] = [0; 2];
-    const uni: mut u8* = &uni_buf[0] as mut u8*;
-    *(uni as mut u16*)         = (chars * 2) as u16;
-    *((uni + 2) as mut u16*)   = (chars * 2) as u16;
-    *((uni + 8) as mut u64*)   = &path[0] as u64;
-
-    // OBJECT_ATTRIBUTES { u32 Length; u8* RootDirectory; u8* ObjectName;
-    //                     u32 Attributes; u8* SecurityDescriptor;
-    //                     u8* SecurityQualityOfService }
-    mut oa_buf: [u64; 6] = [0; 6];
-    const oa: mut u8* = &oa_buf[0] as mut u8*;
-    *(oa as mut u32*)         = syscall::SIZEOF_OBJECT_ATTRIBUTES as u32;
-    *((oa + 16) as mut u64*)  = uni as u64;
-
-    mut iosb_buf: [u64; 2] = [0; 2];
-    const iosb: mut u8* = &iosb_buf[0] as mut u8*;
-    mut afd:  u8*    = null;
-    const st: u32 = syscall::NtCreateFile(&afd, syscall::SYNCHRONIZE, oa, iosb,
-                                          null, 0, syscall::FILE_SHARE_RW,
-                                          syscall::FILE_OPEN, 0, null, 0);
-    if (st != syscall::STATUS_SUCCESS || afd == null) {
-        syscall::CloseHandle(iocp);
-        return false;
-    }
-    // Route the helper's completions to our port. The key is unused: each poll
-    // is identified by its own overlapped pointer.
-    if (syscall::CreateIoCompletionPort(afd, iocp, 0, 0) == null) {
-        syscall::CloseHandle(afd);
-        syscall::CloseHandle(iocp);
-        return false;
-    }
-    rt.poll_h = iocp as i64;
-    rt.aux_h  = afd  as i64;
-    rt.kick_h = -1;             // the kick is a posted completion, not a handle
-    return true;
-}
-
-/// Close the helper first: that cancels every in-flight poll, and each one then
-/// arrives on the port as a cancelled completion, so draining afterwards frees
-/// all their blocks. Closing in the other order would strand them.
-![target(windows)]
-private function rt_backend_close(rt: mut Reactor*) -> void {
-    if (rt.aux_h >= 0) {
-        syscall::CloseHandle(rt.aux_h as u8*);
-        rt.aux_h = -1;
-    }
-    if (rt.poll_h >= 0) {
-        const iocp: u8* = rt.poll_h as u8*;
-        mut entries: SystemStructure<128> = SystemStructure::zeroed();   // 32 * SIZEOF_OVERLAPPED_ENTRY
-        loop {
-            mut removed: u32 = 0;
-            if (syscall::GetQueuedCompletionStatusEx(iocp, entries.as_mutable_pointer(), 32,
-                                                     &removed, 0, 0) == 0) {
-                break;
-            }
-            if (removed == 0) { break; }
-            for (mut i: u32 = 0; i < removed; i = i + 1) {
-                const e:   u8* = entries.as_pointer() + ((i as i64) * 32);
-                const ovl: mut u8* = *((e + 8) as u64*) as mut u8*;
-                if (ovl != null) { afd_op_free(ovl as mut AfdOp*); }
-            }
-        }
-        syscall::CloseHandle(iocp);
-        rt.poll_h = -1;
-    }
-}
-
-![target(windows)]
-private function afd_op_free(operation: mut AfdOp*) -> void {
-    mut alloc: GlobalAllocator = GlobalAllocator::new();
-    alloc.deallocate(NonNull::new(operation as mut u8*), Layout::of::<AfdOp>());
-}
-
-/// Arm `reg` by issuing one AFD poll for its current interest. Any poll already
-/// in flight is left alone: it is one-shot and, once this newer one is armed,
-/// its completion is at worst a spurious wake the shared core drops.
-![target(windows)]
-private function rt_arm(rt: Reactor*, reg: mut Registration*) -> boolean {
-    if (rt.aux_h < 0) { return false; }
-    // AFD reports the failure and shutdown events regardless, so ask for them
-    // explicitly and map them onto whichever direction is waiting: a future woken
-    // by a hangup retries its syscall and reports the real error.
-    mut events: u32 = syscall::AFD_POLL_ABORT | syscall::AFD_POLL_LOCAL_CLOSE
-                    | syscall::AFD_POLL_CONNECT_FAIL;
-    if ((reg.interest & INTEREST_READ) != 0) {
-        events = events | syscall::AFD_POLL_RECEIVE | syscall::AFD_POLL_RECEIVE_EXPEDITED
-                        | syscall::AFD_POLL_ACCEPT  | syscall::AFD_POLL_DISCONNECT;
-    }
-    if ((reg.interest & INTEREST_WRITE) != 0) {
-        events = events | syscall::AFD_POLL_SEND;
-    }
-
-    mut alloc: GlobalAllocator = GlobalAllocator::new();
-    mut op: mut AfdOp* = null;
-    match (alloc.allocate(Layout::of::<AfdOp>())) {
-        Result::Ok(raw) => { op = raw.cast::<AfdOp>().as_pointer(); }
-        Result::Err(_)  => { return false; }
-    }
-    mem::zero::<AfdOp>(op, 1);
-    op.fd = reg.fd;
-
-    // AFD_POLL_INFO { i64 Timeout; u32 NumberOfHandles; u32 Exclusive;
-    //                 { u8* Handle; u32 Events; i32 Status } Handles[1] }
-    // Timeout is INT64_MAX: the wait belongs to the completion port, not to AFD.
-    const info: mut u8* = afd_info(op);
-    *(info as mut i64*)         = i64::MAX;
-    *((info + 8) as mut u32*)   = 1;
-    *((info + 12) as mut u32*)  = 0;
-    *((info + 16) as mut u64*)  = afd_base_socket(reg.fd);
-    *((info + 24) as mut u32*)  = events;
-    *((info + 28) as mut i32*)  = 0;
-
-    // `ApcContext` is the op block, so the completion identifies this poll; the
-    // overlapped's first 16 bytes serve as the IO_STATUS_BLOCK.
-    const st: u32 = syscall::NtDeviceIoControlFile(rt.aux_h as u8*, null, null,
-                                                   op as u8*, afd_ovl(op),
-                                                   syscall::IOCTL_AFD_POLL,
-                                                   info, syscall::SIZEOF_AFD_POLL_INFO as u32,
-                                                   info, syscall::SIZEOF_AFD_POLL_INFO as u32);
-    // Pending is the normal case; immediate success still queues a completion,
-    // because the handle was not set to skip it. Anything else failed outright
-    // and will never complete, so the block is freed here.
-    if (st != syscall::STATUS_PENDING && st != syscall::STATUS_SUCCESS) {
-        afd_op_free(op);
-        return false;
-    }
-    reg.backend_added = true;
-    return true;
-}
-
-/// Nothing to undo: an in-flight AFD poll is one-shot and its completion is
-/// ignored once the registration is gone (the shared core dispatches by
-/// descriptor and drops events for anything not armed). Letting it complete
-/// naturally is what keeps its block's lifetime simple — a cancellation would
-/// have to be waited for anyway.
-![target(windows)]
-private function rt_disarm(rt: Reactor*, reg: mut Registration*) -> void {
-    reg.backend_added = false;
-}
-
-/// Wake the reactor by queueing a completion with no overlapped, which the wait
-/// loop recognizes and skips.
-![target(windows)]
-private function rt_kick(rt: Reactor*) -> void {
-    if (rt.poll_h < 0) { return; }
-    syscall::PostQueuedCompletionStatus(rt.poll_h as u8*, 0, syscall::IOCP_KICK_KEY, null);
-}
-
-![target(windows)]
-private function rt_wait(rt: Reactor*, out_fds: mut i32*, out_ready: mut u32*,
-                         maximum: i32, timeout_ms: i32) -> i32 {
-    if (rt.poll_h < 0) { return 0; }
-    mut entries: SystemStructure<256> = SystemStructure::zeroed();   // RT_MAX_EVENTS * SIZEOF_OVERLAPPED_ENTRY
-    mut cap: i32 = maximum;
-    if (cap > RT_MAX_EVENTS) { cap = RT_MAX_EVENTS; }
-    // A negative timeout means "wait indefinitely", which Win32 spells INFINITE.
-    mut ms: u32 = 0xFFFFFFFF;
-    if (timeout_ms >= 0) { ms = timeout_ms as u32; }
-    mut removed: u32 = 0;
-    if (syscall::GetQueuedCompletionStatusEx(rt.poll_h as u8*, entries.as_mutable_pointer(), cap as u32,
-                                             &removed, ms, 0) == 0) {
-        // Waiting again after anything but a timeout would fail again, for ever,
-        // and leave the program hanging with nothing said.
-        const error: u32 = syscall::GetLastError();
-        if (error != syscall::WAIT_TIMEOUT) { panic(f"the reactor cannot wait for the system: Windows error {error}".into_raw(), intrinsics::location()); }
-        return 0;
-    }
-    mut out: i32 = 0;
-    for (mut i: u32 = 0; i < removed; i = i + 1) {
-        const e:   u8* = entries.as_pointer() + ((i as i64) * 32);
-        const ovl: mut u8* = *((e + 8) as u64*) as mut u8*;
-        if (ovl == null) { continue; }        // the kick
-        mut op: mut AfdOp* = ovl as mut AfdOp*;
-        // NumberOfHandles is 0 when the poll was cancelled rather than satisfied
-        // (the socket closed, or teardown): report nothing for it.
-        const info: u8* = afd_info(op);
-        const nhandles: u32 = *((info + 8) as u32*);
-        if (nhandles != 0) {
-            const events: u32 = *((info + 24) as u32*);
-            const rd: u32 = syscall::AFD_POLL_RECEIVE | syscall::AFD_POLL_RECEIVE_EXPEDITED
-                          | syscall::AFD_POLL_ACCEPT  | syscall::AFD_POLL_DISCONNECT
-                          | syscall::AFD_POLL_ABORT   | syscall::AFD_POLL_LOCAL_CLOSE
-                          | syscall::AFD_POLL_CONNECT_FAIL;
-            const wr: u32 = syscall::AFD_POLL_SEND    | syscall::AFD_POLL_ABORT
-                          | syscall::AFD_POLL_LOCAL_CLOSE | syscall::AFD_POLL_CONNECT_FAIL;
-            mut ready: u32 = 0;
-            if ((events & rd) != 0) { ready = ready | INTEREST_READ; }
-            if ((events & wr) != 0) { ready = ready | INTEREST_WRITE; }
-            if (ready != 0 && out < cap) {
-                out_fds[out]   = op.fd;
-                out_ready[out] = ready;
-                out = out + 1;
-            }
-        }
-        afd_op_free(op);
-    }
-    return out;
 }

@@ -41,24 +41,19 @@ namespace std::net::socket::udp;
 
 import std::core::option;
 import std::core::result::{ Result };
-import std::core::slice;
 import std::core::drop::{ Drop };
 import std::core::mem;
 import std::core::pair::{ Pair };
 import std::collections::array::{ Array };
 import std::io::error::{ IoError, IoErrorKind };
-import std::io::file_descriptor;
-import std::ffi::libc;
-import std::ffi::system_structure::{ SystemStructure };
 import std::net::address::ip;
 import std::net::address::socket_address::{ SocketAddress };
-import std::net::address::socket_address_storage;
-import std::net::address::socket_address_storage::{ SOCKET_ADDRESS_WORDS };
-import std::net::sys;
 import std::future::poll::{ Poll };
 import std::future::waker::{ Context };
 import std::future::traits::{ Future };
-import std::future::reactor::{ INTEREST_READ, INTEREST_WRITE, Parked };
+import std::future::reactor::{ Parked };
+import std::platform::network::{ Network, SocketKind };
+import std::platform::readiness::{ INTEREST_READ, INTEREST_WRITE };
 
 /// An IPv4 datagram socket. `bind` or `unbound` opens one in non-blocking
 /// mode; datagrams move through `send_to`/`receive_from`, or `send`/`receive`
@@ -96,32 +91,17 @@ public type struct UdpSocket {
     /// kernel pick an ephemeral port, then read it back with
     /// `local_address`.
     public static bind(local: SocketAddress) -> Result<UdpSocket, IoError> {
-        // The datagram socket is AF_INET (`open_dgram`), so an IPv6 address
-        // cannot be used and `pack_sockaddr_in` would write a 28-byte
-        // `sockaddr_in6` into the v4 buffer below. Reject it up front with
-        // the documented `Unsupported` error (and before opening the socket,
-        // so an unsupported family never leaks a freshly-opened fd).
         reject_ipv6(&local)?;
-        // Buffer is 28 bytes (`sockaddr_in6`-sized) as defense in depth even
-        // though only the 16-byte v4 form is packed here.
-        mut sockaddr_buf: SystemStructure<SOCKET_ADDRESS_WORDS> = SystemStructure::zeroed();
-        const len: u32 = socket_address_storage::pack_sockaddr_in(sockaddr_buf.as_mutable_slice(), &local)?;
-
-        const sock: i32 = open_dgram()?;
-        if (sys::os_bind(sock, sockaddr_buf.as_pointer(), len) < 0) {
-            const err: IoError = sys::last_io_error();
-            sys::os_close_socket(sock);
-            return Result::Err(err);
-        }
-        return Result::Ok(UdpSocket { fd: sock });
+        const socket: UdpSocket = UdpSocket::unbound()?;
+        Network::bind(socket.fd, &local)?;
+        return Result::Ok(socket);
     }
 
     /// Open an unbound datagram socket. The kernel assigns a local
     /// address lazily on the first send / `connect`. Handy for a
     /// pure client that only ever talks to one peer.
     public static unbound() -> Result<UdpSocket, IoError> {
-        const sock: i32 = open_dgram()?;
-        return Result::Ok(UdpSocket { fd: sock });
+        return Result::Ok(UdpSocket { fd: Network::open(SocketKind::Datagram, false)? });
     }
 
     /// Wrap a raw file descriptor. The caller transfers ownership; `drop` will
@@ -145,33 +125,20 @@ public type struct UdpSocket {
     /// so it cannot block and stays a plain call.
     public connect(mut &this, remote: SocketAddress) -> Result<(), IoError> {
         reject_ipv6(&remote)?;
-        mut sockaddr_buf: SystemStructure<SOCKET_ADDRESS_WORDS> = SystemStructure::zeroed();
-        const len: u32 = socket_address_storage::pack_sockaddr_in(sockaddr_buf.as_mutable_slice(), &remote)?;
-        if (sys::os_connect(this.fd, sockaddr_buf.as_pointer(), len) < 0) {
-            return Result::Err(sys::last_io_error());
-        }
-        return Result::Ok(());
+        return Network::connect(this.fd, &remote);
     }
 
     /// The local address the socket is bound to. After `bind(.., 0)`
     /// this reports the kernel-assigned ephemeral port - the only way
     /// to learn it.
     public local_address(&this) -> Result<SocketAddress, IoError> {
-        mut sockaddr_buf: SystemStructure<SOCKET_ADDRESS_WORDS> = SystemStructure::zeroed();
-        mut addrlen: u32 = 28;
-        if (sys::os_getsockname(this.fd, sockaddr_buf.as_mutable_pointer(), &addrlen) < 0) {
-            return Result::Err(sys::last_io_error());
-        }
-        return Result::Ok(socket_address_storage::unpack_sockaddr_in(sockaddr_buf.as_slice()));
+        return Network::local_address(this.fd);
     }
 
     /// Allow sending to the broadcast address. Off by default; the
     /// kernel rejects broadcast sends without it (`EACCES`).
     public set_broadcast(mut &this, enabled: boolean) -> Result<(), IoError> {
-        if (sys::os_set_broadcast(this.fd, enabled) < 0) {
-            return Result::Err(sys::last_io_error());
-        }
-        return Result::Ok(());
+        return Network::set_broadcast(this.fd, enabled);
     }
 
     /// Put the socket in non-blocking mode, where a send or receive reports
@@ -179,10 +146,7 @@ public type struct UdpSocket {
     /// `unbound` already do this; it is exposed for a descriptor adopted
     /// through `from_file_descriptor`, which arrives in an unknown mode.
     public set_nonblocking(mut &this, enabled: boolean) -> Result<(), IoError> {
-        if (sys::os_set_nonblocking(this.fd, enabled) < 0) {
-            return Result::Err(sys::last_io_error());
-        }
-        return Result::Ok(());
+        return Network::set_nonblocking(this.fd, enabled);
     }
 
     /// Send `bytes` as one datagram to `destination`, suspending the task
@@ -251,7 +215,7 @@ implement trait Drop for struct UdpSocket {
     /// descriptor). Runs when the socket goes out of scope.
     drop(mut &this) -> void {
         if (this.fd >= 0) {
-            sys::os_close_socket(this.fd);
+            Network::close(this.fd);
             this.fd = -1;
         }
     }
@@ -374,28 +338,16 @@ implement trait Future for struct UdpSendTo {
         if (this.dest.ip.is_ipv6()) {
             return this.finish(Result::Err(IoError::new(IoErrorKind::Unsupported, 0)));
         }
-        mut sockaddr_buf: SystemStructure<SOCKET_ADDRESS_WORDS> = SystemStructure::zeroed();
-        mut addrlen: u32 = 0;
-        match (socket_address_storage::pack_sockaddr_in(sockaddr_buf.as_mutable_slice(), &this.dest)) {
-            Result::Ok(l)  => { addrlen = l; }
-            Result::Err(e) => { return this.finish(Result::Err(e)); }
-        }
         const fd: i32 = this.socket.raw_file_descriptor();
-        loop {
-            const n: i64 = sys::os_sendto(fd, this.buf.as_pointer(), this.buf.length(),
-                                          sockaddr_buf.as_mutable_pointer(), addrlen);
-            if (n >= 0) { return this.finish(Result::Ok(n)); }
-            const e: IoError = sys::last_io_error();
-            match (e.kind) {
-                IoErrorKind::Interrupted => { }   // retry immediately
-                IoErrorKind::WouldBlock  => {
-                    // Registering AFTER the failed attempt is what makes the
-                    // race safe: readiness that arrived in between is still
-                    // reported, because the reactor arms level-triggered.
-                    this.parked.wait_for(fd, INTEREST_WRITE, context);
-                    return Poll::Pending;
-                }
-                _ => { return this.finish(Result::Err(e)); }
+        match (Network::send_to(fd, this.buf.as_slice(), &this.dest)) {
+            Result::Ok(sent) => { return this.finish(Result::Ok(sent)); }
+            Result::Err(error) => {
+                if (error.kind != IoErrorKind::WouldBlock) { return this.finish(Result::Err(error)); }
+                // Registering AFTER the failed attempt is what makes the
+                // race safe: readiness that arrived in between is still
+                // reported, because the reactor arms level-triggered.
+                this.parked.wait_for(fd, INTEREST_WRITE, context);
+                return Poll::Pending;
             }
         }
     }
@@ -429,17 +381,15 @@ implement trait Future for struct UdpSend {
 
     poll(mut &this, context: Context*) -> Poll<UdpIo> {
         const fd: i32 = this.socket.raw_file_descriptor();
-        loop {
-            const n: i64 = sys::os_send(fd, this.buf.as_pointer(), this.buf.length());
-            if (n >= 0) { return this.finish(Result::Ok(n)); }
-            const e: IoError = sys::last_io_error();
-            match (e.kind) {
-                IoErrorKind::Interrupted => { }
-                IoErrorKind::WouldBlock  => {
-                    this.parked.wait_for(fd, INTEREST_WRITE, context);
-                    return Poll::Pending;
-                }
-                _ => { return this.finish(Result::Err(e)); }
+        match (Network::send(fd, this.buf.as_slice())) {
+            Result::Ok(sent) => { return this.finish(Result::Ok(sent)); }
+            Result::Err(error) => {
+                if (error.kind != IoErrorKind::WouldBlock) { return this.finish(Result::Err(error)); }
+                // Registering AFTER the failed attempt is what makes the
+                // race safe: readiness that arrived in between is still
+                // reported, because the reactor arms level-triggered.
+                this.parked.wait_for(fd, INTEREST_WRITE, context);
+                return Poll::Pending;
             }
         }
     }
@@ -484,26 +434,15 @@ implement trait Future for struct UdpReceiveFrom {
 
     poll(mut &this, context: Context*) -> Poll<UdpReceived> {
         const fd: i32 = this.socket.raw_file_descriptor();
-        // 28-byte (`sockaddr_in6`-sized) buffer with a matching capacity so the
-        // kernel can never write past it; an AF_INET socket fills only the
-        // 16-byte v4 form, which `unpack_sockaddr_in` reads back.
-        mut sockaddr_buf: SystemStructure<SOCKET_ADDRESS_WORDS> = SystemStructure::zeroed();
-        mut addrlen: u32 = 28;
-        loop {
-            const n: i64 = sys::os_receive_from(fd, this.buf.as_mutable_pointer(), this.buf.length(),
-                                            sockaddr_buf.as_mutable_pointer(), &addrlen);
-            if (n >= 0) {
-                const peer: SocketAddress = socket_address_storage::unpack_sockaddr_in(sockaddr_buf.as_slice());
-                return this.finish(n, Result::Ok((n, peer)));
-            }
-            const e: IoError = sys::last_io_error();
-            match (e.kind) {
-                IoErrorKind::Interrupted => { }
-                IoErrorKind::WouldBlock  => {
-                    this.parked.wait_for(fd, INTEREST_READ, context);
-                    return Poll::Pending;
-                }
-                _ => { return this.finish(0, Result::Err(e)); }
+        match (Network::receive_from(fd, this.buf.as_mutable_slice())) {
+            Result::Ok(found) => { return this.finish(found.0, Result::Ok(found)); }
+            Result::Err(error) => {
+                if (error.kind != IoErrorKind::WouldBlock) { return this.finish(0, Result::Err(error)); }
+                // Registering AFTER the failed attempt is what makes the
+                // race safe: readiness that arrived in between is still
+                // reported, because the reactor arms level-triggered.
+                this.parked.wait_for(fd, INTEREST_READ, context);
+                return Poll::Pending;
             }
         }
     }
@@ -538,17 +477,15 @@ implement trait Future for struct UdpReceive {
 
     poll(mut &this, context: Context*) -> Poll<UdpIo> {
         const fd: i32 = this.socket.raw_file_descriptor();
-        loop {
-            const n: i64 = sys::os_receive(fd, this.buf.as_mutable_pointer(), this.buf.length());
-            if (n >= 0) { return this.finish(n, Result::Ok(n)); }
-            const e: IoError = sys::last_io_error();
-            match (e.kind) {
-                IoErrorKind::Interrupted => { }
-                IoErrorKind::WouldBlock  => {
-                    this.parked.wait_for(fd, INTEREST_READ, context);
-                    return Poll::Pending;
-                }
-                _ => { return this.finish(0, Result::Err(e)); }
+        match (Network::receive(fd, this.buf.as_mutable_slice())) {
+            Result::Ok(count) => { return this.finish(count, Result::Ok(count)); }
+            Result::Err(error) => {
+                if (error.kind != IoErrorKind::WouldBlock) { return this.finish(0, Result::Err(error)); }
+                // Registering AFTER the failed attempt is what makes the
+                // race safe: readiness that arrived in between is still
+                // reported, because the reactor arms level-triggered.
+                this.parked.wait_for(fd, INTEREST_READ, context);
+                return Poll::Pending;
             }
         }
     }
@@ -556,30 +493,10 @@ implement trait Future for struct UdpReceive {
 
 
 /// Reject an IPv6 `SocketAddress` with the documented `Unsupported` error.
-/// The datagram socket is AF_INET, so an IPv6 address is unusable; this
-/// also prevents `pack_sockaddr_in` from writing a 28-byte `sockaddr_in6`
-/// into a caller's v4-sized stack buffer.
+/// The datagram socket is one for IPv4, so an IPv6 address is unusable.
 private function reject_ipv6(address: &SocketAddress) -> Result<(), IoError> {
     if (address.ip.is_ipv6()) {
         return Result::Err(IoError::new(IoErrorKind::Unsupported, 0));
     }
     return Result::Ok(());
-}
-
-/// Open a `SOCK_DGRAM` IPv4 socket with close-on-exec set atomically so
-/// a concurrent `fork`+`exec` does not leak it into the child, and in
-/// non-blocking mode - the only mode the futures above can drive, and the
-/// one thing that keeps a receive from stalling an executor worker inside
-/// the syscall.
-private function open_dgram() -> Result<i32, IoError> {
-    const sock: i32 = sys::os_socket_udp();
-    if (sock < 0) {
-        return Result::Err(sys::last_io_error());
-    }
-    if (sys::os_set_nonblocking(sock, true) < 0) {
-        const err: IoError = sys::last_io_error();
-        sys::os_close_socket(sock);
-        return Result::Err(err);
-    }
-    return Result::Ok(sock);
 }

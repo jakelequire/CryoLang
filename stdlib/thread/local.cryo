@@ -26,40 +26,8 @@ import std::core::layout::{ Layout };
 import std::alloc::allocator::{ give_back_block, GlobalAllocator, take_block };
 import std::alloc::box::{ Box };
 import std::collections::array::{ Array };
-import std::ffi::libc::{ pthread_key_create, pthread_key_delete, pthread_setspecific };
+import std::platform::threads::{ Threads };
 import std::sync::static_lock::{ StaticLock };
-import std::sys::syscall;
-
-
-// The system's key, whose function runs as a thread ends on what the thread
-// keeps under it: `key` is written, and false is answered where the system has
-// none left.
-
-![target(unix)]
-private function os_make_key(key: mut u32*, ends: (mut u8*) -> void) -> boolean { return pthread_key_create(key, ends as void*) == 0; }
-![target(windows)]
-private function os_make_key(key: mut u32*, ends: (mut u8*) -> void) -> boolean {
-    *key = syscall::FlsAlloc(ends as void*);
-    return *key != syscall::FLS_OUT_OF_INDEXES;
-}
-
-![target(unix)]
-private function os_keep(key: u32, kept: mut u8*) -> void { pthread_setspecific(key, kept); }
-![target(windows)]
-private function os_keep(key: u32, kept: mut u8*) -> void { syscall::FlsSetValue(key, kept); }
-
-![target(unix)]
-private function os_drop_key(key: u32) -> void { pthread_key_delete(key); }
-![target(windows)]
-private function os_drop_key(key: u32) -> void { syscall::FlsFree(key); }
-
-/// Whether it is the whole program that ends. Windows calls the function of a
-/// key then too, for the thread that ends it, where unix does not: what that
-/// thread keeps is left as a global's value is.
-![target(unix)]
-private function os_is_ending() -> boolean { return false; }
-![target(windows)]
-private function os_is_ending() -> boolean { return syscall::RtlDllShutdownInProgress() != 0; }
 
 
 /// A value a thread made: of the `ThreadLocal` with the number `owner`, 0 for
@@ -90,7 +58,8 @@ private type struct KeptValues {
 
     /// The system calls this on the values of a thread that ends.
     static thread_ends(kept: mut u8*) -> void {
-        if (os_is_ending()) { return; }
+        // What the thread that ends the program keeps is left as a global's value is.
+        if (Threads::program_ends()) { return; }
         const all: mut KeptValues* = kept as mut KeptValues*;
         for (mut round: i32 = 0; round < KeptValues::ROUNDS; round++) {
             mut released: boolean = false;
@@ -111,7 +80,7 @@ private type struct KeptValues {
         if (g_values != null) { return g_values; }
         const key: u32 = KeptValues::key();
         g_values = Box::new(KeptValues { values: Array::<Kept>::new() }).into_raw();
-        os_keep(key, g_values as mut u8*);
+        Threads::keep(key, g_values as mut u8*);
         return g_values;
     }
 
@@ -119,13 +88,15 @@ private type struct KeptValues {
     private static key() -> u32 {
         const known: u64 = KEY.load(MemoryOrder::Acquire);
         if (known != 0) { return (known - 1) as u32; }
-        mut made: u32 = 0;
-        if (!os_make_key(&made, KeptValues::thread_ends)) { panic("the system has no more room for the values of threads (`ThreadLocal`)", intrinsics::location()); }
+        const made: u32 = match (Threads::make_key(KeptValues::thread_ends)) {
+            Option::Some(key) => { key }
+            Option::None      => { panic("the system has no more room for the values of threads (`ThreadLocal`)", intrinsics::location()) }
+        };
         return match (KEY.compare_exchange(0, made as u64 + 1, MemoryOrder::AcqRel, MemoryOrder::Acquire)) {
             Result::Ok(_)      => { made }
             // Another thread was first.
             Result::Err(other) => {
-                os_drop_key(made);
+                Threads::drop_key(made);
                 (other - 1) as u32
             }
         };
@@ -143,7 +114,7 @@ private const KEY: Atomic<u64> = #Atomic::<u64>::new(0);
 private const MADE: Atomic<u64> = #Atomic::<u64>::new(0);
 
 // The places dropped `ThreadLocal`s gave back, and how many there are in all.
-private mut g_places_lock: StaticLock = #StaticLock::new();
+private mut g_places_lock: StaticLock;
 private mut g_free_places: Array<i64> = #Array::<i64>::new();
 private mut g_places:      i64        = 0;
 
