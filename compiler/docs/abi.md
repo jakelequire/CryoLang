@@ -3,14 +3,15 @@
 This document describes how Cryo lowers function signatures and call sites
 to LLVM IR, as actually implemented in the compiler.
 
-Conventions: **SysV x86-64, Win64 (Microsoft x64) and AAPCS64 (ARM64)**.
+Conventions: **SysV x86-64, Win64 (Microsoft x64), AAPCS64 (ARM64) and what
+Windows makes of it on ARM64**.
 `AbiKind::of` picks between them from the target, and `classify_param` /
 `classify_return` dispatch to the matching rules; nothing in the rest of codegen
 knows what platform it is generating for. Sections 1-5 describe the SysV path,
-the most elaborate of the three; section 2a says where Microsoft x64 differs and
-section 2b where ARM64 does. ARM64 Windows and macOS each change ARM's own
-convention, so `AbiKind::of` has none for them, and a build for one is refused
-(`E0647`).
+the most elaborate of them; section 2a says where Microsoft x64 differs, section
+2b where ARM64 does and section 2c what is different there on Windows. macOS
+changes ARM's own convention too, in its own way, so `AbiKind::of` has none for
+it on ARM64, and a build for it is refused (`E0647`).
 
 ## 1. Seam architecture
 
@@ -248,6 +249,28 @@ Reference: [x64 calling convention — Parameter Passing](https://learn.microsof
   of a temporary of its own size.
 - Variable arguments follow the same rules, in registers too.
 
+## 2c. Classification rules (ARM64 Windows)
+
+`AbiKind::WindowsAapcs64` goes through `classify_aapcs64` too. These are the
+differences:
+
+- **A variadic function has nothing in float registers**, neither the arguments
+  it names nor those past them. `classify_signature` is told (`is_variadic`), and
+  an aggregate of floats then goes as any other of its size. A float by itself is
+  given to LLVM as it is, and LLVM puts it in a general register. Results are as in
+  every other function.
+- **The boundary of the type counts.** A struct that declares `![align(16)]` for
+  itself is an `i128`, as one with such a member is. Floats never carry
+  `alignstack(16)`.
+- **The arguments past the named ones lie one after another**, the first 64 bytes
+  in the general registers and the rest on the stack, where the callee reads them
+  all as one piece of memory. So one of 9-16 bytes may be split between the last
+  register and the stack, and `BodyEmitter::spread_extra` gives LLVM its two words
+  as two arguments. Clang 20 to 22 does not: it skips the last register, and its
+  own callee then reads the wrong bytes.
+
+Reference: [Overview of ARM64 ABI conventions](https://learn.microsoft.com/en-us/cpp/build/arm64-windows-abi-conventions).
+
 ## 3. Eightbyte slot classification
 
 For each <= 8 byte half of an aggregate ("eightbyte bucket"),
@@ -366,7 +389,7 @@ sret slot; ret void`).
 | Target | Alloca type | What it holds |
 |---|---|---|
 | SysV x86-64 | `[24 x i8]` | `__va_list_tag[1]` — gp_offset, fp_offset, overflow_arg_area*, reg_save_area* |
-| Win64 | `i8*` | a single `char*` pointing at the next variadic argument |
+| Win64, ARM64 Windows | `i8*` | a single `char*` pointing at the next variadic argument |
 | ARM64 | `[4 x i64]` | `__stack`, `__gr_top`, `__vr_top`, and the two `i32` offsets `__gr_offs` and `__vr_offs` |
 
 The sizes are exactly what `@llvm.va_start.p0` expects to initialize, so the
@@ -378,7 +401,7 @@ wrong:
 
 - **SysV**: `va_list` is `__va_list_tag[1]`, which decays to `__va_list_tag*`.
   Forwarding the alloca pointer directly is correct.
-- **Win64**: `va_list` is `char*`. The alloca *holds* that pointer, so it must be
+- **Win64, ARM64 Windows**: `va_list` is `char*`. The alloca *holds* that pointer, so it must be
   **loaded** before forwarding. Passing the alloca address would hand the callee
   a `char**` and crash on the first variadic read.
 - **ARM64**: `va_list` is a struct of 32 bytes, so it travels as any larger than

@@ -353,7 +353,7 @@ Tests and gates
                          the tool, CryoLSP, CryoGate, CryoSmith and a program
                          whose macros run code for the other OS's triple,
                          and the runtime, the stdlib and that program for
-                         ARM64 Linux, objects only
+                         Linux and Windows on ARM64, objects only
                          (ARGS=--triple=...).
   make systems-check     the stdlib for the made-up system of
                          tests/fixtures/pebble, and for it without each part

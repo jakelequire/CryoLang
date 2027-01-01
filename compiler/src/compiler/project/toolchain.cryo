@@ -72,6 +72,12 @@ type struct ExecutablePath {
         return program == "gcc" || program.ends_with("-gcc");
     }
 
+    /// Whether the command line `command` starts a clang driver (`clang-20`,
+    /// `aarch64-w64-mingw32-clang`).
+    static starts_clang(command_text: string) -> boolean {
+        return Path::from(ExecutablePath::program_word(command_text)).stem().unwrap_or(Str::new("")).contains("clang");
+    }
+
     /// The first word of the command line `command`: the program it starts.
     static program_word(command_text: string) -> string {
         const command: string = command_text;
@@ -151,16 +157,24 @@ type struct CompilerDriver {
         return default_driver;
     }
 
-    /// The default driver for x86_64 windows-gnu when that is not the host.
-    /// A POSIX-hosted compiler drives clang at the mingw target.
+    /// The default driver for windows-gnu on `processor` when that is not the
+    /// host.  A POSIX-hosted compiler drives clang at the mingw target for
+    /// x86-64, whose libraries its system has; those for ARM64 come with
+    /// llvm-mingw, whose driver has one name on every system.
     ![target(unix)]
-    static windows_gnu_default() -> string {
-        return "clang-20 --target=x86_64-w64-mingw32";
+    static windows_gnu_default(processor: Processor) -> string {
+        return match (processor) {
+            Processor::X86_64  => { "clang-20 --target=x86_64-w64-mingw32" }
+            Processor::Aarch64 => { "aarch64-w64-mingw32-clang" }
+        };
     }
 
     ![target(windows)]
-    static windows_gnu_default() -> string {
-        return "x86_64-w64-mingw32-gcc";
+    static windows_gnu_default(processor: Processor) -> string {
+        return match (processor) {
+            Processor::X86_64  => { "x86_64-w64-mingw32-gcc" }
+            Processor::Aarch64 => { "aarch64-w64-mingw32-clang" }
+        };
     }
 
     /// The default driver for Linux with glibc on `processor` when that is not
@@ -188,7 +202,7 @@ type struct CompilerDriver {
     ![target(windows)]
     static musl_default() -> string { return "clang --target=x86_64-linux-musl"; }
 
-    /// The default driver for `target`: the host's C compiler for the host's own, the mingw-w64 driver for x86_64
+    /// The default driver for `target`: the host's C compiler for the host's own, the mingw-w64 driver for
     /// windows-gnu in any spelling, one that compiles for Linux where the
     /// program has musl, GCC's for another processor's Linux, and "" for a target
     /// no driver here compiles for.
@@ -197,7 +211,8 @@ type struct CompilerDriver {
         if (system == HostTriple::of_this_machine().system_name()) { return "cc"; }
         return match (system.as_str()) {
             _ if (target.has_musl()) => { CompilerDriver::musl_default() }
-            "x86_64-windows"         => { CompilerDriver::windows_gnu_default() }
+            "x86_64-windows"         => { CompilerDriver::windows_gnu_default(Processor::X86_64) }
+            "aarch64-windows"        => { CompilerDriver::windows_gnu_default(Processor::Aarch64) }
             "x86_64-linux"           => { CompilerDriver::linux_default(Processor::X86_64) }
             "aarch64-linux"          => { CompilerDriver::linux_default(Processor::Aarch64) }
             _                        => { "" }
@@ -341,15 +356,30 @@ type struct Archiver {
     /// The archiver's command.  `CRYO_AR` overrides everything, as `CRYO_CC`
     /// does a driver: a Windows-hosted compiler under wine points it at an
     /// `llvm-ar.exe` it can launch, since the host's ELF `ar` cannot run
-    /// there.  With no override the first of `ar`, `llvm-ar`, `llvm-ar-20`
-    /// found on `PATH` is used; nothing is launched to find it.
-    static pick() -> string {
+    /// there.  With no override the first of `candidates` found on `PATH` is
+    /// used; nothing is launched to find it.
+    static pick(target: &Target) -> string {
         const named: string = CompilerDriver::named_by_environment("CRYO_AR");
         if (named.length() > 0) { return named; }
-        if (ExecutablePath::find("ar").length() > 0)         { return "ar"; }
-        if (ExecutablePath::find("llvm-ar").length() > 0)    { return "llvm-ar"; }
-        if (ExecutablePath::find("llvm-ar-20").length() > 0) { return "llvm-ar-20"; }
-        return "ar";
+        const candidates: [string] = Archiver::candidates(target);
+        for (candidate in candidates.iterate_references()) {
+            if (ExecutablePath::find(*candidate).length() > 0) { return *candidate; }
+        }
+        return candidates[0];
+    }
+
+    /// The archivers a library for `target` may be made with, the best first.  An
+    /// `ar` of GNU that knows nothing of Windows on ARM64 leaves the names out of
+    /// a library for it, without a word, and the linker then finds none of them.
+    static candidates(target: &Target) -> [string] {
+        if (target.is_windows() && target.processor == Option::Some(Processor::Aarch64)) { return ["aarch64-w64-mingw32-ar", "llvm-ar", "llvm-ar-20"]; }
+        return ["ar", "llvm-ar", "llvm-ar-20"];
+    }
+
+    /// What is missing where none of them is on `PATH`.
+    static none_found(target: &Target) -> String {
+        const candidates: [string] = Archiver::candidates(target);
+        return f"none of `{candidates[0]}`, `{candidates[1]}` and `{candidates[2]}` is on PATH";
     }
 }
 

@@ -10313,7 +10313,7 @@ stdlib_root   = ""                  # project-pinned stdlib root (see section 23
 
 An executable starts at the `main` its `entry_point` file declares (`function main() -> i32`, or [`async`](#188-async-function-main)). A build that links one from an entry file declaring no `main` is refused (`E0366`). A library has no entry point, a build writing a single object (`-o x.o`) or stopping at its objects (`cryo build --no-link`) links nothing, so whoever links them names the entry, and `cryo test` supplies its own `main`. A build whose linker or archiver fails is refused with `E0706`, naming the command it ran and the file of objects it gave it, with the tool's own output as a note: a symbol declared in an `extern` block and defined in nothing the build links is reported there, by the linker. `llvm-config` answering no link flags for a static build is `E0706` too. A build that finds no C driver, or no archiver, is refused with `E0705`, and one whose LLD or musl is missing with [`E0707`](#233-link). A file the build writes and cannot (a response file, IR text, the library manifest, a copy of the executable) is refused with `E0802`, naming the path.
 
-`target_triple` (e.g. `"x86_64-pc-windows-gnu"`) cross-compiles: it is threaded into LLVM and selects the target ABI and toolchain. For `x86_64-pc-windows-gnu` the build drives a full mingw-w64 link to a `.exe`: from a Linux host with `clang-20 --target=x86_64-w64-mingw32` over the mingw-w64 sysroot, and the environment variable `CRYO_CC` names another driver.  The driver is found by searching `PATH`, not by starting it; what it answers about its toolchain (whether it unwinds through libgcc, and whether the linker it runs by itself is GNU ld) is kept in the stdlib's `.bin/<triple>/toolchain/` and asked again only for a driver that resolves to another program, or to the same program with another size or modification time.  On Linux, `aarch64-unknown-linux-gnu` is linked with `aarch64-linux-gnu-gcc` ([section 23.9](#239-target-files)). For `x86_64-unknown-linux-musl` Cryo links alone, on Linux and on Windows ([section 23.9](#239-target-files)). For other triples without a known toolchain (windows-msvc, ...) the host link step is skipped and the object files are left for a manual link. Code is made for x86-64 and ARM64: a triple for another architecture (riscv64, ...) is refused with `E0647`, which gives LLVM's reason, and so are ARM64 Windows and macOS, whose calling conventions the compiler does not know, and an object file LLVM cannot write. The standard library beyond `std::core` is for Linux, on x86-64 and ARM64, and for x86-64 Windows. A program for no system at all, a UEFI program and every other choice about the code and the link is said in a target file ([section 23.9](#239-target-files)). The CLI `--target=TARGET` overrides it.
+`target_triple` (e.g. `"x86_64-pc-windows-gnu"`) cross-compiles: it is threaded into LLVM and selects the target ABI and toolchain. For `x86_64-pc-windows-gnu` the build drives a full mingw-w64 link to a `.exe`: from a Linux host with `clang-20 --target=x86_64-w64-mingw32` over the mingw-w64 sysroot, and the environment variable `CRYO_CC` names another driver.  The driver is found by searching `PATH`, not by starting it; what it answers about its toolchain (whether it unwinds through libgcc, and whether the linker it runs by itself is GNU ld) is kept in the stdlib's `.bin/<triple>/toolchain/` and asked again only for a driver that resolves to another program, or to the same program with another size or modification time.  On Linux, `aarch64-unknown-linux-gnu` is linked with `aarch64-linux-gnu-gcc`, and `aarch64-pc-windows-gnu` is linked with `aarch64-w64-mingw32-clang` on Linux and on Windows ([section 23.9](#239-target-files)). For `x86_64-unknown-linux-musl` Cryo links alone, on Linux and on Windows ([section 23.9](#239-target-files)). For other triples without a known toolchain (windows-msvc, ...) the host link step is skipped and the object files are left for a manual link. Code is made for x86-64 and ARM64: a triple for another architecture (riscv64, ...) is refused with `E0647`, which gives LLVM's reason, and so is ARM64 macOS, whose calling convention the compiler does not know, and an object file LLVM cannot write. The standard library beyond `std::core` is for Linux and Windows, on x86-64 and ARM64. A program for no system at all, a UEFI program and every other choice about the code and the link is said in a target file ([section 23.9](#239-target-files)). The CLI `--target=TARGET` overrides it.
 
 With no `target_triple` and no `--target`, a build targets the host. On Windows the host's ABI follows the C driver the link will run: `x86_64-pc-windows-gnu` when `CRYO_CC` names a gcc (the program it starts, without its directory and `.exe`, is `gcc` or ends in `-gcc`), whether or not that gcc is on `PATH`; otherwise `x86_64-pc-windows-gnu` when `x86_64-w64-mingw32-gcc` is on `PATH`; otherwise `x86_64-pc-windows-msvc` when `lld-link` or `link` is on `PATH`, whose objects are left for a manual link; otherwise `x86_64-pc-windows-gnu`. `cryo version --triple` prints the answer.
 
@@ -10631,7 +10631,7 @@ static = ["native/linux/libzstd.a"]
 static = ["native/linux-aarch64/libzstd.a"]
 ```
 
-The names are `x86_64-linux`, `x86_64-linux-musl`, `x86_64-windows`, `aarch64-linux` and `aarch64-linux-musl`; a build warns of a `[link.…]` section with any other name, which is read for no target. A program for Linux with musl reads the section with `-musl` and not the other, since C code compiled for glibc does not fit musl. A `--release-static` build reads the section of its target too.
+The names are `x86_64-linux`, `x86_64-linux-musl`, `x86_64-windows`, `aarch64-linux`, `aarch64-linux-musl` and `aarch64-windows`; a build warns of a `[link.…]` section with any other name, which is read for no target. A program for Linux with musl reads the section with `-musl` and not the other, since C code compiled for glibc does not fit musl. A `--release-static` build reads the section of its target too.
 
 The link line names every section's `search` directories, then every section's `static` archives, then every section's `system` libraries. A linker reads each archive and library once, in order, keeping only what an earlier input needs, so a library an archive calls into is found after the archive that needs it. Every section's lists, and the bytes of every `static` archive, are inputs of the build: a build after one of them changes links the program again, though no source changed.
 
@@ -10849,6 +10849,7 @@ The registry reads the cryoconfig as TOML, so a library's has every text value i
 | `x86_64-unknown-linux-gnu` | tested  | Linux                                                                            |
 | `x86_64-unknown-linux-musl` | tested | Linux, with the C library in the program                                         |
 | `aarch64-unknown-linux-gnu` | builds | Linux on ARM64                                                                   |
+| `aarch64-pc-windows-gnu`   | builds  | Windows on ARM64                                                                 |
 | `x86_64-unknown-none-elf`  | builds  | no system at all: a kernel, or anything else that runs first on the machine      |
 | `aarch64-unknown-none-elf` | builds  | the same on ARM64                                                                |
 
@@ -10917,6 +10918,18 @@ The last line runs it on a machine with another processor, in an emulator. What 
 - A thread's stack is 128 KiB or more, where on x86-64 it is 16 KiB or more.
 - The processor lets other threads see two writes in another order than they were made, where x86-64 does not. A program that gave an atomic operation too weak a `MemoryOrder` may work on x86-64 and fail here, and an emulator on x86-64 does not show it.
 - A whole number divided by zero still panics, and so does one whose result does not fit: the check is Cryo's own.
+
+**ARM64 Windows.** A program for `aarch64-pc-windows-gnu` has the whole standard library. On Linux and on Windows it is linked by `aarch64-w64-mingw32-clang`, unless `CRYO_CC` names another. That compiler comes with [llvm-mingw](https://github.com/mstorsjo/llvm-mingw): unpack its release for your machine and put its `bin` on `PATH`. Cryo itself does not run on ARM64 Windows yet.
+
+```sh
+cryo build --target=aarch64-pc-windows-gnu
+```
+
+The program needs nothing but what Windows 10 and later have. What differs from x86-64:
+
+- Two writes may be seen by other threads in another order, as on ARM64 Linux above.
+- `std::net::tls` needs OpenSSL built for ARM64, which MSYS2 has as `mingw-w64-clang-aarch64-openssl`. Name its directory in `[link] search`.
+- A C function with variable arguments takes none of them in a float register. Cryo passes them so; assembly that calls one must do it too.
 
 **No system.** A program for `x86_64-unknown-none-elf` or `aarch64-unknown-none-elf`, or for a target based on one, is always built with `no_std`, without the C runtime and with `panic = "abort"`; the cryoconfig need not say so. On x86-64 its code keeps no red zone, since an interrupt may be taken on the stack in use, and uses no vector or floating-point register, since a kernel does not save them. `f32` and `f64` therefore need a target file that switches the registers on: `features = "-soft-float,+x87,+mmx,+sse,+sse2"`.
 
@@ -11089,7 +11102,7 @@ Accepted by `build` / `run` / `test` / `check` as noted; run `cryo help flags` o
 | `--no-std`            | Build with `std::core` alone of the standard library, as `[compiler] no_std = true`.                                                    |
 | `--no-core`           | Build without any of the standard library, as `[compiler] no_core = true`.                                                              |
 | `--no-runtime`        | Freestanding build, as `[compiler] no_runtime = true`: no crt0 or libc, and the runtime's freestanding configuration is linked.         |
-| `--target=TARGET`     | Build for another target: an LLVM triple, or the path of a target file (23.9). `x86_64-pc-windows-gnu` links to a `.exe` via mingw-w64; the others emit object files only, or link as a target file says; a target that no code can be made for is `E0647`. |
+| `--target=TARGET`     | Build for another target: an LLVM triple, or the path of a target file (23.9). `x86_64-pc-windows-gnu` and `aarch64-pc-windows-gnu` link to a `.exe` via mingw-w64; the others emit object files only, or link as a target file says; a target that no code can be made for is `E0647`. |
 | `--opt-level=N`       | Optimization level `0`..`3`; overrides the profile and `[compiler] optimize`.                                                           |
 | `-g`, `--debug-info`  | Emit DWARF debug info.                                                                                                                  |
 | `--release`           | Build with the `release` profile (O2, no debug info, no overflow checks).                                                               |
@@ -11776,7 +11789,8 @@ cannot pull the standard library in, and a freestanding program links without it
 Cryo targets x86-64 Linux (ELF, linked against glibc by `cc`, or with musl
 in it, or statically for a freestanding program), x86-64 Windows (`x86_64-pc-windows-gnu`, linked by the
 mingw-w64 toolchain), ARM64 Linux (linked by `cc` there and by
-`aarch64-linux-gnu-gcc` on x86-64 Linux), and
+`aarch64-linux-gnu-gcc` on x86-64 Linux), ARM64 Windows (linked by
+`aarch64-w64-mingw32-clang`), and
 x86-64 and ARM64 with no system at all
 ([section 23.9](#239-target-files)). Where the runtime's behaviour differs:
 

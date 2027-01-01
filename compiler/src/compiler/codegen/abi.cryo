@@ -74,7 +74,7 @@ type enum AbiAttr {
 /// `kind` drives both the va_list shape/forwarding form AND the aggregate
 /// rules: `classify_param` / `classify_return` dispatch to the Win64
 /// by-value-struct path (`classify_win64_param` / `classify_win64_return`)
-/// and to ARM64's (`classify_aapcs64`), and otherwise apply the SysV
+/// and to ARM64's (`classify_aapcs64`, Windows' too), and otherwise apply the SysV
 /// eightbyte / sret / byval / DirectPair rules.
 type enum AbiKind {
     /// System V AMD64 (x86-64).  Linux, macOS, BSDs.  Eightbyte
@@ -92,6 +92,11 @@ type enum AbiKind {
     /// registers, and larger ones as the address of a copy the caller makes.
     /// va_list is a 32-byte struct, and so passes as the address of a copy.
     Aapcs64;
+    /// ARM's convention as Windows changes it.  A function that takes any
+    /// number of arguments gets none of them in a float register, so
+    /// aggregates of floats are passed to it as every other is; and the
+    /// boundary a struct declares for itself counts.  va_list is `char*`.
+    WindowsAapcs64;
 }
 
 implement enum AbiKind {
@@ -102,7 +107,8 @@ implement enum AbiKind {
             Option::Some(Processor::X86_64)  => { Option::Some(if (target.is_windows()) { AbiKind::Win64 } else { AbiKind::SysVAmd64 }) }
             Option::Some(Processor::Aarch64) => {
                 match (target.system) {
-                    System::Windows | System::Macos            => { Option::None }
+                    System::Macos   => { Option::None }
+                    System::Windows => { Option::Some(AbiKind::WindowsAapcs64) }
                     System::Linux | System::None | System::Custom | System::Other => { Option::Some(AbiKind::Aapcs64) }
                 }
             }
@@ -246,11 +252,11 @@ type struct AbiClassifier {
         this.type_mapper = type_mapper;
     }
 
-    /// True if the active ABI is Microsoft x64 (Windows).
-    is_win64(&this) -> boolean {
+    /// Whether programs for Windows call by this convention.
+    is_windows(&this) -> boolean {
         return match (this.kind) {
-            AbiKind::Win64 => { true }
-            _              => { false }
+            AbiKind::Win64 | AbiKind::WindowsAapcs64 => { true }
+            AbiKind::SysVAmd64 | AbiKind::Aapcs64    => { false }
         };
     }
 
@@ -263,8 +269,8 @@ type struct AbiClassifier {
     ///   SysV-amd64: `[24 x i8]` - storage for `__va_list_tag[1]`
     ///               (gp_offset + fp_offset + overflow_arg_area* +
     ///                reg_save_area*).
-    ///   Win64:      `i8*`       - storage for a single `char*`
-    ///                              (Win64 va_list is just a pointer to
+    ///   Windows:    `i8*`       - storage for a single `char*`
+    ///                              (its va_list is just a pointer to
     ///                              the next variadic arg).
     ///   ARM64:      `[4 x i64]` - the next stack argument, the ends of the
     ///               saved general and float registers, and how far before
@@ -276,9 +282,9 @@ type struct AbiClassifier {
     /// exact target va_list type.
     va_list_alloca_type(&this) -> LType {
         return match (this.kind) {
-            AbiKind::SysVAmd64 => { LType::array_of(LType::i8(), 24) }
-            AbiKind::Win64     => { LType::pointer_to(LType::i8()) }
-            AbiKind::Aapcs64   => { LType::array_of(LType::i64(), 4) }
+            AbiKind::SysVAmd64                       => { LType::array_of(LType::i8(), 24) }
+            AbiKind::Win64 | AbiKind::WindowsAapcs64 => { LType::pointer_to(LType::i8()) }
+            AbiKind::Aapcs64                         => { LType::array_of(LType::i64(), 4) }
         };
     }
 
@@ -290,7 +296,7 @@ type struct AbiClassifier {
     ///   SysV-amd64: `va_list` is `__va_list_tag[1]`, which decays to
     ///               `__va_list_tag*`.  Passing the alloca pointer
     ///               directly is the correct forwarding form.
-    ///   Win64:      `va_list` is `char*`.  The alloca holds a single
+    ///   Windows:    `va_list` is `char*`.  The alloca holds a single
     ///               `char*` value (written by `@llvm.va_start.p0`); we
     ///               must LOAD that pointer out before forwarding.
     ///               Passing the alloca address itself would give the
@@ -301,7 +307,7 @@ type struct AbiClassifier {
     forward_va_list(&this, builder: LBuilder*, flow: mut IRFlowEmitter*, caller: LValue, va_alloca: LValue) -> LValue {
         return match (this.kind) {
             AbiKind::SysVAmd64 => { va_alloca }
-            AbiKind::Win64     => {
+            AbiKind::Win64 | AbiKind::WindowsAapcs64 => {
                 builder.build_load(
                     LType::pointer_to(LType::i8()), va_alloca, "va_fwd")
             }
@@ -328,7 +334,7 @@ type struct AbiClassifier {
 
         mut param_plans: [ParamPlan] = [];
         for (mut i: i64 = 0; i < params.length(); i++) {
-            param_plans.push(this.classify_param(params[i]));
+            param_plans.push(this.classify_param(params[i], is_variadic));
         }
 
         const sret: boolean = return_plan.cls == ArgClass::Indirect;
@@ -379,7 +385,10 @@ type struct AbiClassifier {
     ///
     /// Tuple, Optional, and ADT enum (Result) follow the same SysV rules
     /// as Struct.
-    classify_param(mut &this, t: TypeRef) -> ParamPlan {
+    ///
+    /// `is_variadic` says whether the function takes any number of arguments,
+    /// which on ARM64 Windows changes how each of them is passed.
+    classify_param(mut &this, t: TypeRef, is_variadic: boolean) -> ParamPlan {
         const tm: mut TypeMapper* = this.type_mapper;
         if (!t.is_valid()) {
             return ParamPlan {
@@ -432,9 +441,10 @@ type struct AbiClassifier {
         if (AbiClassifier::is_aggregate(concrete)) {
             const sz: u64 = concrete.size_bytes();
             match (this.kind) {
-                AbiKind::Win64     => { return this.classify_win64_param(t, sz); }
-                AbiKind::Aapcs64   => { return this.classify_aapcs64(t, concrete, AbiAttr::None); }
-                AbiKind::SysVAmd64 => { }
+                AbiKind::Win64          => { return this.classify_win64_param(t, sz); }
+                AbiKind::Aapcs64        => { return this.classify_aapcs64(t, concrete, AbiAttr::None, true); }
+                AbiKind::WindowsAapcs64 => { return this.classify_aapcs64(t, concrete, AbiAttr::None, !is_variadic); }
+                AbiKind::SysVAmd64      => { }
             }
             if (sz > 16) {
                 // Large aggregate -> byval.
@@ -604,17 +614,19 @@ type struct AbiClassifier {
     /// marks: a result is written where the caller says (in `x8`, which
     /// `sret` names), and an argument is the address of a copy the caller
     /// makes.  That address is an ordinary argument: `byval` would put the
-    /// copy itself among the arguments on the stack.
-    private classify_aapcs64(mut &this, t: TypeRef, held: Type*, in_memory: AbiAttr) -> ParamPlan {
+    /// copy itself among the arguments on the stack.  `has_floats` says whether
+    /// float registers may hold it.
+    private classify_aapcs64(mut &this, t: TypeRef, held: Type*, in_memory: AbiAttr, has_floats: boolean) -> ParamPlan {
         const whole: LType = this.type_mapper.map_type(t);
         if (held.size_bytes() == 0) {
             return ParamPlan { cryo_type: t, cls: ArgClass::Direct, llvm_slots: [whole], attr: AbiAttr::None, pointee_ty: LType::null() };
         }
-        return match (this.aapcs64_registers(held)) {
+        return match (this.aapcs64_registers(held, has_floats)) {
             Option::Some(registers) => {
-                // Floats start on a boundary of 8 unless they are told otherwise;
-                // what goes in general registers has its boundary in its type.
-                const is_apart: boolean = registers.kind() == LTypeKind::Array && held.size_bytes() > 8 && this.alignment_of_members(held) >= 16;
+                // Floats start on a boundary of 8 unless they are told otherwise,
+                // as they always do on Windows; what goes in general registers
+                // has its boundary in its type.
+                const is_apart: boolean = !this.is_windows() && registers.kind() == LTypeKind::Array && held.size_bytes() > 8 && this.alignment_of_members(held) >= 16;
                 const attribute: AbiAttr = if (is_apart) { AbiAttr::OnSixteen } else { AbiAttr::None };
                 ParamPlan { cryo_type: t, cls: ArgClass::Direct, llvm_slots: [registers], attr: attribute, pointee_ty: whole }
             }
@@ -628,10 +640,10 @@ type struct AbiClassifier {
     /// for one that goes through memory.  They are one array, never two
     /// slots: an argument is in registers as a whole or on the stack as a
     /// whole, and LLVM keeps only the parts of an array together.
-    private aapcs64_registers(mut &this, held: Type*) -> Option<LType> {
+    private aapcs64_registers(mut &this, held: Type*, has_floats: boolean) -> Option<LType> {
         const MOST_FLOATS: u64 = 4;
         const size: u64 = held.size_bytes();
-        if (size <= MOST_FLOATS * 8) {
+        if (has_floats && size <= MOST_FLOATS * 8) {
             match (this.float_repeated_in(held)) {
                 Option::Some(kind) => {
                     const count: u64 = size / kind.byte_size();
@@ -643,7 +655,8 @@ type struct AbiClassifier {
         if (size > 16) { return Option::None; }
         if (size <= 8) { return Option::Some(AbiClassifier::eightbyte_integer_type(size)); }
         // On a boundary of 16 bytes it starts at a register of even number.
-        const is_wide: boolean = this.alignment_of_members(held) >= 16;
+        // Windows counts one that the struct declares for itself.
+        const is_wide: boolean = (if (this.is_windows()) { held.alignment() } else { this.alignment_of_members(held) }) >= 16;
         return Option::Some(if (is_wide) { LType::int_type(128) } else { LType::array_of(LType::i64(), 2) });
     }
 
@@ -932,9 +945,9 @@ type struct AbiClassifier {
         if (AbiClassifier::is_aggregate(concrete)) {
             const sz: u64 = concrete.size_bytes();
             match (this.kind) {
-                AbiKind::Win64     => { return this.classify_win64_return(t, sz); }
-                AbiKind::Aapcs64   => { return this.classify_aapcs64(t, concrete, AbiAttr::SRet); }
-                AbiKind::SysVAmd64 => { }
+                AbiKind::Win64                            => { return this.classify_win64_return(t, sz); }
+                AbiKind::Aapcs64 | AbiKind::WindowsAapcs64 => { return this.classify_aapcs64(t, concrete, AbiAttr::SRet, true); }
+                AbiKind::SysVAmd64                        => { }
             }
             if (sz > 16) {
                 // Large aggregate -> sret.
