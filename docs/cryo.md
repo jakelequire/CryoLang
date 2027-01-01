@@ -10876,7 +10876,9 @@ Cryo's linker links it alone, so this works the same on Linux and on Windows, wi
 - Every library it links is a static one, `lib<name>.a`, built for musl. Those of a Linux system are built for glibc and do not fit. For a library of your own build, name its directory in `[link] search`. `std::net::tls` needs OpenSSL built that way.
 - A package's C library ([section 23.6](#236-nativename)) is compiled from the source the package bundles; the system's copy is not looked for, and a package that bundles none is refused. Its C source needs a C compiler: `cc` on Linux and `clang` on Windows, unless `CRYO_CC` names another.
 - C headers that the program imports are musl's.
-- It loads no shared library while it runs: `dlopen` always fails.
+- It loads no shared library while it runs: `dlopen` and `std::ffi::library` always fail.
+- Memory is slower to get and to give back. A program that makes and frees many small objects, most of all in several threads at once, takes several times as long as with glibc; one that does not is as fast.
+- A few functions that `std::ffi::libc` declares are glibc's alone, and a program that calls one does not link: `arc4random` and its kind, `execveat`, `fcloseall`, `on_exit` and `pvalloc`.
 - It has musl's behaviour where C libraries differ: the name of a host is looked up in `/etc/hosts` and DNS alone, whatever `nsswitch.conf` says, and text is always UTF-8, whatever the locale.
 - musl's license asks that its notice, `THIRD_PARTY_LICENSES/MUSL-LICENSE.txt` of an install, goes with a program that you give to others.
 
