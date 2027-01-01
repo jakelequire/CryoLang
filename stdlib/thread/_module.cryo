@@ -106,93 +106,14 @@ import std::collections::str::{ Str };
 import std::core::error::{ Error };
 import std::core::fmt::display::{ Debug, Display, Formatter };
 import std::core::fmt::error::{ FormatError };
-import std::ffi::libc::{
-    pthread_attr_destroy, pthread_attr_init, pthread_attr_setstacksize,
-    pthread_create, pthread_detach, pthread_equal, pthread_join, pthread_self,
-    pthread_setname_np, sched_yield, memcpy, strlen
-};
-import std::sys::syscall::{ SYSTEM_INFO_PARTIAL };
+import std::ffi::libc::{ memcpy, strlen };
+import std::platform::memory::{ Memory };
+import std::platform::threads::{ ThreadEntry, Threads };
 import std::core::atomic::{ Atomic, MemoryOrder };
 
 module thread::local;
 
 export std::thread::local::{ ThreadLocal };
-
-
-// ---------------------------------------------------------------------------
-// Per-OS thread primitives.  ConfigGating only evaluates file-scope
-// declarations (never struct method bodies or generic instantiations), so
-// every pthread/Win32 call lives in one of these gated free functions and the
-// rest of the module is platform-agnostic.
-//
-// `JoinHandle`/`Scope` store `tid: u64`.  On POSIX that holds a `pthread_t`;
-// on Windows it holds the thread HANDLE returned by `CreateThread` (a pointer
-// widened to u64).  `os_join`/`os_detach` reinterpret it per platform.  Note
-// `thread::current()` returns the Win32 thread *id* (GetCurrentThreadId),
-// which is a different namespace from a HANDLE - comparing a `current()` id
-// against a `JoinHandle::id()` is not meaningful on Windows (a known v1 gap).
-// ---------------------------------------------------------------------------
-
-/// Wait for the thread to end and return the value its entry returned: the
-/// `void*` on POSIX, the exit code on Windows, widened to u64.
-![target(unix)]
-private function os_join(tid: u64) -> u64 {
-    mut ret: mut u8* = null;
-    pthread_join(tid, &ret);
-    return ret as u64;
-}
-![target(windows)]
-private function os_join(tid: u64) -> u64 {
-    const h: u8* = tid as u8*;
-    syscall::WaitForSingleObject(h, syscall::INFINITE);
-    mut code: u32 = 0;
-    syscall::GetExitCodeThread(h, &code);
-    syscall::CloseHandle(h);
-    return code as u64;
-}
-
-![target(unix)]
-private function os_detach(tid: u64) -> void { pthread_detach(tid); }
-![target(windows)]
-private function os_detach(tid: u64) -> void { syscall::CloseHandle(tid as u8*); }
-
-![target(unix)]
-private function os_thread_equal(left: u64, right: u64) -> boolean { return pthread_equal(left, right) != 0; }
-![target(windows)]
-private function os_thread_equal(left: u64, right: u64) -> boolean { return left == right; }
-
-![target(unix)]
-internal function os_thread_self() -> u64 { return pthread_self(); }
-![target(windows)]
-internal function os_thread_self() -> u64 { return syscall::GetCurrentThreadId() as u64; }
-
-![target(unix)]
-private function os_yield() -> void { sched_yield(); }
-![target(windows)]
-private function os_yield() -> void { syscall::SwitchToThread(); }
-
-
-// Best-effort OS-visible thread name.  POSIX has pthread_setname_np; Windows
-// has SetThreadDescription, which takes a UTF-16 string applied to a thread
-// HANDLE (`tid` holds the CreateThread HANDLE on Windows).  Naming is
-// best-effort - a failure (or an old Windows without the API) never affects
-// correctness.
-![target(linux)]
-private function os_set_thread_name(tid: u64, name: u8*) -> void { pthread_setname_np(tid, name); }
-![target(windows)]
-private function os_set_thread_name(tid: u64, name: u8*) -> void {
-    // The Builder caps names at MAX_THREAD_NAME (15) bytes, so a 16-wchar
-    // buffer (incl. the NUL) always holds the UTF-16 form.  `-1` length tells
-    // MultiByteToWideChar the input is NUL-terminated (and to NUL-terminate
-    // the output).
-    mut wbuf: [u16; 16] = [0; 16];
-    mut i: u64 = 0;
-    while (i < 16) { wbuf[i] = 0; i = i + 1; }
-    const n: i32 = syscall::MultiByteToWideChar(syscall::CP_UTF8, 0,
-                                                name, -1, &wbuf[0], 16);
-    if (n <= 0) { return; }
-    syscall::SetThreadDescription(tid as u8*, &wbuf[0]);
-}
 
 
 // ---------------------------------------------------------------------------
@@ -261,19 +182,18 @@ private function run_body<F, T>(body: F) -> Result<T, PanicInfo> where F: () -> 
 }
 
 /// Heap input to the spawned thread: the body to run and a pointer to the
-/// shared control block. Consumed (and freed) by the trampoline as soon as
+/// shared control block. Consumed (and freed) by `thread_body` as soon as
 /// the thread starts.
 private type struct Payload<F, T> {
+    // First, since the system hands the thread this field's address.
+    private entry:  ThreadEntry;
     private body:   F;
     private shared: mut Shared<T>*;
 }
 
 
-/// The thread body: moves the body out, runs it, publishes the result, and
-/// performs the completion half of the join/detach handshake. Platform-
-/// agnostic; the gated `thread_trampoline` wrappers below adapt the C entry
-/// ABI (pthread returns `void*`, Win32's LPTHREAD_START_ROUTINE returns
-/// `DWORD`/`u32`) around this shared logic.
+/// What a spawned thread runs: moves the body out, runs it, publishes the
+/// result, and performs the completion half of the join/detach handshake.
 private function thread_body<F, T>(arg: mut u8*) -> void where F: () -> T {
     const p: Payload<F, T>* = arg as Payload<F, T>*;
     const shared: mut Shared<T>* = (*p).shared;
@@ -306,81 +226,12 @@ private function thread_body<F, T>(arg: mut u8*) -> void where F: () -> T {
     }
 }
 
-/// Gives this thread the stack a stack overflow's report needs, as the
-/// runtime's start does for the main thread, and on Linux takes it back.
-/// Defined in `runtime/core/entry.cryo` and `runtime/panic/crash.cryo`.
-private extern "C" {
-    function __cryo_thread_start() -> void;
-    ![target(unix)]
-    function __cryo_thread_end() -> void;
-}
-
-/// The C entry point handed to the OS thread creator. One monomorphization
-/// per `(F,T)`.
-![target(unix)]
-private function thread_trampoline<F, T>(arg: mut u8*) -> u8* where F: () -> T {
-    __cryo_thread_start();
-    thread_body::<F, T>(arg);
-    __cryo_thread_end();
-    return null;
-}
-![target(windows)]
-private function thread_trampoline<F, T>(arg: mut u8*) -> u32 where F: () -> T {
-    __cryo_thread_start();
-    thread_body::<F, T>(arg);
-    return 0;
-}
-
-/// Create an OS thread running `entry(arg)`, where `entry` is a trampoline
-/// of the platform's entry ABI, and return its joinable id (a pthread id,
-/// or the thread's HANDLE on Windows).  `stack_bytes == 0` requests the OS
-/// default stack.  A failure is the OS's own reason for it.
-![target(unix)]
-private function os_create_thread(entry: void*, arg: u8*, stack_bytes: u64) -> Result<u64, SpawnError> {
-    mut thread_id: u64 = 0;
-    if (stack_bytes == 0) {
-        const rc: i32 = pthread_create(&thread_id as mut u8*, null, entry, arg);
-        if (rc != 0) { return Result::Err(SpawnError::from_errno(rc)); }
-        return Result::Ok(thread_id);
-    }
-    mut attributes: [u64; 7] = [0; 7];   // room for a `pthread_attr_t`
-    const attributes_buffer: mut u8* = &attributes[0] as mut u8*;
-    const init_rc: i32 = pthread_attr_init(attributes_buffer);
-    if (init_rc != 0) { return Result::Err(SpawnError::from_errno(init_rc)); }
-    const size_rc: i32 = pthread_attr_setstacksize(attributes_buffer, stack_bytes);
-    if (size_rc != 0) {
-        pthread_attr_destroy(attributes_buffer);
-        return Result::Err(SpawnError::from_errno(size_rc));
-    }
-    const rc: i32 = pthread_create(&thread_id as mut u8*, attributes_buffer, entry, arg);
-    pthread_attr_destroy(attributes_buffer);
-    if (rc != 0) { return Result::Err(SpawnError::from_errno(rc)); }
-    return Result::Ok(thread_id);
-}
-![target(windows)]
-private function os_create_thread(entry: void*, arg: u8*, stack_bytes: u64) -> Result<u64, SpawnError> {
-    // A requested size is the stack's reservation, committed as the thread
-    // touches it, so a large stack costs address space rather than memory.
-    mut flags: u32 = 0;
-    if (stack_bytes != 0) { flags = syscall::STACK_SIZE_PARAM_IS_A_RESERVATION; }
-    const h: u8* = syscall::CreateThread(null, stack_bytes, entry, arg, flags, null);
-    if (h != null) { return Result::Ok(h as u64); }
-    const code: u32 = syscall::GetLastError();
-    if (code == syscall::ERROR_NOT_ENOUGH_MEMORY || code == syscall::ERROR_OUTOFMEMORY) {
-        return Result::Err(SpawnError::OutOfMemory);
-    }
-    if (code == syscall::ERROR_ACCESS_DENIED) { return Result::Err(SpawnError::PermissionDenied); }
-    if (code == syscall::ERROR_MAX_THRDS_REACHED) { return Result::Err(SpawnError::ResourceLimit); }
-    return Result::Err(SpawnError::Other);
-}
-
-
 /// Tear down a control block from the handle side (detach or drop).
-/// Mirrors the trampoline's handshake: announce detachment, and if the
+/// Mirrors `thread_body`'s handshake: announce detachment, and if the
 /// thread has already finished, reclaim the result and the block here.
 private function reap_detached<T>(tid: u64, shared: mut Shared<T>*) -> void {
     // Let the OS reclaim the thread's own resources when it exits.
-    os_detach(tid);
+    Threads::detach(tid);
     const prev: u8 = (*shared).state.swap(STATE_DETACHED, MemoryOrder::AcqRel);
     if (prev == STATE_THREAD_DONE) {
         // Thread already finished and left the result for us; drop it.
@@ -408,7 +259,7 @@ public type struct JoinHandle<T> {
     /// keep it. Consumes the handle; the control block is freed here.
     public join(mut this) -> Result<T, PanicInfo> {
         const { tid, shared }: JoinHandle<T> = this;
-        os_join(tid);
+        Threads::join(tid);
         // Thread has exited and left the result (it observed STATE_LIVE,
         // so it did not tear down). Move the result out, then free the
         // block without dropping the (now-moved-from) result storage.
@@ -496,8 +347,8 @@ where F: () -> T + Send, T: Send {
 }
 
 /// Fallible spawn with an optional stack size (`0` == OS default). The
-/// per-OS thread creator (`os_create_thread`) applies it - via a
-/// `pthread_attr_t` on POSIX, or `CreateThread`'s `dwStackSize` on Windows.
+/// system applies it - via a `pthread_attr_t` on POSIX, or `CreateThread`'s
+/// `dwStackSize` on Windows.
 public function spawn_with_attributes<F, T>(body: F, stack_bytes: u64) -> Result<JoinHandle<T>, SpawnError>
 where F: () -> T + Send, T: Send {
     mut alloc: GlobalAllocator = GlobalAllocator::new();
@@ -517,10 +368,11 @@ where F: () -> T + Send, T: Send {
             return Result::Err(SpawnError::OutOfMemory);
         }
     }
+    (*p).entry  = ThreadEntry { run: thread_body::<F, T> };
     (*p).body   = body;
     (*p).shared = shared;
 
-    match (os_create_thread(thread_trampoline::<F, T> as void*, p as u8*, stack_bytes)) {
+    match (Threads::start(&(*p).entry, stack_bytes)) {
         Result::Ok(tid) => { return Result::Ok(JoinHandle::<T> { tid: tid, shared: shared }); }
         Result::Err(e)  => {
             // The thread never started, so we still own both boxes. The
@@ -592,8 +444,7 @@ where F: () -> T + Send, T: Send {
 // ---------------------------------------------------------------------------
 
 // The OS thread name is capped at 15 bytes plus a NUL by
-// `pthread_setname_np` (POSIX); the stack size is applied by
-// `os_create_thread`.  The 15-byte limit is shared by both platforms - it is
+// `pthread_setname_np` (POSIX).  The 15-byte limit is shared by both platforms - it is
 // the POSIX maximum, and well within Windows' SetThreadDescription bound.
 /// The longest thread name `Builder::name` keeps, in bytes: 15, the most
 /// `pthread_setname_np` accepts before its terminating NUL. A longer name
@@ -673,9 +524,6 @@ public type struct Builder {
     /// size) or cannot create the thread.
     public try_spawn<F, T>(this, body: F) -> Result<JoinHandle<T>, SpawnError>
     where F: () -> T + Send, T: Send {
-        // The stack size is applied inside `os_create_thread` (a
-        // `pthread_attr_t` on POSIX, `dwStackSize` on Windows), so the
-        // builder just forwards the configured size.
         mut result: Result<JoinHandle<T>, SpawnError> =
             spawn_with_attributes::<F, T>(body, this.stack_bytes);
 
@@ -684,7 +532,7 @@ public type struct Builder {
                 if (this.name_len > 0) {
                     // Best-effort: a naming failure does not invalidate the
                     // live thread.
-                    os_set_thread_name(h.tid, &this.name_buf[0]);
+                    Threads::set_name(h.tid, &this.name_buf[0]);
                 }
                 return Result::Ok(h);
             }
@@ -709,7 +557,7 @@ public type struct ThreadId {
 /// an id from the other, even for the same thread.
 implement trait Eq for struct ThreadId {
     equals(&this, other: &ThreadId) -> boolean {
-        return os_thread_equal(this.raw, other.raw);
+        return Threads::same(this.raw, other.raw);
     }
 }
 
@@ -727,12 +575,12 @@ public type struct Thread {
 
 /// The thread invoking this call.
 public function current() -> Thread {
-    return Thread { id_: ThreadId { raw: os_thread_self() } };
+    return Thread { id_: ThreadId { raw: Threads::current() } };
 }
 
 /// Yield the remainder of the current timeslice to the scheduler.
 public function yield_now() -> void {
-    os_yield();
+    Memory::yield_thread();
 }
 
 
@@ -778,14 +626,15 @@ private type struct ScopedShared<T> {
 /// A scoped thread's heap input: its body and its control block, consumed
 /// by the thread as it starts.
 private type struct ScopedPayload<F, T> {
+    // First, as in `Payload`.
+    private entry:  ThreadEntry;
     private body:   F;
     private shared: mut ScopedShared<T>*;
 }
 
 /// Scoped-thread body: moves the body out of its box, frees the box, runs
 /// the body, stores its outcome and marks the block finished. Nothing on
-/// this thread reads the block after that store. The gated
-/// `scope_trampoline` wrappers adapt the C entry ABI.
+/// this thread reads the block after that store.
 private function scope_body<F, T>(arg: mut u8*) -> void where F: () -> T {
     const p: ScopedPayload<F, T>* = arg as ScopedPayload<F, T>*;
     const shared: mut ScopedShared<T>* = (*p).shared;
@@ -811,26 +660,15 @@ private function scope_body<F, T>(arg: mut u8*) -> void where F: () -> T {
     (*shared).header.finished.store(STATE_THREAD_DONE, MemoryOrder::Release);
 }
 
-![target(unix)]
-private function scope_trampoline<F, T>(arg: mut u8*) -> u8* where F: () -> T {
-    scope_body::<F, T>(arg);
-    return null;
-}
-![target(windows)]
-private function scope_trampoline<F, T>(arg: mut u8*) -> u32 where F: () -> T {
-    scope_body::<F, T>(arg);
-    return 0;
-}
-
 /// Wait until the scoped thread of `header` has stored its outcome. The
 /// first actor to ask joins the OS thread; a second, which can only ask once
 /// the first has started, waits for the store the first one's join ends
 /// after.
 private function finish_scoped(header: mut ScopedHeader*) -> void {
     if ((*header).claimed.swap(1, MemoryOrder::AcqRel) == 0) {
-        os_join((*header).tid);
+        Threads::join((*header).tid);
     }
-    while ((*header).finished.load(MemoryOrder::Acquire) != STATE_THREAD_DONE) { os_yield(); }
+    while ((*header).finished.load(MemoryOrder::Acquire) != STATE_THREAD_DONE) { yield_now(); }
 }
 
 /// Let go of one actor's hold on a scoped block; the last one releases the
@@ -953,9 +791,10 @@ public type struct Scope {
             Result::Ok(raw) => { p = raw.cast::<ScopedPayload<F, T>>().as_pointer(); }
             Result::Err(_)  => { panic("Scope::spawn: alloc failed", intrinsics::location()); }
         }
+        (*p).entry  = ThreadEntry { run: scope_body::<F, T> };
         (*p).body   = body;
         (*p).shared = shared;
-        match (os_create_thread(scope_trampoline::<F, T> as void*, p as u8*, 0)) {
+        match (Threads::start(&(*p).entry, 0)) {
             Result::Ok(tid) => {
                 (*shared).header.tid = tid;
                 this.threads.push(&(*shared).header);
@@ -1000,40 +839,15 @@ implement trait Drop for struct Scope {
 // available_parallelism
 // ---------------------------------------------------------------------------
 
-/// The number of online logical processors (`sysconf` of
-/// `_SC_NPROCESSORS_ONLN`) - the natural default size for a worker pool.
-/// Clamped to at least 1 so a pool always makes progress: returns 1 if the
-/// query fails. Counts the machine's processors, not a CPU-affinity mask
-/// the process may be restricted to.
-![target(unix)]
-public function available_parallelism() -> u32 {
-    // _SC_NPROCESSORS_ONLN is 84 on Linux; other unix systems number it
-    // differently, and this call passes the Linux value.
-    const n: i64 = libc::sysconf(84);
-    if (n <= 0) { return 1; }
-    return n as u32;
-}
-
-/// The number of logical processors `GetSystemInfo` reports - the natural
-/// default size for a worker pool - or 1 if it reports none. On a machine
-/// with more than one processor group this counts the calling thread's
-/// group only.
+/// The number of logical processors the system can run threads on - the
+/// natural default size for a worker pool - or 1 if it does not say. Counts
+/// the machine's processors, not an affinity mask the process may be
+/// restricted to; on a Windows machine with more than one processor group,
+/// those of the calling thread's group only.
 ///
 /// ```cryo
 /// import std::thread;
 ///
 /// const workers: u32 = thread::available_parallelism();   // at least 1
 /// ```
-![target(windows)]
-public function available_parallelism() -> u32 {
-    mut si: syscall::SYSTEM_INFO_PARTIAL = syscall::SYSTEM_INFO_PARTIAL {
-        wProcessorArchitecture: 0, wReserved: 0, dwPageSize: 0,
-        lpMinimumApplicationAddress: null, lpMaximumApplicationAddress: null,
-        dwActiveProcessorMask: 0, dwNumberOfProcessors: 0,
-        dwProcessorType: 0, dwAllocationGranularity: 0,
-        wProcessorLevel: 0, wProcessorRevision: 0
-    };
-    syscall::GetSystemInfo(&si as mut u8*);
-    if (si.dwNumberOfProcessors == 0) { return 1; }
-    return si.dwNumberOfProcessors;
-}
+public function available_parallelism() -> u32 { return Threads::parallelism(); }

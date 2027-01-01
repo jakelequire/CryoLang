@@ -1,11 +1,10 @@
 ///! Mutex<T>: mutual-exclusion lock around a value.
 ///!
-///! `Mutex<T, A>` wraps a value `T` in a POSIX mutex so that at most
-///! one thread at a time can read or mutate it.  The mutex's backing
-///! storage (a 40-byte opaque pthread buffer, per the Linux x86_64
-///! ABI) lives in a heap-allocated `MutexInner` so its address stays
-///! stable while concurrent threads hold or wait on the lock - moving
-///! a pthread mutex after `pthread_mutex_init` is undefined behavior.
+///! `Mutex<T, A>` wraps a value `T` in the system's mutex so that at most
+///! one thread at a time can read or mutate it.  The mutex lives in a
+///! heap-allocated `MutexInner` so its address stays stable while
+///! concurrent threads hold or wait on the lock, which a system's lock
+///! has to have.
 ///! The `Mutex<T>` handle itself is an 8-byte pointer to the inner,
 ///! so the handle is freely movable.
 ///!
@@ -39,72 +38,18 @@ import std::core::result::{ Result };
 import std::core::drop::{ Drop };
 import std::core::layout::{ Layout };
 import std::alloc::allocator::{ AllocationError, AllocationErrorKind, Allocator, GlobalAllocator };
-import std::ffi::libc::{
-    pthread_mutex_destroy, pthread_mutex_init, pthread_mutex_lock, pthread_mutex_trylock,
-    pthread_mutex_unlock
-};
-import std::sys::syscall;
+import std::platform::locks::{ SystemMutex };
 import std::collections::str::{ Str };
 import std::core::fmt::display::{ Debug, Formatter };
 import std::core::fmt::error::{ FormatError };
 
 
-// Per-OS lock primitives.  The backing object differs between platforms
-// (pthread_mutex_t vs Win32 SRWLOCK) and ConfigGating only evaluates
-// file-scope declarations - never struct method bodies - so every
-// OS-specific call lives in a gated free function and the methods just
-// delegate.  The 40-byte buffer holds either: it is `sizeof(pthread_mutex_t)`
-// on Linux x86_64, and an SRWLOCK is one pointer (8 bytes) with room to
-// spare.  A zero buffer is the valid initial state for both
-// (`PTHREAD_MUTEX_INITIALIZER` and `SRWLOCK_INIT` are all-zero), but the
-// inner is `malloc`-backed (not zeroed), so the init helper must run.
-//
-// Return convention follows pthread: 0 == success, non-zero == failure.
-// SRWLOCK operations cannot fail, so the Windows shims return 0 (and map
-// "lock busy" to EBUSY=16 for `try_lock`).
-
-![target(unix)]
-private function mutex_init_raw(buffer: mut u8*) -> i32 { return pthread_mutex_init(buffer, null); }
-![target(windows)]
-private function mutex_init_raw(buffer: mut u8*) -> i32 { syscall::InitializeSRWLock(buffer); return 0; }
-
-![target(unix)]
-internal function mutex_lock_raw(buffer: mut u8*) -> i32 { return pthread_mutex_lock(buffer); }
-![target(windows)]
-internal function mutex_lock_raw(buffer: mut u8*) -> i32 { syscall::AcquireSRWLockExclusive(buffer); return 0; }
-
-![target(unix)]
-private function mutex_trylock_raw(buffer: mut u8*) -> i32 { return pthread_mutex_trylock(buffer); }
-![target(windows)]
-private function mutex_trylock_raw(buffer: mut u8*) -> i32 {
-    // TryAcquireSRWLockExclusive returns nonzero on success; pthread returns
-    // 0 on success and EBUSY (16) when the lock is already held.
-    if (syscall::TryAcquireSRWLockExclusive(buffer) != 0) { return 0; }
-    return 16;
-}
-
-![target(unix)]
-internal function mutex_unlock_raw(buffer: mut u8*) -> void { pthread_mutex_unlock(buffer); }
-![target(windows)]
-internal function mutex_unlock_raw(buffer: mut u8*) -> void { syscall::ReleaseSRWLockExclusive(buffer); }
-
-// SRWLOCK has no teardown; pthread mutexes do.
-![target(unix)]
-private function mutex_destroy_raw(buffer: mut u8*) -> void { pthread_mutex_destroy(buffer); }
-![target(windows)]
-private function mutex_destroy_raw(buffer: mut u8*) -> void { }
-
-
-// Heap-pinned mutex backing: holds the pthread buffer plus the
-// guarded value plus the allocator the handle uses to free us.
-// `pthread_buf` must occupy 40 bytes on Linux x86_64; updating the
-// constant in `ffi::libc` requires updating this array size too. It is of
-// words, not bytes, since the system's lock has to be aligned as one: waiting
-// on a lock at an odd address fails.
+// The lock, the guarded value and the allocator that frees the block, in a
+// block of their own: a system's lock has to stay where it was made.
 private type struct MutexInner<T, A> {
-    private pthread_buf: [u64; 5];
-    private value:       T;
-    private alloc:       A;
+    private lock:  SystemMutex;
+    private value: T;
+    private alloc: A;
 }
 
 
@@ -135,8 +80,7 @@ public type struct MutexGuard<T, A> {
 implement<T, A> trait Drop for struct MutexGuard<T, A> {
     drop(mut &this) -> void {
         if (this.inner == null) { return; }
-        const buf_ptr: mut u8* = &this.inner.pthread_buf[0] as mut u8*;
-        mutex_unlock_raw(buf_ptr);
+        this.inner.lock.unlock();
         this.inner = null;
     }
 }
@@ -188,13 +132,12 @@ public type struct Mutex<T, A = GlobalAllocator> where A: Allocator {
         }
     }
 
-    /// Fallible constructor.  Initializes the pthread mutex with
-    /// default attributes (`PTHREAD_MUTEX_NORMAL`).  Returns
-    /// `Err(AllocationError)` either when the inner buffer cannot be
-    /// allocated or when `pthread_mutex_init` itself fails (ENOMEM
-    /// or EAGAIN under resource pressure); in the latter case the
-    /// just-allocated buffer is released before returning so the
-    /// caller never leaks on the error path.
+    /// Fallible constructor.  Returns `Err(AllocationError)` either when
+    /// the inner block cannot be allocated or when the system cannot make
+    /// the lock (`pthread_mutex_init` fails with ENOMEM or EAGAIN under
+    /// resource pressure; Windows never does); in the latter case the
+    /// block is released before returning so the caller never leaks on
+    /// the error path.
     public static try_new(value: T) -> Result<Mutex<T, GlobalAllocator>, AllocationError> {
         mut alloc: GlobalAllocator = GlobalAllocator::new();
         const header: Layout = Layout::of::<MutexInner<T, GlobalAllocator>>();
@@ -202,9 +145,7 @@ public type struct Mutex<T, A = GlobalAllocator> where A: Allocator {
         const typed: NonNull<MutexInner<T, GlobalAllocator>> =
             raw.cast::<MutexInner<T, GlobalAllocator>>();
         const inner_ptr: mut MutexInner<T, GlobalAllocator>* = typed.as_pointer();
-        const buf_ptr: mut u8* = &inner_ptr.pthread_buf[0] as mut u8*;
-        const rc: i32 = mutex_init_raw(buf_ptr);
-        if (rc != 0) {
+        if (!inner_ptr.lock.initialize()) {
             alloc.deallocate(raw, header);
             return Result::Err(AllocationError::new(AllocationErrorKind::OutOfMemory, header));
         }
@@ -224,9 +165,7 @@ public type struct Mutex<T, A = GlobalAllocator> where A: Allocator {
         const raw: NonNull<u8> = a.allocate(header)?;
         const typed: NonNull<MutexInner<T, A>> = raw.cast::<MutexInner<T, A>>();
         const inner_ptr: mut MutexInner<T, A>* = typed.as_pointer();
-        const buf_ptr: mut u8* = &inner_ptr.pthread_buf[0] as mut u8*;
-        const rc: i32 = mutex_init_raw(buf_ptr);
-        if (rc != 0) {
+        if (!inner_ptr.lock.initialize()) {
             a.deallocate(raw, header);
             return Result::Err(AllocationError::new(AllocationErrorKind::OutOfMemory, header));
         }
@@ -242,10 +181,8 @@ public type struct Mutex<T, A = GlobalAllocator> where A: Allocator {
     /// an SRW lock both deadlock).  Panics when `pthread_mutex_lock`
     /// reports an error (unix); the Windows acquire cannot fail.
     public lock(&this) -> MutexGuard<T, A> {
-        const buf_ptr: mut u8* = &this.inner.pthread_buf[0] as mut u8*;
-        const rc: i32 = mutex_lock_raw(buf_ptr);
-        if (rc != 0) {
-            panic("Mutex::lock: mutex_lock_raw failed", intrinsics::location());
+        if (!this.inner.lock.lock()) {
+            panic("Mutex::lock: the lock could not be taken", intrinsics::location());
         }
         return MutexGuard::<T, A> { inner: this.inner };
     }
@@ -254,33 +191,26 @@ public type struct Mutex<T, A = GlobalAllocator> where A: Allocator {
     /// lock was acquired; `None` when the lock was already held by
     /// another thread.
     public try_lock(&this) -> Option<MutexGuard<T, A>> {
-        const buf_ptr: mut u8* = &this.inner.pthread_buf[0] as mut u8*;
-        const rc: i32 = mutex_trylock_raw(buf_ptr);
-        if (rc == 0) {
+        if (this.inner.lock.try_lock()) {
             return Option::Some(MutexGuard::<T, A> { inner: this.inner });
         }
         return Option::None;
     }
 
-    /// Raw pointer to the inner pthread buffer.  Used by `ConditionVariable`
-    /// to pair the mutex with a condition variable in
-    /// `pthread_cond_wait`; not a stable public API.
-    internal raw_pthread_buf(&this) -> mut u8* {
-        return &this.inner.pthread_buf[0] as mut u8*;
-    }
+    /// The system's lock, which `ConditionVariable` gives back while it waits.
+    internal system_lock(&this) -> mut SystemMutex* { return &this.inner.lock; }
 }
 
-/// Tears down the pthread mutex and frees the inner buffer.  Caller
+/// Tears down the mutex and frees the inner block.  Caller
 /// is responsible for ensuring no outstanding `MutexGuard` exists
 /// when this fires - a guard that outlives its mutex will unlock a
-/// destroyed pthread buffer, which is undefined behavior.
+/// destroyed lock, which is undefined behavior.
 implement<T, A> trait Drop for struct Mutex<T, A>
 where A: Allocator {
     drop(mut &this) -> void {
         if (this.inner == null) { return; }
         const inner_ptr: mut MutexInner<T, A>* = this.inner;
-        const buf_ptr: mut u8* = &inner_ptr.pthread_buf[0] as mut u8*;
-        mutex_destroy_raw(buf_ptr);
+        inner_ptr.lock.destroy();
         pointer::drop_in_place::<T>(&inner_ptr.value);
         // The block is freed unreleased, so the local is the allocator's
         // only owner.

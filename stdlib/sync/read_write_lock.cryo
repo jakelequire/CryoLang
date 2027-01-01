@@ -5,7 +5,7 @@
 ///! read frequently and written rarely - the read path doesn't
 ///! serialize on the writer.
 ///!
-///! Backed by POSIX `pthread_rwlock_t` (56 bytes on Linux x86_64),
+///! Backed by a `pthread_rwlock_t` on unix and an SRW lock on Windows,
 ///! held inside a heap-allocated `ReadWriteLockInner` for address
 ///! stability.  Like `Mutex`, the `ReadWriteLock<T, A>` handle is a movable
 ///! single-pointer wrapper.
@@ -34,80 +34,15 @@ import std::core::option::{ Option };
 import std::core::drop::{ Drop };
 import std::core::layout::{ Layout };
 import std::alloc::allocator::{ AllocationError, AllocationErrorKind, Allocator, GlobalAllocator };
-import std::ffi::libc::{
-    pthread_rwlock_destroy, pthread_rwlock_init, pthread_rwlock_rdlock,
-    pthread_rwlock_tryrdlock, pthread_rwlock_trywrlock, pthread_rwlock_unlock,
-    pthread_rwlock_wrlock
-};
-import std::sys::syscall;
+import std::platform::locks::{ SystemReadWriteLock };
 
 
-// Per-OS reader/writer primitive.  pthread_rwlock_t (56 bytes on Linux
-// x86_64) vs Win32 SRWLOCK (8 bytes) both fit the buffer; a zero buffer is
-// the valid initial state for both.  ConfigGating only sees file-scope
-// declarations, so the OS divergence lives in gated free functions and the
-// guard/methods delegate.
-//
-// GOTCHA: pthread has ONE `pthread_rwlock_unlock` that releases whichever
-// mode is held, but SRWLOCK splits release into `ReleaseSRWLockShared`
-// (readers) and `ReleaseSRWLockExclusive` (writer).  The read guard and the
-// write guard therefore call DIFFERENT unlock helpers - they each know which
-// mode they acquired.  Return convention follows pthread (0 == success).
-
-![target(unix)]
-private function rwlock_init_raw(buffer: mut u8*) -> i32 { return pthread_rwlock_init(buffer, null); }
-![target(windows)]
-private function rwlock_init_raw(buffer: mut u8*) -> i32 { syscall::InitializeSRWLock(buffer); return 0; }
-
-![target(unix)]
-private function rwlock_rdlock_raw(buffer: mut u8*) -> i32 { return pthread_rwlock_rdlock(buffer); }
-![target(windows)]
-private function rwlock_rdlock_raw(buffer: mut u8*) -> i32 { syscall::AcquireSRWLockShared(buffer); return 0; }
-
-![target(unix)]
-private function rwlock_tryrdlock_raw(buffer: mut u8*) -> i32 { return pthread_rwlock_tryrdlock(buffer); }
-![target(windows)]
-private function rwlock_tryrdlock_raw(buffer: mut u8*) -> i32 {
-    if (syscall::TryAcquireSRWLockShared(buffer) != 0) { return 0; }
-    return 16;
-}
-
-![target(unix)]
-private function rwlock_wrlock_raw(buffer: mut u8*) -> i32 { return pthread_rwlock_wrlock(buffer); }
-![target(windows)]
-private function rwlock_wrlock_raw(buffer: mut u8*) -> i32 { syscall::AcquireSRWLockExclusive(buffer); return 0; }
-
-![target(unix)]
-private function rwlock_trywrlock_raw(buffer: mut u8*) -> i32 { return pthread_rwlock_trywrlock(buffer); }
-![target(windows)]
-private function rwlock_trywrlock_raw(buffer: mut u8*) -> i32 {
-    if (syscall::TryAcquireSRWLockExclusive(buffer) != 0) { return 0; }
-    return 16;
-}
-
-// Two distinct release paths on Windows; one on POSIX.
-![target(unix)]
-private function rwlock_unlock_shared_raw(buffer: mut u8*) -> void { pthread_rwlock_unlock(buffer); }
-![target(windows)]
-private function rwlock_unlock_shared_raw(buffer: mut u8*) -> void { syscall::ReleaseSRWLockShared(buffer); }
-
-![target(unix)]
-private function rwlock_unlock_exclusive_raw(buffer: mut u8*) -> void { pthread_rwlock_unlock(buffer); }
-![target(windows)]
-private function rwlock_unlock_exclusive_raw(buffer: mut u8*) -> void { syscall::ReleaseSRWLockExclusive(buffer); }
-
-![target(unix)]
-private function rwlock_destroy_raw(buffer: mut u8*) -> void { pthread_rwlock_destroy(buffer); }
-![target(windows)]
-private function rwlock_destroy_raw(buffer: mut u8*) -> void { }
-
-
-// 56-byte opaque rwlock buffer, of words for its alignment, + value +
-// allocator.  Heap-pinned.
+// The lock, the guarded value and the allocator that frees the block, in a
+// block of their own: a system's lock has to stay where it was made.
 private type struct ReadWriteLockInner<T, A> {
-    private pthread_buf: [u64; 7];
-    private value:       T;
-    private alloc:       A;
+    private lock:  SystemReadWriteLock;
+    private value: T;
+    private alloc: A;
 }
 
 
@@ -129,8 +64,7 @@ public type struct ReadWriteLockReadGuard<T, A> {
 implement<T, A> trait Drop for struct ReadWriteLockReadGuard<T, A> {
     drop(mut &this) -> void {
         if (this.inner == null) { return; }
-        const buf_ptr: mut u8* = &this.inner.pthread_buf[0] as mut u8*;
-        rwlock_unlock_shared_raw(buf_ptr);
+        this.inner.lock.unlock_shared();
         this.inner = null;
     }
 }
@@ -155,8 +89,7 @@ public type struct ReadWriteLockWriteGuard<T, A> {
 implement<T, A> trait Drop for struct ReadWriteLockWriteGuard<T, A> {
     drop(mut &this) -> void {
         if (this.inner == null) { return; }
-        const buf_ptr: mut u8* = &this.inner.pthread_buf[0] as mut u8*;
-        rwlock_unlock_exclusive_raw(buf_ptr);
+        this.inner.lock.unlock_exclusive();
         this.inner = null;
     }
 }
@@ -222,9 +155,7 @@ public type struct ReadWriteLock<T, A = GlobalAllocator> where A: Allocator {
         const typed: NonNull<ReadWriteLockInner<T, GlobalAllocator>> =
             raw.cast::<ReadWriteLockInner<T, GlobalAllocator>>();
         const inner_ptr: mut ReadWriteLockInner<T, GlobalAllocator>* = typed.as_pointer();
-        const buf_ptr: mut u8* = &inner_ptr.pthread_buf[0] as mut u8*;
-        const rc: i32 = rwlock_init_raw(buf_ptr);
-        if (rc != 0) {
+        if (!inner_ptr.lock.initialize()) {
             alloc.deallocate(raw, header);
             return Result::Err(AllocationError::new(AllocationErrorKind::OutOfMemory, header));
         }
@@ -241,9 +172,7 @@ public type struct ReadWriteLock<T, A = GlobalAllocator> where A: Allocator {
         const raw: NonNull<u8> = a.allocate(header)?;
         const typed: NonNull<ReadWriteLockInner<T, A>> = raw.cast::<ReadWriteLockInner<T, A>>();
         const inner_ptr: mut ReadWriteLockInner<T, A>* = typed.as_pointer();
-        const buf_ptr: mut u8* = &inner_ptr.pthread_buf[0] as mut u8*;
-        const rc: i32 = rwlock_init_raw(buf_ptr);
-        if (rc != 0) {
+        if (!inner_ptr.lock.initialize()) {
             a.deallocate(raw, header);
             return Result::Err(AllocationError::new(AllocationErrorKind::OutOfMemory, header));
         }
@@ -254,10 +183,8 @@ public type struct ReadWriteLock<T, A = GlobalAllocator> where A: Allocator {
 
     /// Acquire a shared read lock, blocking until available.
     public read(&this) -> ReadWriteLockReadGuard<T, A> {
-        const buf_ptr: mut u8* = &this.inner.pthread_buf[0] as mut u8*;
-        const rc: i32 = rwlock_rdlock_raw(buf_ptr);
-        if (rc != 0) {
-            panic("ReadWriteLock::read: rwlock_rdlock_raw failed", intrinsics::location());
+        if (!this.inner.lock.lock_shared()) {
+            panic("ReadWriteLock::read: the lock could not be taken", intrinsics::location());
         }
         return ReadWriteLockReadGuard::<T, A> { inner: this.inner };
     }
@@ -267,9 +194,7 @@ public type struct ReadWriteLock<T, A = GlobalAllocator> where A: Allocator {
     /// `pthread_rwlock_tryrdlock` refuses for any other reason, such as the
     /// reader limit).
     public try_read(&this) -> Option<ReadWriteLockReadGuard<T, A>> {
-        const buf_ptr: mut u8* = &this.inner.pthread_buf[0] as mut u8*;
-        const rc: i32 = rwlock_tryrdlock_raw(buf_ptr);
-        if (rc == 0) {
+        if (this.inner.lock.try_lock_shared()) {
             return Option::Some(ReadWriteLockReadGuard::<T, A> { inner: this.inner });
         }
         return Option::None;
@@ -278,10 +203,8 @@ public type struct ReadWriteLock<T, A = GlobalAllocator> where A: Allocator {
     /// Acquire the exclusive write lock, blocking until no other
     /// readers or writers hold it.
     public write(&this) -> ReadWriteLockWriteGuard<T, A> {
-        const buf_ptr: mut u8* = &this.inner.pthread_buf[0] as mut u8*;
-        const rc: i32 = rwlock_wrlock_raw(buf_ptr);
-        if (rc != 0) {
-            panic("ReadWriteLock::write: rwlock_wrlock_raw failed", intrinsics::location());
+        if (!this.inner.lock.lock_exclusive()) {
+            panic("ReadWriteLock::write: the lock could not be taken", intrinsics::location());
         }
         return ReadWriteLockWriteGuard::<T, A> { inner: this.inner };
     }
@@ -289,9 +212,7 @@ public type struct ReadWriteLock<T, A = GlobalAllocator> where A: Allocator {
     /// Take the exclusive write lock without waiting: `Some(guard)` when it
     /// was taken, `None` when any reader or writer holds the lock.
     public try_write(&this) -> Option<ReadWriteLockWriteGuard<T, A>> {
-        const buf_ptr: mut u8* = &this.inner.pthread_buf[0] as mut u8*;
-        const rc: i32 = rwlock_trywrlock_raw(buf_ptr);
-        if (rc == 0) {
+        if (this.inner.lock.try_lock_exclusive()) {
             return Option::Some(ReadWriteLockWriteGuard::<T, A> { inner: this.inner });
         }
         return Option::None;
@@ -303,8 +224,7 @@ where A: Allocator {
     drop(mut &this) -> void {
         if (this.inner == null) { return; }
         const inner_ptr: mut ReadWriteLockInner<T, A>* = this.inner;
-        const buf_ptr: mut u8* = &inner_ptr.pthread_buf[0] as mut u8*;
-        rwlock_destroy_raw(buf_ptr);
+        inner_ptr.lock.destroy();
         pointer::drop_in_place::<T>(&inner_ptr.value);
         // The block is freed unreleased, so the local is the allocator's
         // only owner.

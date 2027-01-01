@@ -8,8 +8,6 @@
 ///! useful for "one thread does the cleanup after every worker has
 ///! finished a phase" patterns.
 ///!
-///! Backed by POSIX `pthread_barrier_t` (32 bytes on Linux x86_64).
-///!
 ///! `Barrier` is `Send + Sync` unconditionally.
 
 namespace std::sync::barrier;
@@ -20,48 +18,12 @@ import std::core::result::{ Result };
 import std::core::drop::{ Drop };
 import std::core::layout::{ Layout };
 import std::alloc::allocator::{ GlobalAllocator };
-import std::ffi::libc::{ pthread_barrier_destroy, pthread_barrier_init, pthread_barrier_wait };
-import std::sys::syscall;
+import std::platform::locks::{ SystemBarrier };
 
 
-// Per-OS barrier primitive.  pthread_barrier_t (32 bytes on Linux x86_64) vs
-// Win32 SYNCHRONIZATION_BARRIER (also 32 bytes) both fit the buffer.
-// ConfigGating only sees file-scope declarations, so the OS calls live in
-// these gated free functions and the methods delegate.
-//
-// `barrier_wait_raw` returns a leader sentinel that the caller tests with
-// "non-zero and not an errno": pthread returns PTHREAD_BARRIER_SERIAL_THREAD
-// to the leader and 0 to the rest; EnterSynchronizationBarrier returns TRUE
-// (1) to exactly one thread and FALSE (0) to the others - both fit that test.
-
-![target(unix)]
-private function barrier_init_raw(buffer: mut u8*, count: u32) -> i32 {
-    return pthread_barrier_init(buffer, null, count);
-}
-![target(windows)]
-private function barrier_init_raw(buffer: mut u8*, count: u32) -> i32 {
-    // lSpinCount = -1 -> default spin.  Returns TRUE on success; map to the
-    // pthread convention (0 == success).
-    if (syscall::InitializeSynchronizationBarrier(buffer, count as i32, -1) != 0) { return 0; }
-    return 1;
-}
-
-![target(unix)]
-private function barrier_wait_raw(buffer: mut u8*) -> i32 { return pthread_barrier_wait(buffer); }
-![target(windows)]
-private function barrier_wait_raw(buffer: mut u8*) -> i32 {
-    return syscall::EnterSynchronizationBarrier(buffer, 0);
-}
-
-![target(unix)]
-private function barrier_destroy_raw(buffer: mut u8*) -> void { pthread_barrier_destroy(buffer); }
-![target(windows)]
-private function barrier_destroy_raw(buffer: mut u8*) -> void { syscall::DeleteSynchronizationBarrier(buffer); }
-
-
-// 32 bytes, as words for their alignment.
+// In a block of its own: a system's barrier has to stay where it was made.
 private type struct BarrierInner {
-    private pthread_buf: [u64; 4];
+    private barrier: SystemBarrier;
 }
 
 
@@ -89,8 +51,8 @@ public type struct Barrier {
     private inner: mut BarrierInner*;
 
     /// Construct a barrier that requires `count` threads before
-    /// releasing them.  Panics on allocation failure or pthread init
-    /// failure (a non-zero count is the only requirement).
+    /// releasing them.  Panics when it cannot be allocated or the system
+    /// cannot make it (a non-zero count is the only requirement).
     public static new(count: u32) -> Barrier {
         mut alloc: GlobalAllocator = GlobalAllocator::new();
         const header: Layout = Layout::of::<BarrierInner>();
@@ -98,10 +60,8 @@ public type struct Barrier {
             Result::Ok(raw) => {
                 const typed: NonNull<BarrierInner> = raw.cast::<BarrierInner>();
                 const inner_ptr: mut BarrierInner* = typed.as_pointer();
-                const buf_ptr: mut u8* = &inner_ptr.pthread_buf[0] as mut u8*;
-                const rc: i32 = barrier_init_raw(buf_ptr, count);
-                if (rc != 0) {
-                    panic("Barrier::new: barrier_init_raw failed", intrinsics::location());
+                if (!inner_ptr.barrier.initialize(count)) {
+                    panic("Barrier::new: the barrier could not be made", intrinsics::location());
                 }
                 return Barrier { inner: inner_ptr };
             }
@@ -117,24 +77,14 @@ public type struct Barrier {
     /// threads.  The barrier is automatically reset for the next
     /// cycle once all waiters resume.
     public wait(&this) -> BarrierWaitResult {
-        const buf_ptr: mut u8* = &this.inner.pthread_buf[0] as mut u8*;
-        const rc: i32 = barrier_wait_raw(buf_ptr);
-        // POSIX returns PTHREAD_BARRIER_SERIAL_THREAD (-1, but a
-        // positive sentinel on glibc) for the leader; 0 for the
-        // others; an errno on failure.  glibc's value is constant
-        // -1 cast through unsigned, observable as -1 == 0xFFFFFFFF.
-        // We test for non-zero non-errno.
-        const is_leader: boolean = (rc != 0 && rc != 11 && rc != 22);
-        return BarrierWaitResult { is_leader: is_leader };
+        return BarrierWaitResult { is_leader: this.inner.barrier.wait() };
     }
 }
 
 implement trait Drop for struct Barrier {
     drop(mut &this) -> void {
         if (this.inner == null) { return; }
-        const inner_ptr: mut BarrierInner* = this.inner;
-        const buf_ptr: mut u8* = &inner_ptr.pthread_buf[0] as mut u8*;
-        barrier_destroy_raw(buf_ptr);
+        this.inner.barrier.destroy();
         mut alloc: GlobalAllocator = GlobalAllocator::new();
         const header: Layout = Layout::of::<BarrierInner>();
         alloc.deallocate(NonNull::new(this.inner as mut u8*), header);
