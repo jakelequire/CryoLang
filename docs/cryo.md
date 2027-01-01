@@ -1576,7 +1576,7 @@ The trait's one method, `prepare_constant(mut &this)`, runs while compiling on e
 - a signal handler for a fault (`SIGSEGV`, `SIGBUS`, `SIGFPE`, `SIGILL`), or one that is told where the signal came from;
 - in calls of C: `setjmp`, `longjmp` and `vfork`, a call from C of a function with variable arguments, and the parts of the system's own thread, lock and wait calls that the standard library does not use.
 
-**Building for another machine.** The code still runs on the machine that compiles, as a program of that machine: when a build on Windows makes a Linux program, a `#` call that comes to a function written once for each system runs the `![windows]` one, and it opens this machine's files with this machine's calls.
+**Building for another machine.** The code still runs on the machine that compiles, as a program of that machine: when a build on Windows makes a Linux program, a `#` call that comes to a function written once for each system runs the `![windows]` one, and it opens this machine's files with this machine's calls. The functions of C it calls are linked by this machine's own C compiler, the first of `cc`, `gcc` and `clang` on `PATH`: `CRYO_CC` names the one for the machine the program is built for, and for that alone.
 
 ```cryo
 ![linux]
