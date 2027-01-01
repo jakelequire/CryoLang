@@ -1,0 +1,101 @@
+///! The addresses of sockets as the systems read and write them: a
+///! `sockaddr_in` or a `sockaddr_in6`, which are the same on each but for the
+///! number that stands for IPv6.
+
+namespace std::platform::socket_addresses;
+
+import std::core::slice::{ Slice };
+import std::collections::array::{ Array };
+import std::ffi::system_structure::{ SystemStructure };
+import std::io::bytes::{ ByteReader, ByteWriter };
+import std::net::address::ip::{ IpAddress, IpV4Address, IpV6Address };
+import std::net::address::socket_address::{ SocketAddress };
+
+/// The number that stands for IPv4 on every system.
+private const IPV4_FAMILY: u16 = 2;
+
+/// The size of a `sockaddr_in6`, the larger one.
+private const LARGEST: u32 = 28;
+
+/// Where a `struct addrinfo` has its kind of address, and the next one.
+private const FAMILY_AT: i64 = 4;
+private const NEXT_AT: i64 = 40;
+private const ADDRESS_INFORMATION_SIZE: i64 = 48;
+
+/// An address for the system to read, or room for one that it writes.
+internal type struct SystemAddress<const IPV6_FAMILY: i64> {
+    private fields: SystemStructure<4>;
+    /// How many bytes of it the address has, or may have.
+    length: u32;
+
+    /// Room for an address of either kind.
+    static room() -> SystemAddress<IPV6_FAMILY> { return SystemAddress { fields: SystemStructure::zeroed(), length: LARGEST }; }
+
+    /// `address` for the system to read.
+    static of(address: &SocketAddress) -> SystemAddress<IPV6_FAMILY> {
+        mut made: SystemAddress<IPV6_FAMILY> = SystemAddress::room();
+        // The kind is in the order of the machine, and the port and the address
+        // are in that of the network. What is not written stays 0.
+        mut fields: ByteWriter = ByteWriter::over(made.fields.as_mutable_slice());
+        match (address.ip) {
+            IpAddress::V4(ip) => {
+                fields.write_little_endian::<u16>(IPV4_FAMILY);
+                fields.write_big_endian::<u16>(address.port);
+                fields.write_big_endian::<u8>(ip.a);
+                fields.write_big_endian::<u8>(ip.b);
+                fields.write_big_endian::<u8>(ip.c);
+                fields.write_big_endian::<u8>(ip.d);
+                made.length = 16;
+            }
+            IpAddress::V6(ip) => {
+                fields.write_little_endian::<u16>(IPV6_FAMILY as u16);
+                fields.write_big_endian::<u16>(address.port);
+                fields.write_little_endian::<u32>(0);
+                for (mut i: i64 = 0; i < 16; i++) { fields.write_big_endian::<u8>(ip.segments[i]); }
+            }
+        }
+        return made;
+    }
+
+    as_pointer(&this) -> u8* { return this.fields.as_pointer(); }
+
+    as_mutable_pointer(mut &this) -> mut u8* { return this.fields.as_mutable_pointer(); }
+
+    /// The address that the system wrote.
+    address(&this) -> SocketAddress { return SystemAddress::<IPV6_FAMILY>::read(this.fields.as_slice()); }
+
+    private static read(bytes: &Slice<u8>) -> SocketAddress {
+        mut fields: ByteReader = ByteReader::new(bytes);
+        const family: u16 = fields.read_little_endian::<u16>().unwrap();
+        const port: u16 = fields.read_big_endian::<u16>().unwrap();
+        const ip: IpAddress = if (family == IPV6_FAMILY as u16) {
+            IpAddress::V6(IpV6Address::from_bytes(bytes.subslice(8, 24)).unwrap())
+        } else {
+            IpAddress::V4(IpV4Address::new(bytes[4], bytes[5], bytes[6], bytes[7]))
+        };
+        return SocketAddress::new(ip, port);
+    }
+
+    /// The addresses in `list`, a `struct addrinfo` that leads to the next one,
+    /// each of which has where its address is at `address_at`.
+    static read_list(list: u8*, address_at: i64) -> Array<IpAddress> {
+        mut found: Array<IpAddress> = Array::new();
+        mut entry: u8* = list;
+        while (entry != null) {
+            mut fields: ByteReader = ByteReader::new(Slice::from_raw(entry, ADDRESS_INFORMATION_SIZE));
+            fields.set_position(FAMILY_AT);
+            const family: u32 = fields.read_little_endian::<u32>().unwrap();
+            fields.set_position(address_at);
+            const address: u8* = fields.read_little_endian::<u64>().unwrap() as u8*;
+            if (address != null && family == IPV4_FAMILY as u32) {
+                found.push(SystemAddress::<IPV6_FAMILY>::read(Slice::from_raw(address, 16)).ip);
+            }
+            if (address != null && family == IPV6_FAMILY as u32) {
+                found.push(SystemAddress::<IPV6_FAMILY>::read(Slice::from_raw(address, LARGEST as i64)).ip);
+            }
+            fields.set_position(NEXT_AT);
+            entry = fields.read_little_endian::<u64>().unwrap() as u8*;
+        }
+        return found;
+    }
+}

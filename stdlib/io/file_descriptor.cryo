@@ -10,10 +10,6 @@ import std::core::slice::{ Slice };
 import std::io::error::{ IoError };
 import std::io::traits::{ Read };
 import std::platform::files::{ Files };
-import std::ffi::libc;
-import std::ffi::system_structure::{ SystemStructure };
-import std::core::cmp::{ min };
-import std::sys::syscall;
 
 /// Read into the front of `buffer` and answer how many bytes were read; zero
 /// is the end of the file. A read that a signal interrupts is made again.
@@ -26,65 +22,6 @@ public function read_file_descriptor(file_descriptor: i32, buffer: mut &Slice<u8
 /// given; `Write::write_all` writes them all.
 public function write_file_descriptor(file_descriptor: i32, bytes: &Slice<u8>) -> Result<i64, IoError> {
     return Files::write(file_descriptor, bytes);
-}
-
-/// A `sigset_t` is 128 bytes.
-![target(unix)]
-private const SIGNAL_SET_WORDS: i64 = 16;
-
-/// Write to a pipe as `write_file_descriptor` does, failing with `BrokenPipe`
-/// where nobody reads it any more. Such a write raises SIGPIPE, whose default
-/// action ends the process, so it is made with SIGPIPE blocked in this thread, and
-/// the one it left pending is taken off again before the thread's own mask
-/// returns - unless one was pending before, which is left for its owner.
-![target(unix)]
-internal function write_pipe(file_descriptor: i32, bytes: &Slice<u8>) -> Result<i64, IoError> {
-    mut pipe_signal: SystemStructure<SIGNAL_SET_WORDS> = SystemStructure::zeroed();
-    mut previous_mask: SystemStructure<SIGNAL_SET_WORDS> = SystemStructure::zeroed();
-    mut pending: SystemStructure<SIGNAL_SET_WORDS> = SystemStructure::zeroed();
-    libc::sigemptyset(pipe_signal.as_mutable_pointer());
-    libc::sigaddset(pipe_signal.as_mutable_pointer(), libc::SIGPIPE);
-    libc::pthread_sigmask(libc::SigprocmaskHow::SIG_BLOCK, pipe_signal.as_pointer(), previous_mask.as_mutable_pointer());
-    libc::sigemptyset(pending.as_mutable_pointer());
-    libc::sigpending(pending.as_mutable_pointer());
-    const already_pending: boolean = libc::sigismember(pending.as_pointer(), libc::SIGPIPE) == 1;
-    const written: Result<i64, IoError> = write_file_descriptor(file_descriptor, bytes);
-    if (!already_pending) {
-        libc::sigpending(pending.as_mutable_pointer());
-        if (libc::sigismember(pending.as_pointer(), libc::SIGPIPE) == 1) {
-            mut taken: i32 = 0;
-            libc::sigwait(pipe_signal.as_pointer(), &taken);
-        }
-    }
-    libc::pthread_sigmask(libc::SigprocmaskHow::SIG_SETMASK, previous_mask.as_pointer(), null);
-    return written;
-}
-/// Write to a pipe, failing with `BrokenPipe` where nobody reads it any more. The
-/// write goes to the pipe's own HANDLE, so that is the error reported; the C
-/// runtime's `_write` folds it into a generic `errno`.
-![target(windows)]
-internal function write_pipe(file_descriptor: i32, bytes: &Slice<u8>) -> Result<i64, IoError> {
-    const handle: i64 = libc::_get_osfhandle(file_descriptor);
-    if (handle == -1) {
-        return Result::Err(IoError::from_errno(libc::errno()));
-    }
-    const length: u32 = min(bytes.length(), 0x7FFFFFFF) as u32;
-    mut written: u32 = 0;
-    if (syscall::WriteFile(handle as u8*, bytes.as_pointer(), length, &written, null) == 0) {
-        return Result::Err(IoError::last_os_error());
-    }
-    return Result::Ok(written as i64);
-}
-
-/// End the reads of a pipe that other threads are in: each fails. POSIX pipes are
-/// read once the system says that they are ready, so no read of one is waiting.
-![target(unix)]
-internal function end_reads(file_descriptor: i32) -> void { }
-/// End the reads of a pipe that other threads are in: each fails.
-![target(windows)]
-internal function end_reads(file_descriptor: i32) -> void {
-    const handle: i64 = libc::_get_osfhandle(file_descriptor);
-    if (handle != -1) { syscall::CancelIoEx(handle as u8*, null); }
 }
 
 /// Close `file_descriptor`. A failure is not told: the descriptor is gone

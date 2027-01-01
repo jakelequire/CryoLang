@@ -1,0 +1,195 @@
+///! `PlatformReadiness` of Windows, which tells when an operation has ended and
+///! not when a socket is ready. Its driver for sockets, `\Device\Afd`, has an
+///! operation that ends when one is ready, so that is begun for a socket that is
+///! watched, and its end arrives at a completion port.
+///!
+///! An operation ends once, which is what `watch` promises. One that was begun
+///! is never taken back: where nobody waits for its socket any more, its end is
+///! passed over. The system writes to the block of an operation until the end
+///! has arrived, so that is when the block is freed. Closing the handle to the
+///! driver ends them all.
+
+namespace std::platform::windows::readiness;
+
+import std::core::cmp::{ min };
+import std::core::intrinsics;
+import std::core::layout::{ Layout };
+import std::core::option::{ Option };
+import std::core::pointer::{ NonNull };
+import std::core::result::{ Result };
+import std::core::slice::{ Slice };
+import std::alloc::allocator::{ GlobalAllocator };
+import std::encoding::utf16::{ Utf16 };
+import std::collections::array::{ Array };
+import std::ffi::system_structure::{ SystemStructure };
+import std::platform::readiness::{ INTEREST_READ, INTEREST_WRITE, PlatformReadiness, ReadyDescriptor };
+import std::sys::syscall;
+
+/// How many ends one wait takes.
+private const MOST_ENDS: i64 = 64;
+
+/// What is asked for whatever the interest is: a socket that failed is told to
+/// whoever waits, who calls again and is told the reason.
+private const FAILED: u32 = syscall::AFD_POLL_ABORT | syscall::AFD_POLL_LOCAL_CLOSE | syscall::AFD_POLL_CONNECT_FAIL;
+private const CAN_READ: u32 = syscall::AFD_POLL_RECEIVE | syscall::AFD_POLL_RECEIVE_EXPEDITED | syscall::AFD_POLL_ACCEPT
+                            | syscall::AFD_POLL_DISCONNECT;
+private const CAN_WRITE: u32 = syscall::AFD_POLL_SEND;
+
+/// The `AFD_POLL_INFO` of one socket.
+private type struct PollInformation {
+    timeout:           i64;
+    number_of_handles: u32;
+    exclusive:         u32;
+    handle:            u64;
+    events:            u32;
+    status:            i32;
+}
+
+/// An operation that the system works on.
+private type struct Operation {
+    /// Its `OVERLAPPED`, whose first two words are its `IO_STATUS_BLOCK`. The
+    /// port gives the address of this, so it is the first field.
+    overlapped:  [u64; 4];
+    information: PollInformation;
+    descriptor:  i32;
+
+    private static free(operation: mut Operation*) -> void {
+        mut allocator: GlobalAllocator = GlobalAllocator::new();
+        allocator.deallocate(NonNull::new(operation as mut u8*), Layout::of::<Operation>());
+    }
+}
+
+/// An `OVERLAPPED_ENTRY`: an operation that has ended.
+private type struct Ended {
+    key:       u64;
+    operation: mut Operation*;
+    status:    u64;
+    bytes:     u32;
+}
+
+/// A completion port, and a handle to the driver whose operations end there.
+internal type struct Readiness {
+    port:   u8*;
+    driver: u8*;
+
+    /// The socket that `descriptor` is at the driver, which is another one where
+    /// somebody has put a layer of their own over the system's sockets.
+    private static base_socket(descriptor: i32) -> u64 {
+        mut base: u64 = 0;
+        mut bytes: u32 = 0;
+        const code: i32 = syscall::WSAIoctl(descriptor as u64, syscall::SIO_BASE_HANDLE, null, 0, &base as mut u8*, 8, &bytes, null, null);
+        return if (code == 0) { base } else { descriptor as u64 };
+    }
+
+    /// A handle to the driver whose operations end at `port`, or null.
+    private static open_driver(port: u8*) -> u8* {
+        const name: Array<u16> = Utf16::encode("\\Device\\Afd\\Cryo");
+        const name_bytes: u64 = (name.length() as u64 - 1) * 2;
+        // A UNICODE_STRING: its length twice, as u16, and its address.
+        const text: [u64; 2] = [name_bytes | (name_bytes << 16), name.as_pointer() as u64];
+        // An OBJECT_ATTRIBUTES: its size, no directory, the name, and nothing.
+        const attributes: [u64; 6] = [syscall::SIZEOF_OBJECT_ATTRIBUTES as u64, 0, &text[0] as u64, 0, 0, 0];
+        mut status: [u64; 2] = [0; 2];
+        mut driver: u8* = null;
+        const code: u32 = syscall::NtCreateFile(&driver, syscall::SYNCHRONIZE, &attributes[0] as u8*, &status[0] as mut u8*, null, 0,
+                                                syscall::FILE_SHARE_RW, syscall::FILE_OPEN, 0, null, 0);
+        if (code != syscall::STATUS_SUCCESS) { return null; }
+        if (syscall::CreateIoCompletionPort(driver, port, 0, 0) == null) {
+            syscall::CloseHandle(driver);
+            return null;
+        }
+        return driver;
+    }
+}
+
+implement trait PlatformReadiness for struct Readiness {
+    static open() -> Option<Readiness> {
+        const port: u8* = syscall::CreateIoCompletionPort(syscall::INVALID_HANDLE_VALUE as u8*, null, 0, 0);
+        if (port == null) { return Option::None; }
+        const driver: u8* = Readiness::open_driver(port);
+        if (driver == null) {
+            syscall::CloseHandle(port);
+            return Option::None;
+        }
+        return Option::Some(Readiness { port: port, driver: driver });
+    }
+
+    /// The driver goes first: that ends its operations, and each end is there to
+    /// be taken, and its block to be freed, before the port goes.
+    close(mut &this) -> void {
+        syscall::CloseHandle(this.driver);
+        mut ends: [Ended; 64] = [Ended { key: 0, operation: null, status: 0, bytes: 0 }; 64];
+        mut count: u32 = 0;
+        while (syscall::GetQueuedCompletionStatusEx(this.port, &ends[0] as mut u8*, MOST_ENDS as u32, &count, 0, 0) != 0 && count > 0) {
+            for (mut i: u32 = 0; i < count; i++) {
+                if (ends[i].operation != null) { Operation::free(ends[i].operation); }
+            }
+        }
+        syscall::CloseHandle(this.port);
+    }
+
+    watch(&this, descriptor: i32, interest: u32, _is_watched: boolean) -> boolean {
+        mut events: u32 = FAILED;
+        if ((interest & INTEREST_READ) != 0) { events = events | CAN_READ; }
+        if ((interest & INTEREST_WRITE) != 0) { events = events | CAN_WRITE; }
+        mut allocator: GlobalAllocator = GlobalAllocator::new();
+        const operation: mut Operation* = match (allocator.allocate(Layout::of::<Operation>())) {
+            Result::Ok(block) => { block.cast::<Operation>().as_pointer() }
+            Result::Err(_)    => { return false; }
+        };
+        // It ends when the socket is ready and at no time of its own: how long
+        // to wait is the port's to say.
+        *operation = Operation {
+            overlapped: [0; 4], descriptor: descriptor,
+            information: PollInformation {
+                timeout: i64::MAX, number_of_handles: 1, exclusive: 0, handle: Readiness::base_socket(descriptor), events: events, status: 0,
+            },
+        };
+        const information: mut u8* = &operation.information as mut u8*;
+        const code: u32 = syscall::NtDeviceIoControlFile(this.driver, null, null, operation as u8*, &operation.overlapped[0] as mut u8*,
+                                                         syscall::IOCTL_AFD_POLL, information, syscall::SIZEOF_AFD_POLL_INFO as u32,
+                                                         information, syscall::SIZEOF_AFD_POLL_INFO as u32);
+        // The end of one that succeeded at once arrives at the port as well. One
+        // that was refused never ends.
+        if (code == syscall::STATUS_PENDING || code == syscall::STATUS_SUCCESS) { return true; }
+        Operation::free(operation);
+        return false;
+    }
+
+    forget(&this, _descriptor: i32) -> void { }
+
+    /// An end without an operation.
+    wake(&this) -> void { syscall::PostQueuedCompletionStatus(this.port, 0, syscall::IOCP_KICK_KEY, null); }
+
+    wait(&this, ready: mut &Slice<ReadyDescriptor>, milliseconds: i32) -> i64 {
+        mut ends: [Ended; 64] = [Ended { key: 0, operation: null, status: 0, bytes: 0 }; 64];
+        mut count: u32 = 0;
+        const limit: u32 = if (milliseconds < 0) { 0xFFFFFFFF } else { milliseconds as u32 };
+        if (syscall::GetQueuedCompletionStatusEx(this.port, &ends[0] as mut u8*, min(ready.length(), MOST_ENDS) as u32, &count, limit, 0) == 0) {
+            // Another wait would fail the same way, and the program would hang
+            // with nothing said.
+            const error: u32 = syscall::GetLastError();
+            if (error != syscall::WAIT_TIMEOUT) {
+                panic(f"the reactor cannot wait for the system: Windows error {error}".into_raw(), intrinsics::location());
+            }
+            return 0;
+        }
+        mut found: i64 = 0;
+        for (mut i: u32 = 0; i < count; i++) {
+            const operation: mut Operation* = ends[i].operation;
+            if (operation == null) { continue; }
+            // No socket is left in one that the system gave up, because its
+            // socket was closed.
+            const told: u32 = if (operation.information.number_of_handles == 0) { 0 } else { operation.information.events };
+            mut interest: u32 = 0;
+            if ((told & (CAN_READ | FAILED)) != 0) { interest = interest | INTEREST_READ; }
+            if ((told & (CAN_WRITE | FAILED)) != 0) { interest = interest | INTEREST_WRITE; }
+            if (interest != 0) {
+                ready[found] = ReadyDescriptor { descriptor: operation.descriptor, interest: interest };
+                found++;
+            }
+            Operation::free(operation);
+        }
+        return found;
+    }
+}

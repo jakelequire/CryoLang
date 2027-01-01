@@ -1,0 +1,184 @@
+///! `PlatformNetwork` of Linux and its like, whose sockets are descriptors.
+
+namespace std::platform::unix::network;
+
+import std::core::result::{ Result };
+import std::core::slice::{ Slice };
+import std::collections::array::{ Array };
+import std::collections::str::{ Str };
+import std::collections::string::{ String };
+import std::ffi::libc;
+import std::io::error::{ IoError, IoErrorKind };
+import std::io::file_descriptor;
+import std::net::address::ip::{ IpAddress };
+import std::net::address::socket_address::{ SocketAddress };
+import std::platform::network::{ ConnectStatus, PlatformNetwork, SocketKind };
+import std::platform::socket_addresses::{ SystemAddress };
+
+/// The number that stands for IPv6.
+private const IPV6_FAMILY: i64 = libc::AddressFamily::AF_INET6 as i64;
+
+/// Where a `struct addrinfo` has the address.
+private const ADDRESS_AT: i64 = 24;
+
+/// The sockets of Linux and its like.
+internal type struct Network {
+    /// Whether a call has to be made again, since a signal interrupted it.
+    private static is_interrupted(answer: i64) -> boolean { return answer < 0 && libc::errno() == libc::EINTR; }
+
+    private static counted(answer: i64) -> Result<i64, IoError> {
+        return if (answer < 0) { Result::Err(IoError::last_os_error()) } else { Result::Ok(answer) };
+    }
+
+    private static done(answer: i32) -> Result<(), IoError> {
+        return if (answer < 0) { Result::Err(IoError::last_os_error()) } else { Result::Ok(()) };
+    }
+
+    private static set(socket: i32, level: libc::SocketLevel, option: i32, enabled: boolean) -> Result<(), IoError> {
+        const value: i32 = if (enabled) { 1 } else { 0 };
+        return Network::done(libc::setsockopt(socket, level, option, &value as u8*, 4));
+    }
+}
+
+implement trait PlatformNetwork for struct Network {
+    static open(kind: SocketKind, is_ipv6: boolean) -> Result<i32, IoError> {
+        const family: libc::AddressFamily = if (is_ipv6) { libc::AddressFamily::AF_INET6 } else { libc::AddressFamily::AF_INET };
+        const flags: i32 = libc::SOCK_CLOEXEC | libc::SOCK_NONBLOCK;
+        const socket: i32 = match (kind) {
+            SocketKind::Stream   => { libc::socket(family, libc::SOCK_STREAM | flags, libc::Protocol::IPPROTO_IP) }
+            SocketKind::Datagram => { libc::socket(family, libc::SOCK_DGRAM | flags, libc::Protocol::IPPROTO_UDP) }
+        };
+        return if (socket < 0) { Result::Err(IoError::last_os_error()) } else { Result::Ok(socket) };
+    }
+
+    static close(socket: i32) -> void { file_descriptor::close_file_descriptor(socket); }
+
+    static set_nonblocking(socket: i32, enabled: boolean) -> Result<(), IoError> { return file_descriptor::set_nonblocking(socket, enabled); }
+
+    static reuse_address(socket: i32) -> Result<(), IoError> {
+        return Network::set(socket, libc::SocketLevel::SOL_SOCKET, libc::SO_REUSEADDR, true);
+    }
+
+    static set_broadcast(socket: i32, enabled: boolean) -> Result<(), IoError> {
+        return Network::set(socket, libc::SocketLevel::SOL_SOCKET, libc::SO_BROADCAST, enabled);
+    }
+
+    static set_no_delay(socket: i32, enabled: boolean) -> Result<(), IoError> {
+        return Network::set(socket, libc::SocketLevel::SOL_TCP, libc::TCP_NODELAY, enabled);
+    }
+
+    static bind(socket: i32, local: &SocketAddress) -> Result<(), IoError> {
+        const address: SystemAddress<IPV6_FAMILY> = SystemAddress::of(local);
+        return Network::done(libc::bind(socket, address.as_pointer(), address.length));
+    }
+
+    static listen(socket: i32, backlog: i32) -> Result<(), IoError> { return Network::done(libc::listen(socket, backlog)); }
+
+    static accept(socket: i32) -> Result<i32, IoError> {
+        loop {
+            const answer: i32 = libc::accept4(socket, null, null, libc::SOCK_CLOEXEC | libc::SOCK_NONBLOCK);
+            if (!Network::is_interrupted(answer as i64)) { return Result::Ok(Network::counted(answer as i64)? as i32); }
+        }
+    }
+
+    static connect(socket: i32, remote: &SocketAddress) -> Result<(), IoError> {
+        const address: SystemAddress<IPV6_FAMILY> = SystemAddress::of(remote);
+        return Network::done(libc::connect(socket, address.as_pointer(), address.length));
+    }
+
+    /// The connection is asked for again, which tells how the first time went.
+    static connect_status(socket: i32, remote: &SocketAddress) -> ConnectStatus {
+        return match (Network::connect(socket, remote)) {
+            Result::Ok(_)      => { ConnectStatus::Connected }
+            Result::Err(error) => {
+                match (error.os_code) {
+                    libc::EISCONN     => { ConnectStatus::Connected }
+                    libc::EINPROGRESS => { ConnectStatus::Pending }
+                    libc::EALREADY    => { ConnectStatus::Pending }
+                    libc::EINTR       => { ConnectStatus::Pending }
+                    _                 => { ConnectStatus::Failed(error) }
+                }
+            }
+        };
+    }
+
+    static local_address(socket: i32) -> Result<SocketAddress, IoError> {
+        mut address: SystemAddress<IPV6_FAMILY> = SystemAddress::room();
+        Network::done(libc::getsockname(socket, address.as_mutable_pointer(), &address.length))?;
+        return Result::Ok(address.address());
+    }
+
+    static peer_address(socket: i32) -> Result<SocketAddress, IoError> {
+        mut address: SystemAddress<IPV6_FAMILY> = SystemAddress::room();
+        Network::done(libc::getpeername(socket, address.as_mutable_pointer(), &address.length))?;
+        return Result::Ok(address.address());
+    }
+
+    static end_writes(socket: i32) -> Result<(), IoError> { return Network::done(libc::shutdown(socket, libc::ShutdownHow::SHUT_WR)); }
+
+    static send(socket: i32, bytes: &Slice<u8>) -> Result<i64, IoError> {
+        loop {
+            const answer: i64 = libc::send(socket, bytes.as_pointer(), bytes.length() as u64, libc::MSG_NOSIGNAL);
+            if (!Network::is_interrupted(answer)) { return Network::counted(answer); }
+        }
+    }
+
+    static receive(socket: i32, buffer: mut &Slice<u8>) -> Result<i64, IoError> {
+        loop {
+            const answer: i64 = libc::recv(socket, buffer.as_mutable_pointer(), buffer.length() as u64, 0);
+            if (!Network::is_interrupted(answer)) { return Network::counted(answer); }
+        }
+    }
+
+    static peek(socket: i32, buffer: mut &Slice<u8>) -> Result<i64, IoError> {
+        loop {
+            const answer: i64 = libc::recv(socket, buffer.as_mutable_pointer(), buffer.length() as u64, libc::MSG_PEEK);
+            if (!Network::is_interrupted(answer)) { return Network::counted(answer); }
+        }
+    }
+
+    static send_to(socket: i32, bytes: &Slice<u8>, destination: &SocketAddress) -> Result<i64, IoError> {
+        const address: SystemAddress<IPV6_FAMILY> = SystemAddress::of(destination);
+        loop {
+            const answer: i64 = libc::sendto(socket, bytes.as_pointer(), bytes.length() as u64, libc::MSG_NOSIGNAL,
+                                             address.as_pointer(), address.length);
+            if (!Network::is_interrupted(answer)) { return Network::counted(answer); }
+        }
+    }
+
+    static receive_from(socket: i32, buffer: mut &Slice<u8>) -> Result<(i64, SocketAddress), IoError> {
+        mut sender: SystemAddress<IPV6_FAMILY> = SystemAddress::room();
+        loop {
+            const answer: i64 = libc::recvfrom(socket, buffer.as_mutable_pointer(), buffer.length() as u64, 0,
+                                               sender.as_mutable_pointer(), &sender.length);
+            if (!Network::is_interrupted(answer)) { return Result::Ok((Network::counted(answer)?, sender.address())); }
+        }
+    }
+
+    static resolve(host: Str) -> Result<Array<IpAddress>, IoError> {
+        const name: String = String::with_null(host);
+        // A `struct addrinfo` of what to look for: in its first four fields,
+        // which are 4 bytes each, only what has an address here (the flag), any
+        // kind, and one answer for each address (the type).
+        const wanted: [u64; 6] = [libc::AI_ADDRCONFIG as u64, libc::SOCK_STREAM as u64, 0, 0, 0, 0];
+        mut list: mut u8* = null;
+        const code: i32 = libc::getaddrinfo(name.as_pointer(), null, &wanted[0] as u8*, &list);
+        if (code != 0) {
+            const kind: IoErrorKind = match (code) {
+                libc::EAI_SYSTEM   => { return Result::Err(IoError::last_os_error()); }
+                libc::EAI_NONAME   => { IoErrorKind::NotFound }
+                libc::EAI_NODATA   => { IoErrorKind::NotFound }
+                libc::EAI_AGAIN    => { IoErrorKind::WouldBlock }
+                libc::EAI_MEMORY   => { IoErrorKind::OutOfMemory }
+                libc::EAI_FAMILY   => { IoErrorKind::Unsupported }
+                libc::EAI_SOCKTYPE => { IoErrorKind::Unsupported }
+                libc::EAI_SERVICE  => { IoErrorKind::Unsupported }
+                _                  => { IoErrorKind::Other }
+            };
+            return Result::Err(IoError::new(kind, code));
+        }
+        const found: Array<IpAddress> = SystemAddress::<IPV6_FAMILY>::read_list(list, ADDRESS_AT);
+        libc::freeaddrinfo(list);
+        return Result::Ok(found);
+    }
+}

@@ -73,9 +73,9 @@ import std::io::terminal::{ Color, StandardStream, Style, Styled, Terminal };
 import std::fmt;
 import std::fmt::display;
 import std::ffi::libc;
-import std::sys::syscall::{ SYSTEM_INFO_PARTIAL };
 import std::process;
 import std::process::child::{ Child, ExitStatus };
+import std::platform::processes::{ Processes };
 import std::process::command::{ Command, Stdio };
 import std::fs::file::{ File, OpenOptions };
 import std::fs::path::{ Path, PathBuf };
@@ -576,7 +576,7 @@ private function run_one(d: TestDescriptor, index: u64, timeout_secs: u32,
         return TestRun::bare(TestOutcome::RunnerError(0));
     }
     mut command: Command = Command::new(exe.unwrap().as_str());
-    // `--timeout=<n>`: a POSIX child arms its own watchdog with it.
+    // `--timeout=<n>`: a child that the system can end takes its time from it.
     mut timeout_arg: String = String::new();
     timeout_arg.append(Str::new("--timeout="));
     timeout_arg.append(timeout_secs as u64);
@@ -586,16 +586,19 @@ private function run_one(d: TestDescriptor, index: u64, timeout_secs: u32,
     child_arg.append(Str::new("--test-runner-child="));
     child_arg.append(index);
     command.argument(child_arg.as_str());
-    return run_child(d, index, &command, timeout_secs, capture);
+    return if (Processes::ENDS_ITSELF) {
+        run_child_with_pipe(d, &command, timeout_secs, capture)
+    } else {
+        run_child_with_file(d, index, &command, timeout_secs, capture)
+    };
 }
 
-/// POSIX: the child's stdout and stderr share one pipe, drained to EOF
-/// before the child is reaped, so the wait never meets a child blocked on
-/// a full pipe.  The child's own SIGALRM watchdog ends a hung test, which
-/// closes the pipe, and `classify_outcome` reads the signal as a timeout.
-![target(unix)]
-private function run_child(d: TestDescriptor, index: u64, command: mut &Command,
-                           timeout_secs: u32, capture: boolean) -> TestRun {
+/// For a system that ends a child which takes too long by itself.  The child's
+/// stdout and stderr share one pipe, drained to EOF before the child is reaped,
+/// so the wait never meets a child blocked on a full pipe.  The end of a hung
+/// test closes the pipe, and `classify_outcome` reads the signal as a timeout.
+private function run_child_with_pipe(d: TestDescriptor, command: mut &Command,
+                                     timeout_secs: u32, capture: boolean) -> TestRun {
     if (capture) {
         command.stdout(Stdio::Piped);
         command.stderr(Stdio::SameAsStdout);
@@ -622,31 +625,16 @@ private function run_child(d: TestDescriptor, index: u64, command: mut &Command,
     }
 }
 
-/// Arm the per-test watchdog in a re-exec'd child. SIGALRM's default
-/// disposition terminates the process; the parent sees the signal and
-/// classifies it as a timeout. `alarm(0)` (timeout disabled) is a no-op
-/// cancel. Windows has no in-child SIGALRM - the parent enforces the
-/// timeout with WaitForSingleObject - so this is a no-op there.
-![target(unix)]
-private function arm_watchdog(timeout_secs: u32) -> void {
-    if (timeout_secs > 0) {
-        libc::alarm(timeout_secs);
-    }
-}
-
-![target(windows)]
-private function arm_watchdog(timeout_secs: u32) -> void { }
-
 /// Re-exec child entry: run exactly one test by index and return its 0/1
 /// exit code (127 for a bad index).  Each test runs in a fresh process
-/// (POSIX `fork`+`execv`, Windows `CreateProcess`) selected via
-/// `--test-runner-child=<index>`.  On POSIX the child arms its own SIGALRM
-/// watchdog (`arm_watchdog`); on Windows the parent enforces the timeout
-/// with WaitForSingleObject.
+/// selected via `--test-runner-child=<index>`.  Where the system can end a
+/// process after a time, the child asks for that; elsewhere the parent
+/// enforces the timeout.
 private function run_child_single(index: u64, descriptors: TestDescriptor*, count: u64,
                           timeout_secs: u32) -> i32 {
     if (index >= count) { return 127; }
-    arm_watchdog(timeout_secs);
+    // Where the system ends no process after a time this does nothing.
+    if (timeout_secs > 0) { Processes::end_after(timeout_secs); }
     const d: TestDescriptor = descriptors[index];
     match (d.func()) {
         Result::Ok(_) => { return 0; }
@@ -667,10 +655,10 @@ private function run_child_single(index: u64, descriptors: TestDescriptor*, coun
     }
 }
 
-/// Windows: capture goes to a per-test temp file rather than a pipe.  A file
-/// never fills, so the child cannot block on its output while the parent
-/// waits out the timeout, which is enforced here with `wait_timeout`: a
-/// Windows child has no watchdog of its own.  Without capture the child
+/// For a system where nothing ends a hung child but its parent.  Capture goes to
+/// a per-test temp file rather than a pipe.  A file never fills, so the child
+/// cannot block on its output while the parent waits out the timeout, which is
+/// enforced here with `wait_timeout`.  Without capture the child
 /// inherits stdio, so its output reaches the console live.
 ///
 /// The file is named from (pid, test index), unique by construction, rather
@@ -683,9 +671,8 @@ private function run_child_single(index: u64, descriptors: TestDescriptor*, coun
 /// inherited by every child spawned meanwhile, so a sibling may still hold
 /// it when this test is done, and removing it without delete sharing would
 /// fail and leak it into the temp directory.
-![target(windows)]
-private function run_child(d: TestDescriptor, index: u64, command: mut &Command,
-                           timeout_secs: u32, capture: boolean) -> TestRun {
+private function run_child_with_file(d: TestDescriptor, index: u64, command: mut &Command,
+                                     timeout_secs: u32, capture: boolean) -> TestRun {
     mut capture_path: String = String::new();
     mut have_capture: boolean = false;
     if (capture) {
@@ -1219,8 +1206,7 @@ private function print_in_flight(descriptors: TestDescriptor*, count: u64,
 // methods, so the threaded state travels with the object instead of being
 // passed by reference through a pile of free functions.
 //
-// Target-gated primitives (`run_one`, `arm_watchdog`) stay free functions,
-// because `![target(...)]` variants can't be methods. The live drain loop
+// The live drain loop
 // itself is a `TestRunner` method (`run_parallel`), so the tally and
 // reporter travel with the object.
 

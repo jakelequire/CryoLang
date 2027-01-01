@@ -1,0 +1,408 @@
+///! `PlatformProcesses` of Windows: a program is started with one line of text,
+///! a process is waited for with a handle, and a tree of them is a job.
+
+namespace std::platform::windows::processes;
+
+import std::core::cmp::{ min };
+import std::core::drop::{ Drop };
+import std::core::option::{ Option };
+import std::core::result::{ Result };
+import std::core::slice::{ Slice };
+import std::collections::array::{ Array };
+import std::collections::str::{ Str };
+import std::collections::string::{ String };
+import std::encoding::utf16::{ Utf16 };
+import std::ffi::libc;
+import std::io::error::{ IoError, IoErrorKind };
+import std::io::file_descriptor::{ BorrowedFileDescriptor };
+import std::io::traits::{ Read };
+import std::platform::environment::{ Environment };
+import std::platform::processes::{
+    EnvironmentChange, MachineMemory, PlatformProcesses, ProcessEnd, ProcessReference, ProcessRequest, StartedProcess, StartFailure,
+};
+import std::process::command::{ Stdio };
+import std::process::signal::{ Signal };
+import std::sys::syscall;
+import std::sys::syscall::{ PROCESS_INFORMATION, SECURITY_ATTRIBUTES, STARTUPINFOW };
+import std::thread;
+import std::thread::{ JoinHandle, SpawnError };
+import std::time::duration::{ Duration };
+
+/// A wait without an end.
+private const FOREVER: u32 = 0xFFFFFFFF;
+
+/// How many bytes a pipe holds before its writer has to wait.
+private const PIPE_SIZE: u32 = 65536;
+
+private const QUOTE: u8 = 0x22;
+private const BACKSLASH: u8 = 0x5C;
+private const EQUALS_SIGN: u16 = 0x3D;
+
+/// One standard stream of a child. What of it is not handed over is closed when
+/// this is dropped.
+private type struct Stream {
+    /// What the child gets.
+    child:      u8*;
+    /// Whether that is this process's to close.
+    owns_child: boolean;
+    /// This process's end of the pipe, or -1.
+    parent_end: i32;
+    /// The descriptor that the child was given a copy of, or -1.
+    given:      i32;
+
+    /// Make what `setting` asks for, `standard` being this process's own.
+    private static of(setting: Stdio, standard: u32) -> Result<Stream, IoError> {
+        const is_input: boolean = standard == syscall::STD_INPUT_HANDLE;
+        mut inherited: SECURITY_ATTRIBUTES = SECURITY_ATTRIBUTES { nLength: 24, lpSecurityDescriptor: null, bInheritHandle: 1 };
+        return match (setting) {
+            Stdio::Piped => {
+                mut read_end: u8* = null;
+                mut write_end: u8* = null;
+                if (syscall::CreatePipe(&read_end, &write_end, &inherited as u8*, PIPE_SIZE) == 0) { return Result::Err(IoError::last_os_error()); }
+                const child: u8* = if (is_input) { read_end } else { write_end };
+                const parent: u8* = if (is_input) { write_end } else { read_end };
+                mut stream: Stream = Stream { child: child, owns_child: true, parent_end: -1, given: -1 };
+                syscall::SetHandleInformation(parent, syscall::HANDLE_FLAG_INHERIT, 0);
+                // The C library has room for so many descriptors.
+                stream.parent_end = libc::_open_osfhandle(parent as i64, 0);
+                if (stream.parent_end < 0) {
+                    const error: IoError = IoError::from_errno(libc::errno());
+                    syscall::CloseHandle(parent);
+                    return Result::Err(error);
+                }
+                Result::Ok(stream)
+            }
+            Stdio::Null => {
+                const access: u32 = if (is_input) { syscall::GENERIC_READ } else { syscall::GENERIC_WRITE };
+                const name: Array<u16> = Utf16::encode("NUL");
+                const nothing: u8* = syscall::CreateFileW(name.as_pointer(), access, syscall::FILE_SHARE_READ | syscall::FILE_SHARE_WRITE,
+                                                          &inherited as u8*, syscall::OPEN_EXISTING, 0, null);
+                if (nothing as i64 == syscall::INVALID_HANDLE_VALUE) { return Result::Err(IoError::last_os_error()); }
+                Result::Ok(Stream { child: nothing, owns_child: true, parent_end: -1, given: -1 })
+            }
+            Stdio::Fd(given) => {
+                mut stream: Stream = Stream { child: null, owns_child: false, parent_end: -1, given: given };
+                const own: i64 = libc::_get_osfhandle(given);
+                if (own == -1) { return Result::Err(IoError::from_errno(libc::errno())); }
+                mut copy: u8* = null;
+                const here: u8* = syscall::GetCurrentProcess();
+                if (syscall::DuplicateHandle(here, own as u8*, here, &copy, 0, 1, syscall::DUPLICATE_SAME_ACCESS) == 0) {
+                    return Result::Err(IoError::last_os_error());
+                }
+                stream.child = copy;
+                stream.owns_child = true;
+                Result::Ok(stream)
+            }
+            _ => { Result::Ok(Stream { child: syscall::GetStdHandle(standard), owns_child: false, parent_end: -1, given: -1 }) }
+        };
+    }
+
+    /// Hand over this process's end.
+    private take_parent_end(mut &this) -> i32 {
+        const end: i32 = this.parent_end;
+        this.parent_end = -1;
+        return end;
+    }
+}
+
+implement trait Drop for struct Stream {
+    drop(mut &this) -> void {
+        if (this.owns_child) { syscall::CloseHandle(this.child); }
+        if (this.parent_end >= 0) { libc::close(this.parent_end); }
+        if (this.given >= 0) { libc::close(this.given); }
+    }
+}
+
+/// The processes of Windows.
+internal type struct Processes {
+    /// Add `argument` to a line as `CommandLineToArgvW` takes it apart: in
+    /// quotes where it is empty or has a space, a tab or a quote in it. A quote
+    /// of its own has a `\` before it, and the `\` before a quote are doubled.
+    private static add_argument(line: mut &String, argument: Str) -> void {
+        const bytes: &Slice<u8> = argument.as_bytes();
+        if (!argument.is_empty() && argument.find_byte(0x20).is_none() && argument.find_byte(0x09).is_none() && argument.find_byte(QUOTE).is_none()) {
+            line.append(argument);
+            return;
+        }
+        line.push_byte(QUOTE);
+        mut backslashes: i64 = 0;
+        for (mut i: i64 = 0; i < bytes.length(); i++) {
+            const byte: u8 = bytes[i];
+            if (byte == QUOTE) {
+                for (mut more: i64 = 0; more <= backslashes; more++) { line.push_byte(BACKSLASH); }
+            }
+            backslashes = if (byte == BACKSLASH) { backslashes + 1 } else { 0 };
+            line.push_byte(byte);
+        }
+        for (mut more: i64 = 0; more < backslashes; more++) { line.push_byte(BACKSLASH); }
+        line.push_byte(QUOTE);
+    }
+
+    /// The line that starts what `request` asks for, with a NUL.
+    private static line_of(request: &ProcessRequest) -> Array<u16> {
+        mut line: String = String::new();
+        Processes::add_argument(&line, request.program.as_str());
+        match (&request.line) {
+            Option::Some(text) => { line.append(" "); line.append(text.as_str()); }
+            Option::None       => { }
+        }
+        for (mut i: i64 = 0; i < request.arguments.length(); i++) {
+            line.append(" ");
+            Processes::add_argument(&line, request.arguments[i].as_str());
+        }
+        return Utf16::encode(line.as_str());
+    }
+
+    /// Whether the variable `entry`, `NAME=value` and a NUL, is called `name`,
+    /// which has no NUL. Whether `A` to `Z` are written large says nothing.
+    private static is_called(entry: u16*, name: &Slice<u16>) -> boolean {
+        for (mut i: i64 = 0; i < name.length(); i++) {
+            // The NUL of a shorter entry differs, and ends this.
+            mut left: u16 = entry[i];
+            mut right: u16 = name[i];
+            if (left >= 0x41 && left <= 0x5A) { left = left + 0x20; }
+            if (right >= 0x41 && right <= 0x5A) { right = right + 0x20; }
+            if (left != right) { return false; }
+        }
+        return entry[name.length()] == EQUALS_SIGN;
+    }
+
+    /// The environment for what `request` asks for: each variable with a NUL
+    /// after it, and one more NUL.
+    private static environment_of(request: &ProcessRequest) -> Array<u16> {
+        mut names: Array<Array<u16>> = Array::new();
+        for (mut i: i64 = 0; i < request.environment.length(); i++) {
+            mut name: Array<u16> = Utf16::encode(request.environment[i].name.as_str());
+            name.truncate(name.length() - 1);
+            names.push(name);
+        }
+        mut block: Array<u16> = Array::new();
+        const own: u16* = if (request.clears_environment) { null } else { syscall::GetEnvironmentStringsW() };
+        if (own != null) {
+            mut start: u64 = 0;
+            while (own[start] != 0) {
+                const length: u64 = libc::wcslen(&own[start]) + 1;
+                mut changed: boolean = false;
+                for (mut i: i64 = 0; i < names.length() && !changed; i++) { changed = Processes::is_called(&own[start], names[i].as_slice()); }
+                if (!changed) { block.append(Slice::<u16>::from_raw(&own[start], length as i64)); }
+                start = start + length;
+            }
+            syscall::FreeEnvironmentStringsW(own);
+        }
+        for (mut i: i64 = 0; i < names.length(); i++) {
+            match (&request.environment[i].value) {
+                Option::Some(value) => {
+                    block.append(names[i].as_slice());
+                    block.push(EQUALS_SIGN);
+                    block.append(Utf16::encode(value.as_str()).as_slice());
+                }
+                Option::None => { }
+            }
+        }
+        block.push(0);
+        return block;
+    }
+
+    /// Put a process that runs nothing yet in a job of its own, and answer the
+    /// job. Closing the job leaves what is in it running.
+    private static root_tree(process: u8*) -> Result<u64, IoError> {
+        const job: u8* = syscall::CreateJobObjectA(null, null);
+        if (job == null) { return Result::Err(IoError::last_os_error()); }
+        if (syscall::AssignProcessToJobObject(job, process) == 0) {
+            const error: IoError = IoError::last_os_error();
+            syscall::CloseHandle(job);
+            return Result::Err(error);
+        }
+        return Result::Ok(job as u64);
+    }
+
+    /// Wait for the process for `milliseconds`, and say how it ended.
+    private static wait_until(process: &ProcessReference, milliseconds: u32) -> Result<Option<ProcessEnd>, IoError> {
+        const handle: u8* = process.handle as u8*;
+        match (syscall::WaitForSingleObject(handle, milliseconds)) {
+            syscall::WAIT_TIMEOUT => { return Result::Ok(Option::None); }
+            syscall::WAIT_FAILED  => { return Result::Err(IoError::last_os_error()); }
+            _                     => { }
+        }
+        mut code: u32 = 0;
+        if (syscall::GetExitCodeProcess(handle, &code) == 0) { return Result::Err(IoError::last_os_error()); }
+        mut counters: syscall::PROCESS_MEMORY_COUNTERS;
+        counters.cb = 72;
+        const counted: boolean = syscall::K32GetProcessMemoryInfo(handle, &counters, 72) != 0;
+        return Result::Ok(Option::Some(ProcessEnd {
+            code: code as i32, signal: Option::None, peak_memory: if (counted) { Option::Some(counters.PeakWorkingSetSize) } else { Option::None },
+        }));
+    }
+
+    private static read_to_end(descriptor: i32, found: mut &Array<u8>) -> Result<(), IoError> {
+        mut pipe: BorrowedFileDescriptor = BorrowedFileDescriptor::new(descriptor);
+        pipe.read_to_end(found)?;
+        return Result::Ok(());
+    }
+}
+
+implement trait PlatformProcesses for struct Processes {
+    static start(request: &ProcessRequest) -> Result<StartedProcess, StartFailure> {
+        mut input: Stream = Stream::of(request.input, syscall::STD_INPUT_HANDLE)?;
+        mut output: Stream = Stream::of(request.output, syscall::STD_OUTPUT_HANDLE)?;
+        mut errors: Stream = match (request.errors) {
+            Stdio::SameAsStdout => { Stream { child: output.child, owns_child: false, parent_end: -1, given: -1 } }
+            _                   => { Stream::of(request.errors, syscall::STD_ERROR_HANDLE)? }
+        };
+        mut line: Array<u16> = Processes::line_of(request);
+        const directory: Array<u16> = match (&request.directory) {
+            Option::Some(path) => { Utf16::encode(path.as_str()) }
+            Option::None       => { Array::new() }
+        };
+        const environment: Array<u16> =
+            if (request.clears_environment || !request.environment.is_empty()) { Processes::environment_of(request) } else { Array::new() };
+
+        mut setup: STARTUPINFOW = STARTUPINFOW {
+            cb: 104, lpReserved: null, lpDesktop: null, lpTitle: null, dwX: 0, dwY: 0, dwXSize: 0, dwYSize: 0,
+            dwXCountChars: 0, dwYCountChars: 0, dwFillAttribute: 0, dwFlags: syscall::STARTF_USESTDHANDLES, wShowWindow: 0,
+            cbReserved2: 0, lpReserved2: null, hStdInput: input.child, hStdOutput: output.child, hStdError: errors.child
+        };
+        mut started: PROCESS_INFORMATION = PROCESS_INFORMATION { hProcess: null, hThread: null, dwProcessId: 0, dwThreadId: 0 };
+        // The root of a tree starts suspended, so that it is in its job before
+        // it starts anything. It leads a console group of its own, so that
+        // Ctrl-Break can be sent to its tree alone.
+        mut flags: u32 = syscall::CREATE_UNICODE_ENVIRONMENT;
+        if (request.roots_tree) { flags = flags | syscall::CREATE_SUSPENDED | syscall::CREATE_NEW_PROCESS_GROUP; }
+        if (syscall::CreateProcessW(null, &line[0], null, null, 1, flags,
+                                    if (environment.is_empty()) { null } else { environment.as_pointer() },
+                                    if (directory.is_empty()) { null } else { directory.as_pointer() }, &setup, &started) == 0) {
+            const error: IoError = IoError::last_os_error();
+            return Result::Err(StartFailure { error: error, in_directory: error.os_code == syscall::ERROR_DIRECTORY as i32 });
+        }
+        mut tree: u64 = 0;
+        if (request.roots_tree) {
+            match (Processes::root_tree(started.hProcess)) {
+                Result::Ok(job)    => { tree = job; }
+                Result::Err(error) => {
+                    syscall::TerminateProcess(started.hProcess, 1);
+                    syscall::CloseHandle(started.hThread);
+                    syscall::CloseHandle(started.hProcess);
+                    return Result::Err(StartFailure::from(error));
+                }
+            }
+            syscall::ResumeThread(started.hThread);
+        }
+        syscall::CloseHandle(started.hThread);
+        return Result::Ok(StartedProcess {
+            process: ProcessReference { id: started.dwProcessId as i32, handle: started.hProcess as u64, tree: tree },
+            input: input.take_parent_end(), output: output.take_parent_end(), errors: errors.take_parent_end(),
+        });
+    }
+
+    /// `cmd` takes the quotes in its line its own way, so the command stands in
+    /// it as it is, as `system` of the C library writes it.
+    static shell(command: Str) -> ProcessRequest {
+        mut request: ProcessRequest = ProcessRequest::of(Environment::variable("COMSPEC").unwrap_or(String::from("cmd.exe")));
+        request.line = Option::Some(f"/c {command}");
+        return request;
+    }
+
+    static wait(process: &ProcessReference) -> Result<ProcessEnd, IoError> {
+        return Result::Ok(Processes::wait_until(process, FOREVER)?.unwrap());
+    }
+
+    static try_wait(process: &ProcessReference) -> Result<Option<ProcessEnd>, IoError> { return Processes::wait_until(process, 0); }
+
+    static wait_for(process: &ProcessReference, limit: Duration) -> Result<Option<ProcessEnd>, IoError> {
+        return Processes::wait_until(process, min(limit.as_milliseconds_ceiling(), FOREVER as u64 - 1) as u32);
+    }
+
+    /// The handle is closed once whoever has it is done, so a thread that waits
+    /// has one of its own.
+    static share(process: &ProcessReference) -> Option<ProcessReference> {
+        mut copy: u8* = null;
+        const here: u8* = syscall::GetCurrentProcess();
+        if (syscall::DuplicateHandle(here, process.handle as u8*, here, &copy, 0, 0, syscall::DUPLICATE_SAME_ACCESS) == 0) { return Option::None; }
+        return Option::Some(ProcessReference { id: process.id, handle: copy as u64, tree: 0 });
+    }
+
+    static give_back(shared: &ProcessReference) -> void { syscall::CloseHandle(shared.handle as u8*); }
+
+    static release(process: &ProcessReference, _has_ended: boolean) -> void {
+        syscall::CloseHandle(process.handle as u8*);
+        if (process.tree != 0) { syscall::CloseHandle(process.tree as u8*); }
+    }
+
+    /// Of the signals there are two: the one that kills ends the process, and
+    /// the interrupt is Ctrl-Break, which only the root of a tree can be sent
+    /// alone.
+    static send(process: &ProcessReference, signal: Signal) -> Result<(), IoError> {
+        const sent: i32 = match (signal.as_i32()) {
+            libc::SIGINT if (process.tree != 0) => { syscall::GenerateConsoleCtrlEvent(syscall::CTRL_BREAK_EVENT, process.id as u32) }
+            libc::SIGKILL                       => { syscall::TerminateProcess(process.handle as u8*, 1) }
+            _                                   => { return Result::Err(IoError::new(IoErrorKind::Unsupported, 0)); }
+        };
+        if (sent == 0) { return Result::Err(IoError::last_os_error()); }
+        return Result::Ok(());
+    }
+
+    static end_tree(process: &ProcessReference) -> Result<(), IoError> {
+        if (syscall::TerminateJobObject(process.tree as u8*, 1) == 0) { return Result::Err(IoError::last_os_error()); }
+        return Result::Ok(());
+    }
+
+    /// What is promised to it alone.
+    static memory(process: &ProcessReference) -> Result<u64, IoError> {
+        mut counters: syscall::PROCESS_MEMORY_COUNTERS;
+        counters.cb = 72;
+        if (syscall::K32GetProcessMemoryInfo(process.handle as u8*, &counters, 72) == 0) { return Result::Err(IoError::last_os_error()); }
+        return Result::Ok(counters.PagefileUsage);
+    }
+
+    /// Nothing tells when a pipe has something, so each is waited for on a thread
+    /// of its own.
+    static read_both(first: i32, second: i32, from_first: mut &Array<u8>, from_second: mut &Array<u8>) -> Result<(), IoError> {
+        const reader: Result<JoinHandle<Result<Array<u8>, IoError>>, SpawnError> = thread::try_spawn(move () -> Result<Array<u8>, IoError> {
+            mut found: Array<u8> = Array::new();
+            Processes::read_to_end(second, &found)?;
+            return Result::Ok(found);
+        });
+        return match (reader) {
+            Result::Ok(started) => {
+                const read: Result<(), IoError> = Processes::read_to_end(first, from_first);
+                from_second.append(started.join().unwrap()?.as_slice());
+                read
+            }
+            Result::Err(_) => { Result::Err(IoError::new(IoErrorKind::OutOfMemory, 0)) }
+        };
+    }
+
+    /// The system itself is asked, and not the C library: that one tells a pipe
+    /// nobody reads as any other failure.
+    static write_pipe(descriptor: i32, bytes: &Slice<u8>) -> Result<i64, IoError> {
+        const handle: i64 = libc::_get_osfhandle(descriptor);
+        if (handle == -1) { return Result::Err(IoError::from_errno(libc::errno())); }
+        mut written: u32 = 0;
+        if (syscall::WriteFile(handle as u8*, bytes.as_pointer(), min(bytes.length(), 0x7FFFFFFF) as u32, &written, null) == 0) {
+            return Result::Err(IoError::last_os_error());
+        }
+        return Result::Ok(written as i64);
+    }
+
+    static end_reads(descriptor: i32) -> void {
+        const handle: i64 = libc::_get_osfhandle(descriptor);
+        if (handle != -1) { syscall::CancelIoEx(handle as u8*, null); }
+    }
+
+    static machine_memory() -> Result<MachineMemory, IoError> {
+        mut status: syscall::MEMORYSTATUSEX = syscall::MEMORYSTATUSEX {
+            dwLength: 64, dwMemoryLoad: 0, ullTotalPhys: 0, ullAvailPhys: 0, ullTotalPageFile: 0, ullAvailPageFile: 0,
+            ullTotalVirtual: 0, ullAvailVirtual: 0, ullAvailExtendedVirtual: 0
+        };
+        if (syscall::GlobalMemoryStatusEx(&status) == 0) { return Result::Err(IoError::last_os_error()); }
+        mut performance: syscall::PERFORMANCE_INFORMATION = syscall::PERFORMANCE_INFORMATION {
+            cb: 104, CommitTotal: 0, CommitLimit: 0, CommitPeak: 0, PhysicalTotal: 0, PhysicalAvailable: 0, SystemCache: 0,
+            KernelTotal: 0, KernelPaged: 0, KernelNonpaged: 0, PageSize: 0, HandleCount: 0, ProcessCount: 0, ThreadCount: 0
+        };
+        if (syscall::K32GetPerformanceInfo(&performance, 104) == 0) { return Result::Err(IoError::last_os_error()); }
+        return Result::Ok(MachineMemory {
+            total: status.ullTotalPhys, available: status.ullAvailPhys,
+            committed: performance.CommitTotal * performance.PageSize, commit_limit: performance.CommitLimit * performance.PageSize,
+        });
+    }
+}

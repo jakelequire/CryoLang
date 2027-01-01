@@ -14,65 +14,10 @@ import std::core::mem;
 import std::core::error::{ Error };
 import std::core::fmt::display::{ Debug, Display, Formatter };
 import std::core::fmt::error::{ FormatError };
-import std::ffi::libc;
-import std::collections::array::{ Array };
 import std::collections::str::{ Str };
 import std::collections::string::{ String };
-import std::fs::path::{ Path, PathBuf };
-import std::io::error::{ IoError };
-![windows] import std::platform::windows::path_text::{ PathText };
-import std::sys::syscall;
-
-
-// The system's calls. A reason is asked for right after the call that failed.
-
-![target(unix)]
-private function os_open(path: Path) -> mut u8* {
-    const name: String = String::with_null(path.as_str());
-    return libc::dlopen(name.as_pointer(), libc::RTLD_NOW | libc::RTLD_LOCAL) as mut u8*;
-}
-![target(windows)]
-private function os_open(path: Path) -> mut u8* {
-    // What the library needs is looked for beside it, which takes a whole path
-    // written with `\`.
-    const name: Array<u16> = PathText::of(PathBuf::from(path.as_str().replace("/", "\\").as_str()).as_path());
-    const flags: u32 = if (path.is_absolute()) { syscall::LOAD_WITH_ALTERED_SEARCH_PATH } else { 0 };
-    return syscall::LoadLibraryExW(name.as_pointer(), null, flags) as mut u8*;
-}
-
-![target(unix)]
-private function os_symbol(library: mut u8*, name: Str) -> void* {
-    const text: String = String::with_null(name);
-    return libc::dlsym(library, text.as_pointer());
-}
-![target(windows)]
-private function os_symbol(library: mut u8*, name: Str) -> void* {
-    const text: String = String::with_null(name);
-    return syscall::GetProcAddress(library, text.as_pointer());
-}
-
-![target(unix)]
-private function os_close(library: mut u8*) -> void { libc::dlclose(library); }
-![target(windows)]
-private function os_close(library: mut u8*) -> void { syscall::FreeLibrary(library); }
-
-/// Why the last call failed.
-![target(unix)]
-private function os_reason() -> String {
-    const reason: u8* = libc::dlerror();
-    if (reason == null) { return String::from("it has no address"); }
-    return String::from(Str::new(reason as string));
-}
-![target(windows)]
-private function os_reason() -> String {
-    const code: u32 = syscall::GetLastError();
-    return match (code) {
-        syscall::ERROR_MOD_NOT_FOUND  => { String::from("the library, or one that it needs, was not found") }
-        syscall::ERROR_PROC_NOT_FOUND => { String::from("the library offers no such name") }
-        syscall::ERROR_BAD_EXE_FORMAT => { String::from("the file is not a library, or is one for another kind of machine") }
-        _                             => { f"{IoError::from_windows_error(code)}" }
-    };
-}
+import std::fs::path::{ Path };
+import std::platform::libraries::{ Libraries };
 
 
 /// A library that is loaded, until this is dropped. What `symbol` found in it
@@ -101,12 +46,14 @@ public type struct Library {
         if (path.as_str().is_empty() || path.as_str().find_byte(0).is_some()) {
             return Result::Err(LibraryError { subject: Subject::Library(String::from(path.as_str())), reason: String::from("this is not the name of a file") });
         }
-        const handle: mut u8* = os_open(path);
-        if (handle == null) {
-            const reason: String = os_reason();
-            return Result::Err(LibraryError { subject: Subject::Library(String::from(path.as_str())), reason: reason });
-        }
-        return Result::Ok(Library { handle: handle });
+        // The reason is asked for before anything else calls the system.
+        return match (Libraries::open(path)) {
+            Option::Some(handle) => { Result::Ok(Library { handle: handle }) }
+            Option::None         => {
+                const reason: String = Libraries::reason();
+                Result::Err(LibraryError { subject: Subject::Library(String::from(path.as_str())), reason: reason })
+            }
+        };
     }
 
     /// The function or the variable that the library offers as `name`. `T` is
@@ -130,17 +77,18 @@ public type struct Library {
         if (name.find_byte(0).is_some()) {
             return Result::Err(LibraryError { subject: Subject::Symbol(String::from(name)), reason: String::from("no symbol has a NUL in its name") });
         }
-        const found: void* = os_symbol(this.handle, name);
-        if (found == null) {
-            const reason: String = os_reason();
-            return Result::Err(LibraryError { subject: Subject::Symbol(String::from(name)), reason: reason });
-        }
-        return Result::Ok(mem::transmute::<void*, T>(found));
+        return match (Libraries::symbol(this.handle, name)) {
+            Option::Some(found) => { Result::Ok(mem::transmute::<void*, T>(found)) }
+            Option::None        => {
+                const reason: String = Libraries::reason();
+                Result::Err(LibraryError { subject: Subject::Symbol(String::from(name)), reason: reason })
+            }
+        };
     }
 }
 
 implement trait Drop for struct Library {
-    drop(mut &this) -> void { os_close(this.handle); }
+    drop(mut &this) -> void { Libraries::close(this.handle); }
 }
 
 

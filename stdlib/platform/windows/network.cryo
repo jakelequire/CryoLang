@@ -1,0 +1,209 @@
+///! `PlatformNetwork` of Windows: Winsock, which has to be started, tells its
+///! failures apart from the system's, and whose sockets are handles. A handle
+///! fits an `i32`.
+
+namespace std::platform::windows::network;
+
+import std::core::cmp::{ min };
+import std::core::result::{ Result };
+import std::core::slice::{ Slice };
+import std::collections::array::{ Array };
+import std::collections::str::{ Str };
+import std::collections::string::{ String };
+import std::ffi::system_structure::{ SystemStructure };
+import std::io::error::{ IoError, IoErrorKind };
+import std::net::address::ip::{ IpAddress };
+import std::net::address::socket_address::{ SocketAddress };
+import std::platform::network::{ ConnectStatus, PlatformNetwork, SocketKind };
+import std::platform::socket_addresses::{ SystemAddress };
+import std::sys::syscall;
+
+/// The number that stands for IPv6.
+private const IPV6_FAMILY: i64 = 23;
+
+/// Where a `struct addrinfo` has the address.
+private const ADDRESS_AT: i64 = 32;
+
+/// The sockets of Windows.
+internal type struct Network {
+    private static failure() -> IoError { return IoError::from_wsa(syscall::WSAGetLastError()); }
+
+    private static done(answer: i32) -> Result<(), IoError> {
+        return if (answer != 0) { Result::Err(Network::failure()) } else { Result::Ok(()) };
+    }
+
+    /// How many bytes a call was for, which Winsock takes as an `i32`.
+    private static length_of(bytes: &Slice<u8>) -> i32 { return min(bytes.length(), i32::MAX as i64) as i32; }
+
+    private static counted(answer: i32) -> Result<i64, IoError> {
+        return if (answer < 0) { Result::Err(Network::failure()) } else { Result::Ok(answer as i64) };
+    }
+
+    /// As `counted`, for a call that received into `buffer`. A datagram that is
+    /// longer has filled it, and is told as a failure.
+    private static received(answer: i32, buffer: &Slice<u8>) -> Result<i64, IoError> {
+        if (answer < 0 && syscall::WSAGetLastError() == syscall::WSAEMSGSIZE) { return Result::Ok(Network::length_of(buffer) as i64); }
+        return Network::counted(answer);
+    }
+
+    private static set(socket: i32, level: i32, option: i32, enabled: boolean) -> Result<(), IoError> {
+        const value: i32 = if (enabled) { 1 } else { 0 };
+        return Network::done(syscall::setsockopt(socket as u64, level, option, &value as u8*, 4));
+    }
+
+    /// The number that the socket has for `option`.
+    private static option_of(socket: i32, option: i32) -> Result<u32, IoError> {
+        mut value: u32 = 0;
+        mut size: i32 = 4;
+        Network::done(syscall::getsockopt(socket as u64, syscall::SOL_SOCKET, option, &value as mut u8*, &size))?;
+        return Result::Ok(value);
+    }
+
+    /// Start Winsock, which counts how often that is done. It is never ended,
+    /// and where it does not start, the next call says so.
+    private static start_up() -> void {
+        mut about: SystemStructure<51> = SystemStructure::zeroed();   // a WSADATA
+        syscall::WSAStartup(syscall::WINSOCK_VERSION, about.as_mutable_pointer());
+    }
+}
+
+implement trait PlatformNetwork for struct Network {
+    static open(kind: SocketKind, is_ipv6: boolean) -> Result<i32, IoError> {
+        Network::start_up();
+        const family: i32 = if (is_ipv6) { IPV6_FAMILY as i32 } else { syscall::AF_INET };
+        const flags: u32 = syscall::WSA_FLAG_OVERLAPPED | syscall::WSA_FLAG_NO_HANDLE_INHERIT;
+        const socket: u64 = match (kind) {
+            SocketKind::Stream   => { syscall::WSASocketW(family, syscall::SOCK_STREAM, syscall::IPPROTO_TCP, null, 0, flags) }
+            SocketKind::Datagram => { syscall::WSASocketW(family, syscall::SOCK_DGRAM, syscall::IPPROTO_UDP, null, 0, flags) }
+        };
+        if (socket == syscall::INVALID_SOCKET) { return Result::Err(Network::failure()); }
+        match (Network::set_nonblocking(socket as i32, true)) {
+            Result::Ok(_)      => { return Result::Ok(socket as i32); }
+            Result::Err(error) => { Network::close(socket as i32); return Result::Err(error); }
+        }
+    }
+
+    static close(socket: i32) -> void { syscall::closesocket(socket as u64); }
+
+    static set_nonblocking(socket: i32, enabled: boolean) -> Result<(), IoError> {
+        mut value: u32 = if (enabled) { 1 } else { 0 };
+        return Network::done(syscall::ioctlsocket(socket as u64, syscall::FIONBIO, &value));
+    }
+
+    /// This is wider here: another socket that is open can have the address too.
+    static reuse_address(socket: i32) -> Result<(), IoError> {
+        return Network::set(socket, syscall::SOL_SOCKET, syscall::SO_REUSEADDR, true);
+    }
+
+    static set_broadcast(socket: i32, enabled: boolean) -> Result<(), IoError> {
+        return Network::set(socket, syscall::SOL_SOCKET, syscall::SO_BROADCAST, enabled);
+    }
+
+    static set_no_delay(socket: i32, enabled: boolean) -> Result<(), IoError> {
+        return Network::set(socket, syscall::IPPROTO_TCP, syscall::TCP_NODELAY, enabled);
+    }
+
+    static bind(socket: i32, local: &SocketAddress) -> Result<(), IoError> {
+        const address: SystemAddress<IPV6_FAMILY> = SystemAddress::of(local);
+        return Network::done(syscall::bind(socket as u64, address.as_pointer(), address.length as i32));
+    }
+
+    static listen(socket: i32, backlog: i32) -> Result<(), IoError> { return Network::done(syscall::listen(socket as u64, backlog)); }
+
+    static accept(socket: i32) -> Result<i32, IoError> {
+        const accepted: u64 = syscall::accept(socket as u64, null, null);
+        if (accepted == syscall::INVALID_SOCKET) { return Result::Err(Network::failure()); }
+        syscall::SetHandleInformation(accepted as u8*, syscall::HANDLE_FLAG_INHERIT, 0);
+        match (Network::set_nonblocking(accepted as i32, true)) {
+            Result::Ok(_)      => { return Result::Ok(accepted as i32); }
+            Result::Err(error) => { Network::close(accepted as i32); return Result::Err(error); }
+        }
+    }
+
+    static connect(socket: i32, remote: &SocketAddress) -> Result<(), IoError> {
+        const address: SystemAddress<IPV6_FAMILY> = SystemAddress::of(remote);
+        return Network::done(syscall::connect(socket as u64, address.as_pointer(), address.length as i32));
+    }
+
+    /// The socket is asked. To connect again would begin again where the first
+    /// time failed, and never tell of that. The failure is there once there is
+    /// one, and until then how long the connection stands tells whether it does.
+    static connect_status(socket: i32, _remote: &SocketAddress) -> ConnectStatus {
+        match (Network::option_of(socket, syscall::SO_ERROR)) {
+            Result::Ok(0)    => { }
+            Result::Ok(code) => { return ConnectStatus::Failed(IoError::from_wsa(code as i32)); }
+            Result::Err(_)   => { }
+        }
+        // Where the time is not told, waiting on is better than a connection
+        // that is none.
+        return if (Network::option_of(socket, syscall::SO_CONNECT_TIME).unwrap_or(syscall::SO_CONNECT_TIME_NEVER) == syscall::SO_CONNECT_TIME_NEVER) {
+            ConnectStatus::Pending
+        } else {
+            ConnectStatus::Connected
+        };
+    }
+
+    static local_address(socket: i32) -> Result<SocketAddress, IoError> {
+        mut address: SystemAddress<IPV6_FAMILY> = SystemAddress::room();
+        Network::done(syscall::getsockname(socket as u64, address.as_mutable_pointer(), &address.length as mut i32*))?;
+        return Result::Ok(address.address());
+    }
+
+    static peer_address(socket: i32) -> Result<SocketAddress, IoError> {
+        mut address: SystemAddress<IPV6_FAMILY> = SystemAddress::room();
+        Network::done(syscall::getpeername(socket as u64, address.as_mutable_pointer(), &address.length as mut i32*))?;
+        return Result::Ok(address.address());
+    }
+
+    static end_writes(socket: i32) -> Result<(), IoError> { return Network::done(syscall::shutdown(socket as u64, syscall::SD_SEND)); }
+
+    static send(socket: i32, bytes: &Slice<u8>) -> Result<i64, IoError> {
+        return Network::counted(syscall::send(socket as u64, bytes.as_pointer(), Network::length_of(bytes), 0));
+    }
+
+    static receive(socket: i32, buffer: mut &Slice<u8>) -> Result<i64, IoError> {
+        return Network::received(syscall::recv(socket as u64, buffer.as_mutable_pointer(), Network::length_of(buffer), 0), buffer);
+    }
+
+    static peek(socket: i32, buffer: mut &Slice<u8>) -> Result<i64, IoError> {
+        return Network::received(syscall::recv(socket as u64, buffer.as_mutable_pointer(), Network::length_of(buffer), syscall::MSG_PEEK), buffer);
+    }
+
+    static send_to(socket: i32, bytes: &Slice<u8>, destination: &SocketAddress) -> Result<i64, IoError> {
+        const address: SystemAddress<IPV6_FAMILY> = SystemAddress::of(destination);
+        return Network::counted(syscall::sendto(socket as u64, bytes.as_pointer(), Network::length_of(bytes), 0,
+                                                address.as_pointer(), address.length as i32));
+    }
+
+    static receive_from(socket: i32, buffer: mut &Slice<u8>) -> Result<(i64, SocketAddress), IoError> {
+        mut sender: SystemAddress<IPV6_FAMILY> = SystemAddress::room();
+        const answer: i32 = syscall::recvfrom(socket as u64, buffer.as_mutable_pointer(), Network::length_of(buffer), 0,
+                                              sender.as_mutable_pointer(), &sender.length as mut i32*);
+        return Result::Ok((Network::received(answer, buffer)?, sender.address()));
+    }
+
+    static resolve(host: Str) -> Result<Array<IpAddress>, IoError> {
+        Network::start_up();
+        const name: String = String::with_null(host);
+        // A `struct addrinfo` of what to look for: in its first four fields,
+        // which are 4 bytes each, any kind, and one answer for each address (the
+        // type).
+        const wanted: [u64; 6] = [0, syscall::SOCK_STREAM as u64, 0, 0, 0, 0];
+        mut list: mut u8* = null;
+        const code: i32 = syscall::getaddrinfo(name.as_pointer(), null, &wanted[0] as u8*, &list);
+        if (code != 0) {
+            const kind: IoErrorKind = match (code) {
+                syscall::WSAHOST_NOT_FOUND     => { IoErrorKind::NotFound }
+                syscall::WSANO_DATA            => { IoErrorKind::NotFound }
+                syscall::WSATRY_AGAIN          => { IoErrorKind::WouldBlock }
+                syscall::WSA_NOT_ENOUGH_MEMORY => { IoErrorKind::OutOfMemory }
+                syscall::WSAEAFNOSUPPORT       => { IoErrorKind::Unsupported }
+                _                              => { IoErrorKind::Other }
+            };
+            return Result::Err(IoError::new(kind, code));
+        }
+        const found: Array<IpAddress> = SystemAddress::<IPV6_FAMILY>::read_list(list, ADDRESS_AT);
+        syscall::freeaddrinfo(list);
+        return Result::Ok(found);
+    }
+}

@@ -1,0 +1,240 @@
+///! Other processes and their pipes: what `std::process` needs.
+
+namespace std::platform::processes;
+
+import std::core::convert::{ From };
+import std::core::option::{ Option };
+import std::core::result::{ Result };
+import std::core::slice::{ Slice };
+import std::core::cmp::{ min };
+import std::collections::array::{ Array };
+import std::collections::str::{ Str };
+import std::collections::string::{ String };
+import std::io::error::{ IoError, IoErrorKind };
+import std::process::command::{ Stdio };
+import std::process::signal::{ Signal };
+import std::time::clock;
+import std::time::clock::{ Instant };
+import std::time::duration::{ Duration };
+
+![windows] export std::platform::windows::processes::{ Processes };
+![unix]    export std::platform::unix::processes::{ Processes };
+
+/// A variable that a process is started with, or without.
+public type struct EnvironmentChange {
+public:
+    /// The name of the variable.
+    name: String;
+    /// Its value, or `None` for one that is taken away.
+    value: Option<String>;
+}
+
+/// What is to be started, and how.
+public type struct ProcessRequest {
+public:
+    /// The program: a path, or a name that the system looks for.
+    program: String;
+    /// What it is given, without its own name.
+    arguments: Array<String>;
+    /// What its environment has other than this process's: each name once.
+    environment: Array<EnvironmentChange>;
+    /// Whether it starts from an empty environment, not from this process's.
+    clears_environment: boolean;
+    /// Whether it is the root of a tree that `end_tree` ends as a whole.
+    roots_tree: boolean;
+    /// The directory it starts in, or `None` for this process's.
+    directory: Option<String>;
+    /// What its standard input is.
+    input: Stdio;
+    /// What its standard output is.
+    output: Stdio;
+    /// What its standard error is.
+    errors: Stdio;
+    /// What follows the program's name as it stands, before the arguments,
+    /// where a program is started with one line of text. Only the request that
+    /// `shell` makes has it.
+    line: Option<String>;
+
+    /// Start `program` with no arguments, sharing everything with this
+    /// process.
+    static of(program: String) -> ProcessRequest {
+        return ProcessRequest {
+            program: program, arguments: Array::new(), environment: Array::new(), clears_environment: false,
+            roots_tree: false, directory: Option::None, input: Stdio::Inherit, output: Stdio::Inherit,
+            errors: Stdio::Inherit, line: Option::None,
+        };
+    }
+
+    /// The same request once more.
+    copy(&this) -> ProcessRequest {
+        mut environment: Array<EnvironmentChange> = Array::new();
+        for (mut i: i64 = 0; i < this.environment.length(); i++) {
+            const change: &EnvironmentChange = &this.environment[i];
+            environment.push(EnvironmentChange { name: change.name.clone(), value: change.value.clone() });
+        }
+        return ProcessRequest {
+            program: this.program.clone(), arguments: this.arguments.clone(), environment: environment,
+            clears_environment: this.clears_environment, roots_tree: this.roots_tree, directory: this.directory.clone(),
+            input: this.input, output: this.output, errors: this.errors, line: this.line.clone(),
+        };
+    }
+}
+
+/// What names a process that was started.
+public type struct ProcessReference {
+public:
+    /// The number that the system gives it.
+    id: i32;
+    /// What the system wants of whoever waits for it, where that is not the
+    /// number; 0 otherwise.
+    handle: u64;
+    /// The same for its tree; 0 for a process that roots none.
+    tree: u64;
+}
+
+/// A process that was started, with this process's end of each pipe that was
+/// asked for, and -1 for the rest.
+public type struct StartedProcess {
+public:
+    /// The process.
+    process: ProcessReference;
+    /// Where its standard input is written to.
+    input: i32;
+    /// Where its standard output is read from.
+    output: i32;
+    /// Where its standard error is read from.
+    errors: i32;
+}
+
+/// Why a process was not started.
+public type struct StartFailure {
+public:
+    /// The system's reason.
+    error: IoError;
+    /// Whether the directory it was to start in is the cause.
+    in_directory: boolean;
+}
+
+implement trait From<IoError> for struct StartFailure {
+    static from(error: IoError) -> StartFailure { return StartFailure { error: error, in_directory: false }; }
+}
+
+/// How a process ended.
+public type struct ProcessEnd {
+public:
+    /// What it ended with; 0 where a signal ended it.
+    code: i32;
+    /// The signal that ended it.
+    signal: Option<i32>;
+    /// The most memory it held at once, in bytes, where the system says so.
+    peak_memory: Option<u64>;
+}
+
+/// The machine's memory, in bytes.
+public type struct MachineMemory {
+public:
+    /// What is installed.
+    total: u64;
+    /// What a program could still be given with nothing paged out.
+    available: u64;
+    /// What the system has promised to every process.
+    committed: u64;
+    /// The most it will promise.
+    commit_limit: u64;
+}
+
+/// What the library needs of a system's processes. A pipe's end is a
+/// descriptor, which `Files` reads and closes. A failure is given without the
+/// operation and the program, which `std::process` adds.
+public type trait PlatformProcesses {
+    /// Whether the system tells when a pipe is ready (`Readiness`), and a read
+    /// or a write of one can be told not to wait. Without it a thread waits.
+    const PIPES_ARE_WATCHED: boolean = false;
+
+    /// Whether a process can have the system end it after a time, with
+    /// `end_after`.
+    const ENDS_ITSELF: boolean = false;
+
+    /// Start a process. A descriptor that a stream is connected to
+    /// (`Stdio::Fd`) is closed here, whether or not that works. `SameAsStdout`
+    /// stands for the standard error alone.
+    static start(request: &ProcessRequest) -> Result<StartedProcess, StartFailure>;
+
+    /// What starts the system's shell on `command`.
+    static shell(command: Str) -> ProcessRequest;
+
+    /// Wait until the process has ended. What names it may mean another one
+    /// after that, on a system that gives the number away again.
+    static wait(process: &ProcessReference) -> Result<ProcessEnd, IoError>;
+
+    /// How the process ended, or `None` while it runs.
+    static try_wait(process: &ProcessReference) -> Result<Option<ProcessEnd>, IoError>;
+
+    /// As `wait`, giving up with `None` after `limit`. Without a wait of the
+    /// system's own it asks again and again, from 1 ms apart up to 50: one that
+    /// ends soon is seen soon, and one that runs on costs little.
+    static wait_for(process: &ProcessReference, limit: Duration) -> Result<Option<ProcessEnd>, IoError> {
+        const started: Instant = Instant::now();
+        mut pause: u64 = 1;
+        loop {
+            const end: Option<ProcessEnd> = This::try_wait(process)?;
+            if (end.is_some()) { return Result::Ok(end); }
+            const remaining: Duration = limit.saturating_subtract(&started.elapsed());
+            if (remaining.is_zero()) { return Result::Ok(Option::None); }
+            clock::sleep(min(Duration::from_milliseconds(pause), remaining));
+            pause = min(pause * 2, 50);
+        }
+    }
+
+    /// A descriptor that is ready to be read once the process has ended, which
+    /// whoever asked closes, or `None` where the system has none.
+    static end_descriptor(_process: &ProcessReference) -> Option<i32> { return Option::None; }
+
+    /// Something else that names the process, to wait with on another thread
+    /// after this one has given `process` back; `None` where the system refuses.
+    static share(process: &ProcessReference) -> Option<ProcessReference> { return Option::Some(*process); }
+
+    /// Give back what `share` gave.
+    static give_back(_shared: &ProcessReference) -> void { }
+
+    /// Be done with a process, which may run on. `has_ended` says that a wait
+    /// has seen its end. This does not wait.
+    static release(process: &ProcessReference, has_ended: boolean) -> void;
+
+    /// Send `signal` to the process; `Unsupported` for one that the system
+    /// cannot send.
+    static send(process: &ProcessReference, signal: Signal) -> Result<(), IoError>;
+
+    /// End every process of the tree that `process` roots.
+    static end_tree(process: &ProcessReference) -> Result<(), IoError>;
+
+    /// How much memory the process holds now, in bytes.
+    static memory(_process: &ProcessReference) -> Result<u64, IoError> {
+        return Result::Err(IoError::new(IoErrorKind::Unsupported, 0));
+    }
+
+    /// Read each of two pipes to its end, so that neither's writer waits for
+    /// the other to be read.
+    static read_both(first: i32, second: i32, from_first: mut &Array<u8>, from_second: mut &Array<u8>) -> Result<(), IoError>;
+
+    /// Write to a pipe as `Files::write` does, failing with `BrokenPipe` where
+    /// nobody reads it any more. It never ends this process.
+    static write_pipe(descriptor: i32, bytes: &Slice<u8>) -> Result<i64, IoError>;
+
+    /// Wait on this thread until the pipe can be read, or written to. Where
+    /// pipes are not watched a read waits by itself, and this is left out.
+    static wait_for_pipe(_descriptor: i32, _is_write: boolean) -> void { }
+
+    /// Have each read of the pipe that another thread is in fail. Where pipes
+    /// are watched no thread waits in one, and this is left out.
+    static end_reads(_descriptor: i32) -> void { }
+
+    /// Have the system end this process after `seconds`, as the signal
+    /// `SIGALRM` does.
+    static end_after(_seconds: u32) -> void { }
+
+    /// The machine's memory as it is now.
+    static machine_memory() -> Result<MachineMemory, IoError> {
+        return Result::Err(IoError::new(IoErrorKind::Unsupported, 0));
+    }
+}
