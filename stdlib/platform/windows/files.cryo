@@ -1,0 +1,374 @@
+///! `PlatformFiles` and `PlatformListing` of Windows.
+///!
+///! Every path goes to the system as UTF-16, so any name the file system holds
+///! can be given and read. A file is a HANDLE of the system's, wrapped in a
+///! descriptor of the C runtime, which is binary: no line ending is changed.
+///!
+///! Windows keeps no POSIX permission bits, so those of a `FileStatus` are made
+///! from the read-only attribute: 0644 or 0444 for a file, 0755 or 0555 for a
+///! directory, and 0777 for a link.
+
+namespace std::platform::windows::files;
+
+import std::core::drop::{ Drop };
+import std::core::option::{ Option };
+import std::core::result::{ Result };
+import std::core::slice::{ Slice };
+import std::collections::array::{ Array };
+import std::collections::str::{ Str };
+import std::collections::string::{ String };
+import std::encoding::utf16::{ Utf16 };
+import std::fs::metadata::{ FileType };
+import std::fs::path::{ Path, PathBuf, VERBATIM };
+import std::io::error::{ IoError, IoErrorKind };
+import std::io::traits::{ SeekFrom };
+import std::platform::descriptors::{ Descriptors };
+import std::platform::files::{ FileStatus, ListedEntry, OpenRequest, PlatformFiles, PlatformListing };
+import std::platform::windows::clock::{ Clock };
+import std::platform::windows::path_text::{ PathText };
+import std::ffi::libc;
+import std::ffi::system_structure::{ SystemStructure };
+import std::sys::syscall;
+import std::sys::syscall::{ FILETIME, LARGE_INTEGER };
+
+/// `INVALID_HANDLE_VALUE`.
+private const NO_HANDLE: i64 = -1;
+
+// WIN32_FILE_ATTRIBUTE_DATA, of 36 bytes, which `GetFileAttributesExW` fills:
+//   dwFileAttributes u32 @ 0, ftCreationTime FILETIME @ 4,
+//   ftLastAccessTime @ 12, ftLastWriteTime @ 20,
+//   nFileSizeHigh u32 @ 28, nFileSizeLow u32 @ 32.
+private const ATTRIBUTE_DATA_WORDS:    i64 = 5;
+private const ATTRIBUTE_DATA_MODIFIED: u64 = 20;
+private const ATTRIBUTE_DATA_LENGTH:   u64 = 28;
+
+// BY_HANDLE_FILE_INFORMATION, of 52 bytes, which `GetFileInformationByHandle`
+// fills:
+//   dwFileAttributes u32 @ 0, ftCreationTime FILETIME @ 4,
+//   ftLastAccessTime @ 12, ftLastWriteTime @ 20,
+//   dwVolumeSerialNumber u32 @ 28, nFileSizeHigh u32 @ 32,
+//   nFileSizeLow u32 @ 36, nNumberOfLinks u32 @ 40,
+//   nFileIndexHigh u32 @ 44, nFileIndexLow u32 @ 48.
+private const INFORMATION_WORDS:    i64 = 7;
+private const INFORMATION_MODIFIED: u64 = 20;
+private const INFORMATION_VOLUME:   u64 = 28;
+private const INFORMATION_LENGTH:   u64 = 32;
+private const INFORMATION_NUMBER:   u64 = 44;
+
+// WIN32_FIND_DATAW, of 592 bytes: dwFileAttributes u32 @ 0, then three
+// FILETIMEs, the size, two reserved words, and cFileName (260 units) @ 44; the
+// short name follows.
+private const FOUND_WORDS:      i64 = 74;
+private const FOUND_NAME:       u64 = 44;
+private const FOUND_NAME_UNITS: i64 = 260;
+
+private const DOT: u16 = 0x2E;
+
+/// The files of Windows.
+internal type struct Files {
+    /// What a call answers that gives 0 for failure and says why by
+    /// `GetLastError`.
+    private static answer(code: i32) -> Result<(), IoError> {
+        if (code != 0) { return Result::Ok(()); }
+        return Result::Err(IoError::last_os_error());
+    }
+
+    /// As `answer`, for a call that makes a link: `ERROR_INVALID_FUNCTION` is
+    /// what a file system without such links says.
+    private static link_answer(code: i32) -> Result<(), IoError> {
+        if (code != 0) { return Result::Ok(()); }
+        return match (syscall::GetLastError()) {
+            syscall::ERROR_INVALID_FUNCTION => { Result::Err(IoError::new(IoErrorKind::Unsupported, syscall::ERROR_INVALID_FUNCTION as i32)) }
+            other                           => { Result::Err(IoError::from_windows_error(other)) }
+        };
+    }
+
+    /// The HANDLE the C runtime keeps for `descriptor`.
+    private static handle_of(descriptor: i32) -> Result<u8*, IoError> {
+        const handle: i64 = libc::_get_osfhandle(descriptor);
+        if (handle == NO_HANDLE) { return Result::Err(IoError::from_errno(libc::errno())); }
+        return Result::Ok(handle as u8*);
+    }
+
+    /// What the system says of the open `handle`.
+    private static handle_status(handle: u8*) -> Result<FileStatus, IoError> {
+        mut information: SystemStructure<INFORMATION_WORDS> = SystemStructure::zeroed();
+        Files::answer(syscall::GetFileInformationByHandle(handle, information.as_mutable_pointer()))?;
+        const at: u8* = information.as_pointer();
+        return Result::Ok(FileStatus {
+            mode:             Files::mode_of(*(at as u32*), false),
+            length:           Files::high_and_low(at + INFORMATION_LENGTH),
+            modified_seconds: Files::seconds_at(at + INFORMATION_MODIFIED),
+            volume:           *((at + INFORMATION_VOLUME) as u32*) as u64,
+            number:           Files::high_and_low(at + INFORMATION_NUMBER),
+        });
+    }
+
+    /// The number that lies at `at` as two halves, the high one first.
+    private static high_and_low(at: u8*) -> u64 {
+        const halves: u32* = at as u32*;
+        return ((halves[0] as u64) << 32) | (halves[1] as u64);
+    }
+
+    /// The FILETIME at `at` in seconds since the start of 1970, or 0 for one
+    /// before: a FILETIME of 0 is what some file systems give for a time they
+    /// do not know.
+    private static seconds_at(at: u8*) -> i64 {
+        const seconds: i64 = Clock::reading_of(*(at as FILETIME*)).seconds;
+        return if (seconds < 0) { 0 } else { seconds };
+    }
+
+    /// The `st_mode` of an entry with `attributes`, or of a link.
+    private static mode_of(attributes: u32, is_link: boolean) -> u32 {
+        if (is_link) { return libc::S_IFLNK | 0o777; }
+        const mode: u32 = if ((attributes & syscall::FILE_ATTRIBUTE_DIRECTORY) != 0) { libc::S_IFDIR | 0o755 } else { libc::S_IFREG | 0o644 };
+        return if ((attributes & syscall::FILE_ATTRIBUTE_READONLY) != 0) { mode & ~0o200 } else { mode };
+    }
+}
+
+implement trait PlatformFiles for struct Files {
+    const WINDOWS_PATHS: boolean = true;
+
+    /// The C runtime's own `_open` cannot let others delete the file, so the
+    /// file is opened by `CreateFileW`, and its HANDLE wrapped.
+    static open(path: Path, request: &OpenRequest) -> Result<i32, IoError> {
+        mut access: u32 = 0;
+        if (request.read || !request.writes()) { access = access | syscall::GENERIC_READ; }
+        if (request.writes()) { access = access | syscall::GENERIC_WRITE; }
+        mut share: u32 = 0;
+        if (request.share_read)   { share = share | syscall::FILE_SHARE_READ; }
+        if (request.share_write)  { share = share | syscall::FILE_SHARE_WRITE; }
+        if (request.share_delete) { share = share | syscall::FILE_SHARE_DELETE; }
+        mut disposition: u32 = syscall::OPEN_EXISTING;
+        if (request.create_new) { disposition = syscall::CREATE_NEW; }
+        else if (request.create && request.truncate) { disposition = syscall::CREATE_ALWAYS; }
+        else if (request.create) { disposition = syscall::OPEN_ALWAYS; }
+        else if (request.truncate) { disposition = syscall::TRUNCATE_EXISTING; }
+        const text: Array<u16> = PathText::of(path);
+        const handle: u8* = syscall::CreateFileW(text.as_pointer(), access, share, null,
+            disposition, syscall::FILE_ATTRIBUTE_NORMAL, null);
+        if ((handle as i64) == NO_HANDLE) { return Result::Err(IoError::last_os_error()); }
+        mut flags: i32 = if (request.writes()) { 0 } else { libc::O_RDONLY };
+        if (request.append) { flags = flags | libc::O_APPEND; }
+        const descriptor: i32 = libc::_open_osfhandle(handle as i64, flags);
+        if (descriptor < 0) {
+            const failure: IoError = IoError::from_errno(libc::errno());
+            syscall::CloseHandle(handle);
+            return Result::Err(failure);
+        }
+        return Result::Ok(descriptor);
+    }
+
+    static read(descriptor: i32, buffer: mut &Slice<u8>) -> Result<i64, IoError> { return Descriptors::read(descriptor, buffer); }
+
+    static write(descriptor: i32, bytes: &Slice<u8>) -> Result<i64, IoError> { return Descriptors::write(descriptor, bytes); }
+
+    static close(descriptor: i32) -> void { libc::close(descriptor); }
+
+    static seek(descriptor: i32, from: SeekFrom) -> Result<i64, IoError> { return Descriptors::seek(descriptor, from); }
+
+    /// The system sets the length where the file is read and written, so that
+    /// is moved there and back.
+    static set_length(descriptor: i32, length: i64) -> Result<(), IoError> {
+        const handle: u8* = Files::handle_of(descriptor)?;
+        mut position: LARGE_INTEGER = LARGE_INTEGER { QuadPart: 0 };
+        Files::answer(syscall::SetFilePointerEx(handle, LARGE_INTEGER { QuadPart: 0 }, &position, syscall::FILE_CURRENT))?;
+        Files::answer(syscall::SetFilePointerEx(handle, LARGE_INTEGER { QuadPart: length }, null, syscall::FILE_BEGIN))?;
+        const cut: Result<(), IoError> = Files::answer(syscall::SetEndOfFile(handle));
+        syscall::SetFilePointerEx(handle, position, null, syscall::FILE_BEGIN);
+        return cut;
+    }
+
+    static synchronize(descriptor: i32) -> Result<(), IoError> {
+        return Files::answer(syscall::FlushFileBuffers(Files::handle_of(descriptor)?));
+    }
+
+    static descriptor_status(descriptor: i32) -> Result<FileStatus, IoError> {
+        return Files::handle_status(Files::handle_of(descriptor)?);
+    }
+
+    /// A HANDLE that is for asking alone, with which a directory opens too, is
+    /// of what a link leads to.
+    static status(path: Path) -> Result<FileStatus, IoError> {
+        const text: Array<u16> = PathText::of(path);
+        const handle: u8* = syscall::CreateFileW(text.as_pointer(), 0,
+            syscall::FILE_SHARE_READ | syscall::FILE_SHARE_WRITE | syscall::FILE_SHARE_DELETE, null,
+            syscall::OPEN_EXISTING, syscall::FILE_FLAG_BACKUP_SEMANTICS, null);
+        if ((handle as i64) == NO_HANDLE) {
+            return match (syscall::GetLastError()) {
+                // Another process keeps the file to itself, or this one may not
+                // open it. It can be asked about without that, a link then
+                // being told as one.
+                syscall::ERROR_SHARING_VIOLATION => { Files::link_status(path) }
+                syscall::ERROR_ACCESS_DENIED     => { Files::link_status(path) }
+                other                            => { Result::Err(IoError::from_windows_error(other)) }
+            };
+        }
+        const found: Result<FileStatus, IoError> = Files::handle_status(handle);
+        syscall::CloseHandle(handle);
+        return found;
+    }
+
+    /// Asked without opening the entry, which leaves out which file it is. A
+    /// junction is told as a link.
+    static link_status(path: Path) -> Result<FileStatus, IoError> {
+        const text: Array<u16> = PathText::of(path);
+        mut data: SystemStructure<ATTRIBUTE_DATA_WORDS> = SystemStructure::zeroed();
+        Files::answer(syscall::GetFileAttributesExW(text.as_pointer(), syscall::GetFileExInfoStandard, data.as_mutable_pointer()))?;
+        const at: u8* = data.as_pointer();
+        const attributes: u32 = *(at as u32*);
+        return Result::Ok(FileStatus {
+            mode:             Files::mode_of(attributes, (attributes & syscall::FILE_ATTRIBUTE_REPARSE_POINT) != 0),
+            length:           Files::high_and_low(at + ATTRIBUTE_DATA_LENGTH),
+            modified_seconds: Files::seconds_at(at + ATTRIBUTE_DATA_MODIFIED),
+            volume:           0,
+            number:           0,
+        });
+    }
+
+    /// The file is read-only where nobody is given a write bit.
+    static set_permissions(path: Path, permissions: u32) -> Result<(), IoError> {
+        return Files::set_read_only(path, (permissions & 0o222) == 0);
+    }
+
+    /// The attribute of that name; the others are kept.
+    static set_read_only(path: Path, read_only: boolean) -> Result<(), IoError> {
+        const text: Array<u16> = PathText::of(path);
+        const attributes: u32 = syscall::GetFileAttributesW(text.as_pointer());
+        if (attributes == syscall::INVALID_FILE_ATTRIBUTES) { return Result::Err(IoError::last_os_error()); }
+        const wanted: u32 = if (read_only) { attributes | syscall::FILE_ATTRIBUTE_READONLY }
+            else { attributes & ~syscall::FILE_ATTRIBUTE_READONLY };
+        return Files::answer(syscall::SetFileAttributesW(text.as_pointer(), wanted));
+    }
+
+    /// Windows refuses to delete a file with the read-only attribute, so where
+    /// one is refused the attribute is cleared and the file deleted again; if
+    /// that fails too, the attribute is put back. A link to a directory is
+    /// removed as a directory is, and what it leads to stays.
+    static remove(path: Path) -> Result<(), IoError> {
+        const text: Array<u16> = PathText::of(path);
+        const first: Result<(), IoError> = Files::answer(syscall::DeleteFileW(text.as_pointer()));
+        if (first.is_ok()) { return first; }
+        const attributes: u32 = syscall::GetFileAttributesW(text.as_pointer());
+        if (attributes == syscall::INVALID_FILE_ATTRIBUTES) { return first; }
+        const directory_link: u32 = syscall::FILE_ATTRIBUTE_DIRECTORY | syscall::FILE_ATTRIBUTE_REPARSE_POINT;
+        if ((attributes & directory_link) == directory_link) {
+            return Files::answer(syscall::RemoveDirectoryW(text.as_pointer()));
+        }
+        if ((attributes & syscall::FILE_ATTRIBUTE_READONLY) == 0
+                || syscall::SetFileAttributesW(text.as_pointer(), attributes & ~syscall::FILE_ATTRIBUTE_READONLY) == 0) {
+            return first;
+        }
+        const second: Result<(), IoError> = Files::answer(syscall::DeleteFileW(text.as_pointer()));
+        if (second.is_err()) { syscall::SetFileAttributesW(text.as_pointer(), attributes); }
+        return second;
+    }
+
+    static rename(from: Path, to: Path) -> Result<(), IoError> {
+        const from_text: Array<u16> = PathText::of(from);
+        const to_text: Array<u16> = PathText::of(to);
+        return Files::answer(syscall::MoveFileExW(from_text.as_pointer(), to_text.as_pointer(), syscall::MOVEFILE_REPLACE_EXISTING));
+    }
+
+    static hard_link(from: Path, to: Path) -> Result<(), IoError> {
+        const from_text: Array<u16> = PathText::of(from);
+        const to_text: Array<u16> = PathText::of(to);
+        return Files::link_answer(syscall::CreateHardLinkW(to_text.as_pointer(), from_text.as_pointer(), null));
+    }
+
+    /// A link is to a file or to a directory here, which is what `target` is
+    /// now: a file where there is nothing yet.
+    static symbolic_link(target: Path, link: Path) -> Result<(), IoError> {
+        const beside: PathBuf = match (link.parent()) {
+            Option::Some(directory) => { directory.join(target.as_str()) }
+            Option::None            => { PathBuf::from(target.as_str()) }
+        };
+        const flags: u32 = syscall::SYMBOLIC_LINK_FLAG_ALLOW_UNPRIVILEGED_CREATE
+            | if (beside.is_directory()) { syscall::SYMBOLIC_LINK_FLAG_DIRECTORY } else { 0 };
+        // A link is read by the system itself, which knows no `/`.
+        const written: Array<u16> = Utf16::encode(target.as_str().replace("/", "\\").as_str());
+        const link_text: Array<u16> = PathText::of(link);
+        return Files::link_answer(syscall::CreateSymbolicLinkW(link_text.as_pointer(), written.as_pointer(), flags));
+    }
+
+    /// `.` and `..` are resolved in the text alone: the entry need not exist,
+    /// and a link and a `subst` drive are kept. The separators come back as
+    /// `/`, as `Path.join` writes them.
+    static canonicalize(path: Path) -> Result<PathBuf, IoError> {
+        mut full: Array<u16> = PathText::absolute(&PathText::of(path));
+        if (full.is_empty()) { return Result::Err(IoError::last_os_error()); }
+        full.pop();
+        return match (Utf16::decode(full.as_slice())) {
+            Result::Ok(text) => {
+                // A verbatim path is one only while it is written with `\`.
+                const written: Str = text.as_str();
+                if (path.as_str().starts_with(VERBATIM)) { return Result::Ok(PathBuf::from(written)); }
+                const plain: String = match (written.strip_prefix("\\\\?\\UNC\\")) {
+                    Option::Some(share) => { f"\\\\{share}" }
+                    Option::None        => { String::from_str(written.strip_prefix(VERBATIM).unwrap_or(written)) }
+                };
+                Result::Ok(PathBuf::from(plain.as_str().replace("\\", "/").as_str()))
+            }
+            Result::Err(_) => { Result::Err(IoError::new(IoErrorKind::InvalidData, 0)) }
+        };
+    }
+
+    static create_directory(path: Path) -> Result<(), IoError> {
+        const text: Array<u16> = PathText::of(path);
+        return Files::answer(syscall::CreateDirectoryW(text.as_pointer(), null));
+    }
+
+    static remove_directory(path: Path) -> Result<(), IoError> {
+        const text: Array<u16> = PathText::of(path);
+        return Files::answer(syscall::RemoveDirectoryW(text.as_pointer()));
+    }
+}
+
+/// A directory being listed: the HANDLE of a search for everything in it.
+internal type struct Listing {
+    private search: u8*;
+    // The WIN32_FIND_DATAW the last call filled, and whether its entry has not
+    // been given yet: starting the search finds the first one.
+    private found: SystemStructure<FOUND_WORDS>;
+    private pending: boolean;
+    // The name of the entry given last.
+    private name: String;
+}
+
+implement trait PlatformListing for struct Listing {
+    static open(path: Path) -> Result<Listing, IoError> {
+        const text: Array<u16> = PathText::of(path.join("*").as_path());
+        mut found: SystemStructure<FOUND_WORDS> = SystemStructure::zeroed();
+        const search: u8* = syscall::FindFirstFileW(text.as_pointer(), found.as_mutable_pointer());
+        if ((search as i64) == NO_HANDLE) { return Result::Err(IoError::last_os_error()); }
+        return Result::Ok(Listing { search: search, found: found, pending: true, name: String::new() });
+    }
+
+    /// A name that is not valid UTF-16, which the file system allows, is no
+    /// text and is left out.
+    ![inline]
+    next(mut &this) -> Option<ListedEntry> {
+        loop {
+            if (!this.pending && syscall::FindNextFileW(this.search, this.found.as_mutable_pointer()) == 0) { return Option::None; }
+            this.pending = false;
+            const data: u8* = this.found.as_pointer();
+            const units: u16* = (data + FOUND_NAME) as u16*;
+            mut count: i64 = 0;
+            while (count < FOUND_NAME_UNITS && units[count] != 0) { count = count + 1; }
+            if (units[0] == DOT && (count == 1 || (count == 2 && units[1] == DOT))) { continue; }
+            match (Utf16::decode(Slice::<u16>::from_raw(units, count))) {
+                Result::Ok(text) => { this.name = text; }
+                Result::Err(_)   => { continue; }
+            }
+            const attributes: u32 = *(data as u32*);
+            const is_link: boolean = (attributes & syscall::FILE_ATTRIBUTE_REPARSE_POINT) != 0;
+            const is_directory: boolean = (attributes & syscall::FILE_ATTRIBUTE_DIRECTORY) != 0;
+            const kind: FileType = if (is_link) { FileType::Symlink } else if (is_directory) { FileType::Directory } else { FileType::File };
+            return Option::Some(ListedEntry { name: this.name.as_str(), kind: Option::Some(kind), directory_link: is_link && is_directory });
+        }
+    }
+}
+
+implement trait Drop for struct Listing {
+    drop(mut &this) -> void { syscall::FindClose(this.search); }
+}

@@ -2,84 +2,21 @@
 ///! and modification time.
 ///!
 ///! Read it through `Path.metadata()`, `Path.symlink_metadata()`,
-///! `File.metadata()` or `DirectoryEntry.metadata()`; the queries here are
-///! the platform plumbing behind those.
+///! `File.metadata()` or `DirectoryEntry.metadata()`.
 ///!
-///! POSIX: `stat(2)` / `lstat(2)` / `fstat(2)`.  `struct stat` is opaque
-///! across glibc versions, so it is read as a 144-byte buffer and the
-///! needed fields are pulled out by their Linux x86_64 offsets:
-///! `st_mode` @ 24 (u32), `st_size` @ 48 (u64), `st_mtim.tv_sec` @ 88
-///! (i64).  A future per-arch split would gate these offsets the way
-///! `sys::syscall` gates its numbers.
-///!
-///! Windows: the wide-character Win32 file API, NOT msvcrt's `stat` shims -
-///! msvcrt lays `struct stat` out completely differently from glibc, and
-///! its narrow paths cannot name a file outside the ANSI code page.
-///! `Metadata::of` opens an attribute-only handle (`CreateFileW` with
-///! access 0 + `FILE_FLAG_BACKUP_SEMANTICS` so directories open too) and
-///! reads `GetFileInformationByHandle`, which follows symlinks like
-///! `stat(2)`.  `Metadata::of_link` uses `GetFileAttributesExW`, which
-///! reports the reparse point itself like `lstat(2)`.  Windows has no POSIX
-///! permission bits, so `raw_mode` is SYNTHESIZED there: type bits from the
-///! file attributes plus 0644/0444 (files, by read-only attribute) or
-///! 0755/0555 (directories).
+///! Windows has no POSIX permission bits, so those of `mode` and `permissions`
+///! are made there from the read-only attribute: 0644 or 0444 for a file,
+///! 0755 or 0555 for a directory.
 
 namespace std::fs::metadata;
 
-import std::core::option;
 import std::core::result::{ Result };
-import std::collections::array::{ Array };
-import std::io::error::{ IoError, IoOperation };
-import std::ffi::libc;
-import std::ffi::system_structure::{ SystemStructure };
-import std::sys::syscall;
-import std::sys::syscall::{ FILETIME };
-![windows] import std::platform::windows::clock::{ Clock };
-import std::fs::path::{ Path };
-import std::collections::string::{ String };
-import std::core::mem;
 import std::core::fmt::display::{ Debug, Formatter };
 import std::core::fmt::error::{ FormatError };
-
-// `struct stat` field byte-offsets on Linux x86_64 / glibc, and its size.
-private const STAT_OFF_DEVICE:    u64 = 0;
-private const STAT_OFF_INODE:     u64 = 8;
-private const STAT_OFF_MODE:      u64 = 24;
-private const STAT_OFF_SIZE:      u64 = 48;
-private const STAT_OFF_MTIME_SEC: u64 = 88;
-private const STAT_WORDS:         i64 = 18;
-
-// WIN32_FILE_ATTRIBUTE_DATA byte-offsets (`GetFileAttributesExW` output):
-//   dwFileAttributes u32 @ 0, ftCreationTime FILETIME @ 4,
-//   ftLastAccessTime @ 12, ftLastWriteTime @ 20,
-//   nFileSizeHigh u32 @ 28, nFileSizeLow u32 @ 32.  36 bytes total.
-private const WFAD_OFF_ATTRS:     u64 = 0;
-private const WFAD_OFF_WTIME:     u64 = 20;
-private const WFAD_OFF_SIZE_HIGH: u64 = 28;
-private const WFAD_OFF_SIZE_LOW:  u64 = 32;
-
-// BY_HANDLE_FILE_INFORMATION byte-offsets (`GetFileInformationByHandle`):
-//   dwFileAttributes u32 @ 0, ftCreationTime FILETIME @ 4,
-//   ftLastAccessTime @ 12, ftLastWriteTime @ 20,
-//   dwVolumeSerialNumber u32 @ 28, nFileSizeHigh u32 @ 32,
-//   nFileSizeLow u32 @ 36, nNumberOfLinks u32 @ 40,
-//   nFileIndexHigh u32 @ 44, nFileIndexLow u32 @ 48.  52 bytes total.
-private const BHFI_OFF_ATTRS:     u64 = 0;
-private const BHFI_OFF_WTIME:     u64 = 20;
-private const BHFI_OFF_SIZE_HIGH: u64 = 32;
-private const BHFI_OFF_SIZE_LOW:  u64 = 36;
-private const BHFI_OFF_VOLUME:    u64 = 28;
-private const BHFI_OFF_INDEX_HIGH: u64 = 44;
-private const BHFI_OFF_INDEX_LOW: u64 = 48;
-
-// Synthesized POSIX permission bits for Windows entries.
-private const WIN_PERM_READ:    u32 = libc::S_IRUSR | libc::S_IRGRP | libc::S_IROTH;
-private const WIN_PERM_SEARCH:  u32 = libc::S_IXUSR | libc::S_IXGRP | libc::S_IXOTH;
-private const WIN_PERM_FILE_RW: u32 = WIN_PERM_READ | libc::S_IWUSR;                  // 0644
-private const WIN_PERM_FILE_RO: u32 = WIN_PERM_READ;                                  // 0444
-private const WIN_PERM_DIR_RW:  u32 = WIN_PERM_READ | WIN_PERM_SEARCH | libc::S_IWUSR;  // 0755
-private const WIN_PERM_DIR_RO:  u32 = WIN_PERM_READ | WIN_PERM_SEARCH;                // 0555
-private const WIN_PERM_LINK:    u32 = libc::S_IRWXU | libc::S_IRWXG | libc::S_IRWXO;  // 0777
+import std::ffi::libc;
+import std::fs::path::{ Path };
+import std::io::error::{ IoError, IoOperation };
+import std::platform::files::{ Files, FileStatus };
 
 /// The broad category of a filesystem entry.
 public type enum FileType with [Eq, Clone, Debug] {
@@ -103,243 +40,80 @@ implement enum FileType {
 /// A snapshot of a path's metadata. POD (no owned resources), freely
 /// copied; no `drop` needed.
 public type struct Metadata {
-    private raw_mode:   u32;
-    private byte_size:  u64;
-    private mtime_sec:  i64;
-    // Which file it is: the volume holding it, and its number there.  Both 0
-    // where the entry was read without opening it (`of_link` on Windows).
-    private volume:     u64;
-    private number:     u64;
+    private status: FileStatus;
 
     /// What kind of entry this is: a file, a directory, a symbolic link,
     /// or another kind.
     public file_type(&this) -> FileType {
-        return FileType::from_mode(this.raw_mode);
+        return FileType::from_mode(this.status.mode);
     }
 
     /// True when the entry is a regular file.
     public is_file(&this) -> boolean {
-        return (this.raw_mode & libc::S_IFMT) == libc::S_IFREG;
+        return (this.status.mode & libc::S_IFMT) == libc::S_IFREG;
     }
 
     /// True when the entry is a directory.
     public is_directory(&this) -> boolean {
-        return (this.raw_mode & libc::S_IFMT) == libc::S_IFDIR;
+        return (this.status.mode & libc::S_IFMT) == libc::S_IFDIR;
     }
 
     /// True when the entry is a symbolic link itself; only metadata read
     /// without following the link (`symlink_metadata`) can say so.
     public is_symlink(&this) -> boolean {
-        return (this.raw_mode & libc::S_IFMT) == libc::S_IFLNK;
+        return (this.status.mode & libc::S_IFMT) == libc::S_IFLNK;
     }
 
     /// Size in bytes (meaningful for regular files).
     public length(&this) -> i64 {
-        return this.byte_size as i64;
+        return this.status.length as i64;
     }
 
     /// Full `st_mode` (type bits + permission bits).  On Windows the
     /// permission bits are synthesized from the read-only attribute
     /// (see the module header), not real ACLs.
     public mode(&this) -> u32 {
-        return this.raw_mode;
+        return this.status.mode;
     }
 
     /// Unix permission bits (the low 12 bits of `st_mode`).  Synthesized
     /// on Windows; see the module header.
     public permissions(&this) -> u32 {
-        return this.raw_mode & 0xFFF;
+        return this.status.mode & 0xFFF;
     }
 
     /// Last-modification time in whole seconds since the Unix epoch.
     public modified_seconds(&this) -> i64 {
-        return this.mtime_sec;
+        return this.status.modified_seconds;
     }
 
     /// Whether this and `other` describe one file, whatever names they were
     /// read by: a path spelled two ways, two hard links, a symlink and what
     /// it leads to.  False where either does not say which file it is.
     internal is_same_file(&this, other: &Metadata) -> boolean {
-        return this.number != 0 && this.number == other.number && this.volume == other.volume;
+        return this.status.number != 0 && this.status.number == other.status.number && this.status.volume == other.status.volume;
     }
 
-    /// Metadata for `path`, following a final symlink (`stat(2)`).  A
-    /// failure names `path`.
-    ![target(linux)]
+    /// What is at `path`, following a final symlink. A failure names `path`.
     internal static of(path: Path) -> Result<Metadata, IoError> {
-        mut c_path: String = String::with_null(path.as_str());
-        mut buffer: SystemStructure<STAT_WORDS> = SystemStructure::zeroed();
-        const rc: i32 = libc::stat(c_path.as_pointer(), buffer.as_mutable_pointer());
-        const err: i32 = libc::errno();
-        mem::drop(c_path);
-        if (rc != 0) {
-            return Result::Err(IoError::from_errno(err).with_context(IoOperation::ReadMetadata, path));
-        }
-        return Result::Ok(Metadata::from_stat(buffer.as_pointer()));
-    }
-
-    /// Metadata for `path` without following a final symlink (`lstat(2)`).
-    ![target(linux)]
-    internal static of_link(path: Path) -> Result<Metadata, IoError> {
-        mut c_path: String = String::with_null(path.as_str());
-        mut buffer: SystemStructure<STAT_WORDS> = SystemStructure::zeroed();
-        const rc: i32 = libc::lstat(c_path.as_pointer(), buffer.as_mutable_pointer());
-        const err: i32 = libc::errno();
-        mem::drop(c_path);
-        if (rc != 0) {
-            return Result::Err(IoError::from_errno(err).with_context(IoOperation::ReadMetadata, path));
-        }
-        return Result::Ok(Metadata::from_stat(buffer.as_pointer()));
-    }
-
-    /// Metadata for the open file `descriptor` (`fstat(2)`).
-    ![target(linux)]
-    internal static of_descriptor(descriptor: i32) -> Result<Metadata, IoError> {
-        mut buffer: SystemStructure<STAT_WORDS> = SystemStructure::zeroed();
-        if (libc::fstat(descriptor, buffer.as_mutable_pointer()) != 0) {
-            return Result::Err(IoError::last_os_error());
-        }
-        return Result::Ok(Metadata::from_stat(buffer.as_pointer()));
-    }
-
-    /// Decode a filled `struct stat` buffer.
-    ![target(linux)]
-    private static from_stat(buffer: u8*) -> Metadata {
-        const mode: u32 = *((buffer + STAT_OFF_MODE) as u32*);
-        const size: u64 = *((buffer + STAT_OFF_SIZE) as u64*);
-        const mtime: i64 = *((buffer + STAT_OFF_MTIME_SEC) as i64*);
-        return Metadata {
-            raw_mode: mode, byte_size: size, mtime_sec: mtime,
-            volume: *((buffer + STAT_OFF_DEVICE) as u64*), number: *((buffer + STAT_OFF_INODE) as u64*),
-        };
-    }
-
-    /// Metadata for `path`, following a final symlink.  Opens an
-    /// attribute-only handle (access 0, all share modes,
-    /// `FILE_FLAG_BACKUP_SEMANTICS` so directories open too);
-    /// `CreateFileW` without `FILE_FLAG_OPEN_REPARSE_POINT` resolves a
-    /// final symlink to its target, mirroring `stat(2)`.  A failure names
-    /// `path`.
-    ![target(windows)]
-    internal static of(path: Path) -> Result<Metadata, IoError> {
-        const wide: Array<u16> = path.system_text();
-        const share: u32 = syscall::FILE_SHARE_READ
-            | syscall::FILE_SHARE_WRITE
-            | syscall::FILE_SHARE_DELETE;
-        const handle: u8* = syscall::CreateFileW(wide.as_pointer(), 0, share,
-            null, syscall::OPEN_EXISTING,
-            syscall::FILE_FLAG_BACKUP_SEMANTICS, null);
-        // Read the error before anything else can overwrite the thread's
-        // last-error slot.
-        const open_error: u32 = syscall::GetLastError();
-        // INVALID_HANDLE_VALUE is `(HANDLE)-1`.
-        if ((handle as i64) == -1) {
-            if (open_error == syscall::ERROR_SHARING_VIOLATION
-                    || open_error == syscall::ERROR_ACCESS_DENIED) {
-                // Another process holds the file with a conflicting share
-                // mode (or ACLs block handle opens); the attributes are
-                // still queryable without a handle.  That query does not
-                // follow a final symlink - acceptable for a locked
-                // reparse point.
-                return Metadata::of_link(path);
-            }
-            return Result::Err(IoError::from_windows_error(open_error).with_context(IoOperation::ReadMetadata, path));
-        }
-        const answer: Result<Metadata, IoError> = Metadata::of_handle(handle);
-        syscall::CloseHandle(handle);
-        return match (answer) {
-            Result::Ok(found)  => { Result::Ok(found) }
+        return match (Files::status(path)) {
+            Result::Ok(status) => { Result::Ok(Metadata { status: status }) }
             Result::Err(error) => { Result::Err(error.with_context(IoOperation::ReadMetadata, path)) }
         };
     }
 
-    /// Metadata for `path` without following a final symlink: the
-    /// handle-free attribute query, which reports a symlink or junction as
-    /// `FileType::Symlink` with the reparse point's own size and time, as
-    /// `lstat(2)` does.
-    ![target(windows)]
+    /// What is at `path`, a final symlink being told as one. A failure names
+    /// `path`.
     internal static of_link(path: Path) -> Result<Metadata, IoError> {
-        const wide: Array<u16> = path.system_text();
-        mut buffer: SystemStructure<5> = SystemStructure::zeroed();   // WIN32_FILE_ATTRIBUTE_DATA, 36 bytes
-        const ok: i32 = syscall::GetFileAttributesExW(
-            wide.as_pointer(), syscall::GetFileExInfoStandard, buffer.as_mutable_pointer());
-        if (ok == 0) {
-            return Result::Err(IoError::last_os_error().with_context(IoOperation::ReadMetadata, path));
-        }
-        const at: u8* = buffer.as_pointer();
-        const attributes: u32 = *((at + WFAD_OFF_ATTRS) as u32*);
-        const size_high:  u32 = *((at + WFAD_OFF_SIZE_HIGH) as u32*);
-        const size_low:   u32 = *((at + WFAD_OFF_SIZE_LOW) as u32*);
-        const is_link: boolean =
-            (attributes & syscall::FILE_ATTRIBUTE_REPARSE_POINT) != 0;
-        return Result::Ok(Metadata {
-            raw_mode:  Metadata::mode_from_attributes(attributes, is_link),
-            byte_size: ((size_high as u64) << 32) | (size_low as u64),
-            mtime_sec: Metadata::filetime_unix_seconds(at + WFAD_OFF_WTIME),
-            volume:    0,
-            number:    0,
-        });
+        return match (Files::link_status(path)) {
+            Result::Ok(status) => { Result::Ok(Metadata { status: status }) }
+            Result::Err(error) => { Result::Err(error.with_context(IoOperation::ReadMetadata, path)) }
+        };
     }
 
-    /// Metadata for the open file `descriptor`, through the HANDLE the C
-    /// runtime keeps for it.
-    ![target(windows)]
+    /// What the open file `descriptor` is.
     internal static of_descriptor(descriptor: i32) -> Result<Metadata, IoError> {
-        const handle: i64 = libc::_get_osfhandle(descriptor);
-        if (handle == -1) {
-            return Result::Err(IoError::from_errno(libc::errno()));
-        }
-        return Metadata::of_handle(handle as u8*);
-    }
-
-    ![target(windows)]
-    private static of_handle(handle: u8*) -> Result<Metadata, IoError> {
-        mut buffer: SystemStructure<7> = SystemStructure::zeroed();   // BY_HANDLE_FILE_INFORMATION, 52 bytes
-        if (syscall::GetFileInformationByHandle(handle, buffer.as_mutable_pointer()) == 0) {
-            return Result::Err(IoError::last_os_error());
-        }
-        const at: u8* = buffer.as_pointer();
-        const attributes: u32 = *((at + BHFI_OFF_ATTRS) as u32*);
-        const size_high:  u32 = *((at + BHFI_OFF_SIZE_HIGH) as u32*);
-        const size_low:   u32 = *((at + BHFI_OFF_SIZE_LOW) as u32*);
-        const index_high: u32 = *((at + BHFI_OFF_INDEX_HIGH) as u32*);
-        const index_low:  u32 = *((at + BHFI_OFF_INDEX_LOW) as u32*);
-        return Result::Ok(Metadata {
-            raw_mode:  Metadata::mode_from_attributes(attributes, false),
-            byte_size: ((size_high as u64) << 32) | (size_low as u64),
-            mtime_sec: Metadata::filetime_unix_seconds(at + BHFI_OFF_WTIME),
-            volume:    *((at + BHFI_OFF_VOLUME) as u32*) as u64,
-            number:    ((index_high as u64) << 32) | (index_low as u64),
-        });
-    }
-
-    /// The FILETIME at `at` as whole seconds since the Unix epoch.  A time
-    /// before 1970 maps to 0, because a zero FILETIME is what some virtual
-    /// filesystems report for "unknown".
-    ![target(windows)]
-    private static filetime_unix_seconds(at: u8*) -> i64 {
-        const secs: i64 = Clock::reading_of(*(at as FILETIME*)).seconds;
-        if (secs < 0) { return 0; }
-        return secs;
-    }
-
-    /// Synthesize a POSIX `st_mode` from Win32 file attributes.  `as_link`
-    /// selects the symlink type bits; the no-follow query decides it from
-    /// `FILE_ATTRIBUTE_REPARSE_POINT` (the following query never reports a
-    /// link, as `stat(2)` does not).
-    ![target(windows)]
-    private static mode_from_attributes(attributes: u32, as_link: boolean) -> u32 {
-        if (as_link) {
-            return libc::S_IFLNK | WIN_PERM_LINK;
-        }
-        const read_only: boolean =
-            (attributes & syscall::FILE_ATTRIBUTE_READONLY) != 0;
-        if ((attributes & syscall::FILE_ATTRIBUTE_DIRECTORY) != 0) {
-            if (read_only) { return libc::S_IFDIR | WIN_PERM_DIR_RO; }
-            return libc::S_IFDIR | WIN_PERM_DIR_RW;
-        }
-        if (read_only) { return libc::S_IFREG | WIN_PERM_FILE_RO; }
-        return libc::S_IFREG | WIN_PERM_FILE_RW;
+        return Result::Ok(Metadata { status: Files::descriptor_status(descriptor)? });
     }
 }
 
@@ -355,7 +129,7 @@ implement trait Debug for struct Metadata {
             .field("file_type", &file_type)
             .field("length", &length)
             .field("permissions", &permissions)
-            .field("modified_seconds", &this.mtime_sec)
+            .field("modified_seconds", &this.status.modified_seconds)
             .finish();
     }
 }

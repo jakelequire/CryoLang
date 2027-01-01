@@ -1,57 +1,31 @@
-///! File-descriptor primitives.
-///!
-///! This module is the canonical home for the libc calls every
-///! fd-owning type needs: `read`, `write`, `close`, and the
-///! `__errno_location` machinery behind `errno()`. Modules that
-///! wrap a fd (`Stdin`, `File`, `TcpStream`, `ChildStdin`, ...)
-///! should import from here rather than re-declare the same
-///! externs.
-///!
-///! The `read_file_descriptor` / `write_file_descriptor` wrappers handle the "retry on
-///! `Interrupted`, map everything else through `IoError::from_errno`"
-///! dance so Read/Write implementations collapse to a single line.
+///! Reads, writes and the closing of an open file, a pipe or whatever else has
+///! a descriptor. A type that owns one (`File`, `ChildStdin`, `TcpStream`, ...)
+///! reads and writes it through these, which make a call that a signal
+///! interrupted again and tell a failure as an `IoError`.
 
 namespace std::io::file_descriptor;
 
-import std::core::option;
 import std::core::result::{ Result };
 import std::core::slice::{ Slice };
-import std::io::error::{ IoError, IoErrorKind };
+import std::io::error::{ IoError };
 import std::io::traits::{ Read };
+import std::platform::files::{ Files };
 import std::ffi::libc;
 import std::ffi::system_structure::{ SystemStructure };
 import std::core::cmp::{ min };
 import std::sys::syscall;
 
-/// `read(2)` wrapper: retries on `EINTR`, maps every other failure
-/// through `IoError::from_errno`. Returns the number of bytes
-/// actually read into the front of `buffer`; zero means EOF.
+/// Read into the front of `buffer` and answer how many bytes were read; zero
+/// is the end of the file. A read that a signal interrupts is made again.
 public function read_file_descriptor(file_descriptor: i32, buffer: mut &Slice<u8>) -> Result<i64, IoError> {
-    loop {
-        const n: i64 = libc::read(file_descriptor, buffer.as_mutable_pointer(), buffer.length() as u64);
-        if (n >= 0) { return Result::Ok(n); }
-        const err: IoError = IoError::from_errno(libc::errno());
-        match (err.kind) {
-            IoErrorKind::Interrupted => { }
-            _ => { return Result::Err(err); }
-        }
-    }
+    return Files::read(file_descriptor, buffer);
 }
 
-/// `write(2)` wrapper with the same retry semantics as `read_file_descriptor`.
-/// Returns the number of bytes actually written; short writes are
-/// normal on slow sinks; callers who need all bytes written use
-/// `Write::write_all`.
+/// Write `bytes` and answer how many were written, made again as
+/// `read_file_descriptor` is. A slow pipe or socket may take fewer than it is
+/// given; `Write::write_all` writes them all.
 public function write_file_descriptor(file_descriptor: i32, bytes: &Slice<u8>) -> Result<i64, IoError> {
-    loop {
-        const n: i64 = libc::write(file_descriptor, bytes.as_pointer(), bytes.length() as u64);
-        if (n >= 0) { return Result::Ok(n); }
-        const err: IoError = IoError::from_errno(libc::errno());
-        match (err.kind) {
-            IoErrorKind::Interrupted => { }
-            _ => { return Result::Err(err); }
-        }
-    }
+    return Files::write(file_descriptor, bytes);
 }
 
 /// A `sigset_t` is 128 bytes.
@@ -113,32 +87,20 @@ internal function end_reads(file_descriptor: i32) -> void {
     if (handle != -1) { syscall::CancelIoEx(handle as u8*, null); }
 }
 
-/// `close(2)` wrapper. Swallows the return value because nothing
-/// sensible can be done with a close failure; the fd is gone from
-/// the process's perspective either way.
+/// Close `file_descriptor`. A failure is not told: the descriptor is gone
+/// either way, and there is nothing to be done.
 public function close_file_descriptor(file_descriptor: i32) -> void {
-    libc::close(file_descriptor);
+    Files::close(file_descriptor);
 }
 
 /// Turn `file_descriptor`'s non-blocking mode on or off, keeping its other
 /// file-status flags.  In non-blocking mode a read with nothing
 /// available fails with `WouldBlock` instead of sleeping the thread.
-![target(unix)]
+///
+/// A descriptor on Windows has no such mode: the request fails with
+/// `Unsupported`, and the descriptor keeps blocking.
 public function set_nonblocking(file_descriptor: i32, enabled: boolean) -> Result<(), IoError> {
-    const flags: i32 = libc::fcntl(file_descriptor, libc::F_GETFL, 0 as i64);
-    if (flags < 0) { return Result::Err(IoError::last_os_error()); }
-    const next: i32 = if (enabled) { flags | libc::O_NONBLOCK } else { flags & ~libc::O_NONBLOCK };
-    if (libc::fcntl(file_descriptor, libc::F_SETFL, next as i64) < 0) {
-        return Result::Err(IoError::last_os_error());
-    }
-    return Result::Ok(());
-}
-
-/// A C runtime descriptor on Windows has no non-blocking mode: the
-/// request fails with `Unsupported`, and the descriptor keeps blocking.
-![target(windows)]
-public function set_nonblocking(file_descriptor: i32, enabled: boolean) -> Result<(), IoError> {
-    return Result::Err(IoError::new(IoErrorKind::Unsupported, 0));
+    return Files::set_nonblocking(file_descriptor, enabled);
 }
 
 /// A descriptor read through without being owned: dropping it closes

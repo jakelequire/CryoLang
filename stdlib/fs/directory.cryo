@@ -8,29 +8,20 @@
 ///!
 ///! Every failure names the path it happened at. A listing skips `.` and
 ///! `..`, and its order is the filesystem's own.
-///!
-///! Linux lists with `opendir`/`readdir`; Windows with
-///! `FindFirstFileW`/`FindNextFileW`, so names outside the ANSI code page
-///! come back intact.
 
 namespace std::fs::directory;
 
 import std::core::option::{ Option };
 import std::core::result::{ Result };
-import std::core::slice::{ Slice };
 import std::core::iter::{ Iterator };
 import std::core::drop::{ Drop };
-import std::collections::string::{ String };
 import std::collections::str::{ Str };
-import std::collections::array::{ Array };
-import std::encoding::utf16::{ Utf16 };
 import std::io::error::{ IoError, IoErrorKind, IoOperation };
 import std::ffi::libc;
-import std::ffi::system_structure::{ SystemStructure };
-import std::sys::syscall;
 import std::fs::path::{ Path, PathBuf };
 import std::fs::metadata::{ FileType, Metadata };
 import std::fs::file::{ File };
+import std::platform::files::{ Files, Listing, ListedEntry };
 import std::core::mem;
 
 /// The permission bits a newly created directory asks for on a POSIX
@@ -39,45 +30,15 @@ import std::core::mem;
 public const DEFAULT_DIRECTORY_MODE: u32 =
     libc::S_IRWXU | libc::S_IRGRP | libc::S_IXGRP | libc::S_IROTH | libc::S_IXOTH;
 
-// `struct dirent` on Linux x86_64 / glibc: `d_type` at 18, `d_name` at 19.
-private const DIRENT_OFF_TYPE: u64 = 18;
-private const DIRENT_OFF_NAME: u64 = 19;
-private const DT_UNKNOWN: u8 = 0;
-private const DT_DIR: u8 = 4;
-private const DT_REG: u8 = 8;
-private const DT_LNK: u8 = 10;
-
-// WIN32_FIND_DATAW: dwFileAttributes u32 @ 0, then three FILETIMEs, the
-// size, two reserved words, and cFileName (260 UTF-16 units) @ 44; the
-// short name follows. 592 bytes in all.
-private const FIND_DATA_WORDS:    i64 = 74;
-private const FIND_OFF_NAME:      u64 = 44;
-private const FIND_NAME_UNITS:    i64 = 260;
-
 /// Directories, by path. Every operation is a static.
 public type struct Directory {
     /// Create the directory `path`. Its parent must exist; see
     /// `create_all`. Fails with `AlreadyExists` if anything is there.
-    ![target(unix)]
     public static create(path: Path) -> Result<(), IoError> {
-        mut c_path: String = String::with_null(path.as_str());
-        const rc: i32 = libc::mkdir(c_path.as_pointer(), DEFAULT_DIRECTORY_MODE);
-        const err: i32 = libc::errno();
-        mem::drop(c_path);
-        if (rc != 0) {
-            return Result::Err(IoError::from_errno(err).with_context(IoOperation::CreateDirectory, path));
-        }
-        return Result::Ok(());
-    }
-    /// Create the directory `path`, whose parent must exist; as the copy
-    /// above.
-    ![target(windows)]
-    public static create(path: Path) -> Result<(), IoError> {
-        const wide: Array<u16> = path.system_text();
-        if (syscall::CreateDirectoryW(wide.as_pointer(), null) == 0) {
-            return Result::Err(IoError::last_os_error().with_context(IoOperation::CreateDirectory, path));
-        }
-        return Result::Ok(());
+        return match (Files::create_directory(path)) {
+            Result::Ok(_)      => { Result::Ok(()) }
+            Result::Err(error) => { Result::Err(error.with_context(IoOperation::CreateDirectory, path)) }
+        };
     }
 
     /// Create the directory `path` and every missing directory above it.
@@ -109,25 +70,11 @@ public type struct Directory {
 
     /// Remove the empty directory `path`. A directory with entries fails
     /// with `DirectoryNotEmpty`; see `remove_all`.
-    ![target(unix)]
     public static remove(path: Path) -> Result<(), IoError> {
-        mut c_path: String = String::with_null(path.as_str());
-        const rc: i32 = libc::rmdir(c_path.as_pointer());
-        const err: i32 = libc::errno();
-        mem::drop(c_path);
-        if (rc != 0) {
-            return Result::Err(IoError::from_errno(err).with_context(IoOperation::RemoveDirectory, path));
-        }
-        return Result::Ok(());
-    }
-    /// Remove the empty directory `path`; as the copy above.
-    ![target(windows)]
-    public static remove(path: Path) -> Result<(), IoError> {
-        const wide: Array<u16> = path.system_text();
-        if (syscall::RemoveDirectoryW(wide.as_pointer()) == 0) {
-            return Result::Err(IoError::last_os_error().with_context(IoOperation::RemoveDirectory, path));
-        }
-        return Result::Ok(());
+        return match (Files::remove_directory(path)) {
+            Result::Ok(_)      => { Result::Ok(()) }
+            Result::Err(error) => { Result::Err(error.with_context(IoOperation::RemoveDirectory, path)) }
+        };
     }
 
     /// Copy the directory `from` and everything in it to `to`, which is made
@@ -179,40 +126,11 @@ public type struct Directory {
     }
 
     /// The entries of the directory `path`, without `.` and `..`.
-    ![target(unix)]
     public static entries(path: Path) -> Result<DirectoryEntries, IoError> {
-        mut c_path: String = String::with_null(path.as_str());
-        const stream: void* = libc::opendir(c_path.as_pointer());
-        const err: i32 = libc::errno();
-        mem::drop(c_path);
-        if (stream == null) {
-            return Result::Err(IoError::from_errno(err).with_context(IoOperation::ListDirectory, path));
-        }
-        return Result::Ok(DirectoryEntries {
-            handle: stream,
-            directory: PathBuf::from(path.as_str()),
-            find_data: SystemStructure::zeroed(),
-            pending: false
-        });
-    }
-    /// The entries of the directory `path`, without `.` and `..`; as the
-    /// copy above.
-    ![target(windows)]
-    public static entries(path: Path) -> Result<DirectoryEntries, IoError> {
-        const pattern: PathBuf = path.join("*");
-        const wide: Array<u16> = pattern.as_path().system_text();
-        mut listing: DirectoryEntries = DirectoryEntries {
-            handle: null,
-            directory: PathBuf::from(path.as_str()),
-            find_data: SystemStructure::zeroed(),
-            pending: true
+        return match (Listing::open(path)) {
+            Result::Ok(listing) => { Result::Ok(DirectoryEntries { listing: listing, directory: PathBuf::from(path.as_str()) }) }
+            Result::Err(error)  => { Result::Err(error.with_context(IoOperation::ListDirectory, path)) }
         };
-        const handle: u8* = syscall::FindFirstFileW(wide.as_pointer(), listing.find_data.as_mutable_pointer());
-        if ((handle as i64) == -1) {
-            return Result::Err(IoError::last_os_error().with_context(IoOperation::ListDirectory, path));
-        }
-        listing.handle = handle as void*;
-        return Result::Ok(listing);
     }
 }
 
@@ -222,9 +140,8 @@ public type struct DirectoryEntry {
     private entry_path: PathBuf;
     private name_length: i64;
     private kind: FileType;
-    // A symlink or junction to a directory: Windows removes one with
-    // `RemoveDirectoryW`, not `DeleteFileW`. Always false on Linux, where
-    // `unlink` removes any symlink.
+    // Whether it is a link that the system removes as it does a directory:
+    // one to a directory on Windows, and none on Linux.
     private directory_link: boolean;
 
     /// The entry's own name, with no directory part.
@@ -268,108 +185,33 @@ public type struct DirectoryEntry {
 /// A directory listing in progress: an iterator of `DirectoryEntry`.
 /// Holds the directory open until it is dropped.
 public type struct DirectoryEntries {
-    // The `DIR*` on Linux, the find HANDLE on Windows.
-    private handle: void*;
+    private listing: Listing;
     private directory: PathBuf;
-    // Windows: the WIN32_FIND_DATAW the last find call filled, and whether
-    // it holds an entry `next` has not handed out yet (`FindFirstFileW`
-    // reports the first entry itself).
-    private find_data: SystemStructure<FIND_DATA_WORDS>;
-    private pending: boolean;
-
-    /// The entry named `name` in the listed directory.
-    private entry(&this, name: Str, kind: FileType, directory_link: boolean) -> DirectoryEntry {
-        return DirectoryEntry {
-            entry_path: this.directory.join(name),
-            name_length: name.length(),
-            kind: kind,
-            directory_link: directory_link
-        };
-    }
-
-    /// The next entry `readdir` reports, `.` and `..` skipped. A
-    /// filesystem that leaves the type unknown in the listing is asked
-    /// with `lstat`.
-    ![target(unix)]
-    private next_entry(mut &this) -> Option<DirectoryEntry> {
-        loop {
-            const record: u8* = libc::readdir(this.handle);
-            if (record == null) { return Option::None; }
-            const name_at: u8* = record + DIRENT_OFF_NAME;
-            const name: Str = Str::from_raw(name_at, libc::strlen(name_at) as i64);
-            if (name == Str::new(".") || name == Str::new("..")) { continue; }
-            const tag: u8 = *(record + DIRENT_OFF_TYPE);
-            mut kind: FileType = FileType::Other;
-            if (tag == DT_DIR) { kind = FileType::Directory; }
-            else if (tag == DT_REG) { kind = FileType::File; }
-            else if (tag == DT_LNK) { kind = FileType::Symlink; }
-            mut found: DirectoryEntry = this.entry(name, kind, false);
-            if (tag == DT_UNKNOWN) {
-                match (Metadata::of_link(found.path())) {
-                    Result::Ok(info)  => { found.kind = info.file_type(); }
-                    Result::Err(_)    => { }
-                }
-            }
-            return Option::Some(found);
-        }
-    }
-
-    /// The next entry the find calls report, `.` and `..` skipped. A name
-    /// that is not valid UTF-16 (an unpaired surrogate, which NTFS allows)
-    /// has no `Str` form and is skipped.
-    ![target(windows)]
-    private next_entry(mut &this) -> Option<DirectoryEntry> {
-        loop {
-            if (!this.pending) {
-                if (syscall::FindNextFileW(this.handle as u8*, this.find_data.as_mutable_pointer()) == 0) {
-                    return Option::None;
-                }
-            }
-            this.pending = false;
-            const data: u8* = this.find_data.as_pointer();
-            const attributes: u32 = *(data as u32*);
-            const units: u16* = (data + FIND_OFF_NAME) as u16*;
-            mut count: i64 = 0;
-            while (count < FIND_NAME_UNITS && units[count] != 0) { count = count + 1; }
-            match (Utf16::decode(Slice::<u16>::from_raw(units, count))) {
-                Result::Err(_) => { continue; }
-                Result::Ok(text) => {
-                    const name: Str = text.as_str();
-                    if (name == Str::new(".") || name == Str::new("..")) { continue; }
-                    const is_link: boolean = (attributes & syscall::FILE_ATTRIBUTE_REPARSE_POINT) != 0;
-                    const is_directory: boolean = (attributes & syscall::FILE_ATTRIBUTE_DIRECTORY) != 0;
-                    mut kind: FileType = FileType::File;
-                    if (is_link) { kind = FileType::Symlink; }
-                    else if (is_directory) { kind = FileType::Directory; }
-                    return Option::Some(this.entry(name, kind, is_link && is_directory));
-                }
-            }
-        }
-    }
-
-    ![target(unix)]
-    private close(mut &this) -> void {
-        libc::closedir(this.handle);
-    }
-    ![target(windows)]
-    private close(mut &this) -> void {
-        syscall::FindClose(this.handle as u8*);
-    }
 }
 
 implement trait Iterator<DirectoryEntry> for struct DirectoryEntries {
     next(mut &this) -> Option<DirectoryEntry> {
-        if (this.handle == null) { return Option::None; }
-        return this.next_entry();
-    }
-}
-
-implement trait Drop for struct DirectoryEntries {
-    drop(mut &this) -> void {
-        if (this.handle != null) {
-            this.close();
-            this.handle = null;
-        }
+        const listed: ListedEntry = match (this.listing.next()) {
+            Option::Some(listed) => { listed }
+            Option::None         => { return Option::None; }
+        };
+        const path: PathBuf = this.directory.join(listed.name);
+        const kind: FileType = match (listed.kind) {
+            Option::Some(kind) => { kind }
+            // A file system that leaves the kind out of its listing.
+            Option::None => {
+                match (Metadata::of_link(path.as_path())) {
+                    Result::Ok(found) => { found.file_type() }
+                    Result::Err(_)    => { FileType::Other }
+                }
+            }
+        };
+        return Option::Some(DirectoryEntry {
+            entry_path: path,
+            name_length: listed.name.length(),
+            kind: kind,
+            directory_link: listed.directory_link
+        });
     }
 }
 

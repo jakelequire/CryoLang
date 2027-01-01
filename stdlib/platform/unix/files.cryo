@@ -1,0 +1,216 @@
+///! `PlatformFiles` and `PlatformListing` of Linux and its like, which take a
+///! path as bytes with a NUL after them.
+
+namespace std::platform::unix::files;
+
+import std::core::drop::{ Drop };
+import std::core::option::{ Option };
+import std::core::result::{ Result };
+import std::core::slice::{ Slice };
+import std::collections::str::{ Str };
+import std::collections::string::{ String };
+import std::fs::directory::{ DEFAULT_DIRECTORY_MODE };
+import std::fs::file::{ DEFAULT_CREATE_MODE };
+import std::fs::metadata::{ FileType };
+import std::fs::path::{ Path, PathBuf };
+import std::io::error::{ IoError, IoErrorKind };
+import std::io::traits::{ SeekFrom };
+import std::platform::descriptors::{ Descriptors };
+import std::platform::files::{ FileStatus, ListedEntry, OpenRequest, PlatformFiles, PlatformListing };
+![linux] import std::platform::linux::records::{
+    ENTRY_KIND, ENTRY_NAME, STATUS_DEVICE, STATUS_LENGTH, STATUS_MODE, STATUS_MODIFIED, STATUS_NUMBER, STATUS_WORDS,
+};
+import std::ffi::libc;
+import std::ffi::system_structure::{ SystemStructure };
+
+/// Room for a path, its NUL among it: `PATH_MAX`, which `realpath` fills.
+private const PATH_ROOM: u64 = 4096;
+
+// What `d_type` says of an entry; 0 is that the file system does not say.
+private const DT_UNKNOWN: u8 = 0;
+private const DT_DIR: u8 = 4;
+private const DT_REG: u8 = 8;
+private const DT_LNK: u8 = 10;
+
+/// The files of Linux and its like.
+internal type struct Files {
+    /// What a call answers that gives 0 for success and sets `errno`.
+    private static answer(code: i32) -> Result<(), IoError> {
+        if (code == 0) { return Result::Ok(()); }
+        return Result::Err(IoError::from_errno(libc::errno()));
+    }
+
+    /// As `answer`, for a call that makes a link: `EPERM` and `EOPNOTSUPP` are
+    /// what a file system without such links says.
+    private static link_answer(code: i32) -> Result<(), IoError> {
+        if (code == 0) { return Result::Ok(()); }
+        return match (libc::errno()) {
+            libc::EPERM      => { Result::Err(IoError::new(IoErrorKind::Unsupported, libc::EPERM)) }
+            libc::EOPNOTSUPP => { Result::Err(IoError::new(IoErrorKind::Unsupported, libc::EOPNOTSUPP)) }
+            other            => { Result::Err(IoError::from_errno(other)) }
+        };
+    }
+
+    /// What `record` says, a `struct stat` that a call gave `code` for.
+    private static status_of(code: i32, record: &SystemStructure<STATUS_WORDS>) -> Result<FileStatus, IoError> {
+        Files::answer(code)?;
+        const at: u8* = record.as_pointer();
+        return Result::Ok(FileStatus {
+            mode:             *((at + STATUS_MODE) as u32*),
+            length:           *((at + STATUS_LENGTH) as u64*),
+            modified_seconds: *((at + STATUS_MODIFIED) as i64*),
+            volume:           *((at + STATUS_DEVICE) as u64*),
+            number:           *((at + STATUS_NUMBER) as u64*),
+        });
+    }
+}
+
+implement trait PlatformFiles for struct Files {
+    static open(path: Path, request: &OpenRequest) -> Result<i32, IoError> {
+        mut flags: i32 = libc::O_CLOEXEC;
+        if (request.read && request.writes()) { flags = flags | libc::O_RDWR; }
+        else if (request.writes()) { flags = flags | libc::O_WRONLY; }
+        else { flags = flags | libc::O_RDONLY; }
+        if (request.append) { flags = flags | libc::O_APPEND; }
+        if (request.truncate) { flags = flags | libc::O_TRUNC; }
+        if (request.create) { flags = flags | libc::O_CREAT; }
+        if (request.create_new) { flags = flags | libc::O_CREAT | libc::O_EXCL; }
+        const c_path: String = String::with_null(path.as_str());
+        const descriptor: i32 = libc::open(c_path.as_pointer(), flags, DEFAULT_CREATE_MODE);
+        if (descriptor < 0) { return Result::Err(IoError::from_errno(libc::errno())); }
+        return Result::Ok(descriptor);
+    }
+
+    static read(descriptor: i32, buffer: mut &Slice<u8>) -> Result<i64, IoError> { return Descriptors::read(descriptor, buffer); }
+
+    static write(descriptor: i32, bytes: &Slice<u8>) -> Result<i64, IoError> { return Descriptors::write(descriptor, bytes); }
+
+    static close(descriptor: i32) -> void { libc::close(descriptor); }
+
+    static seek(descriptor: i32, from: SeekFrom) -> Result<i64, IoError> { return Descriptors::seek(descriptor, from); }
+
+    /// Its other flags are kept.
+    static set_nonblocking(descriptor: i32, enabled: boolean) -> Result<(), IoError> {
+        const flags: i32 = libc::fcntl(descriptor, libc::F_GETFL, 0 as i64);
+        if (flags < 0) { return Result::Err(IoError::from_errno(libc::errno())); }
+        const wanted: i32 = if (enabled) { flags | libc::O_NONBLOCK } else { flags & ~libc::O_NONBLOCK };
+        return Files::answer(libc::fcntl(descriptor, libc::F_SETFL, wanted as i64));
+    }
+
+    static set_length(descriptor: i32, length: i64) -> Result<(), IoError> { return Files::answer(libc::ftruncate(descriptor, length)); }
+
+    static synchronize(descriptor: i32) -> Result<(), IoError> { return Files::answer(libc::fsync(descriptor)); }
+
+    static copy_permissions(descriptor: i32, permissions: u32) -> Result<(), IoError> {
+        return Files::answer(libc::fchmod(descriptor, permissions));
+    }
+
+    static descriptor_status(descriptor: i32) -> Result<FileStatus, IoError> {
+        mut record: SystemStructure<STATUS_WORDS> = SystemStructure::zeroed();
+        return Files::status_of(libc::fstat(descriptor, record.as_mutable_pointer()), &record);
+    }
+
+    static status(path: Path) -> Result<FileStatus, IoError> {
+        const c_path: String = String::with_null(path.as_str());
+        mut record: SystemStructure<STATUS_WORDS> = SystemStructure::zeroed();
+        return Files::status_of(libc::stat(c_path.as_pointer(), record.as_mutable_pointer()), &record);
+    }
+
+    static link_status(path: Path) -> Result<FileStatus, IoError> {
+        const c_path: String = String::with_null(path.as_str());
+        mut record: SystemStructure<STATUS_WORDS> = SystemStructure::zeroed();
+        return Files::status_of(libc::lstat(c_path.as_pointer(), record.as_mutable_pointer()), &record);
+    }
+
+    static set_permissions(path: Path, permissions: u32) -> Result<(), IoError> {
+        const c_path: String = String::with_null(path.as_str());
+        return Files::answer(libc::chmod(c_path.as_pointer(), permissions & 0o7777));
+    }
+
+    /// Nobody may write a read-only file; one made writable again is its
+    /// owner's to write, and what the others may do stays.
+    static set_read_only(path: Path, read_only: boolean) -> Result<(), IoError> {
+        const mode: u32 = Files::status(path)?.mode;
+        return Files::set_permissions(path, if (read_only) { mode & ~0o222 } else { mode | 0o200 });
+    }
+
+    /// Whether a file may be removed is its directory's to say, so the file's
+    /// own permissions do not matter.
+    static remove(path: Path) -> Result<(), IoError> {
+        const c_path: String = String::with_null(path.as_str());
+        return Files::answer(libc::unlink(c_path.as_pointer()));
+    }
+
+    static rename(from: Path, to: Path) -> Result<(), IoError> {
+        const c_from: String = String::with_null(from.as_str());
+        const c_to: String = String::with_null(to.as_str());
+        return Files::answer(libc::rename(c_from.as_pointer(), c_to.as_pointer()));
+    }
+
+    static hard_link(from: Path, to: Path) -> Result<(), IoError> {
+        const c_from: String = String::with_null(from.as_str());
+        const c_to: String = String::with_null(to.as_str());
+        return Files::link_answer(libc::link(c_from.as_pointer(), c_to.as_pointer()));
+    }
+
+    static symbolic_link(target: Path, link: Path) -> Result<(), IoError> {
+        const c_target: String = String::with_null(target.as_str());
+        const c_link: String = String::with_null(link.as_str());
+        return Files::link_answer(libc::symlink(c_target.as_pointer(), c_link.as_pointer()));
+    }
+
+    /// `realpath`: the entry has to exist, and no symbolic link is left.
+    static canonicalize(path: Path) -> Result<PathBuf, IoError> {
+        const c_path: String = String::with_null(path.as_str());
+        mut buffer: [u8; PATH_ROOM] = [0; PATH_ROOM];
+        const resolved: u8* = libc::realpath(c_path.as_pointer(), &buffer[0]);
+        if (resolved == null) { return Result::Err(IoError::from_errno(libc::errno())); }
+        return Result::Ok(PathBuf::from(Str::from(resolved as string)));
+    }
+
+    static create_directory(path: Path) -> Result<(), IoError> {
+        const c_path: String = String::with_null(path.as_str());
+        return Files::answer(libc::mkdir(c_path.as_pointer(), DEFAULT_DIRECTORY_MODE));
+    }
+
+    static remove_directory(path: Path) -> Result<(), IoError> {
+        const c_path: String = String::with_null(path.as_str());
+        return Files::answer(libc::rmdir(c_path.as_pointer()));
+    }
+}
+
+/// A directory being listed: the C library's `DIR*`.
+internal type struct Listing {
+    private stream: void*;
+}
+
+implement trait PlatformListing for struct Listing {
+    static open(path: Path) -> Result<Listing, IoError> {
+        const c_path: String = String::with_null(path.as_str());
+        const stream: void* = libc::opendir(c_path.as_pointer());
+        if (stream == null) { return Result::Err(IoError::from_errno(libc::errno())); }
+        return Result::Ok(Listing { stream: stream });
+    }
+
+    ![inline]
+    next(mut &this) -> Option<ListedEntry> {
+        loop {
+            const record: u8* = libc::readdir(this.stream);
+            if (record == null) { return Option::None; }
+            const name: Str = Str::from((record + ENTRY_NAME) as string);
+            if (name == "." || name == "..") { continue; }
+            const kind: Option<FileType> = match (*(record + ENTRY_KIND)) {
+                DT_UNKNOWN => { Option::None }
+                DT_DIR     => { Option::Some(FileType::Directory) }
+                DT_REG     => { Option::Some(FileType::File) }
+                DT_LNK     => { Option::Some(FileType::Symlink) }
+                _          => { Option::Some(FileType::Other) }
+            };
+            return Option::Some(ListedEntry { name: name, kind: kind, directory_link: false });
+        }
+    }
+}
+
+implement trait Drop for struct Listing {
+    drop(mut &this) -> void { libc::closedir(this.stream); }
+}

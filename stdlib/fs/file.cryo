@@ -16,10 +16,8 @@
 ///! Every failure from an operation that names a path carries the operation
 ///! and that path, so it prints as `could not open config.toml: not found`.
 ///!
-///! `File` wraps a C-runtime descriptor (an `i32`). On Windows the file is
-///! opened with `CreateFileW` and the HANDLE wrapped in a descriptor, so a
-///! path is passed to the OS as UTF-16 and any name the filesystem holds
-///! can be opened.
+///! `File` wraps a descriptor, an `i32`. Any name the file system holds can be
+///! opened, on Windows too, where a path goes to the system as UTF-16.
 
 namespace std::fs::file;
 
@@ -33,16 +31,10 @@ import std::io::traits::{ Read, Seek, SeekFrom, Write };
 import std::collections::string::{ String };
 import std::collections::str::{ Str };
 import std::collections::array::{ Array };
-import std::encoding::utf16::{ Utf16 };
 import std::ffi::libc;
-import std::sys::syscall;
-import std::sys::syscall::{ LARGE_INTEGER };
-import std::fs::path::{ Path, PathBuf };
+import std::fs::path::{ Path };
 import std::fs::metadata::{ Metadata };
-import std::core::mem;
-
-// POSIX `open` flags and `lseek` whence values live in `ffi::libc`
-// (`O_RDONLY`/`O_WRONLY`/`O_RDWR`/`O_CREAT`/... and `Whence::SEEK_*`).
+import std::platform::files::{ Files, OpenRequest };
 
 /// The permission bits a newly created file asks for on a POSIX system:
 /// 0644, owner read-write and everyone else read, before the process's
@@ -59,30 +51,24 @@ private const COPY_CHUNK: i64 = 65536;
 ///     options = options.append(true).create(true);
 ///     mut log: File = options.open("log.txt")?;
 public type struct OpenOptions {
-    private read: boolean;
-    private write: boolean;
-    private append: boolean;
-    private truncate: boolean;
-    private create: boolean;
-    private create_new: boolean;
-    private share_read: boolean;
-    private share_write: boolean;
-    private share_delete: boolean;
+    private request: OpenRequest;
 
     /// Options that ask for nothing: no reading, writing, creating or
     /// truncating, until the builder methods turn them on. On Windows the
     /// file is shared for reading and writing but not deletion.
     public static new() -> OpenOptions {
         return OpenOptions {
-            read: false,
-            write: false,
-            append: false,
-            truncate: false,
-            create: false,
-            create_new: false,
-            share_read: true,
-            share_write: true,
-            share_delete: false
+            request: OpenRequest {
+                read: false,
+                write: false,
+                append: false,
+                truncate: false,
+                create: false,
+                create_new: false,
+                share_read: true,
+                share_write: true,
+                share_delete: false
+            }
         };
     }
 
@@ -91,40 +77,40 @@ public type struct OpenOptions {
     /// reading and writing but not deleting.  Only Windows enforces sharing;
     /// elsewhere this does nothing.
     public share(mut &this, read: boolean, write: boolean, deletion: boolean) -> OpenOptions {
-        this.share_read = read;
-        this.share_write = write;
-        this.share_delete = deletion;
+        this.request.share_read = read;
+        this.request.share_write = write;
+        this.request.share_delete = deletion;
         return this;
     }
 
     /// Open for reading.
     public read(mut &this, value: boolean) -> OpenOptions {
-        this.read = value;
+        this.request.read = value;
         return this;
     }
 
     /// Open for writing, at the start of the file unless `append` is set.
     public write(mut &this, value: boolean) -> OpenOptions {
-        this.write = value;
+        this.request.write = value;
         return this;
     }
 
     /// Every write goes to the end of the file, whatever another writer
     /// did since. Implies writing.
     public append(mut &this, value: boolean) -> OpenOptions {
-        this.append = value;
+        this.request.append = value;
         return this;
     }
 
     /// Empty an existing file on opening it.
     public truncate(mut &this, value: boolean) -> OpenOptions {
-        this.truncate = value;
+        this.request.truncate = value;
         return this;
     }
 
     /// Create the file if it does not exist.
     public create(mut &this, value: boolean) -> OpenOptions {
-        this.create = value;
+        this.request.create = value;
         return this;
     }
 
@@ -132,7 +118,7 @@ public type struct OpenOptions {
     /// already there. The check and the creation are one step, so two
     /// processes cannot both succeed.
     public create_new(mut &this, value: boolean) -> OpenOptions {
-        this.create_new = value;
+        this.request.create_new = value;
         return this;
     }
 
@@ -141,45 +127,11 @@ public type struct OpenOptions {
         return File::open_with(path, this);
     }
 
-    /// Whether the descriptor needs write access.
-    private writes(&this) -> boolean {
-        return this.write || this.append;
-    }
-
     /// What opening with these options does to the path: `Create` when it
     /// may make or empty the file, `Open` otherwise.
     private operation(&this) -> IoOperation {
-        if (this.create || this.create_new || this.truncate) { return IoOperation::Create; }
+        if (this.request.create || this.request.create_new || this.request.truncate) { return IoOperation::Create; }
         return IoOperation::Open;
-    }
-
-    /// The POSIX `open` flags: glibc/Linux values, from `<fcntl.h>` (the
-    /// constants in `ffi::libc`). Close-on-exec, so a concurrent
-    /// `fork`+`exec` (e.g. via `process::Command`) does not leak the
-    /// descriptor into the child; a caller that needs it to survive an exec
-    /// can `dup` it.
-    ![target(unix)]
-    private descriptor_flags(&this) -> i32 {
-        mut flags: i32 = 0;
-        if (this.read && this.writes()) { flags = libc::O_RDWR; }
-        else if (this.writes()) { flags = libc::O_WRONLY; }
-        else { flags = libc::O_RDONLY; }
-        if (this.append) { flags = flags | libc::O_APPEND; }
-        if (this.truncate) { flags = flags | libc::O_TRUNC; }
-        if (this.create) { flags = flags | libc::O_CREAT; }
-        if (this.create_new) { flags = flags | libc::O_CREAT | libc::O_EXCL; }
-        return flags | libc::O_CLOEXEC;
-    }
-
-    /// The flags `_open_osfhandle` takes for the HANDLE `CreateFileW`
-    /// opened. Without `_O_TEXT` the descriptor is binary, so the C runtime
-    /// does no CRLF translation.
-    ![target(windows)]
-    private descriptor_flags(&this) -> i32 {
-        mut flags: i32 = 0;
-        if (!this.writes()) { flags = libc::O_RDONLY; }
-        if (this.append) { flags = flags | libc::O_APPEND; }
-        return flags;
     }
 }
 
@@ -208,52 +160,13 @@ public type struct File {
         return File::open_with(path, &options);
     }
 
-    /// Open `path` as `options` ask. A failure names `path`.
-    ![target(unix)]
+    /// Open `path` as `options` ask, not to be inherited by a program this one
+    /// starts. A failure names `path`.
     public static open_with(path: Path, options: &OpenOptions) -> Result<File, IoError> {
-        mut c_path: String = String::with_null(path.as_str());
-        const descriptor: i32 = libc::open(c_path.as_pointer(), options.descriptor_flags(), DEFAULT_CREATE_MODE);
-        const err: i32 = libc::errno();
-        mem::drop(c_path);
-        if (descriptor < 0) {
-            return Result::Err(IoError::from_errno(err).with_context(options.operation(), path));
-        }
-        return Result::Ok(File { fd: descriptor });
-    }
-
-    /// Open `path` as `options` ask: the read and write access, sharing
-    /// and creation the POSIX flags would choose, with a HANDLE that is not
-    /// inherited (the analog of close-on-exec). The C runtime's `_open`
-    /// cannot ask for delete sharing, so the HANDLE comes from `CreateFileW`
-    /// and is wrapped in a descriptor. A failure names `path`.
-    ![target(windows)]
-    public static open_with(path: Path, options: &OpenOptions) -> Result<File, IoError> {
-        mut access: u32 = 0;
-        if (options.read || !options.writes()) { access = access | syscall::GENERIC_READ; }
-        if (options.writes()) { access = access | syscall::GENERIC_WRITE; }
-        mut share: u32 = 0;
-        if (options.share_read)   { share = share | syscall::FILE_SHARE_READ; }
-        if (options.share_write)  { share = share | syscall::FILE_SHARE_WRITE; }
-        if (options.share_delete) { share = share | syscall::FILE_SHARE_DELETE; }
-        mut disposition: u32 = syscall::OPEN_EXISTING;
-        if (options.create_new) { disposition = syscall::CREATE_NEW; }
-        else if (options.create && options.truncate) { disposition = syscall::CREATE_ALWAYS; }
-        else if (options.create) { disposition = syscall::OPEN_ALWAYS; }
-        else if (options.truncate) { disposition = syscall::TRUNCATE_EXISTING; }
-        const wide: Array<u16> = path.system_text();
-        const handle: u8* = syscall::CreateFileW(wide.as_pointer(), access, share, null,
-            disposition, syscall::FILE_ATTRIBUTE_NORMAL, null);
-        // INVALID_HANDLE_VALUE is `(HANDLE)-1`.
-        if ((handle as i64) == -1) {
-            return Result::Err(IoError::last_os_error().with_context(options.operation(), path));
-        }
-        const descriptor: i32 = libc::_open_osfhandle(handle as i64, options.descriptor_flags());
-        if (descriptor < 0) {
-            const failure: IoError = IoError::from_errno(libc::errno());
-            syscall::CloseHandle(handle);
-            return Result::Err(failure.with_context(options.operation(), path));
-        }
-        return Result::Ok(File { fd: descriptor });
+        return match (Files::open(path, &options.request)) {
+            Result::Ok(descriptor) => { Result::Ok(File { fd: descriptor }) }
+            Result::Err(error)     => { Result::Err(error.with_context(options.operation(), path)) }
+        };
     }
 
     /// The whole of the file at `path` as text. Fails with `InvalidData`
@@ -352,7 +265,7 @@ public type struct File {
             }
             total = total + count;
         }
-        match (destination.take_permissions_of(info)) {
+        match (Files::copy_permissions(destination.fd, info.permissions())) {
             Result::Ok(_)      => { return Result::Ok(total); }
             Result::Err(error) => { return Result::Err(error.with_context(IoOperation::Copy, to)); }
         }
@@ -373,39 +286,13 @@ public type struct File {
         if (info.is_directory()) {
             return Result::Err(IoError::new(IoErrorKind::IsADirectory, 0).with_context(IoOperation::HardLink, from));
         }
-        return match (File::link_name(from, to)) {
+        return match (Files::hard_link(from, to)) {
             Result::Ok(_)      => { Result::Ok(()) }
             Result::Err(error) => {
                 const named: Path = if (error.kind == IoErrorKind::AlreadyExists) { to } else { from };
                 Result::Err(error.with_context(IoOperation::HardLink, named))
             }
         };
-    }
-
-    /// `link(2)`. With `from` a regular file, `EPERM` and `EOPNOTSUPP` say
-    /// the filesystem makes no hard links.
-    ![target(unix)]
-    private static link_name(from: Path, to: Path) -> Result<(), IoError> {
-        mut c_from: String = String::with_null(from.as_str());
-        mut c_to: String = String::with_null(to.as_str());
-        const rc: i32 = libc::link(c_from.as_pointer(), c_to.as_pointer());
-        const err: i32 = libc::errno();
-        mem::drop(c_to);
-        mem::drop(c_from);
-        if (rc == 0) { return Result::Ok(()); }
-        if (err == libc::EPERM || err == libc::EOPNOTSUPP) { return Result::Err(IoError::new(IoErrorKind::Unsupported, err)); }
-        return Result::Err(IoError::from_errno(err));
-    }
-    /// `CreateHardLinkW`, which names the new link first.
-    /// `ERROR_INVALID_FUNCTION` says the filesystem makes no hard links.
-    ![target(windows)]
-    private static link_name(from: Path, to: Path) -> Result<(), IoError> {
-        const wide_from: Array<u16> = from.system_text();
-        const wide_to: Array<u16> = to.system_text();
-        if (syscall::CreateHardLinkW(wide_to.as_pointer(), wide_from.as_pointer(), null) != 0) { return Result::Ok(()); }
-        const code: u32 = syscall::GetLastError();
-        if (code == syscall::ERROR_INVALID_FUNCTION) { return Result::Err(IoError::new(IoErrorKind::Unsupported, code as i32)); }
-        return Result::Err(IoError::from_windows_error(code));
     }
 
     /// Make `link` a symbolic link that leads to `target`: a use of `link` is one
@@ -421,32 +308,11 @@ public type struct File {
     /// links, and it fails with `PermissionDenied` without; a link is to a file
     /// or to a directory there, which is what `target` is when it is made: a
     /// file where there is nothing yet.
-    ![target(unix)]
     public static symbolic_link(target: Path, link: Path) -> Result<(), IoError> {
-        const c_target: String = String::with_null(target.as_str());
-        const c_link: String = String::with_null(link.as_str());
-        if (libc::symlink(c_target.as_pointer(), c_link.as_pointer()) == 0) { return Result::Ok(()); }
-        const code: i32 = libc::errno();
-        const error: IoError = if (code == libc::EPERM || code == libc::EOPNOTSUPP) { IoError::new(IoErrorKind::Unsupported, code) } else { IoError::from_errno(code) };
-        return Result::Err(error.with_context(IoOperation::SymbolicLink, link));
-    }
-    /// Make `link` a symbolic link that leads to `target` (`CreateSymbolicLinkW`);
-    /// as the copy above.
-    ![target(windows)]
-    public static symbolic_link(target: Path, link: Path) -> Result<(), IoError> {
-        const beside: PathBuf = match (link.parent()) {
-            Option::Some(directory) => { directory.join(target.as_str()) }
-            Option::None            => { PathBuf::from(target.as_str()) }
+        return match (Files::symbolic_link(target, link)) {
+            Result::Ok(_)      => { Result::Ok(()) }
+            Result::Err(error) => { Result::Err(error.with_context(IoOperation::SymbolicLink, link)) }
         };
-        const flags: u32 = syscall::SYMBOLIC_LINK_FLAG_ALLOW_UNPRIVILEGED_CREATE
-            | if (beside.is_directory()) { syscall::SYMBOLIC_LINK_FLAG_DIRECTORY } else { 0 };
-        // A link is read by the system itself, which knows no `/`.
-        const written: Array<u16> = Utf16::encode(target.as_str().replace("/", "\\").as_str());
-        const wide_link: Array<u16> = link.system_text();
-        if (syscall::CreateSymbolicLinkW(wide_link.as_pointer(), written.as_pointer(), flags) != 0) { return Result::Ok(()); }
-        const code: u32 = syscall::GetLastError();
-        const error: IoError = if (code == syscall::ERROR_INVALID_FUNCTION) { IoError::new(IoErrorKind::Unsupported, code as i32) } else { IoError::from_windows_error(code) };
-        return Result::Err(error.with_context(IoOperation::SymbolicLink, link));
     }
 
     /// Delete the file at `path`. A directory is refused; see
@@ -454,46 +320,11 @@ public type struct File {
     /// leads to. A read-only file is deleted too: whether a
     /// file may be removed is its directory's to say, not the file's own
     /// permissions.
-    ![target(unix)]
     public static remove(path: Path) -> Result<(), IoError> {
-        mut c_path: String = String::with_null(path.as_str());
-        const rc: i32 = libc::unlink(c_path.as_pointer());
-        const err: i32 = libc::errno();
-        mem::drop(c_path);
-        if (rc != 0) {
-            return Result::Err(IoError::from_errno(err).with_context(IoOperation::Remove, path));
-        }
-        return Result::Ok(());
-    }
-    /// Delete the file at `path` (`DeleteFileW`); as the copy above.
-    /// Windows refuses to delete a file with the read-only attribute, so a
-    /// refused delete of one clears the attribute and deletes it again; if
-    /// that fails too, the attribute is put back and the second refusal is
-    /// the error.
-    ![target(windows)]
-    public static remove(path: Path) -> Result<(), IoError> {
-        const wide: Array<u16> = path.system_text();
-        if (syscall::DeleteFileW(wide.as_pointer()) != 0) { return Result::Ok(()); }
-        const refusal: IoError = IoError::last_os_error();
-        const attributes: u32 = syscall::GetFileAttributesW(wide.as_pointer());
-        // A link to a directory is removed as a directory is; what it leads to stays.
-        const link_to_directory: u32 = syscall::FILE_ATTRIBUTE_DIRECTORY | syscall::FILE_ATTRIBUTE_REPARSE_POINT;
-        if (attributes != syscall::INVALID_FILE_ATTRIBUTES && (attributes & link_to_directory) == link_to_directory) {
-            if (syscall::RemoveDirectoryW(wide.as_pointer()) != 0) { return Result::Ok(()); }
-            return Result::Err(IoError::last_os_error().with_context(IoOperation::Remove, path));
-        }
-        const read_only: boolean = attributes != syscall::INVALID_FILE_ATTRIBUTES
-            && (attributes & syscall::FILE_ATTRIBUTE_READONLY) != 0;
-        if (!read_only
-                || syscall::SetFileAttributesW(wide.as_pointer(), attributes & ~syscall::FILE_ATTRIBUTE_READONLY) == 0) {
-            return Result::Err(refusal.with_context(IoOperation::Remove, path));
-        }
-        if (syscall::DeleteFileW(wide.as_pointer()) == 0) {
-            const second: IoError = IoError::last_os_error();
-            syscall::SetFileAttributesW(wide.as_pointer(), attributes);
-            return Result::Err(second.with_context(IoOperation::Remove, path));
-        }
-        return Result::Ok(());
+        return match (Files::remove(path)) {
+            Result::Ok(_)      => { Result::Ok(()) }
+            Result::Err(error) => { Result::Err(error.with_context(IoOperation::Remove, path)) }
+        };
     }
 
     /// Say who may read, write and run the file at `path`: `permissions` are the
@@ -505,17 +336,11 @@ public type struct File {
     /// Windows keeps no such bits: a file is read-only there where nobody is
     /// given a write bit, as by `File::set_read_only`, and writable
     /// otherwise.
-    ![target(unix)]
     public static set_permissions(path: Path, permissions: u32) -> Result<(), IoError> {
-        const c_path: String = String::with_null(path.as_str());
-        if (libc::chmod(c_path.as_pointer(), permissions & 0o7777) == 0) { return Result::Ok(()); }
-        return Result::Err(IoError::from_errno(libc::errno()).with_context(IoOperation::SetPermissions, path));
-    }
-    /// Say whether the file at `path` is read-only, which is where `permissions`
-    /// give nobody a write bit; as the copy above.
-    ![target(windows)]
-    public static set_permissions(path: Path, permissions: u32) -> Result<(), IoError> {
-        return File::set_read_only(path, (permissions & 0o222) == 0);
+        return match (Files::set_permissions(path, permissions)) {
+            Result::Ok(_)      => { Result::Ok(()) }
+            Result::Err(error) => { Result::Err(error.with_context(IoOperation::SetPermissions, path)) }
+        };
     }
 
     /// Make the file at `path` read-only, so a write to it is refused, or
@@ -523,31 +348,11 @@ public type struct File {
     /// bit; making it writable gives its owner write permission and leaves
     /// the other bits as they are. Removing a read-only file still works:
     /// see `File::remove`.
-    ![target(unix)]
     public static set_read_only(path: Path, read_only: boolean) -> Result<(), IoError> {
-        const info: Metadata = match (Metadata::of(path)) {
-            Result::Ok(info)   => { info }
-            Result::Err(error) => { return Result::Err(error.with_context(IoOperation::SetPermissions, path)); }
+        return match (Files::set_read_only(path, read_only)) {
+            Result::Ok(_)      => { Result::Ok(()) }
+            Result::Err(error) => { Result::Err(error.with_context(IoOperation::SetPermissions, path)) }
         };
-        // The write bit of owner, group and others, or the owner's alone.
-        return File::set_permissions(path, if (read_only) { info.permissions() & ~0o222 } else { info.permissions() | 0o200 });
-    }
-    /// Set or clear the file's read-only attribute
-    /// (`SetFileAttributesW`), keeping its other attributes; as the copy
-    /// above.
-    ![target(windows)]
-    public static set_read_only(path: Path, read_only: boolean) -> Result<(), IoError> {
-        const wide: Array<u16> = path.system_text();
-        const attributes: u32 = syscall::GetFileAttributesW(wide.as_pointer());
-        if (attributes == syscall::INVALID_FILE_ATTRIBUTES) {
-            return Result::Err(IoError::last_os_error().with_context(IoOperation::SetPermissions, path));
-        }
-        const wanted: u32 = if (read_only) { attributes | syscall::FILE_ATTRIBUTE_READONLY }
-            else { attributes & ~syscall::FILE_ATTRIBUTE_READONLY };
-        if (syscall::SetFileAttributesW(wide.as_pointer(), wanted) == 0) {
-            return Result::Err(IoError::last_os_error().with_context(IoOperation::SetPermissions, path));
-        }
-        return Result::Ok(());
     }
 
     /// What the open file is: its type, size and modification time.
@@ -557,54 +362,12 @@ public type struct File {
 
     /// Cut the file to `length` bytes, or extend it with zero bytes to
     /// that length. The read/write position does not move.
-    ![target(unix)]
-    public set_length(mut &this, length: i64) -> Result<(), IoError> {
-        if (libc::ftruncate(this.fd, length) != 0) {
-            return Result::Err(IoError::last_os_error());
-        }
-        return Result::Ok(());
-    }
-    /// Cut or zero-extend the file to `length` bytes, keeping the
-    /// read/write position; as the copy above.
-    ![target(windows)]
-    public set_length(mut &this, length: i64) -> Result<(), IoError> {
-        const handle: u8* = this.handle()?;
-        mut position: LARGE_INTEGER = LARGE_INTEGER { QuadPart: 0 };
-        if (syscall::SetFilePointerEx(handle, LARGE_INTEGER { QuadPart: 0 }, &position,
-                syscall::FILE_CURRENT) == 0) {
-            return Result::Err(IoError::last_os_error());
-        }
-        if (syscall::SetFilePointerEx(handle, LARGE_INTEGER { QuadPart: length }, null,
-                syscall::FILE_BEGIN) == 0) {
-            return Result::Err(IoError::last_os_error());
-        }
-        const cut: i32 = syscall::SetEndOfFile(handle);
-        const failure: IoError = IoError::last_os_error();
-        syscall::SetFilePointerEx(handle, position, null, syscall::FILE_BEGIN);
-        if (cut == 0) { return Result::Err(failure); }
-        return Result::Ok(());
-    }
+    public set_length(mut &this, length: i64) -> Result<(), IoError> { return Files::set_length(this.fd, length); }
 
     /// Wait until everything written to the file is on the storage device,
     /// metadata included. Writes reach the OS without this; it is for data
     /// that must survive a power failure.
-    ![target(unix)]
-    public synchronize_all(mut &this) -> Result<(), IoError> {
-        if (libc::fsync(this.fd) != 0) {
-            return Result::Err(IoError::last_os_error());
-        }
-        return Result::Ok(());
-    }
-    /// Wait until everything written is on the storage device
-    /// (`FlushFileBuffers`); as the copy above.
-    ![target(windows)]
-    public synchronize_all(mut &this) -> Result<(), IoError> {
-        const handle: u8* = this.handle()?;
-        if (syscall::FlushFileBuffers(handle) == 0) {
-            return Result::Err(IoError::last_os_error());
-        }
-        return Result::Ok(());
-    }
+    public synchronize_all(mut &this) -> Result<(), IoError> { return Files::synchronize(this.fd); }
 
     /// Hand the descriptor over to the caller, who must close it, and leave
     /// this `File` closed: its drop no longer closes anything.  Use it to
@@ -621,50 +384,13 @@ public type struct File {
 
     /// The descriptor, which stays this file's to close.
     internal raw_file_descriptor(&this) -> i32 { return this.fd; }
-
-    /// The HANDLE the C runtime keeps for this descriptor.
-    ![target(windows)]
-    private handle(&this) -> Result<u8*, IoError> {
-        const handle: i64 = libc::_get_osfhandle(this.fd);
-        if (handle == -1) {
-            return Result::Err(IoError::from_errno(libc::errno()));
-        }
-        return Result::Ok(handle as u8*);
-    }
-
-    /// Give this file the Unix permission bits `info` reports. Windows has
-    /// no permission bits to give - access there is governed by ACLs - so
-    /// there it does nothing.
-    ![target(unix)]
-    private take_permissions_of(mut &this, info: Metadata) -> Result<(), IoError> {
-        if (libc::fchmod(this.fd, info.permissions()) != 0) {
-            return Result::Err(IoError::last_os_error());
-        }
-        return Result::Ok(());
-    }
-    ![target(windows)]
-    private take_permissions_of(mut &this, info: Metadata) -> Result<(), IoError> {
-        return Result::Ok(());
-    }
 }
 
-/// `Seek` over the file descriptor: a `SeekFrom` is one `lseek` with the
-/// matching whence, returning the new absolute position.
 implement trait Seek for struct File {
-    seek(mut &this, from: SeekFrom) -> Result<i64, IoError> {
-        const pos: i64 = match (from) {
-            SeekFrom::Start(offset)   => { libc::lseek(this.fd, offset, libc::Whence::SEEK_SET) }
-            SeekFrom::Current(offset) => { libc::lseek(this.fd, offset, libc::Whence::SEEK_CUR) }
-            SeekFrom::End(offset)     => { libc::lseek(this.fd, offset, libc::Whence::SEEK_END) }
-        };
-        if (pos < 0) {
-            return Result::Err(IoError::from_errno(libc::errno()));
-        }
-        return Result::Ok(pos);
-    }
+    seek(mut &this, from: SeekFrom) -> Result<i64, IoError> { return Files::seek(this.fd, from); }
 
     /// Current byte offset from the start of the file, without moving:
-    /// one `lseek`, where the trait's default goes through `seek`.
+    /// one call, where the trait's default goes through `seek`.
     stream_position(mut &this) -> Result<i64, IoError> {
         return this.seek(SeekFrom::Current(0));
     }
