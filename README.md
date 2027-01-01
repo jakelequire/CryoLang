@@ -337,7 +337,8 @@ there, and a mingw `gcc` for the link, with OpenSSL (MSYS2's `mingw-w64-x86_64-o
 [`SECURITY.md`](./SECURITY.md).
 
 `make release` builds the release archives into `dist/`: the Linux
-tarball on Linux, the Windows zip on Windows; `make release-extension` packages
+tarball on Linux, the Windows zip on Windows; `make release-linux-aarch64` builds
+the tarball for ARM64 on x86-64 Ubuntu 24.04, and `make release-extension` packages
 the VS Code extension. Pushing a tag `v<version>`, where the version is what
 `scripts/build-release.sh version` prints, runs
 [`.github/workflows/release.yml`](./.github/workflows/release.yml), which

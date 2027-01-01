@@ -232,7 +232,7 @@ EXT_VSIX      := $(EXT_DIR)/cryo-analyzer.vsix
 .DEFAULT_GOAL := help
 .PHONY: help cryo cryoc cryo-exe selfhost-check test test-list test-census verify roster-check verify-selftest incremental-instance-check incremental-runtime-check file-order-check check-fast layers-check lsp-check tool-check cross-check systems-check vendor-check deps-flow registry-flow api-index api-index-check doc-coverage-check doc-coverage-update doc-snippets-check examples examples-golden valgrind-check verify-freestanding warnings-check runtime-abi-check pin \
         pin-impl pin-linux-impl pin-windows-impl _pin-windows-do verify-pin verify-pin-clean incremental-check \
-        install uninstall clean lsp install-lsp cryogate cryosmith cryosmith-selftest smith-corpus-pin smith-coverage release release-linux release-windows release-extension install-check
+        install uninstall clean lsp install-lsp cryogate cryosmith cryosmith-selftest smith-corpus-pin smith-coverage release release-linux release-linux-aarch64 release-windows release-extension install-check
 
 # The help text is printed by make itself (`$(info)`), not by a shell, so it
 # reads the same under cmd and sh.  A target added to this Makefile is added
@@ -422,6 +422,11 @@ Pins and release
                          release-windows.
   make release-linux     dist/ tarball with a static, stamped cryo and cryoc
                          (Linux host).
+  make release-linux-aarch64
+                         The same for ARM64, cross-built on x86-64 Linux with
+                         gcc-aarch64-linux-gnu, g++-aarch64-linux-gnu and
+                         qemu-user-static; fetches what it links into
+                         .toolchains/linux-aarch64 first (Ubuntu 24.04).
   make release-windows   dist/ zip (cross-built on a POSIX host; Git Bash
                          builds it natively on Windows).
   make release-extension dist/ .vsix of tools/CryoAnalyzer at the release's
@@ -1345,7 +1350,8 @@ endif
 
 # ---- release packaging -------------------------------------------------
 # Build distributable archives under dist/.  `release` does the host
-# platform; on Linux `release-windows` cross-builds the windows zip.
+# platform; on Linux `release-windows` cross-builds the windows zip, and on
+# x86-64 `release-linux-aarch64` the tarball for ARM64.
 # The Linux `cryoc` holds LLVM (--release-static) and loads the system's C
 # library, as `cryo` does; see scripts/build-release.sh.  The recipe shell on
 # Windows is cmd, so the script is handed to Git's `sh`; the Linux release
@@ -1357,6 +1363,8 @@ release-linux:
 	@echo make release-linux: the Linux release is built on a Linux host, or in WSL; on Windows, `make release` builds the windows zip.
 	@exit 2
 
+release-linux-aarch64: release-linux
+
 release-windows:
 	@sh ./scripts/build-release.sh windows
 else
@@ -1364,6 +1372,10 @@ release: release-linux
 
 release-linux:
 	@./scripts/build-release.sh linux
+
+release-linux-aarch64:
+	@./scripts/fetch-arm64-llvm.sh
+	@./scripts/build-release.sh linux-aarch64
 
 release-windows:
 	@./scripts/build-release.sh windows
@@ -1383,7 +1395,7 @@ release-extension:
 # home, and a host with no C toolchain fails it at the install.
 install-check: $(CRYOGATE)
 ifeq ($(ARCHIVE),)
-	@echo "usage: make install-check ARCHIVE=dist/cryo-<version>-<os>-x86_64.<zip|tar.gz>"
+	@echo "usage: make install-check ARCHIVE=dist/cryo-<version>-<os>-<processor>.<zip|tar.gz>"
 	@exit 2
 else
 	@$(CRYOGATE_COMMAND) install-check --archive "$(ARCHIVE)" $(ARGS)

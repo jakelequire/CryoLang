@@ -79,6 +79,62 @@ jobs:
             dist/cryo_*_amd64.deb.sha256
 
   # ---------------------------------------------------------------------------
+  # Linux on ARM64 - the same three programs and LLD, cross-built: the pins
+  # that build everything are x86-64 programs.  The emulator qemu-user-static
+  # registers with the kernel runs them for the smoke.
+  # ---------------------------------------------------------------------------
+  linux-aarch64:
+    name: linux aarch64 (cross)
+    runs-on: ubuntu-24.04
+    timeout-minutes: 45
+    steps:
+      # The whole history: a pre-release is numbered by its commit count.
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          fetch-depth: 0
+
+      - name: Restore the LLVM toolchain cache
+        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: ~/.cache/cryo-ci
+          key: llvm-toolchain-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('scripts/llvm-version.env', 'scripts/ci/install-llvm.sh', 'scripts/build-lld.sh', 'scripts/lld-without-manifests.cpp', 'scripts/build-musl.sh', 'scripts/musl-patches/*') }}
+
+      - name: Install the LLVM toolchain (apt.llvm.org on cache miss)
+        run: ./scripts/ci/install-llvm.sh
+
+      # The cross GCC compiles the C++ and links; the static link takes the
+      # other archives from the ARM64 packages fetched below.  The tool this
+      # host runs links OpenSSL.
+      - name: Install the cross compiler and the emulator
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y gcc-aarch64-linux-gnu g++-aarch64-linux-gnu qemu-user-static \
+            libzstd-dev zlib1g-dev libxml2-dev libssl-dev
+
+      # A toolchain restored from the cache comes without the key its packages
+      # are signed with.
+      - name: Fetch the ARM64 LLVM and system libraries
+        run: |
+          curl -fsSL https://apt.llvm.org/llvm-snapshot.gpg.key | sudo tee /etc/apt/trusted.gpg.d/apt.llvm.org.asc > /dev/null
+          ./scripts/fetch-arm64-llvm.sh
+
+      - name: Build the release tarball
+        run: ./scripts/build-release.sh linux-aarch64
+
+      - name: Build the Debian package from the tarball
+        run: ./scripts/build-deb.sh dist/cryo-*-linux-aarch64.tar.gz
+
+      - name: Upload artifact
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: linux-aarch64
+          path: |
+            dist/cryo-*-linux-aarch64.tar.gz
+            dist/cryo-*-linux-aarch64.tar.gz.sha256
+            dist/cryo_*_arm64.deb
+            dist/cryo_*_arm64.deb.sha256
+
+  # ---------------------------------------------------------------------------
   # Windows x86_64 - cross-built cryo.exe + bundled LLVM-C.dll (not static;
   # no official static windows-gnu libLLVM exists).
   # ---------------------------------------------------------------------------
@@ -336,6 +392,49 @@ jobs:
             || { echo "::error::cryo upgrade from the .deb exited ${status} without naming the newer .deb"; exit 1; }
 
   # ---------------------------------------------------------------------------
+  # Install, on ARM64 - the archives on the processor they are for, where the
+  # smoke of the job that built them had an emulator.  No pin runs here, so the
+  # packed compiler itself builds the cryogate that checks it.
+  # ---------------------------------------------------------------------------
+  install-aarch64:
+    name: install the linux aarch64 archives and use them
+    runs-on: ubuntu-24.04-arm
+    needs: [linux-aarch64]
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          fetch-depth: 0
+
+      - name: Download the linux aarch64 archives
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: linux-aarch64
+          path: dist
+
+      - name: Install the tarball with install.sh and use it
+        run: |
+          mkdir -p /tmp/oldest/cryo /tmp/oldest/hello
+          tar -xzf dist/cryo-*-linux-aarch64.tar.gz -C /tmp/oldest/cryo --strip-components=1
+          ( cd tools/CryoGate && /tmp/oldest/cryo/bin/cryo build )
+          tools/CryoGate/build/cryogate install-check --archive "$(ls dist/cryo-*-linux-aarch64.tar.gz)"
+
+      - name: The shipped programs start and interpret on the oldest system
+        run: |
+          printf 'namespace hello;\n\nimport std::fmt;\n\nfunction main() -> int {\n    fmt::println("hello from C");\n    return 0;\n}\n' > /tmp/oldest/hello/main.cryo
+          docker run --rm -v /tmp/oldest:/oldest:ro ubuntu:22.04 sh -c \
+            '! ldd /oldest/cryo/bin/cryolsp 2>&1 | grep "not found" && /oldest/cryo/lib/lld/ld.lld --version && /oldest/cryo/bin/cryoc interpret /oldest/hello/main.cryo' \
+            | tee /tmp/oldest.log
+          grep -qx 'hello from C' /tmp/oldest.log \
+            || { echo "::error::the shipped compiler does not interpret on Ubuntu 22.04"; exit 1; }
+
+      - name: Install the .deb with apt and use it
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y ./dist/cryo_*_arm64.deb
+          mkdir -p /tmp/hello && cd /tmp/hello && cryo init hello && cd hello && cryo run
+
+  # ---------------------------------------------------------------------------
   # Install, on Windows - the zip as a user gets it, on the system it is for.
   # It is cross-built, with another linker than a Windows host's, so a build
   # made and checked on Windows says nothing of the programs in it.  The
@@ -386,7 +485,7 @@ jobs:
   publish:
     name: publish GitHub Release
     runs-on: ubuntu-24.04
-    needs: [linux, windows, extension, test, install, install-windows]
+    needs: [linux, linux-aarch64, windows, extension, test, install, install-aarch64, install-windows]
     permissions:
       contents: write   # create the GitHub Release + upload assets
     steps:
@@ -452,6 +551,7 @@ jobs:
           FULL="${{ steps.gate.outputs.version }}"
           DEB="${{ steps.gate.outputs.deb_version }}"
           for artifact in "cryo-${FULL}-linux-x86_64.tar.gz" \
+                          "cryo-${FULL}-linux-aarch64.tar.gz" "cryo_${DEB}-1_arm64.deb" \
                           "cryo-${FULL}-windows-x86_64.zip" \
                           "cryo-${FULL}-windows-x86_64.msi" "cryo_${DEB}-1_amd64.deb" \
                           "cryo-analyzer-${FULL}.vsix"; do
@@ -464,8 +564,9 @@ jobs:
             *) echo "::error::the shipped cryo reports $(/tmp/cryo-${FULL}-linux-x86_64/bin/cryo --version), not ${FULL}"; exit 1 ;;
           esac
 
-          mkdir -p /tmp/relcheck
+          mkdir -p /tmp/relcheck /tmp/relcheck-aarch64
           tar -xzf cryo-*-linux-x86_64.tar.gz -C /tmp/relcheck
+          tar -xzf cryo-*-linux-aarch64.tar.gz -C /tmp/relcheck-aarch64
           /tmp/relcheck/cryo-*/bin/cryo --version
           /tmp/relcheck/cryo-*/bin/cryoc --version
           # A staging regression that dropped the stdlib or a metadata file
@@ -475,8 +576,9 @@ jobs:
                    runtime/.bin/shipped install-dependencies.sh VERSION LICENSE \
                    THIRD_PARTY_LICENSES/LLVM-LICENSE.txt THIRD_PARTY_LICENSES/ZSTD-LICENSE.txt \
                    THIRD_PARTY_LICENSES/UNICODE-LICENSE.txt THIRD_PARTY_LICENSES/MUSL-LICENSE.txt; do
-            test -e /tmp/relcheck/cryo-*/"$f" \
-              || { echo "::error::linux tarball is missing $f"; exit 1; }
+            for tree in /tmp/relcheck/cryo-* /tmp/relcheck-aarch64/cryo-*; do
+              test -e "$tree/$f" || { echo "::error::$(basename "$tree") is missing $f"; exit 1; }
+            done
           done
 
           unzip -q -d /tmp/relcheck-win cryo-*-windows-x86_64.zip
@@ -493,21 +595,22 @@ jobs:
           # Each ships the stdlib archives of the default profiles (release
           # and --dev), built by the shipped compiler; without them every
           # installed compiler builds its own on first use.
-          for tree in /tmp/relcheck/cryo-* /tmp/relcheck-win/cryo-*; do
+          for tree in /tmp/relcheck/cryo-* /tmp/relcheck-aarch64/cryo-* /tmp/relcheck-win/cryo-*; do
             n="$(ls "$tree"/stdlib/.bin/*/prebuilt/*/stdlib.manifest 2>/dev/null | wc -l)"
             [ "$n" -eq 2 ] \
               || { echo "::error::$(basename "$tree") ships $n stdlib archives, expected 2"; exit 1; }
           done
 
-          # The .deb holds the tarball's tree under /usr/lib/cryo, the
+          # Each .deb holds its tarball's tree under /usr/lib/cryo, the
           # /usr/bin links, and depends on the C toolchain, and on the glibc,
           # libgcc and OpenSSL the programs load.
-          deb="$(ls cryo_*_amd64.deb)"
-          for program in cryo cryoc cryolsp; do
-            dpkg-deb -c "$deb" | grep -q " ./usr/lib/cryo/bin/${program}\$" || { echo "::error::$deb holds no /usr/lib/cryo/bin/${program}"; exit 1; }
-            dpkg-deb -c "$deb" | grep -q " ./usr/bin/${program} -> ../lib/cryo/bin/${program}\$" || { echo "::error::$deb links no /usr/bin/${program}"; exit 1; }
+          for deb in cryo_*_amd64.deb cryo_*_arm64.deb; do
+            for program in cryo cryoc cryolsp; do
+              dpkg-deb -c "$deb" | grep -q " ./usr/lib/cryo/bin/${program}\$" || { echo "::error::$deb holds no /usr/lib/cryo/bin/${program}"; exit 1; }
+              dpkg-deb -c "$deb" | grep -q " ./usr/bin/${program} -> ../lib/cryo/bin/${program}\$" || { echo "::error::$deb links no /usr/bin/${program}"; exit 1; }
+            done
+            dpkg-deb -f "$deb" Depends | grep -qxE 'gcc, libc6-dev, libc6 \(>= [0-9.]+\), libgcc-s1, libssl3' || { echo "::error::$deb depends on: $(dpkg-deb -f "$deb" Depends)"; exit 1; }
           done
-          dpkg-deb -f "$deb" Depends | grep -qxE 'gcc, libc6-dev, libc6 \(>= [0-9.]+\), libgcc-s1, libssl3' || { echo "::error::$deb depends on: $(dpkg-deb -f "$deb" Depends)"; exit 1; }
 
           # The MSI: its files, its actions and their sequences, its wizard.
           cd .. && sudo apt-get install -y msitools
@@ -529,7 +632,7 @@ jobs:
             cat <<EOF
           ## Install
 
-          **Linux x86_64**
+          **Linux** (x86-64 and ARM64)
           \`\`\`bash
           curl -fsSL https://cryolang.org/install.sh | bash
           \`\`\`
@@ -544,12 +647,14 @@ jobs:
           | Platform | Artifact | Notes |
           | --- | --- | --- |
           | Linux x86_64 (glibc 2.34 or newer) | \`cryo-${FULL}-linux-x86_64.tar.gz\` | The compiler has LLVM built in; the \`cryo\` command needs OpenSSL 3 (\`libssl.so.3\`), which the installer offers to install. |
+          | Linux ARM64 (glibc 2.34 or newer) | \`cryo-${FULL}-linux-aarch64.tar.gz\` | The compiler has LLVM built in; the \`cryo\` command needs OpenSSL 3 (\`libssl.so.3\`), which the installer offers to install. |
           | Debian / Ubuntu x86_64 | \`cryo_${DEB}-1_amd64.deb\` | \`sudo apt install ./cryo_${DEB}-1_amd64.deb\`; pulls in gcc, the C library headers and OpenSSL 3. |
+          | Debian / Ubuntu ARM64 | \`cryo_${DEB}-1_arm64.deb\` | \`sudo apt install ./cryo_${DEB}-1_arm64.deb\`; pulls in gcc, the C library headers and OpenSSL 3. |
           | Windows 10+ x86_64 | \`cryo-${FULL}-windows-x86_64.zip\` | \`cryo.exe\` and \`cryoc.exe\` + the LLVM and OpenSSL DLLs they load; the installer offers llvm-mingw for the link. |
           | Windows 10+ x86_64 | \`cryo-${FULL}-windows-x86_64.msi\` | Setup wizard; a per-user install, \`%USERPROFILE%\\.cryo\` by default, added to PATH. |
           | VS Code | \`cryo-analyzer-${FULL}.vsix\` | The editor extension; it runs the \`cryolsp\` an install puts on PATH. \`code --install-extension cryo-analyzer-${FULL}.vsix\`. |
 
-          Programs are linked with LLD, which every archive holds, run by a system C compiler with its C library (\`gcc\`/\`clang\` on Linux, llvm-mingw or mingw-w64 \`gcc\` on Windows); a build that finds none stops with E0705 and names the install's \`install-dependencies\` step. macOS, ARM64 and musl/Alpine prebuilts are not part of v1 - build from source with \`./install.sh --dev\`.
+          Programs are linked with LLD, which every archive holds, run by a system C compiler with its C library (\`gcc\`/\`clang\` on Linux, llvm-mingw or mingw-w64 \`gcc\` on Windows); a build that finds none stops with E0705 and names the install's \`install-dependencies\` step. There are no prebuilts for macOS and for musl/Alpine - build from source with \`./install.sh --dev\`.
 
           ## Changelog
 
@@ -575,10 +680,14 @@ jobs:
           files: |
             dist/cryo-*-linux-x86_64.tar.gz
             dist/cryo-*-linux-x86_64.tar.gz.sha256
+            dist/cryo-*-linux-aarch64.tar.gz
+            dist/cryo-*-linux-aarch64.tar.gz.sha256
             dist/cryo-*-windows-x86_64.zip
             dist/cryo-*-windows-x86_64.zip.sha256
             dist/cryo_*_amd64.deb
             dist/cryo_*_amd64.deb.sha256
+            dist/cryo_*_arm64.deb
+            dist/cryo_*_arm64.deb.sha256
             dist/cryo-*-windows-x86_64.msi
             dist/cryo-*-windows-x86_64.msi.sha256
             dist/cryo-analyzer-*.vsix

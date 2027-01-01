@@ -10902,7 +10902,7 @@ Cryo's linker links it alone, so this works the same on Linux and on Windows, wi
 
 ARM64 Linux has no musl here yet: a build for `aarch64-unknown-linux-musl` stops at its object files.
 
-**ARM64 Linux.** A program for `aarch64-unknown-linux-gnu` has the whole standard library. On Linux it is linked by the C compiler for that machine, `aarch64-linux-gnu-gcc`, which a distribution has as a package (`gcc-aarch64-linux-gnu` on Debian and Ubuntu), unless `CRYO_CC` names another. On Windows a build stops at its object files.
+**ARM64 Linux.** A program for `aarch64-unknown-linux-gnu` has the whole standard library. Cryo runs on ARM64 Linux itself, and there this is the target of a build that names none, linked by `cc`. On x86-64 Linux it is linked by the C compiler for ARM64, `aarch64-linux-gnu-gcc`, which a distribution has as a package (`gcc-aarch64-linux-gnu` on Debian and Ubuntu), unless `CRYO_CC` names another. On Windows a build stops at its object files.
 
 ```sh
 sudo apt install gcc-aarch64-linux-gnu qemu-user
@@ -11234,7 +11234,8 @@ built without the standard library, and on Windows reports a stack overflow. Thi
 section describes what a program sees of it. The build options that choose its
 configuration are in [section 23.2](#232-compiler).
 
-Cryo runs on x86-64 Linux and x86-64 Windows. Where the two differ, the
+Cryo runs on Linux, on x86-64 and ARM64, and on x86-64 Windows. Where the
+systems differ, the
 difference is stated where it applies and collected in
 [section 26.8](#268-platform-notes).
 
@@ -11774,7 +11775,8 @@ cannot pull the standard library in, and a freestanding program links without it
 
 Cryo targets x86-64 Linux (ELF, linked against glibc by `cc`, or with musl
 in it, or statically for a freestanding program), x86-64 Windows (`x86_64-pc-windows-gnu`, linked by the
-mingw-w64 toolchain), ARM64 Linux (linked by `aarch64-linux-gnu-gcc`), and
+mingw-w64 toolchain), ARM64 Linux (linked by `cc` there and by
+`aarch64-linux-gnu-gcc` on x86-64 Linux), and
 x86-64 and ARM64 with no system at all
 ([section 23.9](#239-target-files)). Where the runtime's behaviour differs:
 

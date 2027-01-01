@@ -20,6 +20,10 @@
 # The link runs through CRYO_CC (default cc), as a compiler's does, so a
 # release gives both the same C library to run on.
 #
+# With a CXX and a CRYO_CC that compile for another processor, and a
+# CRYO_LLVM_CONFIG that answers for its LLVM, it builds that processor's LLD
+# (scripts/build-release.sh linux-aarch64).
+#
 # Requires (host): llvm-N-dev, a C++ compiler (c++ / CXX), the archives of the
 # libraries LLVM uses (libzstd-dev, zlib1g-dev), curl, tar (xz).
 # N and the source digests come from scripts/llvm-version.env.
@@ -41,7 +45,7 @@ for arg in "$@"; do
     case "$arg" in
         -f|--force) force=1 ;;
         --output=*) PROGRAM="${arg#--output=}"; force=1 ;;
-        -h|--help)  sed -n '3,26p' "$0" | sed 's/^# \{0,1\}//'; exit 0 ;;
+        -h|--help)  sed -n '3,30p' "$0" | sed 's/^# \{0,1\}//'; exit 0 ;;
         *) echo "build-lld: unknown argument $arg (try --help)" >&2; exit 2 ;;
     esac
 done
@@ -142,6 +146,10 @@ mkdir -p "$(dirname "$PROGRAM")"
 # shellcheck disable=SC2086 # CRYO_CC is a command line
 ${CRYO_CC:-cc} -o "${PROGRAM}.partial" "${WORK}"/*.o -Wl,--gc-sections -Wl,--start-group "${libraries[@]}" -Wl,--end-group \
     -l:libstdc++.a -lm
-strip "${PROGRAM}.partial"
+"$("$CXX" -print-prog-name=strip)" "${PROGRAM}.partial"
 mv "${PROGRAM}.partial" "$PROGRAM"
-echo "[lld] wrote ${PROGRAM}: $("$PROGRAM" --version)"
+if [ "$(readelf -h "$PROGRAM" | sed -n 's/^ *Machine: *//p')" = "$(readelf -h /proc/self/exe | sed -n 's/^ *Machine: *//p')" ]; then
+    echo "[lld] wrote ${PROGRAM}: $("$PROGRAM" --version)"
+else
+    echo "[lld] wrote ${PROGRAM}, for $("$CXX" -dumpmachine)"
+fi

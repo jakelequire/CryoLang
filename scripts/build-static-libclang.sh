@@ -3,7 +3,7 @@
 # build-static-libclang - build libclang's C API as one static archive, for
 # the `--release-static` Linux compiler.
 #
-#   scripts/build-static-libclang.sh            # -> .toolchains/libclang-static/libclang.a
+#   scripts/build-static-libclang.sh            # -> .toolchains/libclang-static/<machine>/libclang.a
 #   scripts/build-static-libclang.sh --force    # rebuild it
 #
 # The C-import engine (Compiler::Bindgen) calls libclang's C API.  The LLVM
@@ -19,8 +19,11 @@
 # The archive holds no LLVM: the static link takes LLVM from llvm-config's
 # component archives, as it does for the compiler's own LLVM calls.
 #
-# The compiler's `[link.release-static]` section (compiler/cryoconfig and
-# tools/CryoLSP/cryoconfig) names the archive this writes.
+# <machine> is what the C++ compiler says it compiles for: with a CXX for
+# another processor, and a CRYO_LLVM_CONFIG that answers for its LLVM, this
+# builds that processor's archive.  .toolchains/libclang-static/libclang.a leads
+# to the one asked for last, and is what the compiler's `[link.release-static]`
+# section (compiler/cryoconfig) names: whoever links with it runs this first.
 #
 # Requires (host): llvm-N-dev, libclang-N-dev, a C++ compiler (c++ / CXX),
 # curl, tar (xz), ar.  N and the source digest come from
@@ -33,21 +36,25 @@ ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 . "${ROOT}/scripts/llvm-version.env"
 
 PREFIX="${ROOT}/.toolchains/libclang-static"
-ARCHIVE="${PREFIX}/libclang.a"
 # The llvm-config the `--release-static` link reads its LLVM archives from.
 LLVM_CONFIG="${CRYO_LLVM_CONFIG:-llvm-config-${LLVM_MAJOR}}"
 CXX="${CXX:-c++}"
+MACHINE="$("$CXX" -dumpmachine)"
+ARCHIVE="${PREFIX}/${MACHINE}/libclang.a"
 
 force=0
 for arg in "$@"; do
     case "$arg" in
         -f|--force) force=1 ;;
-        -h|--help)  sed -n '3,27p' "$0" | sed 's/^# \{0,1\}//'; exit 0 ;;
+        -h|--help)  sed -n '3,30p' "$0" | sed 's/^# \{0,1\}//'; exit 0 ;;
         *) echo "build-static-libclang: unknown argument $arg (try --help)" >&2; exit 2 ;;
     esac
 done
 
+lead_to_archive() { ln -sfn "${MACHINE}/libclang.a" "${PREFIX}/libclang.a"; }
+
 if [ -f "$ARCHIVE" ] && [ "$force" = 0 ]; then
+    lead_to_archive
     echo "[libclang-static] ${ARCHIVE} already built (--force rebuilds it)"
     exit 0
 fi
@@ -126,7 +133,7 @@ for source in "${sources[@]}"; do
 done
 
 echo "[libclang-static] merging with ${#libraries[@]} clang libraries"
-mkdir -p "$PREFIX"
+mkdir -p "$(dirname "$ARCHIVE")"
 rm -f "${ARCHIVE}.tmp"
 {
     echo "create ${ARCHIVE}.tmp"
@@ -135,6 +142,7 @@ rm -f "${ARCHIVE}.tmp"
     echo "save"
     echo "end"
 } > "${WORK}/merge.mri"
-ar -M < "${WORK}/merge.mri"
+"$("$CXX" -print-prog-name=ar)" -M < "${WORK}/merge.mri"
 mv "${ARCHIVE}.tmp" "$ARCHIVE"
+lead_to_archive
 echo "[libclang-static] wrote ${ARCHIVE}"
