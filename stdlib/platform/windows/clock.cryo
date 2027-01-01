@@ -1,0 +1,94 @@
+///! `PlatformClock` of Windows.
+
+namespace std::platform::windows::clock;
+
+import std::core::cmp::{ min };
+import std::core::option::{ Option };
+import std::platform::clock::{ ClockReading, PlatformClock };
+import std::time::duration::{ Duration };
+import std::sys::syscall;
+import std::sys::syscall::{ FILETIME, LARGE_INTEGER, SYSTEMTIME };
+
+private const NANOSECONDS_PER_SECOND: i64 = 1000000000;
+
+// A FILETIME counts intervals of 100 nanoseconds from 1601-01-01 UTC, which
+// is 11,644,473,600 seconds before 1970.
+private const INTERVALS_PER_SECOND:      i64 = 10000000;
+private const NANOSECONDS_PER_INTERVAL:  i64 = 100;
+private const SECONDS_FROM_1601_TO_1970: i64 = 11644473600;
+
+/// The longest `Sleep`, in milliseconds: one more means without end.
+private const LONGEST_SLEEP: u64 = 0xFFFFFFFE;
+
+/// The clocks of Windows.
+internal type struct Clock {
+    /// `time` counted from 1970. Floor division keeps the nanoseconds from 0
+    /// up for a time before that too.
+    ![pure]
+    internal static reading_of(time: FILETIME) -> ClockReading {
+        const intervals: i64 = Clock::intervals_of(time) - SECONDS_FROM_1601_TO_1970 * INTERVALS_PER_SECOND;
+        return ClockReading {
+            seconds:     intervals.divide_floor(INTERVALS_PER_SECOND),
+            nanoseconds: intervals.modulo_floor(INTERVALS_PER_SECOND) * NANOSECONDS_PER_INTERVAL,
+        };
+    }
+
+    /// The count that the two halves of `time` make.
+    ![pure]
+    private static intervals_of(time: FILETIME) -> i64 {
+        return ((time.dwHighDateTime as u64) << 32 | (time.dwLowDateTime as u64)) as i64;
+    }
+}
+
+implement trait PlatformClock for struct Clock {
+    /// `QueryPerformanceCounter`. The whole seconds are taken off before the
+    /// rest is multiplied, which keeps the product within an `i64`.
+    static monotonic() -> ClockReading {
+        mut counter:   LARGE_INTEGER = LARGE_INTEGER { QuadPart: 0 };
+        mut frequency: LARGE_INTEGER = LARGE_INTEGER { QuadPart: 0 };
+        syscall::QueryPerformanceCounter(&counter);
+        syscall::QueryPerformanceFrequency(&frequency);
+        if (frequency.QuadPart <= 0) { return ClockReading { seconds: 0, nanoseconds: 0 }; }
+        return ClockReading {
+            seconds:     counter.QuadPart / frequency.QuadPart,
+            nanoseconds: (counter.QuadPart % frequency.QuadPart) * NANOSECONDS_PER_SECOND / frequency.QuadPart,
+        };
+    }
+
+    static wall() -> ClockReading {
+        mut now: FILETIME = FILETIME { dwLowDateTime: 0, dwHighDateTime: 0 };
+        syscall::GetSystemTimePreciseAsFileTime(&now);
+        return Clock::reading_of(now);
+    }
+
+    /// `Sleep` takes whole milliseconds, so what is left of one is slept as a
+    /// whole one.
+    static sleep(duration: Duration) -> void {
+        mut left: u64 = duration.as_milliseconds_ceiling();
+        while (left > 0) {
+            const part: u64 = min(left, LONGEST_SLEEP);
+            syscall::Sleep(part as u32);
+            left = left - part;
+        }
+    }
+
+    /// The system's own time zone, with its daylight-saving rule for the
+    /// instant's date; `None` before 1601, where a FILETIME starts.
+    static local_offset(unix_seconds: i64) -> Option<i64> {
+        const since_1601: i64 = unix_seconds + SECONDS_FROM_1601_TO_1970;
+        if (since_1601 < 0 || since_1601 > i64::MAX / INTERVALS_PER_SECOND) { return Option::None; }
+        const intervals: i64 = since_1601 * INTERVALS_PER_SECOND;
+        const instant: FILETIME = FILETIME {
+            dwLowDateTime: (intervals & 0xFFFFFFFF) as u32, dwHighDateTime: (intervals >> 32) as u32,
+        };
+        mut universal: SYSTEMTIME = SYSTEMTIME {
+            wYear: 0, wMonth: 0, wDayOfWeek: 0, wDay: 0, wHour: 0, wMinute: 0, wSecond: 0, wMilliseconds: 0,
+        };
+        if (syscall::FileTimeToSystemTime(&instant, &universal) == 0) { return Option::None; }
+        mut local: SYSTEMTIME = universal;
+        if (syscall::SystemTimeToTzSpecificLocalTime(null, &universal, &local) == 0) { return Option::None; }
+        mut shown: FILETIME = instant;
+        if (syscall::SystemTimeToFileTime(&local, &shown) == 0) { return Option::None; }
+        return Option::Some((Clock::intervals_of(shown) - intervals) / INTERVALS_PER_SECOND);
+    }
+}

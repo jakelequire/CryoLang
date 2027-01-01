@@ -1,0 +1,192 @@
+///! `PlatformConsole` of Windows.
+///!
+///! A Windows console shows the bytes written to it in its code page, and
+///! hands the text typed into it to a byte read in the same, which mangles
+///! UTF-8 both ways; but it takes and gives text as UTF-16 through calls of
+///! its own. So on a console text is converted, and shows and arrives as it
+///! is without changing the code page of a console that other processes
+///! share. A pipe, a file or any other device gets and gives the bytes as
+///! they are.
+
+namespace std::platform::windows::console;
+
+import std::core::result::{ Result };
+import std::core::slice::{ Slice };
+import std::collections::array::{ Array };
+import std::collections::string::{ String };
+import std::encoding::utf16::{ Utf16 };
+import std::io::error::{ IoError };
+import std::io::file_descriptor;
+import std::io::stdio::{ LINE_FEED, STDIN_FILE_DESCRIPTOR, STDOUT_FILE_DESCRIPTOR };
+import std::platform::console::{ PlatformConsole };
+import std::ffi::libc;
+import std::sys::syscall;
+
+// The bytes of a character that a write cut short, held for the stream's
+// next write: standard output's in the first four, standard error's in the
+// last four. A cut-short UTF-8 character is at most three bytes.
+private mut g_pending: [u8; 8];
+private mut g_pending_length: [i64; 2];
+// One SRWLOCK (8 bytes, all-zero = SRWLOCK_INIT) per stream, held across a
+// write so that two threads neither share a held character nor interleave
+// inside one write. Separate from the locks of `io::stdio`'s guards, which a
+// guard holds while it writes.
+private mut g_output_locks: [u64; 2];
+
+private const CARRIAGE_RETURN: u8 = 0x0D;
+/// The byte a console gives for Ctrl-Z, the end of typed input.
+private const CONTROL_Z: u8 = 0x1A;
+
+/// How many UTF-16 units one read asks for. Their text is at most three
+/// UTF-8 bytes a unit, a held high surrogate's pair included.
+private const READ_UNITS: i64 = 1024;
+// The text of a read that a caller's buffer did not take, handed out from
+// `g_input_start` up to `g_input_end` by the next reads.
+private mut g_input: [u8; 3075];
+private mut g_input_start: i64 = 0;
+private mut g_input_end: i64 = 0;
+// A high surrogate a full read ended on, waiting for its pair; 0 for none.
+private mut g_input_surrogate: u16 = 0;
+// One SRWLOCK (all-zero = SRWLOCK_INIT) held across a read.
+private mut g_input_lock: u64;
+
+/// The standard streams of Windows.
+internal type struct Console {
+    /// The console `descriptor` reads or writes, or null when it is anything
+    /// else.
+    private static console_of(descriptor: i32) -> u8* {
+        const handle: u8* = libc::_get_osfhandle(descriptor) as u8*;
+        mut mode: u32 = 0;
+        if (syscall::GetConsoleMode(handle, &mode) == 0) {
+            return null;
+        }
+        return handle;
+    }
+
+    /// Read `console` once into the empty pending text, and answer false when
+    /// the read ended the input: it gave nothing, or began with a Ctrl-Z.
+    private static fill(console: u8*) -> Result<boolean, IoError> {
+        mut units: [u16; 1025] = [0; 1025];
+        mut held: i64 = 0;
+        if (g_input_surrogate != 0) {
+            units[0] = g_input_surrogate;
+            g_input_surrogate = 0;
+            held = 1;
+        }
+        mut read: u32 = 0;
+        if (syscall::ReadConsoleW(console, &units[held], READ_UNITS as u32, &read, null) == 0) {
+            return Result::Err(IoError::last_os_error());
+        }
+        if (read == 0) {
+            return Result::Ok(false);
+        }
+        mut count: i64 = held + read;
+        const last: u16 = units[count - 1];
+        if (count - held == READ_UNITS && last >= 0xD800 && last <= 0xDBFF) {
+            g_input_surrogate = last;
+            count = count - 1;
+        }
+        const text: String = Utf16::decode_lossy(Slice::<u16>::from_raw(&units[0], count));
+        const bytes: &Slice<u8> = text.as_bytes();
+        g_input_start = 0;
+        g_input_end = 0;
+        for (mut i: i64 = 0; i < bytes.length(); i++) {
+            const byte: u8 = bytes[i];
+            if (byte == CONTROL_Z) {
+                return Result::Ok(g_input_end > 0);
+            }
+            if (byte == CARRIAGE_RETURN && i + 1 < bytes.length() && bytes[i + 1] == LINE_FEED) {
+                continue;
+            }
+            g_input[g_input_end] = byte;
+            g_input_end = g_input_end + 1;
+        }
+        return Result::Ok(true);
+    }
+}
+
+implement trait PlatformConsole for struct Console {
+    /// On a console a CR LF is given as one LF, a line's text that `buffer`
+    /// does not take is kept for the next read, and a Ctrl-Z ends the input
+    /// there: what precedes it on its line is given, and a read that starts
+    /// with it answers 0 bytes, as a terminal's end-of-input key does.
+    static read(buffer: mut &Slice<u8>) -> Result<i64, IoError> {
+        const console: u8* = Console::console_of(STDIN_FILE_DESCRIPTOR);
+        if (console == null) {
+            return file_descriptor::read_file_descriptor(STDIN_FILE_DESCRIPTOR, buffer);
+        }
+        syscall::AcquireSRWLockExclusive(&g_input_lock as mut u8*);
+        while (g_input_start == g_input_end) {
+            match (Console::fill(console)) {
+                Result::Ok(more) => {
+                    if (!more) {
+                        syscall::ReleaseSRWLockExclusive(&g_input_lock as mut u8*);
+                        return Result::Ok(0);
+                    }
+                }
+                Result::Err(error) => {
+                    syscall::ReleaseSRWLockExclusive(&g_input_lock as mut u8*);
+                    return Result::Err(error);
+                }
+            }
+        }
+        mut count: i64 = g_input_end - g_input_start;
+        if (count > buffer.length()) { count = buffer.length(); }
+        for (mut i: i64 = 0; i < count; i++) {
+            buffer[i] = g_input[g_input_start + i];
+        }
+        g_input_start = g_input_start + count;
+        syscall::ReleaseSRWLockExclusive(&g_input_lock as mut u8*);
+        return Result::Ok(count);
+    }
+
+    /// On a console every byte is taken: a character cut short at the end is
+    /// held, and written ahead of the stream's next write, so text written a
+    /// byte at a time still shows.
+    static write(descriptor: i32, bytes: &Slice<u8>) -> Result<i64, IoError> {
+        const console: u8* = Console::console_of(descriptor);
+        if (console == null) {
+            return file_descriptor::write_file_descriptor(descriptor, bytes);
+        }
+        const stream: i64 = descriptor - STDOUT_FILE_DESCRIPTOR;
+        syscall::AcquireSRWLockExclusive(&g_output_locks[stream] as mut u8*);
+        const held: i64 = g_pending_length[stream];
+        mut text: Array<u8> = Array::with_capacity(held + bytes.length());
+        text.append(Slice::<u8>::from_raw(&g_pending[stream * 4], held));
+        text.append(bytes);
+        mut units: Array<u16> = Array::with_capacity(text.length());
+        const encoded: i64 = Utf16::encode_into(text.as_slice(), &units);
+        g_pending_length[stream] = text.length() - encoded;
+        for (mut i: i64 = encoded; i < text.length(); i++) {
+            g_pending[stream * 4 + i - encoded] = text[i];
+        }
+        mut done: i64 = 0;
+        while (done < units.length()) {
+            mut written: u32 = 0;
+            if (syscall::WriteConsoleW(console, &units[done], (units.length() - done) as u32, &written, null) == 0) {
+                const error: IoError = IoError::last_os_error();
+                syscall::ReleaseSRWLockExclusive(&g_output_locks[stream] as mut u8*);
+                return Result::Err(error);
+            }
+            done = done + written;
+        }
+        syscall::ReleaseSRWLockExclusive(&g_output_locks[stream] as mut u8*);
+        return Result::Ok(bytes.length());
+    }
+
+    /// Only 0 means that it is none: the C runtime answers 64 for a console.
+    static is_terminal(descriptor: i32) -> boolean { return libc::isatty(descriptor) != 0; }
+
+    static needs_own_write(descriptor: i32) -> boolean { return Console::console_of(descriptor) != null; }
+
+    /// The processing is the console's own setting, and an old console has
+    /// none.
+    static enable_escape_sequences(descriptor: i32) -> boolean {
+        const handle: u8* = syscall::GetStdHandle(
+            if (descriptor == STDOUT_FILE_DESCRIPTOR) { syscall::STD_OUTPUT_HANDLE } else { syscall::STD_ERROR_HANDLE });
+        mut mode: u32 = 0;
+        if (syscall::GetConsoleMode(handle, &mode) == 0) { return false; }
+        if ((mode & syscall::ENABLE_VIRTUAL_TERMINAL_PROCESSING) != 0) { return true; }
+        return syscall::SetConsoleMode(handle, mode | syscall::ENABLE_VIRTUAL_TERMINAL_PROCESSING) != 0;
+    }
+}

@@ -41,8 +41,7 @@ namespace std::alloc::heap;
 
 import std::core::intrinsics;
 import std::ffi::libc;
-import std::sys::syscall;
-import std::sys;
+import std::platform::memory::{ Memory };
 
 /// The mmap-backed heap as an allocator: `Array<T, NativeHeap>`,
 /// `String<NativeHeap>` and the rest keep their storage here whatever
@@ -138,15 +137,6 @@ private mut g_lock: u32 = 0;
 /// running, and spinning further is pure waste.
 private const LOCK_SPIN_LIMIT: u32 = 64;
 
-/// Yield this thread's timeslice. Uses the raw OS primitive rather than
-/// `thread::yield_now()` or libc: this file must not call anything that could
-/// allocate and recurse into the lock we are trying to acquire.
-![target(windows)]
-private function heap_yield() -> void { syscall::SwitchToThread(); }
-
-![target(unix)]
-private function heap_yield() -> void { syscall::sys_sched_yield(); }
-
 /// Acquire the heap lock: bounded spin, then yield.
 ///
 /// This used to be an unbounded busy-spin on `atomic_cmpxchg_u32`, justified by
@@ -161,7 +151,7 @@ private function heap_yield() -> void { syscall::sys_sched_yield(); }
 /// The default is `auto` = core count, so the full suite took ~1 hour.
 ///
 /// Two changes fix it:
-///   1. BOUNDED spin, then `heap_yield()` - a waiter that cannot make progress
+///   1. BOUNDED spin, then `Memory::yield_thread()` - a waiter that cannot make progress
 ///      surrenders its core so the holder can finish. This is what actually
 ///      breaks the convoy.
 ///   2. TEST-and-test-and-set: spin on a RELAXED LOAD, only attempting the
@@ -187,7 +177,7 @@ private function lock() -> void {
             if (cur == 0) { break; }
             spins = spins + 1;
             if (spins >= LOCK_SPIN_LIMIT) {
-                heap_yield();
+                Memory::yield_thread();
                 spins = 0;
             }
         }
@@ -206,71 +196,6 @@ private function die(message: u8*) -> void {
     libc::printf("native_heap: %s\n", message);
     libc::fflush(null);
     libc::abort();
-}
-
-// OS page provider
-//
-// `os_map_aligned(size)` returns `size` bytes of zero-filled memory whose
-// BASE is SEGMENT_SIZE-aligned, or null. `size` is always page-granular
-// here (callers round). `os_unmap` returns a mapping to the OS.
-
-![target(unix)]
-private function os_map_aligned(size: u64) -> mut u8* {
-    // Over-map by one segment, then trim the head below the first aligned
-    // boundary and the tail above `aligned + size`. Both trims are precise
-    // munmaps, so exactly [aligned, aligned+size) survives.
-    const total: u64 = size + SEGMENT_SIZE;
-    const prot: i32 = libc::PROT_READ | libc::PROT_WRITE;
-    const flags: i32 = libc::MAP_PRIVATE | libc::MAP_ANONYMOUS;
-    const r: i64 = sys::mmap(null, total, prot, flags, -1, 0);
-    if (r < 0) { return null; }
-    const base: u64 = r as u64;
-    const mask: u64 = SEGMENT_SIZE - 1;
-    const aligned: u64 = (base + mask) & ~mask;
-    const head: u64 = aligned - base;
-    if (head > 0) {
-        sys::munmap(base as mut u8*, head);
-    }
-    const tail: u64 = total - head - size;
-    if (tail > 0) {
-        sys::munmap((aligned + size) as mut u8*, tail);
-    }
-    return aligned as mut u8*;
-}
-
-![target(unix)]
-private function os_unmap(pointer: mut void*, size: u64) -> void {
-    sys::munmap(pointer, size);
-}
-
-![target(windows)]
-private function os_map_aligned(size: u64) -> mut u8* {
-    // VirtualAlloc can't trim a reservation, so alignment uses the classic
-    // reserve/release/re-reserve dance: reserve oversized to LEARN an
-    // aligned address, release, then reserve exactly there. Another thread
-    // can steal the range between the two calls; retry a few times.
-    mut attempt: i64 = 0;
-    while (attempt < 16) {
-        const probe: mut u8* = syscall::VirtualAlloc(null, size + SEGMENT_SIZE,
-                                                 syscall::MEM_RESERVE,
-                                                 syscall::PAGE_READWRITE);
-        if (probe == null) { return null; }
-        const mask: u64 = SEGMENT_SIZE - 1;
-        const aligned: u64 = ((probe as u64) + mask) & ~mask;
-        syscall::VirtualFree(probe, 0, syscall::MEM_RELEASE);
-        const ty: u32 = syscall::MEM_COMMIT | syscall::MEM_RESERVE;
-        const got: mut u8* = syscall::VirtualAlloc(aligned as u8*, size, ty,
-                                               syscall::PAGE_READWRITE);
-        if (got != null) { return got; }
-        attempt = attempt + 1;
-    }
-    return null;
-}
-
-![target(windows)]
-private function os_unmap(pointer: mut void*, size: u64) -> void {
-    // MEM_RELEASE frees the whole reservation; dwSize must be 0.
-    syscall::VirtualFree(pointer, 0, syscall::MEM_RELEASE);
 }
 
 // Size classes
@@ -319,7 +244,7 @@ private function class_size(index: i64) -> u64 {
 /// The class-head slot array, mapping its page on first use.
 private function class_heads() -> mut (mut SegmentHeader*)* {
     if (g_heads == null) {
-        const page: mut u8* = os_map_aligned(PAGE);
+        const page: mut u8* = Memory::map_aligned_memory(PAGE, SEGMENT_SIZE);
         if (page == null) {
             die("cannot map heap control block" as u8*);
         }
@@ -331,7 +256,7 @@ private function class_heads() -> mut (mut SegmentHeader*)* {
 /// Map and initialize a fresh small segment for `index`, linked at the front
 /// of its class list. Returns null on OOM.
 private function new_segment(index: i64) -> mut SegmentHeader* {
-    const base: mut u8* = os_map_aligned(SEGMENT_SIZE);
+    const base: mut u8* = Memory::map_aligned_memory(SEGMENT_SIZE, SEGMENT_SIZE);
     if (base == null) { return null; }
     const seg: mut SegmentHeader* = base as mut SegmentHeader*;
     seg.magic = MAGIC_SMALL;
@@ -442,7 +367,7 @@ private function large_alloc(size: u64, alignment: u64) -> mut void* {
     mut off: u64 = DATA_OFF;
     if (alignment > off) { off = alignment; }
     const map_size: u64 = page_round(off + size);
-    const base: mut u8* = os_map_aligned(map_size);
+    const base: mut u8* = Memory::map_aligned_memory(map_size, SEGMENT_SIZE);
     if (base == null) { return null; }
     const seg: mut SegmentHeader* = base as mut SegmentHeader*;
     seg.magic = MAGIC_LARGE;
@@ -475,7 +400,7 @@ internal function free(pointer: mut void*) -> void {
     if (pointer == null) { return; }
     const seg: mut SegmentHeader* = owning_segment(pointer, "free" as u8*);
     if (seg.magic == MAGIC_LARGE) {
-        os_unmap(seg, seg.map_size);
+        Memory::unmap_memory(seg as mut u8*, seg.map_size);
         return;
     }
     lock();
@@ -489,7 +414,7 @@ internal function free(pointer: mut void*) -> void {
         // profiles, a one-segment-per-class cache is the v2 fix.
         unlink_segment(seg);
         unlock();
-        os_unmap(seg, seg.map_size);
+        Memory::unmap_memory(seg as mut u8*, seg.map_size);
         return;
     }
     unlock();

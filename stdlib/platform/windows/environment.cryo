@@ -1,0 +1,137 @@
+///! `PlatformEnvironment` of Windows, through the calls that take and give
+///! UTF-16, so that any name, value and path is kept.
+
+namespace std::platform::windows::environment;
+
+import std::core::option::{ Option };
+import std::core::pair::{ Pair };
+import std::core::result::{ Result };
+import std::core::slice::{ Slice };
+import std::collections::array::{ Array };
+import std::collections::str::{ Str };
+import std::collections::string::{ String };
+import std::encoding::utf16::{ Utf16 };
+import std::fs::path::{ PathBuf };
+import std::platform::environment::{ PlatformEnvironment };
+import std::ffi::libc;
+import std::sys::syscall;
+
+/// The environment of Windows.
+internal type struct Environment { }
+
+implement trait PlatformEnvironment for struct Environment {
+    /// A lone surrogate in the value reads as U+FFFD. A variable set to the
+    /// empty string is `Some` of it.
+    static variable(name: Str) -> Option<String> {
+        const wide_name: Array<u16> = Utf16::encode(name);
+        mut units: Array<u16> = Array::new();
+        units.resize(256, 0);
+        loop {
+            syscall::SetLastError(syscall::ERROR_SUCCESS);
+            const count: u32 = syscall::GetEnvironmentVariableW(wide_name.as_pointer(), &units[0], units.length() as u32);
+            if (count == 0 && syscall::GetLastError() == syscall::ERROR_ENVVAR_NOT_FOUND) {
+                return Option::None;
+            }
+            // A buffer too short is answered with the size it needs, the NUL
+            // included; one long enough, with the length written.
+            if (count < units.length()) {
+                return Option::Some(Utf16::decode_lossy(units.as_slice().subslice(0, count)));
+            }
+            units.resize(count, 0);
+        }
+    }
+
+    /// The entries that begin with `=` are the shell's record of each drive's
+    /// working directory (`=C:=C:\work`), not variables, and are left out. A
+    /// lone surrogate reads as U+FFFD.
+    static variables() -> Array<Pair<String, String>> {
+        mut found: Array<Pair<String, String>> = Array::new();
+        const block: u16* = syscall::GetEnvironmentStringsW();
+        if (block == null) { return found; }
+        mut start: u64 = 0;
+        loop {
+            const length: u64 = libc::wcslen(&block[start]);
+            if (length == 0) { break; }
+            const entry: String = Utf16::decode_lossy(Slice::<u16>::from_raw(&block[start], length as i64));
+            start = start + length + 1;
+            const text: Str = entry.as_str();
+            if (text.starts_with("=")) { continue; }
+            found.push(match (text.split_once("=")) {
+                Option::Some(pair) => { Pair::<String, String>::new(String::from_str(pair.first), String::from_str(pair.second)) }
+                Option::None       => { Pair::<String, String>::new(String::from_str(text), String::new()) }
+            });
+        }
+        syscall::FreeEnvironmentStringsW(block);
+        return found;
+    }
+
+    static set_variable(name: Str, value: Str) -> boolean {
+        const wide_name: Array<u16> = Utf16::encode(name);
+        const wide_value: Array<u16> = Utf16::encode(value);
+        return syscall::SetEnvironmentVariableW(wide_name.as_pointer(), wide_value.as_pointer()) != 0;
+    }
+
+    static remove_variable(name: Str) -> boolean {
+        const wide_name: Array<u16> = Utf16::encode(name);
+        if (syscall::SetEnvironmentVariableW(wide_name.as_pointer(), null) != 0) { return true; }
+        return syscall::GetLastError() == syscall::ERROR_ENVVAR_NOT_FOUND;
+    }
+
+    /// What `GetTempPathW` chooses (`TMP`, `TEMP`, `USERPROFILE`, then the
+    /// Windows directory), with `/` between its names and none at its end;
+    /// the Windows directory's `Temp` if that call fails.
+    static temporary_directory() -> PathBuf {
+        mut units: [u16; 1024] = [0; 1024];
+        const count: u32 = syscall::GetTempPathW(1024, &units[0]);
+        if (count > 0 && count < 1024) {
+            mut length: i64 = count as i64;
+            for (mut i: i64 = 0; i < length; i++) {
+                if (units[i] == 0x5C) { units[i] = 0x2F; }       // '\' -> '/'
+            }
+            if (length > 1 && units[length - 1] == 0x2F) { length = length - 1; }
+            match (Utf16::decode(Slice::<u16>::from_raw(&units[0], length))) {
+                Result::Ok(text) => { return PathBuf::from(text.as_str()); }
+                Result::Err(_)   => { }
+            }
+        }
+        return PathBuf::from("C:/Windows/Temp");
+    }
+
+    /// `None` also where it holds a lone surrogate, which no `String` can.
+    static current_directory() -> Option<String> {
+        mut units: Array<u16> = Array::new();
+        units.resize(260, 0);
+        loop {
+            const count: u32 = syscall::GetCurrentDirectoryW(units.length() as u32, &units[0]);
+            if (count == 0) { return Option::None; }
+            // A buffer too short is answered with the size it needs, the NUL
+            // included; one long enough, with the length written.
+            if (count < units.length()) {
+                return Utf16::decode(units.as_slice().subslice(0, count)).ok();
+            }
+            units.resize(count, 0);
+        }
+    }
+
+    static set_current_directory(path: Str) -> boolean {
+        const wide: Array<u16> = Utf16::encode(path);
+        return syscall::SetCurrentDirectoryW(wide.as_pointer()) != 0;
+    }
+
+    /// `None` also where it holds a lone surrogate, which no `String` can.
+    static current_executable() -> Option<String> {
+        mut units: Array<u16> = Array::new();
+        units.resize(260, 0);
+        loop {
+            // Answers the length written, or the buffer's whole size when the
+            // path was cut short to fit - so a full buffer is grown and asked
+            // again rather than taken as the path.
+            const count: u32 = libc::GetModuleFileNameW(null, &units[0], units.length() as u32);
+            if (count == 0) { return Option::None; }
+            if (count < units.length()) {
+                return Utf16::decode(units.as_slice().subslice(0, count)).ok();
+            }
+            units.resize(units.length() * 2, 0);
+        }
+    }
+}

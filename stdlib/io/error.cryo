@@ -10,15 +10,10 @@
 ///! rather than a bare kind. The path is owned, which makes `IoError` a
 ///! value that moves.
 ///!
-///! The errno table is per-OS gated. `from_errno` is fed msvcrt's C-runtime
-///! errno on Windows (file/process I/O) and glibc errno on Linux; the base
-///! codes (1-34) are identical on both, but the socket-range codes differ
-///! (e.g. EADDRINUSE is 98 on glibc, 100 on msvcrt), so those are gated.
-///! `from_windows_error` maps a Windows system error code, and
-///! `last_os_error` reads the calling thread's last error from whichever
-///! of the two the OS keeps. `from_wsa` maps a Winsock error code, which
-///! Windows reports for sockets apart from `GetLastError`.
-///! macOS/BSD are out of scope.
+///! What an error code means is the system's to say: `from_errno` and
+///! `last_os_error` ask `std::platform::base`. `from_windows_error` maps a
+///! Windows system error code, and `from_wsa` a Winsock one, which Windows
+///! reports for sockets apart from `GetLastError`.
 
 namespace std::io::error;
 
@@ -27,67 +22,12 @@ import std::core::convert::{ From };
 import std::alloc::allocator::{ AllocationError };
 import std::fs::path::{ Path, PathBuf };
 import std::core::fmt::display::{ Debug, Display, Formatter };
-import std::ffi::libc;
+import std::platform::base::{ Base };
 import std::sys::syscall;
 import std::core::fmt::error::{ FormatError };
 import std::core::result::{ Result };
 import std::core::error::{ Error };
 import std::core::str::{ Str };
-
-// errno constants shared by Linux glibc and Windows msvcrt (identical values).
-private const ENOENT:        i32 = 2;
-private const EINTR:         i32 = 4;
-private const EIO:           i32 = 5;
-private const ENOEXEC:       i32 = 8;
-private const EBADF:         i32 = 9;
-private const EAGAIN:        i32 = 11; // same value as EWOULDBLOCK on Linux
-private const ENOMEM:        i32 = 12;
-private const EACCES:        i32 = 13;
-private const EEXIST:        i32 = 17;
-private const EXDEV:         i32 = 18;
-private const ENOTDIR:       i32 = 20;
-private const EISDIR:        i32 = 21;
-private const EINVAL:        i32 = 22;
-private const ENOSPC:        i32 = 28;
-private const EROFS:         i32 = 30;
-private const EPIPE:         i32 = 32;
-
-// Socket-range codes and ENOTEMPTY: glibc and msvcrt assign different
-// numbers. Gated so each target maps its own values to the right
-// `IoErrorKind`.
-![target(linux)]
-private const ENOTEMPTY:     i32 = 39;
-![target(linux)]
-private const EADDRINUSE:    i32 = 98;
-![target(linux)]
-private const EADDRNOTAVAIL: i32 = 99;
-![target(linux)]
-private const ECONNABORTED:  i32 = 103;
-![target(linux)]
-private const ECONNRESET:    i32 = 104;
-![target(linux)]
-private const ENOTCONN:      i32 = 107;
-![target(linux)]
-private const ETIMEDOUT:     i32 = 110;
-![target(linux)]
-private const ECONNREFUSED:  i32 = 111;
-
-![target(windows)]
-private const ENOTEMPTY:     i32 = 41;
-![target(windows)]
-private const EADDRINUSE:    i32 = 100;
-![target(windows)]
-private const EADDRNOTAVAIL: i32 = 101;
-![target(windows)]
-private const ECONNABORTED:  i32 = 106;
-![target(windows)]
-private const ECONNRESET:    i32 = 108;
-![target(windows)]
-private const ENOTCONN:      i32 = 128;
-![target(windows)]
-private const ETIMEDOUT:     i32 = 138;
-![target(windows)]
-private const ECONNREFUSED:  i32 = 107;
 
 /// What kind of failure an `IoError` is. Branch on it rather than on the
 /// operating system's code, which differs between systems.
@@ -332,37 +272,11 @@ public type struct IoError {
         return this;
     }
 
-    /// Map a POSIX `errno` to an `IoError`. Unknown codes fold to
-    /// `Other` with the numeric code preserved in `os_code`.
+    /// Map a POSIX `errno`, as this system's C library numbers them, to an
+    /// `IoError`. Unknown codes fold to `Other` with the numeric code
+    /// preserved in `os_code`.
     public static from_errno(code: i32) -> IoError {
-        const kind: IoErrorKind = match (code) {
-            ENOENT        => { IoErrorKind::NotFound }
-            EINTR         => { IoErrorKind::Interrupted }
-            EIO           => { IoErrorKind::Other }
-            ENOEXEC       => { IoErrorKind::NotExecutable }
-            EBADF         => { IoErrorKind::InvalidDescriptor }
-            EAGAIN        => { IoErrorKind::WouldBlock }
-            ENOMEM        => { IoErrorKind::OutOfMemory }
-            EACCES        => { IoErrorKind::PermissionDenied }
-            EEXIST        => { IoErrorKind::AlreadyExists }
-            EXDEV         => { IoErrorKind::CrossesDevices }
-            ENOTDIR       => { IoErrorKind::NotADirectory }
-            EISDIR        => { IoErrorKind::IsADirectory }
-            EINVAL        => { IoErrorKind::InvalidInput }
-            ENOSPC        => { IoErrorKind::StorageFull }
-            EROFS         => { IoErrorKind::ReadOnlyFilesystem }
-            EPIPE         => { IoErrorKind::BrokenPipe }
-            ENOTEMPTY     => { IoErrorKind::DirectoryNotEmpty }
-            EADDRINUSE    => { IoErrorKind::AddrInUse }
-            EADDRNOTAVAIL => { IoErrorKind::AddrNotAvailable }
-            ECONNABORTED  => { IoErrorKind::ConnectionAborted }
-            ECONNRESET    => { IoErrorKind::ConnectionReset }
-            ENOTCONN      => { IoErrorKind::NotConnected }
-            ETIMEDOUT     => { IoErrorKind::TimedOut }
-            ECONNREFUSED  => { IoErrorKind::ConnectionRefused }
-            _             => { IoErrorKind::Other }
-        };
-        return IoError::new(kind, code);
+        return IoError::new(Base::error_kind(code), code);
     }
 
     /// Map a Windows system error code (what `GetLastError` reports) to
@@ -425,15 +339,8 @@ public type struct IoError {
     /// failing call, before anything else can overwrite it. A Windows
     /// C-runtime call reports through `errno` instead; map that with
     /// `from_errno`.
-    ![target(unix)]
     public static last_os_error() -> IoError {
-        return IoError::from_errno(libc::errno());
-    }
-    /// The calling thread's last operating-system error, as above:
-    /// `GetLastError` on Windows.
-    ![target(windows)]
-    public static last_os_error() -> IoError {
-        return IoError::from_windows_error(syscall::GetLastError());
+        return Base::last_error();
     }
 }
 

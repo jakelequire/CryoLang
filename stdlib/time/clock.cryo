@@ -1,25 +1,14 @@
 ///! std::time::clock: `Instant`, `SystemTime`, and `sleep`.
 ///!
-///!   - `Instant` reads the monotonic clock: POSIX `CLOCK_MONOTONIC`
-///!     via `clock_gettime`, or Windows `QueryPerformanceCounter`
-///!     scaled by `QueryPerformanceFrequency`.  It only goes forward
+///!   - `Instant` reads the monotonic clock.  It only goes forward
 ///!     and is the right tool for measuring elapsed time.
-///!   - `SystemTime` reads the wall clock: POSIX `CLOCK_REALTIME` or
-///!     Windows `GetSystemTimePreciseAsFileTime` (FILETIME ticks
-///!     since 1601-01-01, converted to Unix epoch).  Subject to NTP
-///!     steps and manual changes, so NOT for elapsed-time measurement.
+///!   - `SystemTime` reads the wall clock, counted from the Unix epoch.
+///!     Subject to NTP steps and manual changes, so NOT for elapsed-time
+///!     measurement.
 ///!
-///! `sleep(dur)` parks the current thread for at least `dur`.  POSIX
-///! uses `nanosleep` with EINTR-restart; Windows uses `Sleep`
-///! (millisecond resolution, rounded up).  All differences saturate at
-///! zero rather than wrapping.
-///!
-///! The OS-divergent readings (`read_monotonic` / `read_realtime` /
-///! `sleep_for`) live as free helpers below; the public `Instant::now`
-///! / `SystemTime::now` / `sleep` simply delegate.  ConfigGating
-///! currently strips at the free-function level, not inside struct
-///! method bodies, so this is the cleanest way to keep one public
-///! surface across platforms.
+///! `sleep(dur)` parks the current thread for at least `dur`.  All
+///! differences saturate at zero rather than wrapping.  The readings are the
+///! system's, through `std::platform::clock`.
 
 namespace std::time::clock;
 
@@ -30,19 +19,10 @@ import std::core::result::{ Result };
 import std::core::intrinsics;
 import std::core::fmt::display::{ Debug, Formatter };
 import std::core::fmt::error::{ FormatError };
-import std::ffi::libc::{ ClockId, clock_gettime, nanosleep, timespec };
-import std::sys::syscall::{ FILETIME, LARGE_INTEGER };
+import std::platform::clock::{ Clock, ClockReading };
 import std::time::duration::{ Duration };
 
 private const NSEC_PER_SEC: i64 = 1000000000;
-
-// Windows FILETIME epoch is 1601-01-01 UTC; Unix epoch is 1970-01-01.
-// The difference is exactly 11644473600 seconds (134774 days * 86400)
-// = 116444736000000000 100-ns ticks.  Subtract on every wall-clock read
-// so SystemTime carries Unix-epoch-relative seconds on both platforms.
-private const FILETIME_TO_UNIX_TICKS: i64 = 116444736000000000;
-private const FILETIME_TICKS_PER_SEC: i64 = 10000000;       // 100-ns intervals
-private const FILETIME_NS_PER_TICK:   i64 = 100;            // ns per 100-ns tick
 
 /// Compute `(a_sec.a_nsec) - (b_sec.b_nsec)` as a `Duration`, borrowing
 /// from the seconds when the nanoseconds underflow and clamping the whole
@@ -65,7 +45,7 @@ private function diff_saturating(a_sec: i64, a_nsec: i64,
 // Instant: a monotonic-clock reading.
 
 /// A measurement of the monotonic clock. Opaque: the fields are the raw
-/// `timespec`, meaningful only relative to another `Instant`. POD.  Ordered
+/// reading, meaningful only relative to another `Instant`. POD.  Ordered
 /// by seconds, then nanoseconds.
 public type struct Instant with [Eq, Ord] {
     private secs:  i64;
@@ -73,7 +53,8 @@ public type struct Instant with [Eq, Ord] {
 
     /// Read the monotonic clock now.
     public static now() -> Instant {
-        return read_monotonic();
+        const reading: ClockReading = Clock::monotonic();
+        return Instant { secs: reading.seconds, nanos: reading.nanoseconds };
     }
 
     /// The time elapsed from `earlier` to `this`, zero when `earlier` is the
@@ -181,8 +162,7 @@ implement trait Sub<Duration, Instant> for struct Instant {
 
 // SystemTime: a wall-clock reading.
 
-/// A measurement of the wall clock (`CLOCK_REALTIME`) as a raw
-/// `timespec`. `duration_since_epoch()` yields a Unix timestamp. Subject
+/// A measurement of the wall clock, in seconds and nanoseconds. `duration_since_epoch()` yields a Unix timestamp. Subject
 /// to NTP steps and manual changes; do not use for elapsed-time
 /// measurement. POD.
 public type struct SystemTime {
@@ -191,7 +171,8 @@ public type struct SystemTime {
 
     /// Read the wall clock now.
     public static now() -> SystemTime {
-        return read_realtime();
+        const reading: ClockReading = Clock::wall();
+        return SystemTime { secs: reading.seconds, nanos: reading.nanoseconds };
     }
 
     /// The Unix epoch (1970-01-01 00:00:00 UTC).
@@ -204,21 +185,6 @@ public type struct SystemTime {
     ![pure]
     public static from_unix_seconds(seconds: i64) -> SystemTime {
         return SystemTime { secs: seconds, nanos: 0 };
-    }
-
-    /// A Windows `FILETIME` (100-ns ticks since 1601-01-01 UTC) as a
-    /// wall-clock reading. Floor division keeps the nanoseconds in
-    /// `0..1e9` for a time before 1970 too.
-    ![pure]
-    internal static from_filetime(ft: FILETIME) -> SystemTime {
-        // Widened through u64 so the high half does not sign-extend.
-        const ticks: i64 = ((ft.dwHighDateTime as u64) << 32
-                          | (ft.dwLowDateTime  as u64)) as i64;
-        const unix_ticks: i64 = ticks - FILETIME_TO_UNIX_TICKS;
-        return SystemTime {
-            secs:  unix_ticks.divide_floor(FILETIME_TICKS_PER_SEC),
-            nanos: unix_ticks.modulo_floor(FILETIME_TICKS_PER_SEC) * FILETIME_NS_PER_TICK,
-        };
     }
 
     /// Whole seconds since the Unix epoch (may be negative before 1970).
@@ -295,83 +261,9 @@ implement trait Debug for struct SystemTime {
 
 // sleep.
 
-/// Park the current thread for at least `duration`.  POSIX path restarts
-/// across EINTR using the kernel's remaining-time readout; Windows
-/// `Sleep` is uninterruptible at the millisecond granularity it
-/// accepts.  Sub-millisecond `duration` rounds UP to 1 ms on Windows so a
-/// non-zero request always blocks.
+/// Park the current thread for at least `duration`, signals that arrive in
+/// between notwithstanding.  Windows sleeps whole milliseconds, rounded up, so
+/// a non-zero request always blocks.
 public function sleep(duration: Duration) -> void {
-    sleep_for(duration);
-}
-
-
-// Per-OS clock + sleep helpers
-
-/// Read the monotonic clock into the shape `Instant` carries.
-![target(linux)]
-private function read_monotonic() -> Instant {
-    mut ts: timespec = timespec { tv_sec: 0, tv_nsec: 0 };
-    clock_gettime(ClockId::CLOCK_MONOTONIC, &ts);
-    return Instant { secs: ts.tv_sec, nanos: ts.tv_nsec };
-}
-
-![target(windows)]
-private function read_monotonic() -> Instant {
-    // QueryPerformanceCounter returns ticks; QueryPerformanceFrequency
-    // gives ticks-per-second.  Both write a LARGE_INTEGER (a single
-    // i64 in QuadPart).  Convert to (secs, ns_within_second) without
-    // overflowing i64: split the tick count into quotient + remainder
-    // by the frequency before multiplying the remainder up to nanos.
-    mut counter: LARGE_INTEGER = LARGE_INTEGER { QuadPart: 0 };
-    mut freq:    LARGE_INTEGER = LARGE_INTEGER { QuadPart: 0 };
-    syscall::QueryPerformanceCounter(&counter);
-    syscall::QueryPerformanceFrequency(&freq);
-    if (freq.QuadPart <= 0) {
-        return Instant { secs: 0, nanos: 0 };
-    }
-    const secs: i64 = counter.QuadPart / freq.QuadPart;
-    const rem:  i64 = counter.QuadPart % freq.QuadPart;
-    const nanos: i64 = (rem * NSEC_PER_SEC) / freq.QuadPart;
-    return Instant { secs: secs, nanos: nanos };
-}
-
-/// Read the wall clock into the shape `SystemTime` carries
-/// (Unix-epoch-relative `secs` + sub-second `nanos`).
-![target(linux)]
-private function read_realtime() -> SystemTime {
-    mut ts: timespec = timespec { tv_sec: 0, tv_nsec: 0 };
-    clock_gettime(ClockId::CLOCK_REALTIME, &ts);
-    return SystemTime { secs: ts.tv_sec, nanos: ts.tv_nsec };
-}
-
-![target(windows)]
-private function read_realtime() -> SystemTime {
-    mut ft: FILETIME = FILETIME { dwLowDateTime: 0, dwHighDateTime: 0 };
-    syscall::GetSystemTimePreciseAsFileTime(&ft);
-    return SystemTime::from_filetime(ft);
-}
-
-/// Block the current thread for at least `duration`.
-![target(linux)]
-private function sleep_for(duration: Duration) -> void {
-    mut req: timespec = timespec { tv_sec:  duration.as_seconds() as i64,
-                                   tv_nsec: duration.subsecond_nanoseconds() as i64 };
-    mut rem: timespec = timespec { tv_sec: 0, tv_nsec: 0 };
-    while (nanosleep(&req, &rem) != 0) {
-        req = rem;
-    }
-}
-
-![target(windows)]
-private function sleep_for(duration: Duration) -> void {
-    // Sleep takes milliseconds as a u32, and u32::MAX means INFINITE, so a
-    // longer span is slept in chunks of one less.
-    const chunk_max: u64 = 0xFFFFFFFE;
-    mut remaining: u64 = duration.as_milliseconds_ceiling();
-    while (remaining > 0) {
-        mut chunk: u64 = remaining;
-        if (chunk > chunk_max) { chunk = chunk_max; }
-        syscall::Sleep(chunk as u32);
-        remaining = remaining - chunk;
-    }
+    Clock::sleep(duration);
 }

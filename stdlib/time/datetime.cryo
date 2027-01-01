@@ -49,8 +49,7 @@ import std::core::fmt::display::{ Debug, Display, Formatter };
 import std::core::fmt::error::{ FormatError };
 import std::time::clock::{ SystemTime };
 import std::time::duration::{ Duration };
-import std::ffi::libc::{ localtime_r, tm };
-import std::sys::syscall::{ FILETIME, SYSTEMTIME };
+import std::platform::clock::{ Clock };
 
 private const SECONDS_PER_DAY:  i64 = 86400;
 private const SECONDS_PER_HOUR: i64 = 3600;
@@ -133,8 +132,8 @@ public type struct UtcOffset with [Eq, Debug] {
     /// local mean time) is rounded to the nearest minute, which is what RFC
     /// 3339 can write; an instant the system cannot place answers UTC.
     public static local_at(unix_seconds: i64) -> UtcOffset {
-        return match (local_wall_seconds(unix_seconds)) {
-            Option::Some(wall) => { UtcOffset::nearest_minute(wall - unix_seconds) }
+        return match (Clock::local_offset(unix_seconds)) {
+            Option::Some(ahead) => { UtcOffset::nearest_minute(ahead) }
             Option::None => { UtcOffset::utc() }
         };
     }
@@ -492,52 +491,6 @@ private function days_from_civil(year: i64, month: u32, day: u32) -> i64 {
     const doy: i64 = (153 * shifted_month + 2) / 5 + (day as i64) - 1;           // [0, 365]
     const doe: i64 = yoe * 365 + yoe / 4 - yoe / 100 + doy;                     // [0, 146096]
     return era * DAYS_PER_ERA + doe - DAYS_SHIFT;
-}
-
-/// The local wall-clock reading at the instant `unix_seconds`, as the
-/// seconds a UTC timestamp of the same reading would count: what the C
-/// library's `localtime_r` gives, which applies the zone's rules (the `TZ`
-/// variable or the system's zone) for that date.  `None` when it cannot
-/// place the instant.
-![target(linux)]
-private function local_wall_seconds(unix_seconds: i64) -> Option<i64> {
-    mut instant: i64 = unix_seconds;
-    mut fields: tm = tm {
-        tm_sec: 0, tm_min: 0, tm_hour: 0, tm_mday: 0, tm_mon: 0, tm_year: 0,
-        tm_wday: 0, tm_yday: 0, tm_isdst: 0, tm_gmtoff: 0, tm_zone: null,
-    };
-    if (localtime_r(&instant, &fields) == null) { return Option::None; }
-    const days: i64 = days_from_civil(fields.tm_year as i64 + 1900, (fields.tm_mon + 1) as u32, fields.tm_mday as u32);
-    return Option::Some(days * SECONDS_PER_DAY + fields.tm_hour as i64 * SECONDS_PER_HOUR
-        + fields.tm_min as i64 * SECONDS_PER_MINUTE + fields.tm_sec as i64);
-}
-
-/// The local wall-clock reading at the instant `unix_seconds`, as the
-/// seconds a UTC timestamp of the same reading would count:
-/// `SystemTimeToTzSpecificLocalTime` of the instant under the system's
-/// current time zone, which applies that zone's daylight-saving rule for
-/// the instant's date.  `None` before 1601, where a `FILETIME` starts, or
-/// when the system cannot place the instant.
-![target(windows)]
-private function local_wall_seconds(unix_seconds: i64) -> Option<i64> {
-    // A FILETIME counts 100-nanosecond intervals from 1601-01-01 UTC.
-    const SECONDS_FROM_1601_TO_1970: i64 = 11644473600;
-    const INTERVALS_PER_SECOND: i64 = 10000000;
-    const since_1601: i64 = unix_seconds + SECONDS_FROM_1601_TO_1970;
-    if (since_1601 < 0 || since_1601 > i64::MAX / INTERVALS_PER_SECOND) { return Option::None; }
-    const intervals: i64 = since_1601 * INTERVALS_PER_SECOND;
-    const instant: FILETIME = FILETIME {
-        dwLowDateTime: (intervals & 0xFFFFFFFF) as u32, dwHighDateTime: (intervals >> 32) as u32,
-    };
-    mut universal: SYSTEMTIME = SYSTEMTIME {
-        wYear: 0, wMonth: 0, wDayOfWeek: 0, wDay: 0, wHour: 0, wMinute: 0, wSecond: 0, wMilliseconds: 0,
-    };
-    if (syscall::FileTimeToSystemTime(&instant, &universal) == 0) { return Option::None; }
-    mut local: SYSTEMTIME = universal;
-    if (syscall::SystemTimeToTzSpecificLocalTime(null, &universal, &local) == 0) { return Option::None; }
-    const days: i64 = days_from_civil(local.wYear as i64, local.wMonth as u32, local.wDay as u32);
-    return Option::Some(days * SECONDS_PER_DAY + local.wHour as i64 * SECONDS_PER_HOUR
-        + local.wMinute as i64 * SECONDS_PER_MINUTE + local.wSecond as i64);
 }
 
 /// (year, month, day) for a day index counted from the Unix epoch, packed

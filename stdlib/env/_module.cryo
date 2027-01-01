@@ -7,11 +7,9 @@
 ///! argv comes from the runtime's entry: the generated `main(argc, argv)`
 ///! calls `set_args` before user code runs, so `args()` returns the real
 ///! argument vector (on Windows the runtime splits and transcodes the wide
-///! command line itself). `current_directory`/`set_current_directory` wrap
-///! `getcwd`/`chdir`. On Windows the rest go through the wide-character
-///! (`W`) calls - the environment block, the working directory and the
-///! executable's path - converting UTF-16 to and from UTF-8, so non-ASCII
-///! arguments, variables and paths round-trip.
+///! command line itself). The rest is asked of the system through
+///! `std::platform::environment`; on Windows by the wide-character calls, so
+///! non-ASCII arguments, variables and paths round-trip.
 ///!
 ///! `env::arguments` reads a command line against a declaration of the
 ///! flags, options and positional arguments a program takes
@@ -25,20 +23,14 @@ module {
 
 export std::env::arguments::{ ArgumentError, ArgumentErrorKind, ArgumentParser, ParsedArguments };
 
-import std::core::intrinsics;
 import std::core::option::{ Option };
-import std::core::result;
-import std::core::result::{ Result };
-import std::core::slice;
-import std::core::slice::{ Slice };
+import std::core::pair::{ Pair };
 import std::collections::array::{ Array };
-import std::encoding::utf16::{ Utf16 };
-import std::fs::path::{ PathBuf };
-import std::sys::syscall;
 import std::collections::str::{ Str };
 import std::collections::string::{ String };
-import std::core::pair::{ Pair };
-import std::ffi::libc;
+import std::fs::path::{ PathBuf };
+import std::platform::base::{ Base };
+import std::platform::environment::{ Environment };
 
 /// The argument vector and count the generated `main` prologue publishes
 /// through `set_args`; zero and null until it does.
@@ -52,20 +44,13 @@ private mut argv_global: u8** = null;
 /// environment as it is now.
 private mut envp_global: u8** = null;
 
-/// Has the program's crashes reported, once however often it is called. Defined
-/// in `runtime/panic/crash.cryo`; on Windows the runtime's entry does it.
-![target(unix)]
-private extern "C" {
-    function __cryo_program_start() -> void;
-}
-
 /// Called by the generated `main` entry point to publish argv/argc, before
 /// the program runs. Ordinary code should never call this.
 ![language("set_args")]
 internal function set_args(argc: i32, argv: u8**) -> void {
     argc_global = argc;
     argv_global = argv;
-    ![target(unix)] { __cryo_program_start(); }
+    Base::start_program();
 }
 
 /// Called by the generated `main` entry point to publish the environment
@@ -94,273 +79,67 @@ public function args() -> Array<String> {
     return out;
 }
 
-/// Read the environment variable `name`. Returns `None` if unset.
-/// The returned `String` owns a copy of the value.
-![target(unix)]
+/// Read the environment variable `name`. Returns `None` if unset; a variable
+/// set to the empty string is `Some` of it. The returned `String` owns a copy
+/// of the value. On Windows a lone surrogate in the value reads as U+FFFD.
 public function var(name: Str) -> Option<String> {
-    mut c_name: String = String::with_null(name);
-    const raw: u8* = libc::getenv(c_name.as_pointer());
-    if (raw == null) { return Option::None; }
-    return Option::Some(String::from_str(Str::from(raw as string)));
+    return Environment::variable(name);
 }
 
-/// Read the environment variable `name` through the wide-character call,
-/// so any name and value round-trip; a lone surrogate in the value reads
-/// as U+FFFD. Returns `None` if unset; a variable set to the empty string
-/// is `Some` of it. The returned `String` owns a copy of the value.
-![target(windows)]
-public function var(name: Str) -> Option<String> {
-    const wide_name: Array<u16> = Utf16::encode(name);
-    mut units: Array<u16> = Array::new();
-    units.resize(256, 0);
-    loop {
-        syscall::SetLastError(syscall::ERROR_SUCCESS);
-        const count: u32 = syscall::GetEnvironmentVariableW(wide_name.as_pointer(), &units[0], units.length() as u32);
-        if (count == 0 && syscall::GetLastError() == syscall::ERROR_ENVVAR_NOT_FOUND) {
-            return Option::None;
-        }
-        // A buffer too short is answered with the size it needs, the NUL
-        // included; one long enough, with the length written.
-        if (count < units.length()) {
-            return Option::Some(Utf16::decode_lossy(units.as_slice().subslice(0, count)));
-        }
-        units.resize(count, 0);
-    }
-}
-
-/// The process environment as `(key, value)` pairs, in the order C keeps
-/// them, so it includes what `set_var` and `remove_var` changed. Each pair
-/// owns copies of its key and value `String`s. Panics on allocation failure.
+/// The process environment as `(key, value)` pairs, as it is now, so it
+/// includes what `set_var` and `remove_var` changed. Each pair owns copies of
+/// its key and value. Panics on allocation failure.
 ///
 /// Walk the result by shared borrow (`env::vars().iterate_references()`) to read
 /// the pairs without cloning, since `Pair<String, String>` is not `Copy`.
 ///
-/// A malformed entry with no `=` keeps the whole entry as the key with an
-/// empty value; POSIX guarantees `KEY=VALUE`, so this is only a defensive
-/// fallback.
-![target(unix)]
+/// An entry with no `=`, which no system makes by itself, is a key with an
+/// empty value. On Windows a lone surrogate reads as U+FFFD, and the shell's
+/// record of each drive's working directory (`=C:=C:\work`) is left out.
 public function vars() -> Array<Pair<String, String>> {
-    mut out: Array<Pair<String, String>> = Array::new();
-    const entries: u8** = libc::environ;
-    if (entries == null) { return out; }
-    const sep: Str = Str::new("=");
-    mut i: u64 = 0;
-    loop {
-        const raw: u8* = entries[i];
-        if (raw == null) { break; }
-        const entry: Str = Str::from(raw as string);
-        mut key: Str = entry;
-        mut val: Str = Str::new("");
-        match (entry.find(sep)) {
-            Option::Some(eq) => {
-                key = entry.byte_substring(0, eq);
-                val = entry.byte_substring(eq + 1, entry.length());
-            }
-            Option::None => { }
-        }
-        out.push(Pair::<String, String>::new(
-            String::from_str(key), String::from_str(val)));
-        i = i + 1;
-    }
-    return out;
-}
-
-/// The process environment as `(key, value)` pairs, read from the wide
-/// environment block, so it includes what `set_var` and `remove_var`
-/// changed; a lone surrogate reads as U+FFFD. The block's entries that
-/// begin with `=` are the shell's record of each drive's working
-/// directory (`=C:=C:\work`), not variables, and are left out. Each pair
-/// owns copies of its key and value. Panics on allocation failure.
-![target(windows)]
-public function vars() -> Array<Pair<String, String>> {
-    mut out: Array<Pair<String, String>> = Array::new();
-    const block: u16* = syscall::GetEnvironmentStringsW();
-    if (block == null) { return out; }
-    const separator: Str = Str::new("=");
-    mut start: u64 = 0;
-    loop {
-        const length: u64 = libc::wcslen(&block[start]);
-        if (length == 0) { break; }
-        const entry: String = Utf16::decode_lossy(Slice::<u16>::from_raw(&block[start], length as i64));
-        start = start + length + 1;
-        const text: Str = entry.as_str();
-        if (text.starts_with(separator)) { continue; }
-        match (text.find(separator)) {
-            Option::Some(at) => {
-                out.push(Pair::<String, String>::new(String::from_str(text.byte_substring(0, at)),
-                                                     String::from_str(text.byte_substring(at + 1, text.length()))));
-            }
-            Option::None => {
-                out.push(Pair::<String, String>::new(String::from_str(text), String::new()));
-            }
-        }
-    }
-    syscall::FreeEnvironmentStringsW(block);
-    return out;
+    return Environment::variables();
 }
 
 /// Set `name = value`, overwriting any existing binding. Returns
-/// `true` if the underlying call succeeded.
-///
-/// Backed by `setenv(3)` on POSIX and `SetEnvironmentVariableW` on
-/// Windows, which always overwrites, matching POSIX
-/// `setenv(name, value, 1)`; an empty value sets the variable to the
-/// empty string on both.
-![target(unix)]
-public function set_var(name: Str, value: Str) -> boolean {
-    mut n: String = String::with_null(name);
-    mut v: String = String::with_null(value);
-    const rc: i32 = libc::setenv(n.as_pointer(), v.as_pointer(), 1);
-    return rc == 0;
-}
-
-/// Set `name = value`, overwriting any existing binding, through
-/// `SetEnvironmentVariableW`, so any name and value round-trip. Returns
-/// `true` if the call succeeded; an empty value sets the variable to the
+/// `true` if that succeeded. An empty value sets the variable to the
 /// empty string. `var` and `vars` both see the change.
-![target(windows)]
 public function set_var(name: Str, value: Str) -> boolean {
-    const wide_name: Array<u16> = Utf16::encode(name);
-    const wide_value: Array<u16> = Utf16::encode(value);
-    return syscall::SetEnvironmentVariableW(wide_name.as_pointer(), wide_value.as_pointer()) != 0;
+    return Environment::set_variable(name, value);
 }
 
-/// Remove the binding for `name`.  Returns `true` if the underlying
-/// call succeeded, and for a name that had no binding.
-![target(unix)]
+/// Remove the binding for `name`.  Returns `true` if that succeeded, and for
+/// a name that had no binding.
 public function remove_var(name: Str) -> boolean {
-    mut n: String = String::with_null(name);
-    const rc: i32 = libc::unsetenv(n.as_pointer());
-    return rc == 0;
+    return Environment::remove_variable(name);
 }
 
-/// Remove the binding for `name` through `SetEnvironmentVariableW`.
-/// Returns `true` if the call succeeded, and for a name that had no
-/// binding.
-![target(windows)]
-public function remove_var(name: Str) -> boolean {
-    const wide_name: Array<u16> = Utf16::encode(name);
-    if (syscall::SetEnvironmentVariableW(wide_name.as_pointer(), null) != 0) { return true; }
-    return syscall::GetLastError() == syscall::ERROR_ENVVAR_NOT_FOUND;
-}
-
-/// The directory for temporary files: `TMPDIR` if it is set and not
-/// empty, else `/tmp`.
-![target(unix)]
+/// The directory for temporary files: on Linux `TMPDIR` if it is set and not
+/// empty, else `/tmp`; on Windows the one the system chooses (`TMP`, `TEMP`,
+/// `USERPROFILE`, then the Windows directory), with `/` separators and no
+/// trailing separator.
 public function temporary_directory() -> PathBuf {
-    match (var(Str::new("TMPDIR"))) {
-        Option::Some(directory) => {
-            if (!directory.is_empty()) { return PathBuf::from(directory.as_str()); }
-        }
-        Option::None => { }
-    }
-    return PathBuf::from(Str::new("/tmp"));
+    return Environment::temporary_directory();
 }
 
-/// The directory for temporary files, as Windows chooses it
-/// (`GetTempPathW`: `TMP`, `TEMP`, `USERPROFILE`, then the Windows
-/// directory), with `/` separators and no trailing separator; the
-/// Windows directory's `Temp` if that call fails.
-![target(windows)]
-public function temporary_directory() -> PathBuf {
-    mut units: [u16; 1024] = [0; 1024];
-    const count: u32 = syscall::GetTempPathW(1024, &units[0]);
-    if (count > 0 && count < 1024) {
-        mut length: i64 = count as i64;
-        for (mut i: i64 = 0; i < length; i++) {
-            if (units[i] == 0x5C) { units[i] = 0x2F; }       // '\' -> '/'
-        }
-        if (length > 1 && units[length - 1] == 0x2F) { length = length - 1; }
-        match (Utf16::decode(Slice::<u16>::from_raw(&units[0], length))) {
-            Result::Ok(text) => { return PathBuf::from(text.as_str()); }
-            Result::Err(_)   => { }
-        }
-    }
-    return PathBuf::from(Str::new("C:/Windows/Temp"));
-}
-
-/// The process's current working directory as an owned `String`.
-/// Returns `None` if the path could not be read (e.g. it exceeds the
-/// 4096-byte buffer, or a parent component was removed/unreadable).
-![target(unix)]
+/// The process's current working directory as an owned `String`, as the
+/// system writes it (with `\` separators on Windows). Returns `None` if it
+/// could not be read: a parent component was removed or is unreadable, it is
+/// longer than 4096 bytes on Linux, or on Windows it holds a lone surrogate
+/// no `String` can.
 public function current_directory() -> Option<String> {
-    mut buf: [u8; 4096] = [0; 4096];
-    const rc: u8* = libc::getcwd(&buf[0], 4096);
-    if (rc == null) { return Option::None; }
-    return Option::Some(String::from_str(Str::from(rc as string)));
-}
-
-/// The process's current working directory as an owned `String`, read
-/// through the wide-character call, as Windows writes it (`\`
-/// separators). Returns `None` if it could not be read, or holds a lone
-/// surrogate no `String` can.
-![target(windows)]
-public function current_directory() -> Option<String> {
-    mut units: Array<u16> = Array::new();
-    units.resize(260, 0);
-    loop {
-        const count: u32 = syscall::GetCurrentDirectoryW(units.length() as u32, &units[0]);
-        if (count == 0) { return Option::None; }
-        // A buffer too short is answered with the size it needs, the NUL
-        // included; one long enough, with the length written.
-        if (count < units.length()) {
-            return Utf16::decode(units.as_slice().subslice(0, count)).ok();
-        }
-        units.resize(count, 0);
-    }
+    return Environment::current_directory();
 }
 
 /// The running executable's absolute path as an owned `String`, or
-/// `None` if it couldn't be resolved (unreadable, or longer than the
-/// 4096-byte buffer).
-///
-/// There is no portable primitive for this, so the dispatch lives here
-/// rather than behind a uniform-looking libc wrapper: Unix reads the
-/// `/proc/self/exe` symlink, Windows asks kernel32 for the module path.
-![target(unix)]
+/// `None` if it could not be read, for the same reasons as
+/// `current_directory`.
 public function current_executable() -> Option<String> {
-    mut buf: [u8; 4096] = [0; 4096];
-    const n: i64 = libc::readlink("/proc/self/exe", &buf[0], 4096);
-    if (n <= 0 || n >= 4096) { return Option::None; }
-    // readlink does not NUL-terminate.
-    buf[n as u64] = 0;
-    return Option::Some(String::from_str(Str::from(&buf[0] as string)));
-}
-
-/// The running executable's absolute path as an owned `String`, asked of
-/// kernel32 through the wide-character call; `None` if it could not be
-/// read, or holds a lone surrogate no `String` can.
-![target(windows)]
-public function current_executable() -> Option<String> {
-    mut units: Array<u16> = Array::new();
-    units.resize(260, 0);
-    loop {
-        // Answers the length written, or the buffer's whole size when the
-        // path was cut short to fit - so a full buffer is grown and asked
-        // again rather than taken as the path.
-        const count: u32 = libc::GetModuleFileNameW(null, &units[0], units.length() as u32);
-        if (count == 0) { return Option::None; }
-        if (count < units.length()) {
-            return Utf16::decode(units.as_slice().subslice(0, count)).ok();
-        }
-        units.resize(units.length() * 2, 0);
-    }
+    return Environment::current_executable();
 }
 
 /// Change the process's current working directory to `path`. Returns
 /// `true` on success. This affects the whole process, not just the
 /// calling thread.
-![target(unix)]
 public function set_current_directory(path: Str) -> boolean {
-    mut p: String = String::with_null(path);
-    return libc::chdir(p.as_pointer()) == 0;
-}
-
-/// Change the process's current working directory to `path`, named
-/// through the wide-character call. Returns `true` on success. This
-/// affects the whole process, not just the calling thread.
-![target(windows)]
-public function set_current_directory(path: Str) -> boolean {
-    const wide: Array<u16> = Utf16::encode(path);
-    return syscall::SetCurrentDirectoryW(wide.as_pointer()) != 0;
+    return Environment::set_current_directory(path);
 }
