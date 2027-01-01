@@ -1,0 +1,167 @@
+namespace std::platform::system::files;
+
+import std::core::drop::{ Drop };
+import std::core::option::{ Option };
+import std::core::result::{ Result };
+import std::core::slice::{ Slice };
+import std::collections::str::{ Str };
+import std::collections::string::{ String };
+import std::fs::metadata::{ FileType };
+import std::fs::path::{ Path, PathBuf };
+import std::io::error::{ IoError, IoErrorKind };
+import std::io::traits::{ SeekFrom };
+import std::platform::files::{ FileStatus, ListedEntry, OpenRequest, PlatformFiles, PlatformListing };
+import std::platform::system::descriptors::{ Descriptors };
+import std::platform::system::system_calls::{ SystemCall };
+
+// What `open` is asked for.
+private const O_WRONLY:    i64 = 1;
+private const O_RDWR:      i64 = 2;
+private const O_CREAT:     i64 = 0o100;
+private const O_EXCL:      i64 = 0o200;
+private const O_TRUNC:     i64 = 0o1000;
+private const O_APPEND:    i64 = 0o2000;
+private const O_DIRECTORY: i64 = 0o200000;
+private const O_CLOEXEC:   i64 = 0o2000000;
+
+internal type struct Files {
+    /// Make the call `number` of `path`.
+    private static of_path(number: i64, path: Path, b: i64, c: i64) -> Result<i64, IoError> {
+        const c_path: String = String::with_null(path.as_str());
+        return SystemCall::ask(number, c_path.as_pointer() as i64, b, c);
+    }
+
+    /// What the record of a file says, each field where the kernel has it.
+    private static status_of(record: &[u64; 18]) -> FileStatus {
+        return FileStatus { mode: record[3] as u32, length: record[6], modified_seconds: record[11] as i64, volume: record[0], number: record[1] };
+    }
+
+    private static path_status(number: i64, path: Path) -> Result<FileStatus, IoError> {
+        mut record: [u64; 18] = [0; 18];
+        Files::of_path(number, path, &record[0] as i64, 0)?;
+        return Result::Ok(Files::status_of(&record));
+    }
+}
+
+implement trait PlatformFiles for struct Files {
+    static open(path: Path, request: &OpenRequest) -> Result<i32, IoError> {
+        mut flags: i64 = O_CLOEXEC;
+        if (request.writes()) { flags |= if (request.read) { O_RDWR } else { O_WRONLY }; }
+        if (request.append) { flags |= O_APPEND; }
+        if (request.truncate) { flags |= O_TRUNC; }
+        if (request.create) { flags |= O_CREAT; }
+        if (request.create_new) { flags |= O_CREAT | O_EXCL; }
+        return Result::Ok(Files::of_path(SystemCall::OPEN, path, flags, 0o666)? as i32);
+    }
+
+    static read(descriptor: i32, buffer: mut &Slice<u8>) -> Result<i64, IoError> { return Descriptors::read(descriptor, buffer); }
+
+    static write(descriptor: i32, bytes: &Slice<u8>) -> Result<i64, IoError> { return Descriptors::write(descriptor, bytes); }
+
+    static close(descriptor: i32) -> void { SystemCall::make(SystemCall::CLOSE, descriptor as i64, 0, 0, 0, 0, 0); }
+
+    static seek(descriptor: i32, from: SeekFrom) -> Result<i64, IoError> {
+        return match (from) {
+            SeekFrom::Start(offset)   => { SystemCall::ask(SystemCall::LSEEK, descriptor as i64, offset, 0) }
+            SeekFrom::Current(offset) => { SystemCall::ask(SystemCall::LSEEK, descriptor as i64, offset, 1) }
+            SeekFrom::End(offset)     => { SystemCall::ask(SystemCall::LSEEK, descriptor as i64, offset, 2) }
+        };
+    }
+
+    static set_length(descriptor: i32, length: i64) -> Result<(), IoError> {
+        SystemCall::ask(SystemCall::FTRUNCATE, descriptor as i64, length, 0)?;
+        return Result::Ok(());
+    }
+
+    static synchronize(descriptor: i32) -> Result<(), IoError> {
+        SystemCall::ask(SystemCall::FSYNC, descriptor as i64, 0, 0)?;
+        return Result::Ok(());
+    }
+
+    static descriptor_status(descriptor: i32) -> Result<FileStatus, IoError> {
+        mut record: [u64; 18] = [0; 18];
+        SystemCall::ask(SystemCall::FSTAT, descriptor as i64, &record[0] as i64, 0)?;
+        return Result::Ok(Files::status_of(&record));
+    }
+
+    static status(path: Path) -> Result<FileStatus, IoError> { return Files::path_status(SystemCall::STAT, path); }
+
+    static link_status(path: Path) -> Result<FileStatus, IoError> { return Files::path_status(SystemCall::LSTAT, path); }
+
+    static remove(path: Path) -> Result<(), IoError> {
+        Files::of_path(SystemCall::UNLINK, path, 0, 0)?;
+        return Result::Ok(());
+    }
+
+    static rename(from: Path, to: Path) -> Result<(), IoError> {
+        const c_to: String = String::with_null(to.as_str());
+        Files::of_path(SystemCall::RENAME, from, c_to.as_pointer() as i64, 0)?;
+        return Result::Ok(());
+    }
+
+    /// The kernel says by which path it has a file open.
+    static canonicalize(path: Path) -> Result<PathBuf, IoError> {
+        const O_PATH: i64 = 0o10000000;
+        const descriptor: i64 = Files::of_path(SystemCall::OPEN, path, O_PATH | O_CLOEXEC, 0)?;
+        const found: Option<String> = SystemCall::text(SystemCall::READLINK, f"/proc/self/fd/{descriptor}".as_str());
+        Files::close(descriptor as i32);
+        return match (found) {
+            Option::Some(text) => { Result::Ok(PathBuf::from(text.as_str())) }
+            Option::None       => { Result::Err(IoError::new(IoErrorKind::NotFound, 0)) }
+        };
+    }
+
+    static create_directory(path: Path) -> Result<(), IoError> {
+        Files::of_path(SystemCall::MKDIR, path, 0o777, 0)?;
+        return Result::Ok(());
+    }
+
+    static remove_directory(path: Path) -> Result<(), IoError> {
+        Files::of_path(SystemCall::RMDIR, path, 0, 0)?;
+        return Result::Ok(());
+    }
+}
+
+/// A directory being listed, a buffer of entries at a time.
+internal type struct Listing {
+    private descriptor: i32;
+    private filled:     i64;
+    private at:         i64;
+    private entries:    [u64; 256];
+}
+
+implement trait PlatformListing for struct Listing {
+    static open(path: Path) -> Result<Listing, IoError> {
+        const descriptor: i64 = Files::of_path(SystemCall::OPEN, path, O_DIRECTORY | O_CLOEXEC, 0)?;
+        return Result::Ok(Listing { descriptor: descriptor as i32, filled: 0, at: 0, entries: [0; 256] });
+    }
+
+    next(mut &this) -> Option<ListedEntry> {
+        loop {
+            if (this.at == this.filled) {
+                this.filled = SystemCall::make(SystemCall::GETDENTS64, this.descriptor as i64, &this.entries[0] as i64, 2048, 0, 0, 0);
+                this.at = 0;
+                if (this.filled <= 0) {
+                    this.filled = 0;
+                    return Option::None;
+                }
+            }
+            const entry: u8* = (&this.entries[0] as u8*) + this.at;
+            this.at += *((entry + 16) as u16*) as i64;
+            const name: Str = Str::from((entry + 19) as string);
+            if (name == "." || name == "..") { continue; }
+            const kind: Option<FileType> = match (*(entry + 18)) {
+                0  => { Option::None }
+                4  => { Option::Some(FileType::Directory) }
+                8  => { Option::Some(FileType::File) }
+                10 => { Option::Some(FileType::Symlink) }
+                _  => { Option::Some(FileType::Other) }
+            };
+            return Option::Some(ListedEntry { name: name, kind: kind, directory_link: false });
+        }
+    }
+}
+
+implement trait Drop for struct Listing {
+    drop(mut &this) -> void { Files::close(this.descriptor); }
+}

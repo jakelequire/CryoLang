@@ -1,0 +1,148 @@
+///! A thread is its stack, with what is known of it at the stack's upper end, and
+///! the room of its own globals.
+
+namespace std::platform::system::threads;
+
+import std::core::option::{ Option };
+import std::core::pointer;
+import std::core::result::{ Result };
+import std::platform::memory::{ Memory };
+import std::platform::system::locks::{ Sleepers };
+import std::platform::system::system_calls::{ SystemCall };
+import std::platform::thread_storage::{ ThreadStorage };
+import std::platform::threads::{ PlatformThreads, ThreadEntry };
+import std::thread::{ SpawnError };
+
+private const USUAL_STACK: u64 = 1 << 21;
+
+private const RUNS:     u32 = 0;
+private const DETACHED: u32 = 1;
+private const ENDED:    u32 = 2;
+
+private type struct Thread {
+    /// 1 until the thread is gone: the kernel then makes it 0 and wakes whoever
+    /// sleeps on it.
+    runs:    Sleepers;
+    /// Who gives the thread's memory back: the last of itself and whoever
+    /// joins or detaches it.
+    state:   Sleepers;
+    entry:   mut ThreadEntry*;
+    storage: ThreadStorage;
+    /// Where its memory starts, and how much that is.
+    memory:  mut u8*;
+    size:    u64;
+
+    /// What a new thread calls first.
+    private static run(thread: mut Thread*) -> never {
+        (thread.entry.run)(thread.entry as mut u8*);
+        if (kept != null) { key_ends(kept); }
+        if (thread.state.swap(ENDED) == DETACHED) {
+            // Nothing that follows reads a global of the thread's own.
+            pointer::read::<ThreadStorage>(&thread.storage).give_back();
+            end_without_stack(thread.memory, thread.size);
+        }
+        while (true) { SystemCall::make(SystemCall::EXIT, 0, 0, 0, 0, 0, 0); }
+    }
+}
+
+/// Give the memory back that this runs in, and end.
+![naked]
+private function end_without_stack(_memory: mut u8*, _size: u64) -> never {
+    ![arch(x86_64, att)]
+    asm {
+        movq $11, %rax
+        syscall
+        movq $60, %rax
+        xorq %rdi, %rdi
+        syscall
+    }
+}
+
+/// Have the kernel start a thread with `flags` whose stack ends at `stack`,
+/// which calls `run` on `thread`: its number, or the negative of an error. The kernel
+/// makes `runs` 0 once the thread is gone.
+private function start_running(flags: u64, stack: u64, runs: mut Sleepers*, storage: u64, thread: mut Thread*, run: (mut Thread*) -> never) -> i64 {
+    const CLONE: i64 = 56;
+    mut given: i64 = 0;
+    ![arch(x86_64, intel)]
+    ![clobber(rcx, r11, memory)]
+    asm {
+        mov rax, ${CLONE:"rax"}
+        mov rdi, ${flags:"rdi"}
+        mov rsi, ${stack:"rsi"}
+        mov r10, ${runs:"r10"}
+        mov r8,  ${storage:"r8"}
+        mov r12, ${thread:"r12"}
+        mov r13, ${run:"r13"}
+        syscall
+        test rax, rax
+        jnz 1f
+        xor rbp, rbp
+        mov rdi, r12
+        call r13
+        1:
+        mov ${=given:"rax"}, rax
+    }
+    return given;
+}
+
+// The library asks for one key, and what each thread keeps under it is a global
+// of the thread's own.
+private mut key_ends: (mut u8*) -> void = nothing_ends;
+![thread_local]
+private mut kept: mut u8* = null;
+
+private function nothing_ends(_kept: mut u8*) -> void { }
+
+internal type struct Threads { }
+
+implement trait PlatformThreads for struct Threads {
+    static start(entry: mut ThreadEntry*, stack_bytes: u64) -> Result<u64, SpawnError> {
+        // Memory, files and signals are shared; the kernel sets where the
+        // thread's own globals are, and clears `runs` at its end.
+        const FLAGS: u64 = 0x2D0F00;
+        const size: u64 = ((if (stack_bytes == 0) { USUAL_STACK } else { stack_bytes }) + 4096 + 4095) & ~(4096 as u64 - 1);
+        const memory: mut u8* = Memory::map_memory(size);
+        if (memory == null) { return Result::Err(SpawnError::OutOfMemory); }
+        match (ThreadStorage::take()) {
+            Option::None          => {
+                Memory::unmap_memory(memory, size);
+                return Result::Err(SpawnError::OutOfMemory);
+            }
+            Option::Some(storage) => {
+                const at: u64 = memory as u64 + size - 1024;
+                const thread: mut Thread* = at as mut Thread*;
+                const pointer: u64 = storage.thread_pointer();
+                pointer::write::<Thread>(thread, Thread { runs: Sleepers::of(1), state: Sleepers::of(RUNS), entry: entry, storage: storage, memory: memory, size: size });
+                if (start_running(FLAGS, at, &thread.runs, pointer, thread, Thread::run) < 0) {
+                    pointer::read::<ThreadStorage>(&thread.storage).give_back();
+                    Memory::unmap_memory(memory, size);
+                    return Result::Err(SpawnError::ResourceLimit);
+                }
+                return Result::Ok(at);
+            }
+        }
+    }
+
+    static join(thread: u64) -> void {
+        const joined: mut Thread* = thread as mut Thread*;
+        while (joined.runs.get() != 0) { joined.runs.sleep(1, Option::None); }
+        pointer::read::<ThreadStorage>(&joined.storage).give_back();
+        Memory::unmap_memory(joined.memory, joined.size);
+    }
+
+    static detach(thread: u64) -> void {
+        if ((*(thread as mut Thread*)).state.swap(DETACHED) == ENDED) { Threads::join(thread); }
+    }
+
+    static current() -> u64 { return SystemCall::make(SystemCall::GETTID, 0, 0, 0, 0, 0, 0) as u64; }
+
+    static make_key(ends: (mut u8*) -> void) -> Option<u32> {
+        key_ends = ends;
+        return Option::Some(0);
+    }
+
+    static keep(_key: u32, value: mut u8*) -> void { kept = value; }
+
+    static drop_key(_key: u32) -> void { }
+}

@@ -11,7 +11,7 @@ import compiler::ast::{ CodePass, DeclarationNode, ImportDecl, ImportStyle };
 import compiler::diag::{ DiagConfig, Diagnostic, DiagnosticSink, ErrorCode, find_best_candidate, SourceSpan };
 import compiler::modules::{
     IndexedFile, IndexedModule, LexedSource, ModuleGraph, ModuleInfo, ModuleOrigin, ModulePackage, NamespaceIndexCache, NamespaceIndexes, PackageLibrary, PackageRoots,
-    RecordedEdge,
+    RecordedEdge, WithheldName,
 };
 import compiler::lex::{ ClosedBrackets, Lexer, Token, TokenType };
 import compiler::project::{ DirectoryListing, Manifest, ProjectConfig, SourceText, SourceTexts, VendorPin };
@@ -25,7 +25,7 @@ import std::collections::str::{ Str };
 import std::core::option::{ Option };
 import std::ffi::libc;
 import compiler::names::{ InternTable, LibraryPart, QualifiedName, SymbolStr };
-import compiler::options::{ BuildOptions, Gate, SourceOverride };
+import compiler::options::{ BuildOptions, Gate, Platform, PlatformPart, SourceOverride };
 import std::collections::hashmap::{ HashMap };
 import std::core::pair::{ Pair };
 import std::core::mem;
@@ -161,6 +161,10 @@ private:
     // aggregator that declares it.
     module_lines: [ModuleLine];
 
+    // The part of the system for whose lack the build leaves a file out, by the
+    // file's path as `ModuleGraph::module_key` writes it.
+    left_out: HashMap<String, PlatformPart, GlobalAllocator, FnvHasher>;
+
     // The files indexing had to lex and no module has taken yet, by the
     // spelling a module of the file has (`ModuleGraph::module_spelling`).
     scanned_files: HashMap<Str, ScannedFile, GlobalAllocator, FnvHasher>;
@@ -253,6 +257,7 @@ public:
             ns_map:        HashMap::<String, string, GlobalAllocator, FnvHasher>::new(),
             vendor_modules: HashMap::<String, String, GlobalAllocator, FnvHasher>::new(),
             module_lines:   [],
+            left_out:       HashMap::<String, PlatformPart, GlobalAllocator, FnvHasher>::new(),
             scanned_files:  HashMap::<Str, ScannedFile, GlobalAllocator, FnvHasher>::new(),
             listings:       DirectoryListings::new(),
             searched:       HashMap::<String, String, GlobalAllocator, FnvHasher>::new(),
@@ -395,6 +400,10 @@ public:
             this.scan_all_project_files(intern, part);
             TimeTrace::span("stage", Str::new("index namespaces"), Str::new(part), stdlib_scan_start);
         }
+        // The system a target file brings has files of the library's, or of the
+        // runtime's, in a folder of its own.
+        const platform: String = if (this.options == null) { String::new() } else { this.options.platform_folder() };
+        if (!platform.is_empty()) { this.scan_all_project_files(intern, platform.clone().into_raw()); }
         // include_paths from cryoconfig: each is resolved relative to
         // project_root.  HashMap.insert is last-wins, so re-scanning a
         // path already covered by entry_dir is harmless.
@@ -549,9 +558,12 @@ public:
     /// builds one by one, so no file of theirs is this project's; anywhere
     /// else `projects` is a directory like any other.  The pre-scan, the
     /// test walk and the search for a written path all ask this, so every
-    /// file a build loads is one the pre-scan read.
+    /// file a build loads is one the pre-scan read.  The runtime's files in the
+    /// folder of a target file's system are no part of a program.
     reads_directory(&this, path: Str, name: Str) -> boolean {
         if (name.starts_with(Str::new("."))) { return false; }
+        if (name == Platform::RUNTIME && this.options != null && !this.options.target.platform.folder.is_empty()
+                && Path::from(path).parent().unwrap_or(Path::from("")).as_str() == this.options.target.platform.folder) { return false; }
         if (name != "projects") { return true; }
         const directory: PathBuf = Path::from(path).normalize();
         const tests: PathBuf = this.tests_root.as_path().normalize();
@@ -581,6 +593,7 @@ public:
             if (scan.namespace_name.is_valid()) {
                 declared.namespace_name = String::from_string(intern.resolve(scan.namespace_name));
             }
+            declared.lacks = String::from_string(scan.lacks);
             for (mut s: i64 = 0; s < scan.submodule_count; s++) {
                 declared.module_paths.push(String::from_string(intern.resolve(scan.submodule_paths[s])));
                 declared.module_internal.push(scan.submodule_internal[s]);
@@ -590,6 +603,10 @@ public:
             if (read.is_some()) { this.scanned_files.insert(Str::new(spelled), scanned); }
         }
         this.keep_indexed(relative, &declared, !cached);
+        match (PlatformPart::named(declared.lacks.as_str())) {
+            Option::Some(part) => { this.left_out.insert(ModuleGraph::module_key(file_path), part); }
+            Option::None       => { }
+        }
         if (declared.namespace_name.length() > 0) {
             this.ns_map.insert(String::from_str(declared.namespace_name.as_str()), file_path);
             this.record_namespace_owner(declared.namespace_name.as_str(), file_path);
@@ -1325,6 +1342,9 @@ public:
         // names a module; "" otherwise.  A body path through the binding
         // reaches that module's sub-modules.
         mut import_files: [string] = [];
+        // The imports of what the system lacks a part for, whose entries are not
+        // refused as well.
+        mut refused: [i64] = [];
         for (mut fi: i64 = 0; fi < scan.import_count; fi++) { import_files.push(""); }
         mut item_files: [string] = [];
         for (mut fi: i64 = 0; fi < scan.import_item_count; fi++) { item_files.push(""); }
@@ -1371,8 +1391,16 @@ public:
                 }
             }
 
+            match (this.left_out.get(&ModuleGraph::module_key(resolved))) {
+                Option::Some(part) => {
+                    sink.emit(this.options.target.platform.lacks(part, f"`{import_path}`", scan.import_spans[i]));
+                    refused.push(i);
+                    success = false;
+                    continue;
+                }
+                Option::None => { }
+            }
             import_files[i] = resolved;
-
 
             // Recursively discover the dependency (must happen before
             // add_dependency so the target module's namespace is known)
@@ -1434,6 +1462,16 @@ public:
             const item_sym: SymbolStr = scan.import_items[ii];
             const item_path: string = intern.resolve(item_sym);
             const item_resolved: string = this.resolve_import_path(intern, item_sym, file_path, PathLine::Names);
+            const owner: i64 = scan.import_of_entry(intern, ii);
+            if (refused.contains(&owner)) { continue; }
+            match (this.part_withheld(intern, graph, if (owner < 0) { "" } else { import_files[owner] }, item_path, item_resolved)) {
+                Option::Some(part) => {
+                    sink.emit(this.options.target.platform.lacks(part, f"`{item_path}`", if (owner < 0) { SourceSpan::none() } else { scan.import_spans[owner] }));
+                    success = false;
+                    continue;
+                }
+                Option::None => { }
+            }
             if (item_resolved.length() > 0) {
                 if (!this.discover_module(intern, graph, sink, item_resolved)) {
                     success = false;
@@ -1484,7 +1522,7 @@ public:
                 if (scan.path_imports[bp] >= 0) { import_files[scan.path_imports[bp]] } else { item_files[scan.path_items[bp]] };
             if (owner_file.length() == 0) { continue; }
             const sub_file: string = this.sub_module_file(intern, owner_file, scan.path_rests[bp]);
-            if (sub_file.length() == 0) { continue; }
+            if (sub_file.length() == 0 || this.left_out.contains_key(&ModuleGraph::module_key(sub_file))) { continue; }
             if (Log::enabled(LogArea::Loader, LogLevel::Trace)) {
                 Log::trace(LogArea::Loader, f"path '{intern.resolve(scan.path_rests[bp])}' resolved to '{sub_file}'");
             }
@@ -1516,6 +1554,19 @@ public:
             const exp_resolved: string = this.resolve_import_path(intern, exp_sym, file_path, PathLine::Names);
             if (Log::enabled(LogArea::Loader, LogLevel::Trace)) {
                 Log::trace(LogArea::Loader, f"export '{exp_path}' resolved to '{exp_resolved}'");
+            }
+            match (this.left_out.get(&ModuleGraph::module_key(exp_resolved))) {
+                Option::Some(part) => {
+                    // A package's own line offers what the system has of it.
+                    if (this.package_roots.package_of(Path::from(file_path)).is(&this.package_roots.package_of(Path::from(exp_resolved)))) {
+                        this.withhold(intern, graph, file_path, scan, ei, part);
+                    } else {
+                        sink.emit(this.options.target.platform.lacks(part, f"`{exp_path}`", scan.export_spans[ei]));
+                        success = false;
+                    }
+                    continue;
+                }
+                Option::None => { }
             }
             if (exp_resolved.length() > 0) {
                 if (!this.discover_module(intern, graph, sink, exp_resolved)) {
@@ -1569,6 +1620,15 @@ public:
         for (mut eii: i64 = 0; eii < scan.export_item_count; eii++) {
             const eitem_sym: SymbolStr = scan.export_items[eii];
             const eitem_resolved: string = this.resolve_import_path(intern, eitem_sym, file_path, PathLine::Names);
+            match (this.left_out.get(&ModuleGraph::module_key(eitem_resolved))) {
+                Option::Some(part) => {
+                    graph.withheld.push(WithheldName {
+                        file_key: ModuleGraph::module_key(file_path), owner: SymbolStr::empty(), name: intern.intern(QualifiedName::leaf_of(intern.resolve(eitem_sym))), part: part, written: SourceSpan::none(),
+                    });
+                    continue;
+                }
+                Option::None => { }
+            }
             if (eitem_resolved.length() > 0) {
                 if (!this.discover_module(intern, graph, sink, eitem_resolved)) {
                     success = false;
@@ -1613,6 +1673,15 @@ public:
             if (Log::enabled(LogArea::Loader, LogLevel::Trace)) {
                 Log::trace(LogArea::Loader, f"submodule '{intern.resolve(sub_sym)}' resolved to '{sub_resolved}'");
             }
+            match (this.left_out.get(&ModuleGraph::module_key(sub_resolved))) {
+                Option::Some(part) => {
+                    graph.withheld.push(WithheldName {
+                        file_key: ModuleGraph::module_key(file_path), owner: SymbolStr::empty(), name: intern.intern(QualifiedName::leaf_of(intern.resolve(sub_sym))), part: part, written: SourceSpan::none(),
+                    });
+                    continue;
+                }
+                Option::None => { }
+            }
             if (sub_resolved.length() > 0) {
                 if (!this.discover_module(intern, graph, sink, sub_resolved)) {
                     success = false;
@@ -1645,6 +1714,36 @@ public:
         return success;
     }
 
+
+    /// Note that the export `at` in `scan`, which the file at `file_path` writes, offers
+    /// nothing, since the system lacks `part`.
+    private withhold(&this, intern: mut InternTable*, graph: mut ModuleGraph*, file_path: string, scan: &ModuleScanResult, at: i64, part: PlatformPart) -> void {
+        const path: string = intern.resolve(scan.export_paths[at]);
+        graph.left_out.push(scan.export_paths[at]);
+        for (mut i: i64 = 0; i < scan.export_item_count; i++) {
+            const item: string = intern.resolve(scan.export_items[i]);
+            if (QualifiedName::parent_of(item) != path) { continue; }
+            graph.withheld.push(WithheldName { file_key: ModuleGraph::module_key(file_path), owner: SymbolStr::empty(), name: intern.intern(QualifiedName::leaf_of(item)), part: part, written: SourceSpan::none() });
+        }
+        if (!scan.export_braced[at]) {
+            graph.withheld.push(WithheldName { file_key: ModuleGraph::module_key(file_path), owner: SymbolStr::empty(), name: intern.intern(QualifiedName::leaf_of(path)), part: part, written: SourceSpan::none() });
+        }
+    }
+
+    /// The part for whose lack the import's entry `path` names nothing: `resolved`,
+    /// the file it names where it is a module, is left out, or the module in `owner`,
+    /// which the entry is taken from, does not offer it.
+    private part_withheld(&this, intern: mut InternTable*, graph: ModuleGraph*, owner: string, path: string, resolved: string) -> Option<PlatformPart> {
+        match (this.left_out.get(&ModuleGraph::module_key(resolved))) {
+            Option::Some(part) => { return Option::Some(part); }
+            Option::None       => { }
+        }
+        if (graph.withheld.is_empty()) { return Option::None; }
+        return match (graph.withheld_from(owner, SymbolStr::empty(), intern.intern(QualifiedName::leaf_of(path)))) {
+            Option::Some(withheld) => { Option::Some(withheld.part) }
+            Option::None           => { Option::None }
+        };
+    }
 
     // Internal: Path Resolution
 
@@ -1763,10 +1862,10 @@ public:
         };
     }
 
-    /// Whether the directive at `at` is a gate that does not hold in the build that
-    /// `options` describe.
-    private static leaves_out(tokens: &[Token], at: i64, options: BuildOptions*) -> boolean {
-        if (options == null) { return false; }
+    /// The gate that the directive at `at` is; none for any other directive, and
+    /// where there are no `options` of a build to ask.
+    private static gate_at(tokens: &[Token], at: i64, options: BuildOptions*) -> Option<Gate> {
+        if (options == null) { return Option::None; }
         mut words: [string] = [];
         mut i: i64 = at + 1;
         while (i < tokens.length() && (tokens[i].kind == TokenType::Identifier || tokens[i].kind.is_keyword())) {
@@ -1776,11 +1875,8 @@ public:
         }
         // More than names, each in the parentheses of the one before, is no gate.
         while (i < tokens.length() && tokens[i].kind == TokenType::RParen) { i += 1; }
-        if (i >= tokens.length() || tokens[i].kind != TokenType::RSquare) { return false; }
-        return match (Gate::of(&words)) {
-            Option::Some(gate) => { gate.leaves_out(options) }
-            Option::None       => { false }
-        };
+        if (i >= tokens.length() || tokens[i].kind != TokenType::RSquare) { return Option::None; }
+        return Gate::of(&words);
     }
 
     /// The position after the declaration at `at`: after the `;` that ends it, or
@@ -1808,6 +1904,7 @@ public:
     /// needed for dependency discovery, as the build that `options` describe has it.
     static scan_tokens(intern: mut InternTable*, file_path: string, tokens: &[Token], options: BuildOptions*) -> ModuleScanResult {
         mut ns: string = "";
+        mut lacks: string = "";
         mut imports: [string] = [];
         mut import_spans: [SourceSpan] = [];
         mut import_entry_items: [i64] = [];
@@ -2022,9 +2119,21 @@ public:
             // a line in them names a module once they are chosen.
             if (tok.kind == TokenType::BangBracket) {
                 mut is_left_out: boolean = false;
+                mut lacked: Option<PlatformPart> = Option::None;
                 while (i < len && tokens[i].kind == TokenType::BangBracket) {
-                    is_left_out = is_left_out || ModuleLoader::leaves_out(tokens, i, options);
+                    match (ModuleLoader::gate_at(tokens, i, options)) {
+                        Option::Some(gate) => {
+                            is_left_out = is_left_out || gate.leaves_out(options);
+                            if (lacked.is_none()) { lacked = gate.lacks(options); }
+                        }
+                        Option::None => { }
+                    }
                     i = ModuleLoader::past_group(tokens, i);
+                }
+                // On the namespace, it is of the whole file.
+                match (lacked) {
+                    Option::Some(part) if (i < len && tokens[i].kind == TokenType::KwNamespace) => { lacks = part.name(); }
+                    _                                                                           => { }
                 }
                 if (is_left_out && ModuleLoader::at_line(tokens, i)) {
                     i = ModuleLoader::past_declaration(tokens, i);
@@ -2067,6 +2176,7 @@ public:
         const export_item_count_val: i64 = export_items.length();
         mut scan: ModuleScanResult = ModuleScanResult {
             namespace_name:    if (ns.length() > 0) { intern.intern(ns) } else { SymbolStr::empty() },
+            lacks:             lacks,
             import_paths:      ModuleLoader::spelled(intern, &imports),
             import_spans:      import_spans,
             import_entry_items: import_entry_items,
@@ -2265,6 +2375,9 @@ private type struct ScannedFile {
 /// `loader-path` door turns it into the file of the module it names.
 type struct ModuleScanResult {
     namespace_name:  SymbolStr;
+    /// The name of the part of the system for whose lack the build leaves the file
+    /// out, as the gate on its namespace says; "" where it does not.
+    lacks:           string;
     import_paths:    [SymbolStr]; // real `import` statements (create dependency edges)
     import_spans:    [SourceSpan]; // span of each import path, parallel to import_paths
     /// Parallel to `import_paths`: for `import A::B as C;`, whose import path
@@ -2318,11 +2431,19 @@ type struct ModuleScanResult {
     uses_fstring:    boolean;     // file contains at least one f-string (`f"..."`)
     uses_async:      boolean;     // file contains at least one `async` function or closure
 
+    /// The position of the import whose brace list, or whose path, holds the entry
+    /// `at` of `import_items`; -1 where its own path has more than one name.
+    import_of_entry(&this, intern: InternTable*, at: i64) -> i64 {
+        const owner: string = QualifiedName::parent_of(intern.resolve(this.import_items[at]));
+        for (mut i: i64 = 0; i < this.import_count; i++) { if (intern.resolve(this.import_paths[i]) == owner) { return i; } }
+        return -1;
+    }
+
     /// What the line `line`, an `import` or an `export`, names where it stands in
     /// `pass`.
     static of_line(intern: mut InternTable*, line: DeclarationNode*, pass: CodePass) -> ModuleScanResult {
         mut scan: ModuleScanResult = ModuleScanResult {
-            namespace_name: SymbolStr::empty(), import_paths: [], import_spans: [], import_entry_items: [], import_count: 0, import_items: [], import_item_count: 0,
+            namespace_name: SymbolStr::empty(), lacks: "", import_paths: [], import_spans: [], import_entry_items: [], import_count: 0, import_items: [], import_item_count: 0,
             import_binds: [], import_item_binds: [], path_imports: [], path_items: [], path_rests: [], export_paths: [], export_spans: [], export_braced: [], export_count: 0,
             export_items: [], export_item_count: 0, submodule_paths: [], submodule_spans: [], submodule_internal: [], submodule_count: 0, uses_fstring: false, uses_async: false,
         };
