@@ -581,6 +581,12 @@ void     LLVMInitializeX86TargetMC(void);
 void     LLVMInitializeX86AsmPrinter(void);
 void     LLVMInitializeX86AsmParser(void);
 
+void     LLVMInitializeAArch64TargetInfo(void);
+void     LLVMInitializeAArch64Target(void);
+void     LLVMInitializeAArch64TargetMC(void);
+void     LLVMInitializeAArch64AsmPrinter(void);
+void     LLVMInitializeAArch64AsmParser(void);
+
 LLVMBool LLVMGetTargetFromTriple(const char *Triple, LLVMTargetRef *T, char **ErrorMessage);
 
 LLVMTargetMachineRef LLVMCreateTargetMachine(LLVMTargetRef T, const char *Triple,

@@ -96,7 +96,7 @@ implement enum Support {
 /// Where a program's code and data may lie, which decides how its code reaches
 /// them.
 type enum CodeModel with [Eq] {
-    /// Below 2 GiB.
+    /// Below 2 GiB; on ARM64, within 4 GiB of each other, wherever that is.
     Small;
     /// In the topmost 2 GiB, where a kernel lies.
     Kernel;
@@ -116,6 +116,14 @@ implement enum CodeModel {
             CodeModel::Kernel => { "kernel" }
             CodeModel::Medium => { "medium" }
             CodeModel::Large  => { "large" }
+        };
+    }
+
+    /// Whether code for `processor` can be made by this model.
+    is_of(&this, processor: Option<Processor>) -> boolean {
+        return match (this) {
+            CodeModel::Small | CodeModel::Large   => { true }
+            CodeModel::Kernel | CodeModel::Medium => { processor != Option::Some(Processor::Aarch64) }
         };
     }
 }
@@ -145,6 +153,7 @@ implement enum Subsystem {
 type struct TargetCode {
     /// Whether a function that calls no other may keep its locals below the
     /// stack pointer.  An interrupt taken on the same stack writes over them.
+    /// Code for ARM64 never does.
     red_zone:   boolean;
     code_model: CodeModel;
     /// The processor features switched on and off, as LLVM takes them
@@ -229,32 +238,36 @@ type struct Target {
     link:        TargetLink;
 
     /// The triples of the targets a target file can be based on.
-    static built_in() -> [string] { return ["x86_64-pc-windows-gnu", "x86_64-unknown-linux-gnu", "x86_64-unknown-none-elf"]; }
+    static built_in() -> [string] { return ["x86_64-pc-windows-gnu", "x86_64-unknown-linux-gnu", "x86_64-unknown-none-elf", "aarch64-unknown-none-elf"]; }
 
     static of(triple: string) -> Target {
         const text: Str = Str::new(triple);
         const system: System = Target::system_in(text);
+        const processor: Option<Processor> = Target::processor_in(text);
         return Target {
             name:        triple,
             file:        "",
             triple:      triple,
-            processor:   Target::processor_in(text),
+            processor:   processor,
             system:      system,
             environment: if (text.contains("msvc")) { Environment::Msvc } else { if (text.contains("gnu")) { Environment::Gnu } else { Environment::Other } },
-            code:        Target::code_for(system),
+            code:        Target::code_for(processor, system),
             link:        TargetLink { script: "", entry: "", subsystem: Option::None },
         };
     }
 
-    /// How code is made for `system` unless a target file says otherwise.  With
-    /// none, it is what a kernel needs: an interrupt may come at any time, on the
-    /// stack in use, and saves no vector or floating-point register.
-    private static code_for(system: System) -> TargetCode {
+    /// How code is made for `processor` and `system` unless a target file says
+    /// otherwise.  With no system, it is what a kernel needs: on x86-64 an
+    /// interrupt may come at any time, on the stack in use, and saves no vector or
+    /// floating-point register; an ARM64 refuses an access off its boundary until
+    /// the program has turned the translation of addresses on.
+    private static code_for(processor: Option<Processor>, system: System) -> TargetCode {
         const has_system: boolean = system != System::None;
+        const is_arm: boolean = processor == Option::Some(Processor::Aarch64);
         return TargetCode {
-            red_zone:      has_system,
+            red_zone:      has_system && !is_arm,
             code_model:    CodeModel::Small,
-            features:      if (has_system) { "" } else { "-mmx,-sse,-x87,+soft-float" },
+            features:      if (has_system) { "" } else { if (is_arm) { "+strict-align" } else { "-mmx,-sse,-x87,+soft-float" } },
             fixed_address: !has_system,
         };
     }

@@ -22,7 +22,7 @@
 
 namespace compiler::codegen::ops::intrinsic_emitter;
 
-import compiler::codegen::{ AbiClassifier, LBasicBlock, LBuilder, LIntPredicate, LLinkage, llvm, LModule, LType, LTypeKind, LValue };
+import compiler::codegen::{ AbiClassifier, AbiKind, LBasicBlock, LBuilder, LIntPredicate, LLinkage, llvm, LModule, LType, LTypeKind, LValue };
 import compiler::names::{ IntrinsicKind };
 import compiler::diag::{ ProgramFileNames, SourceSpan };
 import std::ffi::libc;
@@ -979,12 +979,59 @@ type struct IntrinsicEmitter {
     /// happens to stay in a register, which is why the bug only bites
     /// unoptimized builds.  clang never emits the instruction for SysV for
     /// exactly this reason; mirror it with the inline register-save-area
-    /// walk in `emit_va_arg_sysv`.
+    /// walk in `emit_va_arg_sysv`.  Nor has LLVM code for the instruction on
+    /// ARM64.
     emit_va_arg(mut &this, va: LValue, ty: LType, is_fp: boolean) -> LValue {
-        if (this.abi.is_win64()) {
-            return this.builder.build_va_arg(va, ty, "va.arg");
-        }
-        return this.emit_va_arg_sysv(va, ty, is_fp);
+        return match (this.abi.kind) {
+            AbiKind::Win64     => { this.builder.build_va_arg(va, ty, "va.arg") }
+            AbiKind::SysVAmd64 => { this.emit_va_arg_sysv(va, ty, is_fp) }
+            AbiKind::Aapcs64   => { this.emit_va_arg_aapcs64(va, ty, is_fp) }
+        };
+    }
+
+    /// The next argument of a list on ARM64, whose 32 bytes are:
+    ///   +0  stack: ptr             next argument on the stack
+    ///   +8  general_end: ptr       one past the saved general registers
+    ///   +16 float_end: ptr         one past the saved float registers
+    ///   +24 general_offset: i32    from `general_end` to the next argument,
+    ///   +28 float_offset: i32      below zero while one is in a register
+    ///
+    /// A general register was saved in 8 bytes and a float register in 16.
+    /// An argument on the stack takes 8 either way.
+    emit_va_arg_aapcs64(mut &this, va: LValue, ty: LType, is_fp: boolean) -> LValue {
+        const i32_ty: LType = LType::i32();
+        const ptr_ty: LType = LType::pointer_to(LType::i8());
+        const end_at: u64 = if (is_fp) { 16 } else { 8 };
+        const offset_at: u64 = if (is_fp) { 28 } else { 24 };
+        const step: u64 = if (is_fp) { 16 } else { 8 };
+
+        const function_: LValue = this.builder.get_insert_block().get_parent();
+        const in_register: LBasicBlock = LBasicBlock::append(function_, "va.in_register");
+        const on_stack: LBasicBlock = LBasicBlock::append(function_, "va.on_stack");
+        const found: LBasicBlock = LBasicBlock::append(function_, "va.found");
+
+        const offset_place: LValue = this.gep_byte_const(va, offset_at, "va.offset_place");
+        const offset: LValue = this.builder.build_load(i32_ty, offset_place, "va.offset");
+        const is_saved: LValue = this.builder.build_icmp(LIntPredicate::SLT, offset, LType::const_int(i32_ty, 0, false), "va.is_saved");
+        this.builder.build_cond_br(is_saved, in_register, on_stack);
+
+        this.builder.position_at_end(in_register);
+        const end: LValue = this.builder.build_load(ptr_ty, this.gep_byte_const(va, end_at, "va.end_place"), "va.end");
+        const saved: LValue = this.gep_byte_value(end, offset, "va.saved");
+        this.builder.build_store(this.builder.build_add(offset, LType::const_int(i32_ty, step, false), "va.offset.next"), offset_place);
+        this.builder.build_br(found);
+
+        this.builder.position_at_end(on_stack);
+        const stacked: LValue = this.builder.build_load(ptr_ty, va, "va.stacked");
+        this.builder.build_store(this.gep_byte_const(stacked, 8, "va.stacked.next"), va);
+        this.builder.build_br(found);
+
+        this.builder.position_at_end(found);
+        const address: LValue = this.builder.build_phi(ptr_ty, "va.address");
+        const places: [LValue] = [saved, stacked];
+        const from: [LBasicBlock] = [in_register, on_stack];
+        address.add_incoming(places.as_pointer() as mut void*, from.as_pointer() as mut void*, 2);
+        return this.builder.build_load(ty, address, "va.arg");
     }
 
     /// Inline SysV-amd64 `va_arg` expansion (the same IR clang emits).

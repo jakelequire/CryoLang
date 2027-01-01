@@ -8,7 +8,8 @@
 namespace compiler::codegen::ops::assembly_emitter;
 
 import compiler::ast::{ AsmConstraintKind, AsmDialect, AsmOpDir };
-import compiler::codegen::{ LBuilder, LContext, llvm, LType, LValue };
+import compiler::codegen::{ LBuilder, LContext, llvm, LType, LTypeKind, LValue };
+import compiler::options::{ Processor };
 import compiler::thir::{ AssemblyPiece };
 import std::collections::string::{ String };
 
@@ -26,6 +27,8 @@ type struct AssemblyArgument {
     /// The place the instructions read or write, or the result is stored
     /// in; null for an operand only read.
     address:    LValue;
+    /// Whether that place is in a packed struct, and so on any boundary.
+    is_packed:  boolean;
 
     private is_memory(&this) -> boolean { return this.constraint == AsmConstraintKind::Memory; }
 
@@ -39,6 +42,20 @@ type struct AssemblyArgument {
             _                                          => { f"{output}r" }
         };
     }
+
+    /// How the text names the operand, the block's operand `number`.  LLVM
+    /// writes an ARM64 register in its full width unless it is told
+    /// otherwise, and an instruction would then read or write 8 bytes of
+    /// memory for a `u32`; on x86-64 it goes by the operand's type.
+    private named(&this, number: i64, processor: Processor) -> String {
+        const is_narrow: boolean = match (this.held.kind()) {
+            LTypeKind::Integer => { llvm::LLVMGetIntTypeWidth(this.held.raw) <= 32 }
+            LTypeKind::Float   => { true }
+            _                  => { false }
+        };
+        const in_register: boolean = !this.is_memory() && this.constraint != AsmConstraintKind::Imm;
+        return if (processor == Processor::Aarch64 && is_narrow && in_register) { f"${{{number}:w}}" } else { f"${number}" };
+    }
 }
 
 type struct AssemblyEmitter {
@@ -49,10 +66,10 @@ type struct AssemblyEmitter {
     pointees:    [Option<LType>];
     constraints: [String];
 
-    /// Run `pieces` with `operands`.  LLVM numbers the operands the block
+    /// Run `pieces` with `operands` on `processor`.  LLVM numbers the operands the block
     /// writes before those it only reads; one it both reads and writes in a
     /// register has a second, tied to the first, that the text never names.
-    static emit(builder: LBuilder*, dialect: AsmDialect, pieces: &[AssemblyPiece], operands: &[AssemblyArgument],
+    static emit(builder: LBuilder*, processor: Processor, dialect: AsmDialect, pieces: &[AssemblyPiece], operands: &[AssemblyArgument],
                 clobbers: &[string]) -> void {
         mut emitter: AssemblyEmitter = AssemblyEmitter { builder: builder, arguments: [], pointees: [], constraints: [] };
         mut written: [i64] = [];
@@ -83,23 +100,36 @@ type struct AssemblyEmitter {
             emitter.constraints.push(f"{numbers[results[i]]}");
             emitter.pass(operand.value, Option::None);
         }
-        for (mut i: i64 = 0; i < clobbers.length(); i++) { emitter.constraints.push(f"~{{{clobbers[i]}}}"); }
+        for (mut i: i64 = 0; i < clobbers.length(); i++) { emitter.constraints.push(f"~{{{AssemblyEmitter::register_named(clobbers[i], processor)}}}"); }
+        mut names: [String] = [];
+        for (mut i: i64 = 0; i < operands.length(); i++) { names.push(operands[i].named(numbers[i], processor)); }
 
         const held: [LType] = AssemblyEmitter::held_by(operands, &results);
-        const returned: LValue = emitter.call(AssemblyEmitter::template(pieces, &numbers), dialect, &held);
+        const returned: LValue = emitter.call(AssemblyEmitter::template(pieces, &names), dialect, &held);
         for (mut i: i64 = 0; i < results.length(); i++) {
             const value: LValue = if (results.length() == 1) { returned } else { builder.build_extract_value(returned, i as u32, "asmout") };
-            builder.build_store(value, operands[results[i]].address);
+            const stored: LValue = builder.build_store(value, operands[results[i]].address);
+            if (operands[results[i]].is_packed) { stored.set_alignment(1); }
         }
     }
 
-    /// The text of the block, each operand written as its number.
-    static template(pieces: &[AssemblyPiece], numbers: &[i64]) -> String {
+    /// What LLVM calls the register a block says it overwrites.  It passes
+    /// over a name it does not know, so the processor's own for the flags
+    /// has to be given.
+    private static register_named(written: string, processor: Processor) -> string {
+        return match (processor) {
+            Processor::Aarch64 if (written == "flags") => { "cc" }
+            _                                          => { written }
+        };
+    }
+
+    /// The text of the block, each operand written as `names` has it.
+    static template(pieces: &[AssemblyPiece], names: &[String]) -> String {
         mut text: String = String::new();
         for (mut i: i64 = 0; i < pieces.length(); i++) {
             match (pieces[i]) {
                 AssemblyPiece::Text(written) => { text.append(written); }
-                AssemblyPiece::Operand(at)   => { text.append(f"${numbers[at]}"); }
+                AssemblyPiece::Operand(at)   => { text.append(names[at].as_str()); }
             }
         }
         return text;

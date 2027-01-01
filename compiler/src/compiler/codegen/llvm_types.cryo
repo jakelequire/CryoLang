@@ -13,7 +13,7 @@ import std::collections::string::{ String };
 import std::core::hash::{ Hasher };
 import std::core::slice::{ Slice };
 import compiler::types::{ FoldedInteger, MangledName };
-import compiler::options::{ CodeModel, Target };
+import compiler::options::{ CodeModel, Processor, Target };
 import compiler::utils::{ Log, LogArea, LogLevel };
 
 
@@ -860,13 +860,14 @@ type struct LBuilder {
     /// once the module's IR is complete (`LModule.erase_unused_aggregate_loads`).
     copy_loaded_aggregate(&this, llvm_module: LModule, loaded: LValue, ptr: LValue, ty: LType) -> LValue {
         return this.build_copy(llvm_module, ty, LValue { raw: llvm::LLVMGetOperand(loaded.raw, 0) },
-            llvm::LLVMGetAlignment(loaded.raw), ptr);
+            llvm::LLVMGetAlignment(loaded.raw), ptr, llvm_module.abi_align_of(ty) as u32);
     }
 
     /// Copy the value of type `ty` at `source`, aligned to
-    /// `source_alignment`, to `target`, which may overlap it.
-    build_copy(&this, llvm_module: LModule, ty: LType, source: LValue, source_alignment: u32, target: LValue) -> LValue {
-        return LValue { raw: llvm::LLVMBuildMemMove(this.raw, target.raw, llvm_module.abi_align_of(ty) as u32,
+    /// `source_alignment`, to `target`, aligned to `target_alignment`, which
+    /// may overlap it.
+    build_copy(&this, llvm_module: LModule, ty: LType, source: LValue, source_alignment: u32, target: LValue, target_alignment: u32) -> LValue {
+        return LValue { raw: llvm::LLVMBuildMemMove(this.raw, target.raw, target_alignment,
             source.raw, source_alignment, LType::const_int(LType::i64(), llvm_module.abi_size_of(ty), false).raw) };
     }
 
@@ -1768,14 +1769,26 @@ type struct LTargetMachine {
         return owned;
     }
 
-    /// Initialize the native target for code generation.  Must be called
-    /// once before any target-dependent operations.
-    static init_native_target() -> void {
-        llvm::LLVMInitializeX86TargetInfo();
-        llvm::LLVMInitializeX86Target();
-        llvm::LLVMInitializeX86TargetMC();
-        llvm::LLVMInitializeX86AsmPrinter();
-        llvm::LLVMInitializeX86AsmParser();
+    /// Make LLVM's backend for `target` known to LLVM, and no other, which
+    /// would only take time.  A target with a processor that nothing here is
+    /// built for has none, and LLVM then says so of its triple.
+    private static register_backend(target: &Target) -> void {
+        match (target.processor) {
+            Option::Some(Processor::Aarch64) => {
+                llvm::LLVMInitializeAArch64TargetInfo();
+                llvm::LLVMInitializeAArch64Target();
+                llvm::LLVMInitializeAArch64TargetMC();
+                llvm::LLVMInitializeAArch64AsmPrinter();
+                llvm::LLVMInitializeAArch64AsmParser();
+            }
+            Option::Some(Processor::X86_64) | Option::None => {
+                llvm::LLVMInitializeX86TargetInfo();
+                llvm::LLVMInitializeX86Target();
+                llvm::LLVMInitializeX86TargetMC();
+                llvm::LLVMInitializeX86AsmPrinter();
+                llvm::LLVMInitializeX86AsmParser();
+            }
+        }
     }
 
     /// A target machine for `target`.  When LLVM has none for its triple the
@@ -1798,20 +1811,12 @@ type struct LTargetMachine {
         mut backend: mut void* = null;
         mut err_msg: i8* = null;
 
-        // Register the backend here rather than trusting the caller.  LLVM's
-        // target registry is per-process and starts EMPTY, and this is the one
-        // chokepoint every target machine is created through - so a caller that
-        // reaches codegen's `init_native_target` first is merely the common
-        // case, not a guarantee.  It is NOT one: an incremental build whose
-        // modules are all cached codegens nothing (that is where
-        // `init_native_target` normally runs) yet still proceeds to link and, in
-        // test mode, to test-main synthesis, which lands here.  The registry is
-        // then empty and `LLVMGetTargetFromTriple` fails with "no targets are
-        // registered", surfacing as E0900 "native target machine unavailable"
-        // on a build whose sources never changed.  The LLVM initializers are
-        // idempotent (each guards on a `static once_flag`), so calling them on
-        // every target-machine creation is free.
-        LTargetMachine::init_native_target();
+        // LLVM's registry of targets is per process and starts empty, and every
+        // target machine is made here, in a build that generates no code too:
+        // one whose modules are all cached still links, and a test build still
+        // writes its `main`.  LLVM's initializers each do their work once, so
+        // calling them for every target machine is free.
+        LTargetMachine::register_backend(target);
 
         const found: i32 = llvm::LLVMGetTargetFromTriple(target.triple, &backend as mut void*, &err_msg as mut void*);
         const reason: String = LTargetMachine::take_message(err_msg);

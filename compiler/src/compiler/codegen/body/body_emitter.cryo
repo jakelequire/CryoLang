@@ -5,7 +5,7 @@ namespace compiler::codegen::body::body_emitter;
 
 import std::core::intrinsics;
 import std::core::panic::{ panic };
-import compiler::codegen::{ ArgClass, CodegenContext, LBasicBlock, LContext, llvm, LType, LTypeKind, LValue, ParamPlan, SignaturePlan };
+import compiler::codegen::{ AbiAttr, ArgClass, CodegenContext, LBasicBlock, LContext, llvm, LType, LTypeKind, LValue, ParamPlan, SignaturePlan };
 import compiler::codegen::body::{ DebuggedVariable, JoinedBlocks, PendingFunctions, ValueLocals };
 import compiler::diag::{ PastedFrom, SourceSpan };
 import compiler::mir::{
@@ -34,6 +34,9 @@ type enum Held {
     Pair(LValue, LValue);
     /// The address of the value.
     At(LValue);
+    /// The address of a value in a packed struct, which may lie on any
+    /// boundary.  Only a place is this; what is read of it is a copy.
+    Packed(LValue);
 }
 
 type struct BodyEmitter {
@@ -248,14 +251,22 @@ type struct BodyEmitter {
             return;
         }
         match (this.reach(place)) {
-            Held::At(address) => { this.put_together(slots, address, held); }
-            _                 => { }
+            Held::At(address)     => { this.put_together(slots, address, held); }
+            Held::Packed(address) => { this.store_packed(address, this.gathered(plan, slots, held), held); }
+            _                     => { }
         }
     }
 
     /// Store the value of type `held` that travels as `slots` at `address`.
     private put_together(mut &this, slots: &[LValue], address: LValue, held: TypeRef) -> void {
         const lowered: LType = this.mapped(held);
+        if (slots.length() == 1 && this.is_wider(slots[0].type_of(), lowered)) {
+            const registers: LValue = this.cg.flow.create_entry_alloca(this.function_, "registers", slots[0].type_of());
+            this.cg.builder.build_store(slots[0], registers);
+            this.cg.builder.build_copy(this.cg.llvm_module, lowered, registers, this.cg.llvm_module.abi_align_of(slots[0].type_of()) as u32, address,
+                this.cg.llvm_module.abi_align_of(lowered) as u32);
+            return;
+        }
         for (mut i: i64 = 0; i < slots.length(); i++) {
             const stored: LValue = this.cg.builder.build_store(slots[i], this.eightbyte(address, i));
             if (stored.is_valid()) { stored.set_alignment(this.alignment_at(lowered, i)); }
@@ -271,7 +282,7 @@ type struct BodyEmitter {
         }
         const lowered: LType = this.mapped(held);
         if (plan.cls == ArgClass::Indirect) {
-            slots.push(this.address_of(value, held));
+            slots.push(if (plan.attr == AbiAttr::ByVal) { this.address_of(value, held) } else { this.copied(value, held) });
             return;
         }
         match (value) {
@@ -282,11 +293,32 @@ type struct BodyEmitter {
             _ => { }
         }
         const storage: LValue = this.address_of(value, held);
+        if (plan.llvm_slots.length() == 1 && this.is_wider(plan.llvm_slots[0], lowered)) {
+            const registers: LValue = this.cg.flow.create_entry_alloca(this.function_, "registers", plan.llvm_slots[0]);
+            this.cg.builder.build_copy(this.cg.llvm_module, lowered, storage, this.cg.llvm_module.abi_align_of(lowered) as u32, registers,
+                this.cg.llvm_module.abi_align_of(plan.llvm_slots[0]) as u32);
+            slots.push(this.cg.builder.build_load(plan.llvm_slots[0], registers, "spread"));
+            return;
+        }
         for (mut i: i64 = 0; i < plan.llvm_slots.length(); i++) {
             const part: LValue = this.cg.builder.build_load(plan.llvm_slots[i], this.eightbyte(storage, i), "spread");
             part.set_alignment(this.alignment_at(lowered, i));
             slots.push(part);
         }
+    }
+
+    /// Whether `registers` hold more bytes than a value of type `whole` has, so
+    /// that they are neither read from where the value is nor written there.
+    private is_wider(&this, registers: LType, whole: LType) -> boolean {
+        return this.cg.llvm_module.abi_size_of(registers) > this.cg.llvm_module.abi_size_of(whole);
+    }
+
+    /// The address of a copy of `value`, of type `held`, that nothing else
+    /// reaches.
+    private copied(mut &this, value: Held, held: TypeRef) -> LValue {
+        const storage: LValue = this.storage(held, "passed");
+        this.store(storage, value, held);
+        return storage;
     }
 
     /// Where the eight bytes at position `index` of `storage` are.
@@ -331,9 +363,24 @@ type struct BodyEmitter {
             Held::Nothing       => { }
             Held::Value(whole)  => { this.cg.builder.build_store(whole, address); }
             Held::Pair(_, _)    => { this.cg.builder.build_store(this.loaded(value, held), address); }
-            Held::At(source)    => {
+            Held::At(source) | Held::Packed(source) => {
                 const lowered: LType = this.mapped(held);
-                this.cg.builder.build_copy(this.cg.llvm_module, lowered, source, this.cg.llvm_module.abi_align_of(lowered) as u32, address);
+                const boundary: u32 = this.cg.llvm_module.abi_align_of(lowered) as u32;
+                this.cg.builder.build_copy(this.cg.llvm_module, lowered, source, if (value.is_packed()) { 1 } else { boundary }, address, boundary);
+            }
+        }
+    }
+
+    /// Put `value`, of type `held`, at `address`, which may lie on any
+    /// boundary.
+    store_packed(mut &this, address: LValue, value: Held, held: TypeRef) -> void {
+        if (this.form_of(held).takes_no_room()) { return; }
+        const lowered: LType = this.mapped(held);
+        match (value) {
+            Held::Value(whole) if (!lowered.is_aggregate()) => { this.cg.builder.build_store(whole, address).set_alignment(1); }
+            _ => {
+                const boundary: u32 = this.cg.llvm_module.abi_align_of(lowered) as u32;
+                this.cg.builder.build_copy(this.cg.llvm_module, lowered, this.address_of(value, held), if (value.is_packed()) { 1 } else { boundary }, address, 1);
             }
         }
     }
@@ -342,7 +389,7 @@ type struct BodyEmitter {
     /// nowhere.
     address_of(mut &this, value: Held, held: TypeRef) -> LValue {
         match (value) {
-            Held::At(address)  => { return address; }
+            Held::At(address) | Held::Packed(address) => { return address; }
             Held::Value(_) | Held::Pair(_, _) => {
                 const storage: LValue = this.storage(held, "spilled");
                 this.store(storage, value, held);
@@ -362,6 +409,11 @@ type struct BodyEmitter {
                 this.cg.builder.build_insert_value(begun, second, 1, "whole")
             }
             Held::At(address)  => { this.cg.builder.build_load(this.mapped(held), address, "loaded") }
+            Held::Packed(address) => {
+                const read: LValue = this.cg.builder.build_load(this.mapped(held), address, "loaded");
+                read.set_alignment(1);
+                read
+            }
             Held::Nothing      => { LValue::null() }
         };
     }
@@ -386,16 +438,16 @@ type struct BodyEmitter {
                 MirProjection::Downcast(chosen) => { variant = Option::Some(chosen); }
                 MirProjection::Field(field) => {
                     at = match (variant) {
-                        Option::Some(chosen) => { Held::At(this.payload_at(this.address_of(at, held), held, chosen, field)) }
+                        Option::Some(chosen) => { at.beside(this.payload_at(this.address_of(at, held), held, chosen, field)) }
                         Option::None         => { this.part(at, held, field) }
                     };
                     variant = Option::None;
                 }
                 MirProjection::Index(index) => {
-                    at = Held::At(this.element_at(this.address_of(at, held), held, this.loaded(this.locals[index.index as i64], this.instance.local_type(index))));
+                    at = at.beside(this.element_at(this.address_of(at, held), held, this.loaded(this.locals[index.index as i64], this.instance.local_type(index))));
                 }
                 MirProjection::ConstantIndex(index) => {
-                    at = Held::At(this.element_at(this.address_of(at, held), held, LType::const_int(LType::i64(), index, false)));
+                    at = at.beside(this.element_at(this.address_of(at, held), held, LType::const_int(LType::i64(), index, false)));
                 }
             }
         }
@@ -409,8 +461,18 @@ type struct BodyEmitter {
             Held::Nothing        => { Held::Nothing }
             Held::Value(value)   => { Held::Value(this.cg.builder.build_extract_value(value, this.cg.type_mapper.field_element_index(owner, index) as u32, "part")) }
             Held::Pair(first, second) => { Held::Value(if (index == 0) { first } else { second }) }
-            Held::At(address)    => { Held::At(this.part_at(address, held, index)) }
+            Held::Packed(address) => { Held::Packed(this.part_at(address, held, index)) }
+            Held::At(address)    => {
+                const at: LValue = this.part_at(address, held, index);
+                if (this.packs_its_parts(held)) { Held::Packed(at) } else { Held::At(at) }
+            }
         };
+    }
+
+    /// Whether `held` is a struct whose parts may lie on any boundary.
+    packs_its_parts(&this, held: TypeRef) -> boolean {
+        const owner: Type* = this.arena.lookup(held);
+        return owner.kind == TypeKind::Struct && owner.as_struct().repr_packed;
     }
 
     /// Where part `index` of the struct, union or tuple at `address` is.
@@ -437,9 +499,17 @@ type struct BodyEmitter {
     /// What `place` holds.
     value_at(mut &this, place: &MirPlace) -> Held {
         const held: TypeRef = this.type_of(place);
-        return match (this.reach(place)) {
+        const reached: Held = this.reach(place);
+        return match (reached) {
             Held::At(address) => { this.read(address, held) }
-            other             => { other }
+            Held::Packed(_)   => {
+                match (this.form_of(held)) {
+                    ValueForm::Nothing => { Held::Nothing }
+                    ValueForm::Direct  => { Held::Value(this.loaded(reached, held)) }
+                    ValueForm::Stored  => { Held::At(this.copied(reached, held)) }
+                }
+            }
+            _                 => { reached }
         };
     }
 
@@ -451,8 +521,9 @@ type struct BodyEmitter {
             return;
         }
         match (this.reach(place)) {
-            Held::At(address) => { this.store(address, value, held); }
-            _                 => { }
+            Held::At(address)     => { this.store(address, value, held); }
+            Held::Packed(address) => { this.store_packed(address, value, held); }
+            _                     => { }
         }
     }
 
@@ -693,6 +764,13 @@ type struct BodyEmitter {
         const given: [LValue] = [this.address_of(this.locals[list.index as i64], this.instance.local_type(list))];
         this.cg.builder.build_call(LType { raw: llvm::LLVMGlobalGetValueType(operation.raw) }, operation, given.as_pointer() as mut void*, 1, "");
     }
+}
+
+implement enum Held {
+    is_packed(&this) -> boolean { return match (this) { Held::Packed(_) => { true } _ => { false } }; }
+
+    /// What is at `address`, inside the value this is where.
+    beside(&this, address: LValue) -> Held { return if (this.is_packed()) { Held::Packed(address) } else { Held::At(address) }; }
 }
 
 implement enum ValueForm {

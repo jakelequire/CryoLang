@@ -3,13 +3,14 @@
 This document describes how Cryo lowers function signatures and call sites
 to LLVM IR, as actually implemented in the compiler.
 
-Target scope today: **SysV x86-64 and Win64 (Microsoft x64)**, both shipping.
-`AbiClassifier::kind_for_triple` picks between them from the target triple, and
-`classify_param` / `classify_return` dispatch to the matching rules; nothing in
-the rest of codegen knows what platform it is generating for. Sections 1-N below
-describe the SysV path, which is the more elaborate of the two; section "Win64"
-covers where Microsoft x64 differs. Further targets (e.g. AArch64 AAPCS) plug in
-as additional `AbiKind` branches behind the same seam.
+Conventions: **SysV x86-64, Win64 (Microsoft x64) and AAPCS64 (ARM64)**.
+`AbiKind::of` picks between them from the target, and `classify_param` /
+`classify_return` dispatch to the matching rules; nothing in the rest of codegen
+knows what platform it is generating for. Sections 1-5 describe the SysV path,
+the most elaborate of the three; section 2a says where Microsoft x64 differs and
+section 2b where ARM64 does. ARM64 Windows and macOS each change ARM's own
+convention, so `AbiKind::of` has none for them, and a build for one is refused
+(`E0647`).
 
 ## 1. Seam architecture
 
@@ -45,9 +46,9 @@ type struct ParamPlan {
     cryo_type:  TypeRef;     // original source type
     cls:        ArgClass;    // Direct | DirectPair | Indirect | Ignore
     llvm_slots: [LType];     // 0, 1, or 2 LLVM-level slots
-    attr:       AbiAttr;     // None | ByVal | SRet
+    attr:       AbiAttr;     // None | ByVal | SRet | OnSixteen
     pointee_ty: LType;       // for Indirect: the pointee type
-                             // for Direct-with-coercion: the source struct
+                             // for Direct-with-coercion: the source type
 }
 ```
 
@@ -220,6 +221,33 @@ misleads:
 
 Reference: [x64 calling convention — Parameter Passing](https://learn.microsoft.com/en-us/cpp/build/x64-calling-convention).
 
+## 2b. Classification rules (ARM64 / AAPCS64)
+
+`classify_aapcs64` handles arguments and results alike:
+
+| Aggregate | Class | Lowering |
+|---|---|---|
+| one to four floats of one kind and nothing else, at any depth of structs, arrays and unions | Direct | `[N x float]` or `[N x double]`: one float register each |
+| 1-8 bytes | Direct | an integer of exactly that size, in one general register |
+| 9-16 bytes | Direct | `[2 x i64]`: two general registers, whole |
+| 9-16 bytes, a member on a boundary of 16 | Direct | `i128`: two general registers, the first of even number |
+| > 16 bytes | Indirect | a result through `sret`, in `x8`; an argument as the address of a copy the caller makes |
+| 0 | Direct | as `map_type` has it, no register |
+
+- **One slot, never two.** An argument is in registers as a whole or on the
+  stack as a whole. LLVM keeps the parts of an array together; two slots would be
+  split between the last register and the stack.
+- **No `byval`.** That attribute would put the copy itself among the arguments on
+  the stack. The address is an ordinary argument, so `BodyEmitter::spread` makes
+  the copy: the callee owns it and may write to it.
+- **The boundary of members, not of the type.** What a struct declares for itself
+  with `![align(N)]` does not change how it travels. A member that declares it
+  does, and floats with such a member carry `alignstack(16)` (`AbiAttr::OnSixteen`),
+  since their own type asks for 8 only.
+- A slot of 9-15 bytes is wider than the value, so it is filled and emptied by way
+  of a temporary of its own size.
+- Variable arguments follow the same rules, in registers too.
+
 ## 3. Eightbyte slot classification
 
 For each <= 8 byte half of an aggregate ("eightbyte bucket"),
@@ -256,8 +284,9 @@ kind IDs (`LLVMGetEnumAttributeKindForName`) once per process and exposes:
 
 - `apply_sret_attribute(fn_val, pointee_ty)` - attach to LLVM param slot 0
 - `apply_sret_call_attribute(call_val, pointee_ty)` - call-site mirror
-- `apply_byval_attribute(fn_val, llvm_idx, pointee_ty)` - attach to a param slot
-- `apply_byval_call_attribute(call_val, llvm_idx, pointee_ty)` - call-site mirror
+- `slot_attribute(plan)` - what a parameter's slot carries: `byval(%T)`, `alignstack(16)` or nothing
+- `apply_signature_attributes(fn_val, sret_pointee, param_plans)` - all of a function's, from its plans
+- `apply_byval_call_attribute(call_val, llvm_idx, pointee_ty)` - `byval(%T)` on one call
 - `apply_call_site_attrs_from_plan(call_val, plan*)` - bulk apply from a `SignaturePlan`, for function-pointer call sites where attribute queries don't work
 
 Function-side and call-site attributes are **independent in LLVM** and
@@ -338,12 +367,13 @@ sret slot; ret void`).
 |---|---|---|
 | SysV x86-64 | `[24 x i8]` | `__va_list_tag[1]` — gp_offset, fp_offset, overflow_arg_area*, reg_save_area* |
 | Win64 | `i8*` | a single `char*` pointing at the next variadic argument |
+| ARM64 | `[4 x i64]` | `__stack`, `__gr_top`, `__vr_top`, and the two `i32` offsets `__gr_offs` and `__vr_offs` |
 
-Both sizes are exactly what `@llvm.va_start.p0` expects to initialize, so the
+The sizes are exactly what `@llvm.va_start.p0` expects to initialize, so the
 backend writes the right number of bytes per target — no over-allocation.
 
 `forward_va_list()` handles passing a `va_list` **by value** to a C consumer
-(`vsnprintf`, `vfprintf`, …). The two ABIs differ in a way that is easy to get
+(`vsnprintf`, `vfprintf`, …). The ABIs differ in a way that is easy to get
 wrong:
 
 - **SysV**: `va_list` is `__va_list_tag[1]`, which decays to `__va_list_tag*`.
@@ -351,9 +381,11 @@ wrong:
 - **Win64**: `va_list` is `char*`. The alloca *holds* that pointer, so it must be
   **loaded** before forwarding. Passing the alloca address would hand the callee
   a `char**` and crash on the first variadic read.
+- **ARM64**: `va_list` is a struct of 32 bytes, so it travels as any larger than
+  16: the address of a copy.
 
 `@llvm.va_start` / `va_end` always take the alloca address itself and so bypass
-this seam on both targets.
+this seam on every target.
 
 Inside Cryo code a `va_list` is always the alloca's address: the `args`
 bucket, `VaArgs::as_pointer()`, and a `va_list` parameter of a Cryo function,
@@ -364,19 +396,19 @@ in its by-value form exactly once.
 
 ## 7. Adding a further target
 
-`AbiKind` (`SysVAmd64`, `Win64`) is selected per-process by
-`AbiClassifier::kind_for_triple(triple)`, and every ABI-shaped decision already
-routes through a `match` on it. Adding a third target (most likely AArch64
-AAPCS) means extending those matches, not restructuring the seam:
+`AbiKind` is selected per-process by `AbiKind::of(target)`, and every ABI-shaped
+decision routes through a `match` on it. Adding a convention means extending those
+matches, not restructuring the seam:
 
-1. Add the `AbiKind` variant and its `kind_for_triple` branch.
-2. Add `classify_<target>_param` / `classify_<target>_return`, and dispatch to
-   them from `classify_param` / `classify_return`.
-3. Add the target's arms to `va_list_alloca_type()` and `forward_va_list()`.
-4. For AArch64 specifically, `eightbyte_slot_type` needs HFA/HVA rules —
-   homogeneous floating-point aggregates pass in vector registers, and larger
-   ones spill differently than on x86-64.
-5. Re-pin the compiler on the new target before changing default behavior.
+1. Add the `AbiKind` variant and its arm in `AbiKind::of`, and have
+   `LTargetMachine` start the processor's LLVM backend where it is a new one.
+2. Add its classifier, and dispatch to it from `classify_param` and
+   `classify_return`.
+3. Add its arms to `va_list_alloca_type()`, `forward_va_list()` and
+   `IntrinsicEmitter::emit_va_arg`.
+4. Compare every shape of argument and result with a C compiler's, in both
+   directions, in registers and on the stack: a mistake is a wrong number, not a
+   crash.
 
 Nothing in `DeclarationEmitter`, `ExprOps`, `SymbolResolver`, or the
 visit-side emitters needs to know about the target - they all already
