@@ -7,6 +7,7 @@ import compiler::codegen::{ LBasicBlock, LIntPredicate, llvm, LRealPredicate, LT
 import compiler::codegen::body::{ BodyEmitter, Held };
 import compiler::codegen::ops::{ AssemblyArgument, AssemblyEmitter, DeclarationEmitter };
 import compiler::diag::{ SourceSpan };
+import compiler::options::{ Processor };
 import compiler::typeck::{ Conversion };
 import compiler::thir::{ BinaryOperation, UnaryOperation };
 import compiler::mir::{ ConversionStep, MirAggregateKind, MirAssembly, MirAssemblyOperand, MirAssemblyValue, MirOperand, MirPlace, MirRvalue };
@@ -249,7 +250,10 @@ implement struct BodyEmitter {
         const held: TypeRef = this.type_of(place);
         const declared: EnumType* = this.arena.lookup(held).as_enum();
         if (declared.lowers_to_its_tag()) { return this.loaded(this.value_at(place), held); }
-        return this.cg.builder.build_load(this.cg.type_mapper.enum_tag_ltype(declared), this.address_of(this.reach(place), held), "tag");
+        const reached: Held = this.reach(place);
+        const tag: LValue = this.cg.builder.build_load(this.cg.type_mapper.enum_tag_ltype(declared), this.address_of(reached, held), "tag");
+        if (reached.is_packed()) { tag.set_alignment(1); }
+        return tag;
     }
 
     // ---- Sizes ----
@@ -316,7 +320,7 @@ implement struct BodyEmitter {
                 } else if (overlaps) {
                     this.put_by_way_of_temporary(place, held, kind, &parts);
                 } else {
-                    this.fill(this.address_of(this.reach(place), held), held, kind, &parts);
+                    this.fill_place(place, held, kind, &parts);
                 }
             }
         }
@@ -327,7 +331,7 @@ implement struct BodyEmitter {
     private put_together(mut &this, place: &MirPlace, held: TypeRef, parts: &[Held]) -> void {
         if (this.form_of(held).takes_no_room()) { return; }
         if (!this.form_of(held).is_direct()) {
-            this.fill(this.address_of(this.reach(place), held), held, MirAggregateKind::Whole, parts);
+            this.fill_place(place, held, MirAggregateKind::Whole, parts);
             return;
         }
         const owner: Type* = this.arena.lookup(held);
@@ -350,12 +354,25 @@ implement struct BodyEmitter {
         this.assign(place, this.read(made, held));
     }
 
+    /// Write the value `parts` make, as `kind` says, in `place`.
+    private fill_place(mut &this, place: &MirPlace, held: TypeRef, kind: MirAggregateKind, parts: &[Held]) -> void {
+        match (this.reach(place)) {
+            Held::Packed(address) => {
+                const made: LValue = this.storage(held, "made");
+                this.fill(made, held, kind, parts);
+                this.store_packed(address, Held::At(made), held);
+            }
+            reached               => { this.fill(this.address_of(reached, held), held, kind, parts); }
+        }
+    }
+
     /// Write the value `parts` make, as `kind` says, at `address`.
     private fill(mut &this, address: LValue, held: TypeRef, kind: MirAggregateKind, parts: &[Held]) -> void {
         match (kind) {
             MirAggregateKind::Variant(_) => { this.cg.builder.build_store(this.tag_of(held, kind), address); }
             _                            => { }
         }
+        const packs: boolean = this.packs_its_parts(held);
         for (mut i: i64 = 0; i < parts.length(); i++) {
             const part: TypeRef = this.part_type(held, kind, i);
             if (this.form_of(part).takes_no_room()) { continue; }
@@ -367,7 +384,7 @@ implement struct BodyEmitter {
                 }
                 MirAggregateKind::Whole           => { this.part_at(address, held, i) }
             };
-            this.store(at, parts[i], part);
+            if (packs) { this.store_packed(at, parts[i], part); } else { this.store(at, parts[i], part); }
         }
     }
 
@@ -399,7 +416,19 @@ implement struct BodyEmitter {
         const element: TypeRef = this.type_of_operand(operand);
         const count: i64 = this.arena.lookup(held).as_array().size;
         if (this.form_of(element).takes_no_room() || count == 0) { return; }
-        const address: LValue = this.address_of(this.reach(place), held);
+        const reached: Held = this.reach(place);
+        if (reached.is_packed()) {
+            const made: LValue = this.storage(held, "made");
+            this.repeat_at(made, held, value, element, count);
+            this.assign(place, Held::At(made));
+            return;
+        }
+        this.repeat_at(this.address_of(reached, held), held, value, element, count);
+    }
+
+    /// Fill the fixed array `held` at `address`, of `count` elements, with
+    /// `value`.
+    private repeat_at(mut &this, address: LValue, held: TypeRef, value: Held, element: TypeRef, count: i64) -> void {
         match (value) {
             Held::Value(whole) if (llvm::LLVMIsNull(whole.raw) != 0) => {
                 this.cg.builder.build_store(LType::const_null(this.mapped(held)), address);
@@ -428,7 +457,8 @@ implement struct BodyEmitter {
     assembly(mut &this, written: &MirAssembly) -> void {
         mut operands: [AssemblyArgument] = [];
         for (mut i: i64 = 0; i < written.operands.length(); i++) { operands.push(this.assembly_argument(&written.operands[i])); }
-        AssemblyEmitter::emit(&this.cg.builder, written.dialect, &written.pieces, &operands, &written.clobbers);
+        const processor: Processor = this.cg.ctx.options.target.processor.expect("assembly for a processor nothing is built for");
+        AssemblyEmitter::emit(&this.cg.builder, processor, written.dialect, &written.pieces, &operands, &written.clobbers);
     }
 
     private assembly_argument(mut &this, written: &MirAssemblyOperand) -> AssemblyArgument {
@@ -437,6 +467,7 @@ implement struct BodyEmitter {
         mut held: TypeRef = TypeRef::invalid();
         mut value: LValue = LValue::null();
         mut address: LValue = LValue::null();
+        mut is_packed: boolean = false;
         match (&written.value) {
             MirAssemblyValue::Read(operand) => {
                 held = this.type_of_operand(&operand);
@@ -446,17 +477,22 @@ implement struct BodyEmitter {
             MirAssemblyValue::Write(place) => {
                 direction = AsmOpDir::Out;
                 held = this.type_of(&place);
-                address = this.address_of(this.reach(&place), held);
+                const reached: Held = this.reach(&place);
+                address = this.address_of(reached, held);
+                is_packed = reached.is_packed();
             }
             MirAssemblyValue::ReadWrite(place) => {
                 direction = AsmOpDir::InOut;
                 held = this.type_of(&place);
-                address = this.address_of(this.reach(&place), held);
-                if (!in_memory) { value = this.loaded(Held::At(address), held); }
+                const reached: Held = this.reach(&place);
+                address = this.address_of(reached, held);
+                is_packed = reached.is_packed();
+                if (!in_memory) { value = this.loaded(reached.beside(address), held); }
             }
         }
         return AssemblyArgument {
             direction: direction, constraint: written.constraint, register: written.register, held: this.mapped(held), value: value, address: address,
+            is_packed: is_packed,
         };
     }
 }

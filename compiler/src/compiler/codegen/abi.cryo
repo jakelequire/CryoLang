@@ -22,14 +22,15 @@
 ///   * extern-C small aggregate returns (<=8 bytes) coerced to a
 ///     register-sized integer.
 ///
-/// Targets: SysV x86-64 (default host) and Win64 (Microsoft x64, the
-/// windows-* triples).  Both plug in behind the same `AbiClassifier`
-/// surface, selected by `kind` at construction.
+/// Targets: SysV x86-64, Win64 (Microsoft x64, the windows-* triples) and
+/// AAPCS64 (ARM64).  Each plugs in behind the same `AbiClassifier` surface,
+/// selected by `kind` at construction.
 
 namespace compiler::codegen::abi;
 
-import compiler::codegen::{ LBuilder, LContext, llvm, LType, LValue, TypeMapper };
-import compiler::options::{ Target };
+import compiler::codegen::{ LBuilder, LContext, llvm, LType, LTypeKind, LValue, TypeMapper };
+import compiler::codegen::ops::{ IRFlowEmitter };
+import compiler::options::{ Processor, System, Target };
 import compiler::types::{ ArrayType, FloatKind, InstantiatedType, StructType, Type, TypeAliasType, TypeArena, TypeKind, TypeRef };
 import std::ffi::libc;
 
@@ -62,6 +63,7 @@ type enum AbiAttr {
     None;
     ByVal;     // attached to a parameter slot whose class is `Indirect`
     SRet;      // attached to the hidden return-pointer parameter
+    OnSixteen; // the argument starts on a boundary of 16 bytes where it is on the stack
 }
 
 /// Active per-process ABI lowering target.  Selects between target-
@@ -72,8 +74,8 @@ type enum AbiAttr {
 /// `kind` drives both the va_list shape/forwarding form AND the aggregate
 /// rules: `classify_param` / `classify_return` dispatch to the Win64
 /// by-value-struct path (`classify_win64_param` / `classify_win64_return`)
-/// when `is_win64()`, and otherwise apply the SysV eightbyte / sret /
-/// byval / DirectPair rules.
+/// and to ARM64's (`classify_aapcs64`), and otherwise apply the SysV
+/// eightbyte / sret / byval / DirectPair rules.
 type enum AbiKind {
     /// System V AMD64 (x86-64).  Linux, macOS, BSDs.  Eightbyte
     /// classification with SSE/INTEGER/`<2 x float>` slots; aggregates
@@ -84,6 +86,29 @@ type enum AbiKind {
     /// DirectPair); va_list is `char*` (8 bytes) and passes by value
     /// (load from the va_list slot before forwarding).
     Win64;
+    /// ARM's own 64-bit convention.  Every system on ARM64 but Windows and
+    /// macOS, which each change it.  Up to four floats of one kind travel in
+    /// float registers, other aggregates of up to 16 bytes in whole general
+    /// registers, and larger ones as the address of a copy the caller makes.
+    /// va_list is a 32-byte struct, and so passes as the address of a copy.
+    Aapcs64;
+}
+
+implement enum AbiKind {
+    /// The convention programs for `target` call by; none where it is not
+    /// known here, and no code can be made.
+    static of(target: &Target) -> Option<AbiKind> {
+        return match (target.processor) {
+            Option::Some(Processor::X86_64)  => { Option::Some(if (target.is_windows()) { AbiKind::Win64 } else { AbiKind::SysVAmd64 }) }
+            Option::Some(Processor::Aarch64) => {
+                match (target.system) {
+                    System::Windows | System::Macos            => { Option::None }
+                    System::Linux | System::None | System::Other => { Option::Some(AbiKind::Aapcs64) }
+                }
+            }
+            Option::None => { Option::None }
+        };
+    }
 }
 
 type struct ParamPlan {
@@ -175,8 +200,8 @@ type struct AbiLeaf {
 
 type struct AbiClassifier {
     /// Active ABI rule set.  Picked at construction from the target
-    /// triple; selects between SysV-amd64 (default, host on this repo)
-    /// and Win64 rules inside the per-method branches.  Both the
+    /// triple; selects between the SysV-amd64, Win64 and ARM64 rules
+    /// inside the per-method branches.  Both the
     /// va_list-related methods and the aggregate classifiers
     /// (`classify_param` / `classify_return`) consult `kind`.
     kind:        AbiKind;
@@ -199,11 +224,12 @@ type struct AbiClassifier {
     /// Drives `![naked]` (no prologue/epilogue).  0 => unset.
     naked_kind:  u32;
 
-    /// A classifier by the convention `target` calls by.  The parent still calls
-    /// `wire()` to fill in `type_mapper`.
+    /// A classifier by the convention `target` calls by, which a build is
+    /// asked for before any code is made (`ObjectOutput::has_target`).  The
+    /// parent still calls `wire()` to fill in `type_mapper`.
     static for_target(target: &Target) -> AbiClassifier {
         return AbiClassifier {
-            kind:          if (target.is_windows()) { AbiKind::Win64 } else { AbiKind::SysVAmd64 },
+            kind:          AbiKind::of(target).expect("code is made for a target whose calling convention is not known"),
             type_mapper:   null,
             sret_kind:     0,
             byval_kind:    0,
@@ -240,8 +266,11 @@ type struct AbiClassifier {
     ///   Win64:      `i8*`       - storage for a single `char*`
     ///                              (Win64 va_list is just a pointer to
     ///                              the next variadic arg).
+    ///   ARM64:      `[4 x i64]` - the next stack argument, the ends of the
+    ///               saved general and float registers, and how far before
+    ///               each end the next argument is (two `i32`).
     ///
-    /// Both alloca sizes are exactly what `@llvm.va_start.p0` expects
+    /// The alloca sizes are exactly what `@llvm.va_start.p0` expects
     /// to initialize, so the backend writes the right number of bytes
     /// for each target.  No over-allocation; the buffer carries the
     /// exact target va_list type.
@@ -249,6 +278,7 @@ type struct AbiClassifier {
         return match (this.kind) {
             AbiKind::SysVAmd64 => { LType::array_of(LType::i8(), 24) }
             AbiKind::Win64     => { LType::pointer_to(LType::i8()) }
+            AbiKind::Aapcs64   => { LType::array_of(LType::i64(), 4) }
         };
     }
 
@@ -266,12 +296,20 @@ type struct AbiClassifier {
     ///               Passing the alloca address itself would give the
     ///               callee a `char**` and crash on the first variadic
     ///               read.
-    forward_va_list(&this, builder: LBuilder*, va_alloca: LValue) -> LValue {
+    ///   ARM64:      `va_list` is a struct of 32 bytes, which goes as the
+    ///               address of a copy in the frame of `caller`.
+    forward_va_list(&this, builder: LBuilder*, flow: mut IRFlowEmitter*, caller: LValue, va_alloca: LValue) -> LValue {
         return match (this.kind) {
             AbiKind::SysVAmd64 => { va_alloca }
             AbiKind::Win64     => {
                 builder.build_load(
                     LType::pointer_to(LType::i8()), va_alloca, "va_fwd")
+            }
+            AbiKind::Aapcs64   => {
+                const list: LType = this.va_list_alloca_type();
+                const copy: LValue = flow.create_entry_alloca(caller, "va_copy", list);
+                builder.build_store(builder.build_load(list, va_alloca, "va_fwd"), copy);
+                copy
             }
         };
     }
@@ -320,7 +358,7 @@ type struct AbiClassifier {
         };
     }
 
-    /// Classify a parameter for the SysV x86-64 ABI:
+    /// Classify a parameter, by these rules for the SysV x86-64 ABI:
     ///   - > 16 byte aggregate -> `Indirect` + `ByVal` (a single `ptr`
     ///     slot, with the struct type in `pointee_ty`).
     ///   - <= 8 byte aggregate -> one register-shaped eightbyte slot
@@ -393,8 +431,10 @@ type struct AbiClassifier {
 
         if (AbiClassifier::is_aggregate(concrete)) {
             const sz: u64 = concrete.size_bytes();
-            if (this.is_win64()) {
-                return this.classify_win64_param(t, sz);
+            match (this.kind) {
+                AbiKind::Win64     => { return this.classify_win64_param(t, sz); }
+                AbiKind::Aapcs64   => { return this.classify_aapcs64(t, concrete, AbiAttr::None); }
+                AbiKind::SysVAmd64 => { }
             }
             if (sz > 16) {
                 // Large aggregate -> byval.
@@ -555,6 +595,87 @@ type struct AbiClassifier {
             attr:       AbiAttr::SRet,
             pointee_ty: pointee,
         };
+    }
+
+    // ARM64 (AAPCS64) aggregate classification
+
+    /// How ARM64 passes and returns the aggregate `held`, which `t` names.
+    /// One that no registers take goes through memory, which `in_memory`
+    /// marks: a result is written where the caller says (in `x8`, which
+    /// `sret` names), and an argument is the address of a copy the caller
+    /// makes.  That address is an ordinary argument: `byval` would put the
+    /// copy itself among the arguments on the stack.
+    private classify_aapcs64(mut &this, t: TypeRef, held: Type*, in_memory: AbiAttr) -> ParamPlan {
+        const whole: LType = this.type_mapper.map_type(t);
+        if (held.size_bytes() == 0) {
+            return ParamPlan { cryo_type: t, cls: ArgClass::Direct, llvm_slots: [whole], attr: AbiAttr::None, pointee_ty: LType::null() };
+        }
+        return match (this.aapcs64_registers(held)) {
+            Option::Some(registers) => {
+                // Floats start on a boundary of 8 unless they are told otherwise;
+                // what goes in general registers has its boundary in its type.
+                const is_apart: boolean = registers.kind() == LTypeKind::Array && held.size_bytes() > 8 && this.alignment_of_members(held) >= 16;
+                const attribute: AbiAttr = if (is_apart) { AbiAttr::OnSixteen } else { AbiAttr::None };
+                ParamPlan { cryo_type: t, cls: ArgClass::Direct, llvm_slots: [registers], attr: attribute, pointee_ty: whole }
+            }
+            Option::None => {
+                ParamPlan { cryo_type: t, cls: ArgClass::Indirect, llvm_slots: [LType::pointer_to(LType::i8())], attr: in_memory, pointee_ty: whole }
+            }
+        };
+    }
+
+    /// The registers that hold the aggregate `held`, as one LLVM type; none
+    /// for one that goes through memory.  They are one array, never two
+    /// slots: an argument is in registers as a whole or on the stack as a
+    /// whole, and LLVM keeps only the parts of an array together.
+    private aapcs64_registers(mut &this, held: Type*) -> Option<LType> {
+        const MOST_FLOATS: u64 = 4;
+        const size: u64 = held.size_bytes();
+        if (size <= MOST_FLOATS * 8) {
+            match (this.float_repeated_in(held)) {
+                Option::Some(kind) => {
+                    const count: u64 = size / kind.byte_size();
+                    if (count <= MOST_FLOATS) { return Option::Some(LType::array_of(if (kind == FloatKind::F32) { LType::f32() } else { LType::f64() }, count as u32)); }
+                }
+                Option::None => { }
+            }
+        }
+        if (size > 16) { return Option::None; }
+        if (size <= 8) { return Option::Some(AbiClassifier::eightbyte_integer_type(size)); }
+        // On a boundary of 16 bytes it starts at a register of even number.
+        const is_wide: boolean = this.alignment_of_members(held) >= 16;
+        return Option::Some(if (is_wide) { LType::int_type(128) } else { LType::array_of(LType::i64(), 2) });
+    }
+
+    /// The kind of float that `held`, of at most 32 bytes, is made of, where
+    /// it holds nothing else and has no byte between them.
+    private float_repeated_in(mut &this, held: Type*) -> Option<FloatKind> {
+        const leaves: [AbiLeaf] = this.collect_abi_leaves(held, 0);
+        if (leaves.is_empty()) { return Option::None; }
+        const is_f32: boolean = leaves[0].is_f32;
+        const kind: FloatKind = if (is_f32) { FloatKind::F32 } else { FloatKind::F64 };
+        // One bit for each place a float can stand; the members of a union
+        // share theirs.
+        mut filled: u64 = 0;
+        for (leaf in leaves) {
+            if (!leaf.is_float || leaf.is_f32 != is_f32) { return Option::None; }
+            filled = filled | ((1 as u64) << (leaf.offset / kind.byte_size()));
+        }
+        return if (filled == ((1 as u64) << (held.size_bytes() / kind.byte_size())) - 1) { Option::Some(kind) } else { Option::None };
+    }
+
+    /// The boundary the members of `held` ask for.  What a struct declares
+    /// for itself does not change how it is passed.
+    private alignment_of_members(&this, held: Type*) -> u64 {
+        if (held.kind != TypeKind::Struct) { return held.alignment(); }
+        const owner: StructType* = held.as_struct();
+        mut most: u64 = 1;
+        if (owner.repr_packed) { return most; }
+        for (field in owner.fields.iterate_references()) {
+            const asked: u64 = this.type_mapper.arena.lookup(field.field_type).alignment();
+            if (asked > most) { most = asked; }
+        }
+        return most;
     }
 
     /// Classify a single eightbyte bucket of an aggregate type into its
@@ -810,8 +931,10 @@ type struct AbiClassifier {
 
         if (AbiClassifier::is_aggregate(concrete)) {
             const sz: u64 = concrete.size_bytes();
-            if (this.is_win64()) {
-                return this.classify_win64_return(t, sz);
+            match (this.kind) {
+                AbiKind::Win64     => { return this.classify_win64_return(t, sz); }
+                AbiKind::Aapcs64   => { return this.classify_aapcs64(t, concrete, AbiAttr::SRet); }
+                AbiKind::SysVAmd64 => { }
             }
             if (sz > 16) {
                 // Large aggregate -> sret.
@@ -943,17 +1066,19 @@ type struct AbiClassifier {
         llvm::LLVMAddCallSiteAttribute(call_val.raw, 1, attr);
     }
 
-    /// Apply a `byval(%T)` attribute to LLVM parameter slot `llvm_idx`
-    /// (0-based among LLVM params) of a function declaration.  The
-    /// attribute carries the pointee type, which both pins the copy
-    /// size and tells the backend the alignment requirement.
-    apply_byval_attribute(mut &this, fn_val: LValue, llvm_idx: u32, pointee_ty: LType) -> void {
-        if (!fn_val.is_valid() || !pointee_ty.is_valid()) { return; }
+    /// The attribute the slot of a parameter passed as `plan` has, on the
+    /// function and on each call of it; null for none.  LLVM keeps the two
+    /// apart, and both must be there.  A `byval(%T)` carries the type, which
+    /// says how much is copied and on what boundary.
+    private slot_attribute(mut &this, plan: &ParamPlan) -> mut void* {
         const ctx: LContext = LContext::current();
-        const kind: u32 = this.byval_attr_kind();
-        const attr: mut void* = llvm::LLVMCreateTypeAttribute(ctx.raw, kind, pointee_ty.raw);
-        // Attribute index is 1-based, so LLVM param 0 -> attribute index 1.
-        llvm::LLVMAddAttributeAtIndex(fn_val.raw, llvm_idx + 1, attr);
+        return match (plan.attr) {
+            AbiAttr::ByVal if (plan.cls == ArgClass::Indirect && plan.pointee_ty.is_valid()) => {
+                llvm::LLVMCreateTypeAttribute(ctx.raw, this.byval_attr_kind(), plan.pointee_ty.raw)
+            }
+            AbiAttr::OnSixteen => { llvm::LLVMCreateEnumAttribute(ctx.raw, llvm::LLVMGetEnumAttributeKindForName("alignstack", 10), 16) }
+            _                  => { null }
+        };
     }
 
     /// Apply a `byval(%T)` attribute to a call instruction's parameter
@@ -1090,21 +1215,18 @@ type struct AbiClassifier {
             this.apply_sret_call_attribute(call_val, plan.return_plan.pointee_ty);
         }
         for (mut i: i64 = 0; i < plan.param_plans.length(); i++) {
-            const pp: &ParamPlan = &plan.param_plans[i];
-            if (pp.cls == ArgClass::Indirect
-                    && pp.attr == AbiAttr::ByVal
-                    && pp.pointee_ty.is_valid()) {
-                const slot_i: u32 = AbiClassifier::llvm_slot_index_of_param(
-                    plan.param_plans, plan.sret_slot, i);
-                this.apply_byval_call_attribute(call_val, slot_i, pp.pointee_ty);
-            }
+            const attribute: mut void* = this.slot_attribute(&plan.param_plans[i]);
+            if (attribute == null) { continue; }
+            // LLVM counts from 1, and its 0 is the result.
+            const slot: u32 = AbiClassifier::llvm_slot_index_of_param(plan.param_plans, plan.sret_slot, i);
+            llvm::LLVMAddCallSiteAttribute(call_val.raw, slot + 1, attribute);
         }
     }
 
 
-    /// Attach a defined function's ABI attributes: `sret(%T)` on its hidden
-    /// first slot when `sret_pointee` is valid, and `byval(%T)` on each slot
-    /// whose parameter is passed indirectly.  The body's prologue, its
+    /// Attach a function's ABI attributes: `sret(%T)` on its hidden first slot
+    /// when `sret_pointee` is valid, and on each parameter's what its plan
+    /// says.  The body's prologue, its
     /// `return`s and every call site read the convention back from these,
     /// so a function declared without them is called by a convention it
     /// does not follow.
@@ -1116,11 +1238,8 @@ type struct AbiClassifier {
         mut slot: u32 = if (sret_pointee.is_valid()) { 1 } else { 0 } as u32;
         for (mut i: i64 = 0; i < param_plans.length(); i++) {
             const plan: &ParamPlan = &param_plans[i];
-            if (plan.cls == ArgClass::Indirect
-                    && plan.attr == AbiAttr::ByVal
-                    && plan.pointee_ty.is_valid()) {
-                this.apply_byval_attribute(fn_val, slot, plan.pointee_ty);
-            }
+            const attribute: mut void* = this.slot_attribute(plan);
+            if (attribute != null) { llvm::LLVMAddAttributeAtIndex(fn_val.raw, slot + 1, attribute); }
             slot += plan.llvm_slots.length() as u32;
         }
     }
