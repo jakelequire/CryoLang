@@ -683,7 +683,8 @@ type struct Linker {
     /// archive next to them.  The Stdlib target's is `libcryo.a`, which with
     /// its manifest is the archive programs link (`PrebuiltStdlib`); Library
     /// targets use `lib<project_name>.a` per the usual convention.
-    /// `ar rcs` is idempotent; re-runs overwrite the archive cleanly.
+    /// Each build makes the archive whole, so a module that is gone is not in
+    /// it.
     static bundle_archive(ctx: mut CompilationContext*, artifacts: mut PhaseArtifacts*) -> PassResult {
         if (ctx.project_config == null) {
             return PassResult::ok();
@@ -713,10 +714,13 @@ type struct Linker {
     static bundle_object_list(
         ctx: mut CompilationContext*, archive_path: Path, objs: &[string]
     ) -> PassResult {
-        // Invoke `<ar> rcs <archive> @<response-file>`.  `r` replaces stale
-        // members on re-bundle, `c` suppresses the empty-archive warning,
-        // `s` writes the symbol index that `ld` consults to satisfy
-        // references.
+        // Invoke `<ar> rcs <partial> @<response-file>`.  `r` adds the members,
+        // `c` suppresses the empty-archive warning, `s` writes the symbol index
+        // that `ld` consults to satisfy references.
+        //
+        // The archive is made beside the one before it and then takes its
+        // place: `r` on the old one would keep the member of a module that is
+        // gone, and deleting that first would leave none when `ar` fails.
         //
         // Archiver selection mirrors `LinkerConfig::link_driver`'s `CRYO_CC` knob:
         // `CRYO_AR` overrides the default `ar`.  This is what lets a
@@ -755,7 +759,9 @@ type struct Linker {
             return PassResult::failure(1);
         }
 
-        const cmd: String = f"{ar} rcs \"{archive_path.as_str()}\" @\"{rsp_path.as_str()}\"";
+        const partial: PathBuf = PathBuf::from(f"{archive_path.as_str()}.partial".as_str());
+        ToolCommand::remove_tool_file(partial.as_path());
+        const cmd: String = f"{ar} rcs \"{partial.as_str()}\" @\"{rsp_path.as_str()}\"";
 
         Log::debug(LogArea::Link, f"archiving {objs.length()} objects into {archive_path.as_str()} (response file {rsp_path.as_str()})");
         Log::debug(LogArea::Link, f"archive command: {cmd}");
@@ -772,6 +778,13 @@ type struct Linker {
         }
         // Drop the response file now the archiver has read it.
         ToolCommand::remove_tool_file(rsp_path.as_path());
+        match (partial.as_path().rename_to(archive_path)) {
+            Result::Ok(_)      => { }
+            Result::Err(error) => {
+                ctx.emit_error(ErrorCode::E0802_FILE_WRITE_ERROR, f"could not put the library at {archive_path.as_str()}: {error}");
+                return PassResult::failure(1);
+            }
+        }
 
         Log::debug(LogArea::Link, f"archived {archive_path.as_str()} ({objs.length()} objects)");
         return PassResult::ok();
