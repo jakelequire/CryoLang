@@ -753,7 +753,7 @@ type struct Importer {
         const lit: LiteralExpr* = ExpressionNode::literal_of(init);
         if (lit == null || lit.literal_kind != LiteralKind::Integer) { return init; }
         // The declaration owns `type_annotation`; the cast needs its own copy.
-        const target: TypeAnnotation* = TypeAnnotation::clone_ptr(type_annotation);
+        const target: TypeAnnotation* = this.types.copy_of(type_annotation);
         if (target == null) { return init; }
         return ExpressionNode::cast_expr(init, target, SourceSpan::none());
     }
@@ -1049,7 +1049,7 @@ type struct Importer {
         // is what leaves a typedef, parameter or return type naming a type that
         // was never emitted.
         if (!cursor.has_definition_in_tu()) {
-            this.emit_opaque_tag(name_sym, is_union);
+            this.emit_opaque_tag(name_sym, if (is_union) { "union" } else { "struct" });
             return;
         }
 
@@ -1075,7 +1075,8 @@ type struct Importer {
             this.type_names.push(name_sym);
             this.emit_top_level(union_);
             this.field_cursors = [];
-            clang::clang_visitChildren(cursor, Importer::visit_collect_member, this as void*);
+            // The first declaration met may be one without the members.
+            clang::clang_visitChildren(clang::clang_getCursorDefinition(cursor), Importer::visit_collect_member, this as void*);
             this.populate_union_fields(unode);
             return;
         }
@@ -1119,16 +1120,15 @@ type struct Importer {
     }
 
     /// Emit an incomplete tag - one declared but never defined in this
-    /// translation unit - as a zero-field `![repr(C)]` record.  A union binds the
-    /// same way as a struct: with no definition there are no members and no size,
+    /// translation unit - as a zero-field `![repr(C)]` record.  A union or an enum binds
+    /// the same way as a struct: with no definition there are no members and no size,
     /// so no union-ness survives to be represented; what remains is an opaque
     /// name reachable only through a pointer, which is also all C allows.
     /// Registered in the struct tables so a repeated declaration of the same tag
     /// dedups, and reported so the reduced fidelity is visible.
-    emit_opaque_tag(mut &this, name_sym: SymbolStr, is_union: boolean) -> void {
+    emit_opaque_tag(mut &this, name_sym: SymbolStr, kindword: string) -> void {
         if (this.name_seen(name_sym)) { return; }
         this.emit_struct(name_sym);
-        const kindword: string = if (is_union) { "union" } else { "struct" };
         this.report.approx(fmt::format(
             "incomplete tag `%s %s` (declared, never defined in this translation unit) -> zero-field opaque record: usable only through a pointer",
             kindword, this.ctx.intern_table.resolve(name_sym)));
@@ -1305,6 +1305,10 @@ type struct Importer {
         }
     }
 
+    /// Whether the import's accessors become methods: only the file written for a
+    /// vendored library has them, so elsewhere the types they name are read by nothing.
+    writes_accessors(&this) -> boolean { return this.is_vendor; }
+
     /// Add a reinterpret get/set accessor pair for each named member of a record
     /// `record_cursor` (a union, an anonymous-union member, or an anonymous-struct
     /// member), reading/writing `blob_field` reinterpreted as the member's type at
@@ -1313,6 +1317,7 @@ type struct Importer {
     /// faithful scalar reinterpret).  Returns the member count covered.
     add_reinterpret_accessors(mut &this, node: mut StructDecl*, blob_field: SymbolStr,
                               record_cursor: CXCursor) -> i32 {
+        if (!this.writes_accessors()) { return 0; }
         this.acc_members = [];
         clang::clang_visitChildren(record_cursor, Importer::visit_collect_acc_member, this as void*);
         mut n: i32 = 0;
@@ -1350,6 +1355,7 @@ type struct Importer {
     /// bitfields are skipped (left opaque) to avoid a sign-extension miscompile.
     emit_bitfield_accessors(mut &this, node: mut StructDecl*, blob_field: SymbolStr,
                             span: i64, start_byte: i64, run_lo: i64, run_hi: i64) -> i32 {
+        if (!this.writes_accessors()) { return 0; }
         mut backing: string = "";
         if      (span == 1) { backing = "u8"; }
         else if (span == 2) { backing = "u16"; }
@@ -1421,11 +1427,18 @@ type struct Importer {
             return;
         }
         if (this.name_seen(name_sym)) { return; }
+        // `enum E;` may come before the enum's constants, or without any.
+        if (!cursor.has_definition_in_tu()) {
+            this.emit_opaque_tag(name_sym, "enum");
+            return;
+        }
+        const defined: CXCursor = clang::clang_getCursorDefinition(cursor);
 
         const enode: mut EnumDecl* = EnumDecl::new(WrittenName::spelled(name_sym));
         enode.binding_namespace = this.alias;
-        enode.discriminant_annotation =
-            this.types.map(clang::clang_getEnumDeclIntegerType(cursor));
+        mut int_type: CXType = clang::clang_getEnumDeclIntegerType(defined);
+        enode.discriminant_annotation = this.types.map(int_type);
+        this.cur_enum_int = &int_type;
 
         this.cur_enum = enode;
         this.cur_enum_values      = [];
@@ -1433,7 +1446,7 @@ type struct Importer {
         this.cur_enum_dup_names   = [];
         this.cur_enum_dup_values  = [];
         this.cur_enum_dup_firsts  = [];
-        clang::clang_visitChildren(cursor, Importer::visit_enum_const, this as void*);
+        clang::clang_visitChildren(defined, Importer::visit_enum_const, this as void*);
 
         this.seen_names.push(name_sym);
         this.type_names.push(name_sym);
@@ -1467,11 +1480,18 @@ type struct Importer {
         }
     }
 
+    /// The value of the enum constant at `cursor`; the bits of it where the enum's
+    /// integer type is unsigned.
+    static enum_value(cursor: CXCursor, is_unsigned: boolean) -> i64 {
+        return if (is_unsigned) { clang::clang_getEnumConstantDeclUnsignedValue(cursor) as i64 } else { clang::clang_getEnumConstantDeclValue(cursor) };
+    }
+
     /// Nested-walk body: append one enum variant (from an EnumConstantDecl
     /// cursor) to the named enum currently being populated (`cur_enum`).
     add_enum_const_from(mut &this, cursor: CXCursor) -> void {
         const cname: SymbolStr = cursor.intern_spelling(this.ctx);
-        const value: i64 = clang::clang_getEnumConstantDeclValue(cursor);
+        const is_unsigned: boolean = Importer::is_unsigned_int_type(*this.cur_enum_int);
+        const value: i64 = Importer::enum_value(cursor, is_unsigned);
         // A later constant repeating an earlier value is a C enum alias; it
         // can't be a second variant with the same discriminant, so queue it for
         // an alias `const` emitted after the enum (see `emit_enum`).
@@ -1486,10 +1506,11 @@ type struct Importer {
         const vnode: mut EnumVariant* = EnumVariant::new(WrittenName::spelled(cname));
         // The value as written source would give it: its magnitude, negated
         // when it is below zero.
-        const magnitude: u64 = if (value < 0) { value.wrapping_negate() as u64 } else { value as u64 };
+        const is_negative: boolean = value < 0 && !is_unsigned;
+        const magnitude: u64 = if (is_negative) { value.wrapping_negate() as u64 } else { value as u64 };
         mut written: mut ExpressionNode* = ExpressionNode::literal(
             fmt::format("%llu", magnitude).into_raw(), LiteralKind::Integer, SourceSpan::none());
-        if (value < 0) {
+        if (is_negative) {
             written = ExpressionNode::unary_expr(
                 Token::new(TokenType::Minus, "-", 0, 0), written, SourceSpan::none());
         }
@@ -1515,7 +1536,7 @@ type struct Importer {
         // value (e.g. -1) emits as the unsigned two's-complement decimal, and
         // LLVMConstInt truncates it to the const's declared width at codegen,
         // reproducing C's value exactly (-1 in an `int` enum -> 0xFFFFFFFF).
-        const v: i64 = clang::clang_getEnumConstantDeclValue(cursor);
+        const v: i64 = Importer::enum_value(cursor, Importer::is_unsigned_int_type(*this.cur_enum_int));
         const v_str: string = fmt::format("%llu", v as u64).into_raw();
         mut lit: mut ExpressionNode* = ExpressionNode::literal(v_str, LiteralKind::Integer, SourceSpan::none());
         this.emit_alias_const(cname, this.types.map(*this.cur_enum_int), lit);
