@@ -8,7 +8,8 @@ import compiler::ast::{
     AppliedAttribute, BlockStmt, CodeAnnotation, CodePass, CompileTimeForm, DeclarationNode, Directive, DirectiveArgKind, DirectiveNode, ExpressionNode, FormEntries, FunctionDecl, ImplBlock, ImportDecl, ItemInPass, ItemsOfCode, MacroDecl, MethodDecl, NamesToCome, NodeInPass, Stmt, Visibility,
 };
 import compiler::diag::{ Applicability, CheckAround, Diagnostic, DiagnosticSink, DiagnosticSnapshot, ErrorCode, find_best_candidate, ForPass, PastedFrom, SourceSpan, Suggestion, SuggestionPart };
-import compiler::modules::{ ModuleGraph, ModuleInfo, ModulePath, ModuleSpellingMatch, SourceContext };
+import compiler::modules::{ ModuleGraph, ModuleInfo, ModulePath, ModuleSpellingMatch, SourceContext, WithheldName };
+import compiler::options::{ Platform };
 import compiler::names::{ DeclVisibility, DefId, DefKey, DefKind, DefTable, InternTable, LangItem, QualifiedName, SymbolID, SymbolKey, SymbolStr };
 import compiler::resolver::{ AskedAs, AskedName, Declared, DeclaredExtent, LibraryNames, NamedDefinitions, Namespace, OpenNames, PlacedNames, PutCode, Resolutions, Resolver, ScopeID, SourcePlace, Symbol, SymbolKind, ThisMeaning };
 import compiler::utils::{ Keyword, Log, LogArea, LogLevel, OrderedJobs };
@@ -879,6 +880,10 @@ type struct NameContext {
     /// the macro whose code it is written in, null for none: a form waits for that code,
     /// and says nothing of what the code lacks.
     with_left_out(mut &this, refusal: &Diagnostic, name: SymbolStr, module_: ModulePath, span: SourceSpan, code_of: MacroDecl*) -> Option<Diagnostic> {
+        match (this.with_lack(refusal, name, module_, SymbolStr::empty())) {
+            Option::Some(told) => { return Option::Some(told); }
+            Option::None       => { }
+        }
         mut noted: Option<Diagnostic> = Option::None;
         mut is_follow_up: boolean = false;
         const shown: string = this.intern_table.resolve(name);
@@ -915,6 +920,20 @@ type struct NameContext {
         }
         if (is_follow_up) { this.follow_ups += 1; }
         return noted;
+    }
+
+    /// `refusal`, of `name`, which `module_`, or its type `owner` where that is not
+    /// empty, does not have, with the part of the system that it needs; none where it
+    /// is not for the lack of one.
+    private with_lack(&this, refusal: &Diagnostic, name: SymbolStr, module_: ModulePath, owner: SymbolStr) -> Option<Diagnostic> {
+        if (this.module_graph == null || this.module_graph.withheld.is_empty()) { return Option::None; }
+        const position: i64 = this.module_graph.find_module_index(module_);
+        if (position < 0) { return Option::None; }
+        const lacking: &WithheldName = this.module_graph.withheld_from(this.module_graph.get_module(position).file_path, owner, name)?;
+        const platform: &Platform = &this.source.options.target.platform;
+        const why: String = f"`{this.intern_table.resolve(name)}` needs the part `{lacking.part.name()}` of the system `{platform.system}`, which lacks it";
+        const told: Diagnostic = if (lacking.written.has_location()) { refusal.with_note_at(why, lacking.written) } else { refusal.with_note(why) };
+        return Option::Some(platform.how_to_add(lacking.part, &told));
     }
 
     /// Whether the form `form`, which was never decided, names `macro_`, whose code it
@@ -976,9 +995,13 @@ type struct NameContext {
     /// written `shown`, does not have, with where a form left it out.
     with_left_out_member(&this, refusal: &Diagnostic, name: SymbolStr, owner: DefId, shown: String, span: SourceSpan) -> Diagnostic {
         mut noted: Diagnostic = refusal.clone();
-        if (this.left_out.is_empty() || !owner.is_valid()) { return noted; }
+        if (!owner.is_valid()) { return noted; }
         const leaf: SymbolStr = this.defs.leaf_of(owner).spelling();
         const module_: ModulePath = this.declaring_module(owner);
+        match (this.with_lack(refusal, name, module_, leaf)) {
+            Option::Some(told) => { return told; }
+            Option::None       => { }
+        }
         for (mut i: i64 = 0; i < this.left_out.length(); i++) {
             const left: &LeftOut = &this.left_out[i];
             if (left.name == name && left.owner == leaf && left.module_ == module_ && left.is_of(shown.as_str()) && !this.is_left_out_again(i, shown.as_str())) {

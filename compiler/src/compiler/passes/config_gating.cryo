@@ -39,11 +39,12 @@
 namespace compiler::passes::config_gating;
 
 import compiler::ast::{
-    BlockStmt, CompileTimeForm, CompileTimeIf, DeclarationNode, DeclKind, DirectiveArg, DirectiveArgKind, DirectiveNode, Expansion, ExpressionNode, ExprKind, FormEntries,
+    BlockStmt, CodePass, CompileTimeForm, CompileTimeIf, DeclarationNode, DeclKind, DirectiveArg, DirectiveArgKind, DirectiveNode, Expansion, ExpressionNode, ExprKind, FormEntries, ImplBlock, ImportDecl,
     Listed, ListKind, LiteralExpr, LiteralKind, Node, PieceOfCode, ProgramNode, StaticAssertItem, Stmt, StmtKind, Walk,
 };
 import compiler::diag::{ ErrorCode, PassResult, SourceSpan };
-import compiler::modules::{ SourceContext };
+import compiler::modules::{ ModuleGraph, SourceContext, WithheldName };
+import compiler::names::{ SymbolStr };
 import compiler::options::{ BuildOptions, Gate, System };
 import compiler::passes::{ LintScopes };
 import compiler::utils::{ Log, LogArea, LogLevel };
@@ -86,6 +87,34 @@ type struct ConfigGatingPasses {
             }
         }
         return true;
+    }
+
+    /// Keep the name of `member`, a declaration of the file or a member of the type
+    /// `owner`, which its gates leave out, where that is for the lack of a part of
+    /// the system: a refusal of the name says so.
+    private static note_lack(member: DeclarationNode*, owner: SymbolStr, ctx: mut SourceContext*) -> void {
+        const line: ImportDecl* = DeclarationNode::import_of(member);
+        const names: [(SymbolStr, SourceSpan)] = if (line != null) { line.names_brought_in() } else {
+            match (DeclarationNode::named_in(member, CodePass::as_written())) { Option::Some(name) => { [(name, member.name_span)] } Option::None => { [] } }
+        };
+        for (directive in member.attached_directives.iter()) {
+            match (ConfigGatingPasses::gate_of(directive)) {
+                Option::Some(gate) => {
+                    match (gate.lacks(&ctx.options)) {
+                        Option::Some(part) => {
+                            for (named in names) {
+                                ctx.module_graph.withheld.push(WithheldName {
+                                    file_key: ModuleGraph::module_key(ctx.source_file), owner: owner, name: named.0, part: part, written: named.1,
+                                });
+                            }
+                            return;
+                        }
+                        Option::None => { }
+                    }
+                }
+                Option::None => { }
+            }
+        }
     }
 
     /// The gate predicate for a statement: a `![dir] { ... }` block's or an
@@ -131,6 +160,7 @@ type struct ConfigGatingPasses {
     private static is_member_active(member: DeclarationNode*, blocks: mut &GatedBlocks) -> boolean {
         if (CompileTimeForm::in_place_of(Node::Decl(member)) != null || ConfigGatingPasses::directives_active(&member.attached_directives, blocks.options)) { return true; }
         blocks.ctx.note_inactive(member.outer_span());
+        ConfigGatingPasses::note_lack(member, blocks.owner, blocks.ctx);
         return false;
     }
 
@@ -205,7 +235,7 @@ type struct ConfigGatingPasses {
             return PassResult::failure(1);
         }
 
-        mut blocks: GatedBlocks = GatedBlocks { options: options, ctx: ctx };
+        mut blocks: GatedBlocks = GatedBlocks { options: options, ctx: ctx, owner: SymbolStr::empty() };
         const written: i64 = root.statements.length();
         root.statements = ConfigGatingPasses::active_items(&root.statements, &blocks);
         ConfigGatingPasses::gate_assertions(&root.static_asserts, &blocks);
@@ -260,10 +290,14 @@ type struct ConfigGatingPasses {
                 // `function` - where `span` alone starts at `function` and
                 // would leave both rendering as live code.
                 ctx.note_inactive(decl.outer_span());
+                ConfigGatingPasses::note_lack(decl, SymbolStr::empty(), ctx);
                 continue;
             }
 
             // The members of an item, by the predicate declarations are kept by.
+            const implemented: ImplBlock* = DeclarationNode::impl_of(decl);
+            blocks.owner = (if (implemented != null) { implemented.target_type.known(CodePass::as_written()) } else { DeclarationNode::named_in(decl, CodePass::as_written()) })
+                .unwrap_or(SymbolStr::empty());
             match (decl.kind) {
                 DeclKind::Struct(written) => {
                     ConfigGatingPasses::gate_members(&Expansion::writable(written).methods, blocks);
@@ -293,20 +327,20 @@ type struct ConfigGatingPasses {
 
     /// Gate `items`, which some code puts among a file's declarations.
     static gate_items_put(items: FormEntries*, ctx: mut SourceContext*) -> void {
-        mut blocks: GatedBlocks = GatedBlocks { options: &ctx.options, ctx: ctx };
+        mut blocks: GatedBlocks = GatedBlocks { options: &ctx.options, ctx: ctx, owner: SymbolStr::empty() };
         ConfigGatingPasses::gate_entries(items, &blocks);
     }
 
     /// Gate `members`, which some code puts in `list`, among those of an item.
     static gate_members_put(members: FormEntries*, list: ListKind, ctx: mut SourceContext*) -> void {
-        mut blocks: GatedBlocks = GatedBlocks { options: &ctx.options, ctx: ctx };
+        mut blocks: GatedBlocks = GatedBlocks { options: &ctx.options, ctx: ctx, owner: SymbolStr::empty() };
         ConfigGatingPasses::gate_members_in(members, list != ListKind::TraitMembers, &blocks);
         for (member in members.entries.iter()) { blocks.walk_node(member); }
     }
 
     /// Drop from `code`, which no module's tree has, what `run` drops from one.
     static gate(code: PieceOfCode, ctx: mut SourceContext*) -> void {
-        mut blocks: GatedBlocks = GatedBlocks { options: &ctx.options, ctx: ctx };
+        mut blocks: GatedBlocks = GatedBlocks { options: &ctx.options, ctx: ctx, owner: SymbolStr::empty() };
         match (code) {
             PieceOfCode::Block(block)      => { blocks.walk_stmt(block); }
             PieceOfCode::Expression(value) => { blocks.walk_expr(value); }
@@ -320,6 +354,8 @@ type struct ConfigGatingPasses {
 type struct GatedBlocks {
     options: BuildOptions*;
     ctx: mut SourceContext*;
+    /// The type whose members are gated; empty for none.
+    owner: SymbolStr;
 }
 
 implement trait Walk for struct GatedBlocks {

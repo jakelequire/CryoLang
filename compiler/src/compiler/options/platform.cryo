@@ -1,0 +1,173 @@
+/// The system that a target file brings with it: a name, and the folder whose
+/// files say how the library and the runtime do there what Cryo's own systems do
+/// in `stdlib/platform` and `runtime/platform`.
+///
+/// A part of the library's platform layer is there when the folder has its file,
+/// `files.cryo` for `files`.  The runtime's stand in `runtime/` below it.
+
+namespace compiler::options::platform;
+
+import compiler::diag::{ Diagnostic, ErrorCode, SourceSpan };
+import std::collections::str::{ Str };
+import std::collections::string::{ String };
+import std::fs::path::{ Path, PathBuf };
+
+/// A part of what the library asks of a system, `![platform(files)]`.  Each is a
+/// file of `stdlib/platform`, which says what the part has to do.
+type enum PlatformPart with [Eq] {
+    Memory;
+    Base;
+    Clock;
+    Console;
+    Environment;
+    Files;
+    Locks;
+    Threads;
+    Processes;
+    Signals;
+    Readiness;
+    Network;
+    Certificates;
+    Random;
+    Libraries;
+    Math;
+}
+
+implement enum PlatformPart {
+    static every() -> [PlatformPart] {
+        return [PlatformPart::Memory, PlatformPart::Base, PlatformPart::Clock, PlatformPart::Console, PlatformPart::Environment, PlatformPart::Files,
+                PlatformPart::Locks, PlatformPart::Threads, PlatformPart::Processes, PlatformPart::Signals, PlatformPart::Readiness, PlatformPart::Network,
+                PlatformPart::Certificates, PlatformPart::Random, PlatformPart::Libraries, PlatformPart::Math];
+    }
+
+    /// What a gate calls it, and its file without the ending.
+    name(&this) -> string {
+        return match (this) {
+            PlatformPart::Memory       => { "memory" }
+            PlatformPart::Base         => { "base" }
+            PlatformPart::Clock        => { "clock" }
+            PlatformPart::Console      => { "console" }
+            PlatformPart::Environment  => { "environment" }
+            PlatformPart::Files        => { "files" }
+            PlatformPart::Locks        => { "locks" }
+            PlatformPart::Threads      => { "threads" }
+            PlatformPart::Processes    => { "processes" }
+            PlatformPart::Signals      => { "signals" }
+            PlatformPart::Readiness    => { "readiness" }
+            PlatformPart::Network      => { "network" }
+            PlatformPart::Certificates => { "certificates" }
+            PlatformPart::Random       => { "random" }
+            PlatformPart::Libraries    => { "libraries" }
+            PlatformPart::Math         => { "math" }
+        };
+    }
+
+    static named(written: Str) -> Option<PlatformPart> {
+        for (part in PlatformPart::every()) { if (written == part.name()) { return Option::Some(part); } }
+        return Option::None;
+    }
+
+    /// The names there are, for a report.
+    static names() -> String {
+        const parts: [PlatformPart] = PlatformPart::every();
+        mut text: String = String::new();
+        for (mut i: i64 = 0; i < parts.length(); i++) {
+            if (i > 0) { text.append(if (i == parts.length() - 1) { " or " } else { ", " }); }
+            text.append(f"`{parts[i].name()}`");
+        }
+        return text;
+    }
+
+    /// Whether every system has to have it: the library's heap and its errors ask
+    /// for it, whatever a program uses.
+    is_needed(&this) -> boolean {
+        return match (this) {
+            PlatformPart::Memory | PlatformPart::Base => { true }
+            _                                         => { false }
+        };
+    }
+
+    /// The parts it is of no use without: what the library does with it, it
+    /// does with these too.  A gate names one part, and has these with it.
+    needs(&this) -> [PlatformPart] {
+        return match (this) {
+            PlatformPart::Threads      => { [PlatformPart::Locks] }
+            PlatformPart::Readiness    => { [PlatformPart::Threads, PlatformPart::Clock] }
+            PlatformPart::Signals      => { [PlatformPart::Threads, PlatformPart::Clock] }
+            PlatformPart::Network      => { [PlatformPart::Readiness] }
+            PlatformPart::Certificates => { [PlatformPart::Network] }
+            PlatformPart::Processes    => { [PlatformPart::Files, PlatformPart::Clock] }
+            _                          => { [] }
+        };
+    }
+}
+
+/// The system of a target file.
+type struct Platform {
+    /// What the system is called, `target::OS_NAME`.
+    system: string;
+    /// Its folder, absolute.
+    folder: string;
+    /// The names of the parts it has, each with a space after it.
+    parts:  string;
+
+    /// The directory below the folder that holds the runtime's parts.
+    const RUNTIME: string = "runtime";
+    /// The runtime's parts, every one of which a system needs.
+    static runtime_parts() -> [string] { return ["start", "process", "pages", "arguments"]; }
+
+    /// The system `system`, whose parts are the files in `folder`.
+    static in_folder(system: string, folder: PathBuf) -> Platform {
+        mut parts: String = String::new();
+        for (part in PlatformPart::every()) {
+            if (folder.join(f"{part.name()}.cryo").as_path().is_file()) { parts.append(f"{part.name()} "); }
+        }
+        return Platform { system: system, folder: folder.into_raw(), parts: parts.into_raw() };
+    }
+
+    has(&this, part: PlatformPart) -> boolean {
+        for (name in Str::new(this.parts).split(" ")) { if (name == part.name()) { return true; } }
+        return false;
+    }
+
+    /// The parts it has, or those it lacks, for a report.
+    listed(&this, had: boolean) -> String {
+        mut text: String = String::new();
+        for (part in PlatformPart::every()) {
+            if (this.has(part) != had) { continue; }
+            if (!text.is_empty()) { text.append(", "); }
+            text.append(part.name());
+        }
+        return if (text.is_empty()) { String::from("none") } else { text };
+    }
+
+    /// The file that gives `part`, whether it is there or not.
+    file_of(&this, part: PlatformPart) -> PathBuf { return Path::from(this.folder).join(f"{part.name()}.cryo"); }
+
+    /// The refusal of `named`, written at `span`, which needs `part`: the system
+    /// lacks it.
+    lacks(&this, part: PlatformPart, named: String, span: SourceSpan) -> Diagnostic {
+        mut diag: Diagnostic = Diagnostic::error(ErrorCode::E0512_SYSTEM_LACKS_PART, f"{named} needs the part `{part.name()}` of the system `{this.system}`, which lacks it");
+        if (span.has_location()) { diag = diag.at_with_label(span, f"`{this.system}` has no `{part.name()}`"); }
+        return this.how_to_add(part, &diag);
+    }
+
+    /// `refusal`, of what needs `part`, which the system lacks, with what would give
+    /// it that.
+    how_to_add(&this, part: PlatformPart, refusal: &Diagnostic) -> Diagnostic {
+        return refusal.help(f"write the part in {this.file_of(part)}, as `stdlib/platform/{part.name()}.cryo` says what it has to do, or leave out what needs it");
+    }
+
+    /// The files no system can do without and this one lacks, by their paths.
+    missing(&this) -> [String] {
+        mut paths: [String] = [];
+        for (part in PlatformPart::every()) {
+            if (part.is_needed() && !this.has(part)) { paths.push(String::from_str(this.file_of(part).as_str())); }
+        }
+        for (part in Platform::runtime_parts()) {
+            const file: PathBuf = Path::from(this.folder).join(Platform::RUNTIME).join(f"{part}.cryo");
+            if (!file.as_path().is_file()) { paths.push(String::from_str(file.as_str())); }
+        }
+        return paths;
+    }
+}

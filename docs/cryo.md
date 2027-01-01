@@ -1424,7 +1424,7 @@ function main() -> i32 {
 }
 ```
 
-**Globals.** Module-level `const` declares an immutable global; module-level `mut` declares mutable global state. Use the latter sparingly. A `const` global is written by nothing: assigning it or a part of it is refused (`E0218`), and so is borrowing it for writing (`E0251`) and calling a `mut &this` method on it (`E0250`). A global with no written type is of its initializer's type, wherever in the program what the initializer reads is declared; one whose initializer says no type alone (`[]`, `Option::None`), or reads the global itself, is refused (`E0307`), whatever reads the global. An initializer that is a constant expression is folded into the program: a number, a `null` or string literal, a function's name (its address), an array literal of those, and a struct literal writing every field with one of those; array and struct literals nest in each other. Any other - a call, another global's value - is computed once, before `main` runs, a module's globals after those of the modules it imports, in the order they are declared. The standard library's are computed before any of the program's, its modules in one order whichever of them a program reaches: the order of the standard library's own build. A folded integer constant's value is its initializer's wrapped to the declared type, the value the program reads at run time: with `const B: u8 = 100;`, `const A: u8 = B + 200;` is 44 wherever it is used - an array size, a `static_assert`, another constant's initializer - never 300. Read as a value, an integer of any width, boolean, `char` or float constant whose initializer folds is compiled as that value itself rather than as a read of its global; the global remains, and `&NAME` is its address. A `![thread_local]` global gets its folded initializer in every thread's copy, so its initializer must fold: one that would be computed would reach the main thread's copy only, and is refused (`E0646`). A freestanding program ([section 26.7](#267-freestanding-programs)) runs nothing before `main`, so there every global's initializer must fold (`E0648`). Both are refused by analysis, so `cryo check`, `cryo interpret` and the editor report them as a build does.
+**Globals.** Module-level `const` declares an immutable global; module-level `mut` declares mutable global state. Use the latter sparingly. A `const` global is written by nothing: assigning it or a part of it is refused (`E0218`), and so is borrowing it for writing (`E0251`) and calling a `mut &this` method on it (`E0250`). A global with no written type is of its initializer's type, wherever in the program what the initializer reads is declared; one whose initializer says no type alone (`[]`, `Option::None`), or reads the global itself, is refused (`E0307`), whatever reads the global. An initializer that is a constant expression is folded into the program: a number, a `null` or string literal, a function's name (its address), an array literal of those, and a struct literal writing every field with one of those; array and struct literals nest in each other. Any other - a call, another global's value - is computed once, before `main` runs, a module's globals after those of the modules it imports, in the order they are declared. The standard library's are computed before any of the program's, its modules in one order whichever of them a program reaches: the order of the standard library's own build. A folded integer constant's value is its initializer's wrapped to the declared type, the value the program reads at run time: with `const B: u8 = 100;`, `const A: u8 = B + 200;` is 44 wherever it is used - an array size, a `static_assert`, another constant's initializer - never 300. Read as a value, an integer of any width, boolean, `char` or float constant whose initializer folds is compiled as that value itself rather than as a read of its global; the global remains, and `&NAME` is its address. A `![thread_local]` global gets its folded initializer in every thread's copy, so its initializer must fold: one that would be computed would reach the main thread's copy only, and is refused (`E0646`). A freestanding program ([section 26.7](#267-freestanding-programs)) runs nothing before `main`, so there every global's initializer must fold (`E0648`); one for a system that a target file brings ([section 23.9](#239-target-files)) computes them as any other does. Both are refused by analysis, so `cryo check`, `cryo interpret` and the editor report them as a build does.
 
 ```cryo
 function twice(value: i32) -> i32 { return value * 2; }
@@ -1710,7 +1710,7 @@ With the last two lines the other way around, `second_count` runs before `made1`
 
 Where the code decides that very declaration it goes first, and the declaration may then change nothing of what the code saw. `#if (!has::<Dog>()) { implement trait Named for struct Dog { ... } }` is refused (`E0654`), at the implementation and with a note where the question was asked, and so is one more function or method of a name that the code already used, a method of a type whose methods were gone through, `Drop` for a type that code had a value of, and a name that code took from an `import ...::*`. The one more is refused whatever it takes: after `#if (area(2) == 4)` no second `area` is declared, not even one for another type, so that the functions of a name are all known before the first of them runs.
 
-**Asking which machine the program is for.** `target::OS` of the standard library is the operating system the program is built for, an `Os`: `Windows`, `Linux`, `Macos`, `None` for a program that runs on the machine itself, or `Other` for one with a name of its own. `is_unix()` holds for `Linux` and `Macos`, as `![unix]` does. `target::OS_NAME` is its name as a text, `"windows"`, `"linux"`, `"macos"` or `"none"`, and `target::ARCH` is the processor, an `Arch`: `X86_64` or `Aarch64`.
+**Asking which machine the program is for.** `target::OS` of the standard library is the operating system the program is built for, an `Os`: `Windows`, `Linux`, `Macos`, `None` for a program that runs on the machine itself, or `Other` for one that a target file brings ([section 23.9](#239-target-files)). `is_unix()` holds for `Linux` and `Macos`, as `![unix]` does. `target::OS_NAME` is its name as a text, `"windows"`, `"linux"`, `"macos"` or `"none"`, or what the target file calls it, and `target::ARCH` is the processor, an `Arch`: `X86_64` or `Aarch64`.
 
 ```cryo
 import std::core::target;
@@ -8136,7 +8136,7 @@ type struct Gauge {
 | `![constructor]` / `![destructor]`                        | function                           | Have the function called before `main` / when the program ends. See [section 16.1.2](#1612-before-and-after-main). |
 | `![allow(W0001)]` / `![warn(W0001)]` / `![deny(W0001)]`   | any decl, file, block              | Say how the warnings named are reported of what is in it: not at all, as warnings, or as errors. Each takes at most one `reason = "..."`, a non-empty string. See [section 16.9](#169-warnings-and-their-levels). |
 | `![implicit]`                                             | function / method                  | Two roles. On a **generic** function or method it lets a call omit the generic type arguments: the compiler recovers them by unifying the declared return type against the call's *expected* type (the type of the `const x: T = ...` it initialises). Every type parameter must appear in the return type. A call with no expected type reports `E0307`; write the arguments explicitly (`f::<T>(...)`) there. Used by `VariadicArguments::next` so `const n: i64 = va.next()` reads cleanly. On a **non-generic** function or static method of one parameter it makes the function a *converter*: a value of the parameter's type is converted to the return type where that type is declared. See [section 16.1.1](#1611-implicit-converters). |
-| `![config(<atom>)]` / `![target(<atom>)]` / `![<atom>]`   | any decl, `static_assert`, block, asm block | Platform / build-flavor gate. `<atom>` is a system, `windows`, `linux`, `macos` or `unix` (the last two), a processor, `x86_64` or `aarch64`, or `not(<atom>)`. The bare-atom form (`![windows]`) is sugar for `![config(windows)]`. The decl, `static_assert`, block or `asm` block is stripped from the AST when the gate doesn't match; an `import`, `export` or `module` line names no module then ([section 13.2](#132-module-aggregators)). A field or a variant takes none (`E0151`).                                                                                                                            |
+| `![config(<atom>)]` / `![target(<atom>)]` / `![<atom>]`   | any decl, `static_assert`, block, asm block | Platform / build-flavor gate. `<atom>` is a system, `windows`, `linux`, `macos` or `unix` (the last two), `custom` for one that a target file brings, a part of the system, `platform(files)` ([section 23.9](#239-target-files)), a processor, `x86_64` or `aarch64`, or `not(<atom>)`. The bare-atom form (`![windows]`) is sugar for `![config(windows)]`. The decl, `static_assert`, block or `asm` block is stripped from the AST when the gate doesn't match; an `import`, `export` or `module` line names no module then ([section 13.2](#132-module-aggregators)). A field or a variant takes none (`E0151`).                                                                                                                            |
 | `![repr(C)]` / `![repr(packed)]` / `![repr(transparent)]` | struct / union / enum              | Memory layout control. See [section 16.3](#163-memory-layout).                                                                                                                                                                                                                                                                                                                                                                  |
 | `![repr(u8)]`, any integer type                           | enum                               | The integer type the enum's numbers are stored in, as `: u8` after its name says it. See [section 16.3.6](#1636-enums). |
 | `![align(N)]`                                             | struct / union / enum / variable   | Minimum alignment in bytes; N must be a power of two. See [section 16.3](#163-memory-layout).                                                                                                                                                                                                                                                                                                                                   |
@@ -8250,7 +8250,7 @@ Nothing else in the program has to name such a function, and it may be private. 
 - **When the program ends** is when `main` returns and when a panic ends the program. A program that C's `abort` or a signal stops runs none, and `std::sys::exit`, which ends it at once, runs none on Linux, so a program does not count on them there.
 - **A panic** in a constructor ends the program with exit code 101, as one in `main` does, and `main` is not called.
 - **The arguments** of the program are not known yet, so a constructor does not read `env::args()`.
-- A program without the C runtime (`no_runtime`) has nothing that would call them, so both are refused there.
+- A program without the C runtime (`no_runtime`) has nothing that would call them, so both are refused there. On a system that a target file brings constructors run and destructors are refused.
 
 #### 16.1.3 Pure Functions
 
@@ -10907,6 +10907,75 @@ asm {
 No gate of a system holds (`![config(linux)]`, `![config(windows)]`, `![config(unix)]`).
 
 **The link.** With a `[link]` section the linker that comes with Cryo links the program alone: no C compiler is started, and no start file and no C library comes into it. `[link]` of the cryoconfig still names libraries of the project's own. Such a program starts where its target says, so it needs no `main`. On a target that has a system, the project sets `no_runtime = true`, without which it is refused. Without a `[link]` section a program for no system stops at its object files.
+
+**A system of your own.** A target file can name a system that Cryo does not know, an operating system you write for one, and say where the code is that makes the standard library work there. Programs for it then have `println`, `File`, `HashMap`, threads and the rest, as far as the system has what they need.
+
+```ini
+# floe.target
+[target]
+name     = "x86_64-floe"
+based_on = "x86_64-unknown-linux-gnu"    # how its calls and its files are made
+os       = "floe"                        # the system's name, `target::OS_NAME`
+
+[platform]
+source   = "platform"                    # the folder of its parts, from this file's directory
+```
+
+The library asks a system for what it needs in parts: memory, files, the time. Each part is a file of `stdlib/platform`, whose trait says what the system has to do, and your folder has a file of the same name with a type that does it:
+
+```text
+platform/
+    memory.cryo             needed: takes memory from the system and gives it back
+    base.cryo               needed: what the system's error codes mean
+    clock.cryo              the time and sleeping
+    console.cryo            the standard streams
+    environment.cryo        variables and the current directory
+    files.cryo              files and directories
+    locks.cryo              what threads wait on
+    threads.cryo            threads; needs `locks`
+    processes.cryo          other programs and their pipes; needs `files` and `clock`
+    signals.cryo            what asks the program to end; needs `threads` and `clock`
+    readiness.cryo          waiting for many things at once, for `async` code; needs `threads` and `clock`
+    network.cryo            sockets; needs `readiness`
+    certificates.cryo       whom the system trusts; needs `network`
+    random.cryo             bytes that nobody can foresee, which a `HashMap` needs too
+    libraries.cryo          libraries loaded while the program runs
+    math.cryo               sines, powers and the like
+    runtime/
+        start.cryo          needed: where the system starts a program
+        process.cryo        needed: ends the program, and writes what it failed of
+        pages.cryo          needed: memory for the runtime
+        arguments.cryo      needed: what the program was started with
+```
+
+This is the whole of `memory.cryo` for a system with two calls for it. The files of the library's parts are in the namespace `std::platform::system`, and name their type as the import in `stdlib/platform` does, here `Memory`:
+
+```text
+namespace std::platform::system::memory;
+
+import std::platform::memory::{ PlatformMemory };
+import std::platform::system::system_calls::{ SystemCall };
+
+internal type struct Memory { }
+
+implement trait PlatformMemory for struct Memory {
+    static map_memory(size: u64) -> mut u8* { return SystemCall::take_pages(size); }
+    static map_aligned_memory(size: u64, alignment: u64) -> mut u8* { return SystemCall::take_aligned_pages(size, alignment); }
+    static unmap_memory(pointer: mut u8*, size: u64) -> void { SystemCall::give_pages_back(pointer, size); }
+}
+```
+
+- The runtime's four files are in the namespace `CryoRt::platform::system`. What they do is in `runtime/platform/contracts.cryo`, and `runtime/platform/linux` is an example of it.
+- A folder may have more files than these, such as the `system_calls.cryo` that the one above imports. The runtime is built apart from the library, so what both use stands in both folders.
+- Start with the six files that are needed. A program can then use text, arrays and whatever else asks for memory alone, and each part you add gives it more. `cryo target show floe.target` says which parts the system has and which it lacks.
+- A program that uses what the system has no part for is refused, and the error names the part and the file to write: an import is `E0512`, and a name such as `println` is explained the same way.
+- The library leaves that out with the gate `![platform(files)]`, which holds where the system has the part. A package can use it, and `![not(platform(files))]`, to do without one. Windows and Linux have every part.
+- `![custom]` holds for every such system, `target::OS` is `Os::Other` there, and no gate of another system holds.
+- `based_on` says how values are passed in calls and what kind of file a program is. It has to be a target whose programs are ELF files.
+- There is no C library: a program has none of `std::ffi::libc`'s functions. Cryo's linker links it alone, for one place in memory, and it ends at once when it panics (`panic = "abort"`).
+- On a system with `threads` each thread has its own `![thread_local]` globals, which `std::platform::thread_storage` makes room for; `base.cryo` and `threads.cryo` call it. Without that part a program has one thread, and such a global is one like any other.
+- `cryo test` cannot run the programs of another system, and says so.
+- The traits follow what the library needs, so they can change from one release of Cryo to the next. The compiler then names each function that is missing.
 
 `cryo target show` prints all that the target of the project in the working directory says, and `cryo target show <target>` what a name or a file says. What such a program defines itself is in [section 26.7](#267-freestanding-programs).
 

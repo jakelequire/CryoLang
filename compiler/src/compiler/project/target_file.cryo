@@ -12,6 +12,17 @@
 ///     [link]
 ///     script = "linker.ld"
 ///
+/// A target for a system of one's own names it, and the folder that says how the
+/// library and the runtime do there what they need a system for:
+///
+///     [target]
+///     name     = "my-system"
+///     based_on = "x86_64-unknown-linux-gnu"
+///     os       = "my-system"
+///
+///     [platform]
+///     source = "platform"
+///
 /// Whatever it says that is not understood is an error: a misspelt `red_zone`
 /// would be a kernel that fails once a week.
 
@@ -25,7 +36,7 @@ import std::fs::file::{ File };
 import std::fs::path::{ Path, PathBuf };
 
 import compiler::diag::{ find_best_candidate };
-import compiler::options::{ CodeModel, Processor, ProcessorFeatures, Subsystem, System, Target };
+import compiler::options::{ CodeModel, Platform, PlatformPart, Processor, ProcessorFeatures, Subsystem, System, Target };
 import compiler::project::{ InstallTree };
 
 /// One `key = value` line.
@@ -108,16 +119,17 @@ type struct TargetFile {
     /// The keys each section has; none for a section that is not one.
     private static keys_of(section: Str) -> [string] {
         return match (section) {
-            "target" => { ["name", "based_on"] }
-            "code"   => { ["red_zone", "fixed_address", "code_model", "features"] }
-            "link"   => { ["script", "entry", "subsystem"] }
-            _        => { [] }
+            "target"   => { ["name", "based_on", "os"] }
+            "platform" => { ["source"] }
+            "code"     => { ["red_zone", "fixed_address", "code_model", "features"] }
+            "link"     => { ["script", "entry", "subsystem"] }
+            _          => { [] }
         };
     }
 
     /// Put the `key = value` lines of `text` into `entries`.
     private split(mut &this, text: Str) -> void {
-        const SECTIONS: [string] = ["target", "code", "link"];
+        const SECTIONS: [string] = ["target", "platform", "code", "link"];
         mut section: String = String::new();
         for (written in text.lines()) {
             this.line += 1;
@@ -177,16 +189,21 @@ type struct TargetFile {
         });
     }
 
-    /// Take `[target]`, wherever it stands: what the others change depends on it.
+    /// Take `[target]` and `[platform]`, wherever they stand: what the others change
+    /// depends on them.
     private take_base(mut &this) -> void {
         mut name: Option<TargetEntry> = Option::None;
         mut base: Option<TargetEntry> = Option::None;
+        mut system: Option<TargetEntry> = Option::None;
+        mut source: Option<TargetEntry> = Option::None;
         for (mut i: i64 = 0; i < this.entries.length(); i++) {
             const entry: TargetEntry = this.entries[i].clone();
-            if (entry.section != "target") { continue; }
             match (entry.key.as_str()) {
-                "name" => { name = Option::Some(entry); }
-                _      => { base = Option::Some(entry); }
+                "name"     => { name = Option::Some(entry); }
+                "based_on" => { base = Option::Some(entry); }
+                "os"       => { system = Option::Some(entry); }
+                "source"   => { source = Option::Some(entry); }
+                _          => { }
             }
         }
         match (base) {
@@ -215,6 +232,64 @@ type struct TargetFile {
             }
             Option::None => { this.report_missing("name", "name = \"my-kernel\""); }
         }
+        this.take_system(system, source);
+    }
+
+    /// Take the system that `system` names and the folder `source` of its parts.
+    private take_system(mut &this, system: Option<TargetEntry>, source: Option<TargetEntry>) -> void {
+        const named: TargetEntry = match (system) {
+            Option::Some(entry) => { entry }
+            Option::None        => {
+                match (source) {
+                    Option::Some(entry) => {
+                        this.line = entry.line;
+                        this.report("[platform] says how a system works, and the file names none", "name the system with `os = \"my-system\"` under `[target]`");
+                    }
+                    Option::None => { }
+                }
+                return;
+            }
+        };
+        this.line = named.line;
+        match (named.value.as_str()) {
+            "windows" | "linux" | "macos" | "unix" | "none" | "custom" => {
+                this.report(f"`{named.value}` is the name of a system Cryo knows itself", "leave `os` out to build for the system of `based_on`, or give your system another name");
+                return;
+            }
+            written if (!TargetFile::is_name(written)) => {
+                this.report(f"`{written}` cannot name a system", "write it with letters, digits, `-`, `_` and `.`, and begin with a letter");
+                return;
+            }
+            _ => { }
+        }
+        if (!this.target.writes_elf()) {
+            this.report(f"a system of its own cannot be based on {this.target.triple}", "its programs are ELF files: base it on `x86_64-unknown-linux-gnu`, whose calls pass their arguments as most systems do");
+            return;
+        }
+        const written: TargetEntry = match (source) {
+            Option::Some(entry) => { entry }
+            Option::None        => {
+                this.report(f"the file does not say how `{named.value}` works", "name the folder of its parts with `source = \"platform\"` under `[platform]`");
+                return;
+            }
+        };
+        this.line = written.line;
+        const folder: PathBuf = this.folder.join(written.value.as_str());
+        if (!folder.as_path().is_directory()) {
+            this.report(f"there is no folder {folder.as_path()}", "`source` names it from the directory of the target file");
+            return;
+        }
+        const platform: Platform = Platform::in_folder(named.value.clone().into_raw(), PathBuf::from(InstallTree::canonical(String::from_str(folder.as_str())).as_str()));
+        for (path in platform.missing()) { this.report(f"the system `{named.value}` has no {path}", "no program runs without it: `cryo help target` says what each file of the folder has to do"); }
+        for (part in PlatformPart::every()) {
+            if (!platform.has(part)) { continue; }
+            for (needed in part.needs()) {
+                if (platform.has(needed)) { continue; }
+                this.report(f"the system `{named.value}` has the part `{part.name()}`, which needs `{needed.name()}`, and there is no {platform.file_of(needed)}",
+                            f"write that file too, or take {platform.file_of(part)} out of the folder until it is there");
+            }
+        }
+        this.target.take_platform(platform);
     }
 
     /// Report that `[target]` lacks `key`, which a file cannot do without.
@@ -254,10 +329,13 @@ type struct TargetFile {
             }
             "fixed_address" => {
                 match (entry.value.as_str()) {
-                    "true"  if (!entry.quoted && this.target.system != System::None && !this.target.has_musl()) => {
+                    "true"  if (!entry.quoted && !this.target.code.fixed_address && !this.target.has_musl()) => {
                         this.report(f"a program for {this.target.triple} always runs wherever it is loaded", "leave `fixed_address` out, or base the target on `x86_64-unknown-linux-musl`");
                     }
                     "true"  if (!entry.quoted) => { this.target.code.fixed_address = true; }
+                    "false" if (!entry.quoted && this.target.system == System::Custom) => {
+                        this.report(f"a program for `{this.target.platform.system}` runs only where it was linked for: the runtime of a system of its own does not put addresses right", "leave `fixed_address` out");
+                    }
                     "false" if (!entry.quoted && this.target.system == System::None) => {
                         this.report("a program with no system runs only where it was linked for: nothing is there to put its addresses right", "leave `fixed_address` out");
                     }

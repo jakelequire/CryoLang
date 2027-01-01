@@ -1,0 +1,115 @@
+///! Room for what each thread has its own of, a program's `![thread_local]`
+///! globals, on a system that a target file brings. Another system's loader and
+///! C library do this.
+///!
+///! Such a system makes room with `take` before `main` runs, in its `Base`, and
+///! again for each thread it starts, and puts what that gives where the
+///! processor looks for it: the base of `fs` on x86-64, `tpidr_el0` on ARM64.
+///!
+///! ```cryo
+///! static start_program() -> void {
+///!     match (ThreadStorage::take()) {
+///!         Option::Some(storage) => { set_thread_pointer(storage.thread_pointer()); }
+///!         Option::None          => { panic("there is no memory for the program's first thread", intrinsics::location()); }
+///!     }
+///! }
+///! ```
+
+![custom] ![platform(threads)] namespace std::platform::thread_storage;
+
+import std::core::mem;
+import std::core::option::{ Option };
+import std::platform::memory::{ Memory };
+
+/// The start of the program's own file in memory, whose program headers say
+/// where the globals' first values are. The linker defines it.
+private extern "C" {
+    const __ehdr_start: u8;
+}
+
+// Where an ELF file of 64 bits says what, in bytes.
+private const PROGRAM_HEADERS_AT:    u64 = 32;
+private const PROGRAM_HEADER_SIZE:   u64 = 54;
+private const PROGRAM_HEADER_COUNT:  u64 = 56;
+private const SEGMENT_ADDRESS:       u64 = 16;
+private const SEGMENT_FILE_SIZE:     u64 = 32;
+private const SEGMENT_MEMORY_SIZE:   u64 = 40;
+private const SEGMENT_ALIGNMENT:     u64 = 48;
+/// The kind of the segment that holds the globals' first values.
+private const PT_TLS: u32 = 7;
+
+/// The bytes the processor's convention puts at the thread pointer itself.
+private const HEAD: u64 = 16;
+
+/// The first values of the program's thread-local globals.
+private type struct FirstValues {
+    from:      u8*;
+    length:    u64;
+    size:      u64;
+    alignment: u64;
+
+    static of_program() -> FirstValues {
+        const file: u64 = &__ehdr_start as u64;
+        mut header: u64 = file + *((file + PROGRAM_HEADERS_AT) as u64*);
+        for (mut left: u16 = *((file + PROGRAM_HEADER_COUNT) as u16*); left > 0; left--) {
+            if (*(header as u32*) == PT_TLS) {
+                return FirstValues {
+                    from:      *((header + SEGMENT_ADDRESS) as u64*) as u8*,
+                    length:    *((header + SEGMENT_FILE_SIZE) as u64*),
+                    size:      *((header + SEGMENT_MEMORY_SIZE) as u64*),
+                    alignment: *((header + SEGMENT_ALIGNMENT) as u64*),
+                };
+            }
+            header += *((file + PROGRAM_HEADER_SIZE) as u16*) as u64;
+        }
+        return FirstValues { from: null, length: 0, size: 0, alignment: 1 };
+    }
+}
+
+/// The room one thread has for its own globals.
+internal type struct ThreadStorage {
+    private block:   mut u8*;
+    private size:    u64;
+    private pointer: u64;
+
+    /// The first multiple of `alignment`, a power of two, from `value` on.
+    private static align(value: u64, alignment: u64) -> u64 { return (value + alignment - 1) & ~(alignment - 1); }
+
+    // On x86-64 the globals end at the thread pointer. On ARM64 they follow
+    // the head that it points to, as far on as their alignment asks.
+
+    ![x86_64]
+    private static pointer_in(block: u64, size: u64, alignment: u64) -> u64 { return ThreadStorage::align(block + size, alignment); }
+    ![x86_64]
+    private static globals_at(pointer: u64, size: u64, alignment: u64) -> u64 { return pointer - ThreadStorage::align(size, alignment); }
+
+    ![aarch64]
+    private static pointer_in(block: u64, _size: u64, alignment: u64) -> u64 { return ThreadStorage::align(block, alignment); }
+    ![aarch64]
+    private static globals_at(pointer: u64, _size: u64, alignment: u64) -> u64 { return pointer + ThreadStorage::align(HEAD, alignment); }
+
+internal:
+    /// Room for one more thread, each global with its first value; `None`
+    /// where there is no memory. It is whoever took it that gives it back,
+    /// once the thread has ended.
+    static take() -> Option<ThreadStorage> {
+        const first: FirstValues = FirstValues::of_program();
+        const alignment: u64 = if (first.alignment > HEAD) { first.alignment } else { HEAD };
+        const size: u64 = HEAD + alignment * 2 + first.size;
+        const block: mut u8* = Memory::map_memory(size);
+        if (block == null) { return Option::None; }
+        const pointer: u64 = ThreadStorage::pointer_in(block as u64, first.size, alignment);
+        // Every thread pointer points at itself.
+        *(pointer as mut u64*) = pointer;
+        // The linker has placed them by their own alignment, not by the pointer's.
+        mem::copy::<u8>(ThreadStorage::globals_at(pointer, first.size, first.alignment) as mut u8*, first.from, first.length);
+        return Option::Some(ThreadStorage { block: block, size: size, pointer: pointer });
+    }
+
+    /// What the processor's thread pointer has to be for the thread that uses
+    /// this.
+    thread_pointer(&this) -> u64 { return this.pointer; }
+
+    /// Give the room back. No thread uses it any more.
+    give_back(this) -> void { Memory::unmap_memory(this.block, this.size); }
+}

@@ -7,6 +7,8 @@ namespace compiler::options::target;
 import std::collections::str::{ Str };
 import std::collections::string::{ String };
 
+import compiler::options::{ Platform, PlatformPart };
+
 /// A processor that `![arch(...)]` can name.
 type enum Processor with [Eq] {
     X86_64;
@@ -46,17 +48,22 @@ type enum System with [Eq] {
     Macos;
     /// None: the program is what runs first, as a kernel does.
     None;
+    /// One that a target file brings with it (`Target.platform`).
+    Custom;
     /// One that nothing here is built for.
     Other;
 }
 
 implement enum System {
-    name(&this) -> string {
+    /// What a report calls it.  One that a target file brings has a name of its
+    /// own (`Target.system_called`).
+    private name(&this) -> string {
         return match (this) {
             System::Windows => { "Windows" }
             System::Linux   => { "Linux" }
             System::Macos   => { "macOS" }
             System::None    => { "none" }
+            System::Custom  => { "custom" }
             System::Other   => { "unknown" }
         };
     }
@@ -187,12 +194,14 @@ type enum TargetGate with [Eq] {
     Macos;
     /// Linux or macOS.
     Unix;
+    /// A system that a target file brings.
+    Custom;
     X86_64;
     Aarch64;
 }
 
 implement enum TargetGate {
-    static every() -> [TargetGate] { return [TargetGate::Windows, TargetGate::Linux, TargetGate::Macos, TargetGate::Unix, TargetGate::X86_64, TargetGate::Aarch64]; }
+    static every() -> [TargetGate] { return [TargetGate::Windows, TargetGate::Linux, TargetGate::Macos, TargetGate::Unix, TargetGate::Custom, TargetGate::X86_64, TargetGate::Aarch64]; }
 
     name(&this) -> string {
         return match (this) {
@@ -200,6 +209,7 @@ implement enum TargetGate {
             TargetGate::Linux   => { "linux" }
             TargetGate::Macos   => { "macos" }
             TargetGate::Unix    => { "unix" }
+            TargetGate::Custom  => { "custom" }
             TargetGate::X86_64  => { Processor::X86_64.name() }
             TargetGate::Aarch64 => { Processor::Aarch64.name() }
         };
@@ -238,6 +248,9 @@ type struct Target {
     processor:   Option<Processor>;
     system:      System;
     environment: Environment;
+    /// The system of a target file that brings its own; its texts are "" in every
+    /// other target.
+    platform:    Platform;
     code:        TargetCode;
     link:        TargetLink;
 
@@ -258,6 +271,7 @@ type struct Target {
             processor:   processor,
             system:      system,
             environment: environment,
+            platform:    Platform { system: "", folder: "", parts: "" },
             code:        Target::code_for(processor, system),
             link:        TargetLink { script: "", entry: "", subsystem: Option::None },
         };
@@ -320,6 +334,43 @@ type struct Target {
         };
     }
 
+    /// Make the target one for the system that `platform` brings.  Its programs run
+    /// only where they are linked for: nothing of Cryo's puts their addresses right.
+    take_platform(mut &this, platform: Platform) -> void {
+        this.system = System::Custom;
+        this.platform = platform;
+        this.code.fixed_address = true;
+    }
+
+    /// Whether the library finds `part` of its platform layer on this target.
+    /// Cryo's own systems have every one, and where there is no system there is none.
+    has_part(&this, part: PlatformPart) -> boolean {
+        return match (this.system) {
+            System::Custom => { this.platform.has(part) }
+            System::None   => { false }
+            _              => { true }
+        };
+    }
+
+    /// Whether a program can have more than one thread, so that a
+    /// `![thread_local]` has to lie where each has its own.  On a system of a
+    /// target file without the part it is an ordinary global.
+    has_threads(&this) -> boolean { return this.system != System::Custom || this.has_part(PlatformPart::Threads); }
+
+    /// What a program calls the system, `target::OS_NAME`.
+    os_name(&this) -> string {
+        return match (this.system) {
+            System::Windows              => { "windows" }
+            System::Linux                => { "linux" }
+            System::Macos                => { "macos" }
+            System::None | System::Other => { "none" }
+            System::Custom               => { this.platform.system }
+        };
+    }
+
+    /// What a report calls the system.
+    system_called(&this) -> string { return if (this.system == System::Custom) { this.platform.system } else { this.system.name() }; }
+
     /// How far the target is supported, where it is one of the compiler's own.
     support(&this) -> Support { return if (this.system == System::None) { Support::Builds } else { Support::Tested }; }
 
@@ -333,6 +384,7 @@ type struct Target {
             System::Macos   => { false }
             System::Linux   => { true }
             System::None    => { true }
+            System::Custom  => { true }
             System::Other   => { true }
         };
     }
@@ -346,18 +398,21 @@ type struct Target {
 
     /// Whether Cryo's linker links the target's programs alone, with nothing of a
     /// C toolchain of this machine's.
-    is_linked_by_cryo(&this) -> boolean { return this.links_by_itself() || this.has_musl(); }
+    is_linked_by_cryo(&this) -> boolean { return this.links_by_itself() || this.has_musl() || this.system == System::Custom; }
 
     /// Whether the target says itself how its programs are linked.  A program then
-    /// starts where the target says and needs no `main`, and has no C library.
+    /// starts where the target says and needs no `main`, and has no C library.  One
+    /// for a system of a target file starts as that system's runtime does, and has
+    /// a `main`.
     links_by_itself(&this) -> boolean {
+        if (this.system == System::Custom) { return false; }
         return this.link.script.length() > 0 || this.link.entry.length() > 0 || this.link.subsystem.is_some();
     }
 
     /// Whether each function is given a section of its own, by which the
     /// linker leaves out what nothing reaches.
     separates_functions(&this) -> boolean {
-        return this.is_windows() || this.system == System::None || this.links_by_itself() || this.has_musl();
+        return this.is_windows() || this.system == System::None || this.is_linked_by_cryo();
     }
 
     /// What `--target=` takes to name this target, in whatever directory.
@@ -371,7 +426,7 @@ type struct Target {
             Option::Some(written) => { written.name() }
             Option::None          => { "" }
         };
-        return f"{this.name} {this.triple} red_zone={this.code.red_zone} fixed_address={this.code.fixed_address} code_model={this.code.code_model.name()} features={this.code.features} script={this.link.script} entry={this.link.entry} subsystem={subsystem}";
+        return f"{this.name} {this.triple} red_zone={this.code.red_zone} fixed_address={this.code.fixed_address} code_model={this.code.code_model.name()} features={this.code.features} script={this.link.script} entry={this.link.entry} subsystem={subsystem} system={this.platform.system} platform={this.platform.folder} parts={this.platform.parts}";
     }
 
     /// Whether a declaration behind `gate` is part of a program for this target.
@@ -381,6 +436,7 @@ type struct Target {
             TargetGate::Linux   => { this.system == System::Linux }
             TargetGate::Macos   => { this.system == System::Macos }
             TargetGate::Unix    => { this.system == System::Linux || this.system == System::Macos }
+            TargetGate::Custom  => { this.system == System::Custom }
             TargetGate::X86_64  => { this.processor == Option::Some(Processor::X86_64) }
             TargetGate::Aarch64 => { this.processor == Option::Some(Processor::Aarch64) }
         };

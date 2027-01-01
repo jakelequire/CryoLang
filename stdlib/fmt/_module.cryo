@@ -41,12 +41,12 @@
 namespace std::fmt;
 
 import std::core::intrinsics;
-import std::ffi::libc;
+![config(not(no_runtime))] import std::ffi::libc;
 import std::core::slice::{ Slice };
 import std::collections::str::{ Str };
 import std::collections::string::{ String };
-import std::io::stdio::{ STDOUT_FILE_DESCRIPTOR, STDERR_FILE_DESCRIPTOR };
-import std::platform::console::{ Console };
+![platform(console)] import std::io::stdio::{ STDOUT_FILE_DESCRIPTOR, STDERR_FILE_DESCRIPTOR };
+![platform(console)] import std::platform::console::{ Console };
 
 module {
     fmt::error;
@@ -88,6 +88,7 @@ export std::fmt::to_string::{ ToString };
 /// buffer is released, so every byte the result holds belongs to its
 /// allocator.  A zero byte written by `%c` is kept: the length is the count
 /// `vasprintf` reports, not a scan for the terminator.
+![config(not(no_runtime))]
 public function format(format: string, args...) -> String {
     mut buf: mut u8* = null;
     const n: i32 = libc::vasprintf(&buf, format, args);
@@ -104,7 +105,7 @@ public function format(format: string, args...) -> String {
 /// bytes written, or a negative value on error (libc `printf` convention).
 /// The legacy text path, kept public and supported; for value formatting
 /// write an f-string through `println` (Display-based) below.
-![language("printf")]
+![config(not(no_runtime))] ![language("printf")]
 public function printf(format: string, args...) -> i32 {
     if (Console::needs_own_write(STDOUT_FILE_DESCRIPTOR)) {
         mut buffer: mut u8* = null;
@@ -126,6 +127,7 @@ public function printf(format: string, args...) -> i32 {
 /// Write `bytes` to `descriptor` if it is a Windows console, answering
 /// whether it was one. What the C streams hold is flushed first, so the
 /// console write does not overtake it.
+![config(not(no_runtime))]
 private function write_if_console(descriptor: i32, bytes: &Slice<u8>) -> boolean {
     if (!Console::needs_own_write(descriptor)) {
         return false;
@@ -141,7 +143,7 @@ private function write_if_console(descriptor: i32, bytes: &Slice<u8>) -> boolean
 /// The text `text` writes: its own plain text, or an f-string's pieces
 /// formatted into `rendered`, which the answer then views.  Panics when the
 /// formatting fails, as building any `String` does.
-![pure]
+![platform(console)] ![pure]
 private function text_of(text: Arguments, rendered: mut &String) -> Str {
     match (text.as_text()) {
         Option::Some(plain) => { return plain; }
@@ -162,24 +164,30 @@ private function text_of(text: Arguments, rendered: mut &String) -> Str {
 /// stays interleaved with `printf` rather than landing on a second FILE*.
 /// `%s` stops at a zero byte even with a precision, so each run before an
 /// embedded zero is written by `%.*s` and the zero itself by `%c`.
+![platform(console)]
 public function print(text: Arguments) -> void {
     mut rendered: String = String::new();
-    write_stdout(text_of(text, &rendered));
+    write_stdout(text_of(text, &rendered), false);
 }
 
 /// Like `print`, followed by a newline.
+![platform(console)]
 public function println(text: Arguments) -> void {
     mut rendered: String = String::new();
-    write_stdout(text_of(text, &rendered));
-    if (!write_if_console(STDOUT_FILE_DESCRIPTOR, Str::new("\n").as_bytes())) {
-        libc::putchar(0x0A);
-    }
+    write_stdout(text_of(text, &rendered), true);
 }
 
-private function write_stdout(text: Str) -> void {
-    if (write_if_console(STDOUT_FILE_DESCRIPTOR, text.as_bytes())) {
-        return;
-    }
+/// Write `text` to standard output, and a newline after it where it
+/// `ends_line`.
+![config(not(no_runtime))]
+private function write_stdout(text: Str, ends_line: boolean) -> void {
+    if (!write_if_console(STDOUT_FILE_DESCRIPTOR, text.as_bytes())) { print_runs(text); }
+    if (ends_line && !write_if_console(STDOUT_FILE_DESCRIPTOR, Str::new("\n").as_bytes())) { libc::putchar(0x0A); }
+}
+
+/// Write `text` with `printf`, each zero byte in it by itself.
+![config(not(no_runtime))]
+private function print_runs(text: Str) -> void {
     mut rest: Str = text;
     loop {
         match (rest.find_byte(0)) {
@@ -195,13 +203,39 @@ private function write_stdout(text: Str) -> void {
     }
 }
 
+// A program without a C library has no streams to keep in order with: each
+// text goes to the system as it is.
+
+![config(no_runtime)] ![platform(console)]
+private function write_stdout(text: Str, ends_line: boolean) -> void { write_out(STDOUT_FILE_DESCRIPTOR, text, ends_line); }
+
+![config(no_runtime)] ![platform(console)]
+private function write_stderr(text: Str, ends_line: boolean) -> void { write_out(STDERR_FILE_DESCRIPTOR, text, ends_line); }
+
+/// Write all of `text` to `descriptor`, and a newline after it where it
+/// `ends_line`. What cannot be written is lost, as a C library's streams lose
+/// it: there is nobody to tell.
+![config(no_runtime)] ![platform(console)]
+private function write_out(descriptor: i32, text: Str, ends_line: boolean) -> void {
+    mut rest: Str = text;
+    while (!rest.is_empty()) {
+        match (Console::write(descriptor, rest.as_bytes())) {
+            Result::Ok(taken) if (taken > 0) => { rest = rest.byte_substring(taken, rest.length()); }
+            _                                => { return; }
+        }
+    }
+    if (ends_line) { write_out(descriptor, "\n", false); }
+}
+
 // Lazily-opened stderr stream for the `eprint` family.  libc's `stderr`
 // global FILE* isn't reachable by name from Cryo, so `fdopen(2)` yields an
 // equivalent stream over fd 2.  Cached to avoid leaking a FILE per call; each
 // write is flushed since this fdopen'd stream is fully-buffered (unlike a
 // real tty stderr).
+![config(not(no_runtime))]
 private mut g_fmt_stderr: void*;
 
+![config(not(no_runtime))]
 private function fmt_stderr_stream() -> void* {
     if (g_fmt_stderr == null) {
         g_fmt_stderr = libc::fdopen(2, "w");
@@ -211,7 +245,7 @@ private function fmt_stderr_stream() -> void* {
 
 /// Write a printf-style formatted string to stderr.  Same specifier rules as
 /// `printf` (see above).  Returns the number of bytes `vfprintf` reported.
-![language("eprintf")]
+![config(not(no_runtime))] ![language("eprintf")]
 public function eprintf(format: string, args...) -> i32 {
     if (Console::needs_own_write(STDERR_FILE_DESCRIPTOR)) {
         mut buffer: mut u8* = null;
@@ -232,28 +266,30 @@ public function eprintf(format: string, args...) -> i32 {
 /// Write `text` to stderr, as `print` writes it to stdout: an f-string, a
 /// literal or a `Str`, nothing consumed.  Display-based counterpart to
 /// `eprintf`.
+![platform(console)]
 public function eprint(text: Arguments) -> void {
     mut rendered: String = String::new();
-    const view: Str = text_of(text, &rendered);
-    if (write_if_console(STDERR_FILE_DESCRIPTOR, view.as_bytes())) {
-        return;
-    }
-    const stream: void* = fmt_stderr_stream();
-    libc::fwrite(view.as_pointer(), 1, view.length() as u64, stream);
-    libc::fflush(stream);
+    write_stderr(text_of(text, &rendered), false);
 }
 
 /// Like `eprint`, followed by a newline.
+![platform(console)]
 public function eprintln(text: Arguments) -> void {
     mut rendered: String = String::new();
-    const view: Str = text_of(text, &rendered);
-    if (write_if_console(STDERR_FILE_DESCRIPTOR, view.as_bytes())) {
-        write_if_console(STDERR_FILE_DESCRIPTOR, Str::new("\n").as_bytes());
+    write_stderr(text_of(text, &rendered), true);
+}
+
+/// Write `text` to standard error, and a newline after it where it
+/// `ends_line`.
+![config(not(no_runtime))]
+private function write_stderr(text: Str, ends_line: boolean) -> void {
+    if (write_if_console(STDERR_FILE_DESCRIPTOR, text.as_bytes())) {
+        if (ends_line) { write_if_console(STDERR_FILE_DESCRIPTOR, Str::new("\n").as_bytes()); }
         return;
     }
     const stream: void* = fmt_stderr_stream();
-    libc::fwrite(view.as_pointer(), 1, view.length() as u64, stream);
-    libc::fputc(0x0A, stream);
+    libc::fwrite(text.as_pointer(), 1, text.length() as u64, stream);
+    if (ends_line) { libc::fputc(0x0A, stream); }
     libc::fflush(stream);
 }
 
@@ -264,6 +300,7 @@ public function eprintln(text: Arguments) -> void {
 /// show!(total, total * 2);   // total = 5
 ///                            // total * 2 = 10
 /// ```
+![platform(console)]
 public macro show(values: #expression...) {
     #if (values.length() == 0) { #error("`show!` is given nothing to print", help: "give it what to print, as in `show!(total)`"); }
     #for (value in values) { eprintln(f"{value.text()} = {$value:?}"); }
