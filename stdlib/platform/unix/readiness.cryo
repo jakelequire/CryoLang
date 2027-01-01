@@ -11,9 +11,18 @@ import std::core::slice::{ Slice };
 import std::ffi::libc;
 import std::platform::readiness::{ INTEREST_READ, INTEREST_WRITE, PlatformReadiness, ReadyDescriptor };
 
-/// The size of a `struct epoll_event` on x86_64, where it has no gap: the
-/// events, and 8 bytes that are the caller's.
-private const EVENT_SIZE: i64 = 12;
+/// Where a `struct epoll_event` has the 8 bytes that are the caller's, in
+/// units of 4 bytes: after the events, which are 4. Only on x86_64 is there no
+/// gap between them.
+![x86_64]
+private const CALLERS_WORD: i64 = 1;
+/// Where a `struct epoll_event` has the 8 bytes that are the caller's, in
+/// units of 4 bytes.
+![aarch64]
+private const CALLERS_WORD: i64 = 2;
+
+/// How many times 4 bytes a `struct epoll_event` takes.
+private const EVENT_WORDS: i64 = (libc::SIZEOF_EPOLL_EVENT / 4) as i64;
 
 /// How many events one wait takes.
 private const MOST_EVENTS: i64 = 64;
@@ -28,7 +37,9 @@ internal type struct Readiness {
     /// Tell `epoll` the `operation`, with a `struct epoll_event` that asks for
     /// `events`.
     private control(&this, operation: libc::EpollOp, descriptor: i32, events: u32) -> boolean {
-        mut event: [u32; 3] = [events, descriptor as u32, 0];
+        mut event: [u32; EVENT_WORDS] = [0; EVENT_WORDS];
+        event[0] = events;
+        event[CALLERS_WORD] = descriptor as u32;
         return libc::epoll_ctl(this.events, operation, descriptor, &event[0] as u8*) == 0;
     }
 }
@@ -65,13 +76,12 @@ implement trait PlatformReadiness for struct Readiness {
     }
 
     wait(&this, ready: mut &Slice<ReadyDescriptor>, milliseconds: i32) -> i64 {
-        mut events: [u32; 192] = [0; 192];      // MOST_EVENTS of EVENT_SIZE
+        mut events: [u32; MOST_EVENTS * EVENT_WORDS] = [0; MOST_EVENTS * EVENT_WORDS];
         const count: i32 = libc::epoll_wait(this.events, &events[0] as mut u8*, min(ready.length(), MOST_EVENTS) as i32, milliseconds);
         mut found: i64 = 0;
         for (mut i: i64 = 0; i < count; i++) {
-            const event: u32* = (&events[0] as u8* + i * EVENT_SIZE) as u32*;
-            const told: u32 = event[0];
-            const descriptor: i32 = event[1] as i32;
+            const told: u32 = events[i * EVENT_WORDS];
+            const descriptor: i32 = events[i * EVENT_WORDS + CALLERS_WORD] as i32;
             if (descriptor == this.wakes) {
                 mut wakes: u64 = 0;
                 libc::read(this.wakes, &wakes as mut u8*, 8);
