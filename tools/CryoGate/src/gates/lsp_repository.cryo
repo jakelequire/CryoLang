@@ -1,0 +1,160 @@
+///! `cryogate lsp-repository [<server>] [--saves N] [--record]`: open the
+///! files of this repository in a language server already built -
+///! `tools/CryoLSP/build/cryolsp` by default - and compare how they are
+///! answered with what `tests/lsp-repository.txt` records for this host
+///! (`lsp/run/repository`).
+///!
+///! The files are every one git lists below `compiler`, `stdlib`, `runtime`,
+///! `tools` and `examples`, and some of those below `tests`, which a file's
+///! path alone chooses, so the same ones are opened each time.  Then
+///!
+///!   - a mistake typed into a file of the standard library is to be shown in
+///!     it while a file of the compiler is open;
+///!   - a program saved `--saves` times (200) is to leave the server at most
+///!     a third larger than ten saves do.
+///!
+///! `--record` writes what was found in place of this host's record, which
+///! is right only for a difference that was looked at.  The run takes some
+///! minutes, and its times mean something on an idle host alone, so no other
+///! gate runs it.
+///!
+///! Exit: 0 when nothing differs from the record; 1 otherwise; 2 on a usage
+///! error.
+
+namespace cryogate::gates::lsp_repository;
+
+import std::collections::array::{ Array };
+import std::collections::str::{ Str };
+import std::collections::string::{ String };
+import std::core::option::{ Option };
+import std::core::result::{ Result };
+import std::fmt;
+import std::fs::file::{ File };
+import std::fs::path::{ Path, PathBuf };
+import std::io::error::{ IoError };
+
+import cryogate::baseline::listing::{ Listing };
+import cryogate::core::git::{ Git };
+import cryogate::core::host::{ Host };
+import cryogate::core::log::{ RunLogs };
+import cryogate::core::options::{ Options, Parsed };
+import cryogate::lsp::repository_record::{ RepositoryRecord };
+import cryogate::lsp::run::repository::{ RepositoryRun };
+import cryogate::lsp::run::response::{ EditorResponse };
+
+/// The language server over the repository.
+public type struct LspRepositoryGate {
+    repository: String;
+    server:     String;
+    saves:      i64;
+
+    private const RECORD: string = "tests/lsp-repository.txt";
+    /// One in this many files below `tests` is opened.
+    private const OF_TESTS: u64 = 40;
+    private const FEW_SAVES: i64 = 10;
+
+    /// Run `cryogate lsp-repository` with `arguments` from index `first`.
+    public static run(repository: Path, logs: &RunLogs, arguments: &Array<String>, first: i64) -> i32 {
+        mut options: Options = Options::new(Str::new("cryogate lsp-repository [<server>] [--saves N] [--record]"));
+        options.valued(Str::new("--saves"));
+        options.flag(Str::new("--record"));
+        const parsed: Parsed = match (options.parse(arguments, first)) {
+            Result::Ok(parsed)  => { parsed }
+            Result::Err(reason) => { fmt::eprintln(f"cryogate lsp-repository: {reason.as_str()}"); return 2; }
+        };
+        const saves: i64 = match (parsed.number(Str::new("--saves"), 200, 0)) {
+            Result::Ok(count)   => { count as i64 }
+            Result::Err(reason) => { fmt::eprintln(f"cryogate lsp-repository: {reason.as_str()}"); return 2; }
+        };
+        const positionals: &Array<String> = parsed.positionals();
+        if (positionals.length() > 1 || parsed.separated()) {
+            fmt::eprintln(f"cryogate lsp-repository: usage: {options.usage()}");
+            return 2;
+        }
+        const built: PathBuf = repository.join(Str::new("tools/CryoLSP/build")).as_path().join(Host::executable_name(Str::new("cryolsp")).as_str());
+        const server: String = if (positionals.is_empty()) { String::from_str(built.as_path().as_str()) } else { Host::absolute(positionals.get_reference(0).unwrap().as_str()) };
+        const gate: LspRepositoryGate = LspRepositoryGate { repository: String::from_str(repository.as_str()), server: server, saves: saves };
+        return match (gate.judge(logs, parsed.has(Str::new("--record")))) {
+            Result::Ok(answer)  => { fmt::println(f"lsp-repository: OK -- {answer}"); 0 }
+            Result::Err(reason) => { fmt::println(f"lsp-repository: FAIL -- {reason}"); 1 }
+        };
+    }
+
+    /// Every check; what was found in one line, or what is wrong.
+    private judge(&this, logs: &RunLogs, records: boolean) -> Result<String, String> {
+        const root: Path = Path::from(this.repository.as_str());
+        const files: Array<String> = match (this.files(logs)) {
+            Result::Ok(files)   => { files }
+            Result::Err(reason) => { return Result::Err(reason); }
+        };
+        if (files.is_empty()) { return Result::Err(String::from_str("git lists no file to open")); }
+        const stdlib: String = Host::stdlib_directory(root);
+        const run: RepositoryRun = RepositoryRun::new(root, this.server.as_str(), stdlib.as_str());
+        const now: RepositoryRecord = match (run.through(&files)) {
+            Result::Ok(record)  => { record }
+            Result::Err(reason) => { return Result::Err(reason); }
+        };
+        const found: String = f"{files.length()} files opened, {now.apart.length()} of them not in a program here, a hover answers {now.share()} of 100 names, {now.seconds} s, {now.megabytes} MiB";
+        fmt::println(f"  {found}");
+
+        match (run.shows_library_mistake("compiler/src/compiler/lex/lexer.cryo", "stdlib/collections/array.cryo")) {
+            Result::Ok(true)    => { }
+            Result::Ok(false)   => { return Result::Err(String::from_str("a mistake typed into the standard library is not shown in it while a file of the compiler is open")); }
+            Result::Err(reason) => { return Result::Err(reason); }
+        }
+        match (this.growth(stdlib.as_str())) {
+            Result::Ok(growth)  => { fmt::println(f"  {growth}"); }
+            Result::Err(reason) => { return Result::Err(reason); }
+        }
+
+        const path: PathBuf = root.join(Str::new(LspRepositoryGate::RECORD));
+        const text: String = File::read_text(path.as_path()).unwrap_or(String::new());
+        if (records) {
+            const written: Result<(), IoError> = File::write_text(path.as_path(), now.written_into(text.as_str(), Host::os()).as_str());
+            return if (written.is_ok()) { Result::Ok(f"recorded in {LspRepositoryGate::RECORD}: {found}") } else { Result::Err(f"cannot write {path.as_path().as_str()}") };
+        }
+        const recorded: RepositoryRecord = match (RepositoryRecord::read(text.as_str(), Host::os())) {
+            Option::Some(record) => { record }
+            Option::None         => { return Result::Err(f"{LspRepositoryGate::RECORD} has no record for {Host::os()}; look at a run, then write it with --record"); }
+        };
+        const objections: Array<String> = recorded.objections(&now);
+        for (objection in objections.iterate_references()) { fmt::println(f"  {objection}"); }
+        return if (objections.is_empty()) { Result::Ok(found) } else { Result::Err(f"{objections.length()} difference(s) from {LspRepositoryGate::RECORD}") };
+    }
+
+    /// The files to open, as paths from the repository's root.
+    private files(&this, logs: &RunLogs) -> Result<Array<String>, String> {
+        const git: Git = Git::new(Path::from(this.repository.as_str()), logs);
+        mut listed: Array<String> = match (Listing::of(&git, &[Str::new("compiler"), Str::new("stdlib"), Str::new("runtime"), Str::new("tools"), Str::new("examples"), Str::new("tests")])) {
+            Result::Ok(files)   => { files }
+            Result::Err(reason) => { return Result::Err(reason); }
+        };
+        listed.retain((file: &String) -> boolean { return LspRepositoryGate::is_opened(file.as_str()); });
+        return Result::Ok(listed);
+    }
+
+    /// Whether the file at `path` is one of those opened.
+    public static is_opened(path: Str) -> boolean {
+        if (!path.ends_with(".cryo")) { return false; }
+        if (!path.starts_with("tests/")) { return true; }
+        mut sum: u64 = 0;
+        for (mut at: i64 = 0; at < path.length(); at++) { sum = (sum * 31 + path.byte_at(at).unwrap_or(0) as u64) % 1000003; }
+        return sum % LspRepositoryGate::OF_TESTS == 0;
+    }
+
+    /// How much many saves leave the server larger than a few do.
+    private growth(&this, stdlib: Str) -> Result<String, String> {
+        if (this.saves <= LspRepositoryGate::FEW_SAVES) { return Result::Ok(String::from_str("no run of saves")); }
+        const root: PathBuf = Path::from(this.repository.as_str()).join(Str::new("examples/09-json-config"));
+        const file: PathBuf = root.as_path().join(Str::new("src/main.cryo"));
+        mut held: Array<u64> = Array::<u64>::new();
+        for (saves in [LspRepositoryGate::FEW_SAVES, this.saves]) {
+            match (EditorResponse::measure(Path::from(this.repository.as_str()), this.server.as_str(), stdlib, root.as_path(), file.as_path(), saves)) {
+                Result::Ok(response) => { held.push(response.peak_memory.unwrap_or(0) / 1048576); }
+                Result::Err(reason)  => { return Result::Err(reason); }
+            }
+        }
+        const said: String = f"{held[0]} MiB held after {LspRepositoryGate::FEW_SAVES} saves, {held[1]} MiB after {this.saves}";
+        return if (held[1] * 3 > held[0] * 4) { Result::Err(f"the server grows with each save: {said}") } else { Result::Ok(said) };
+    }
+}

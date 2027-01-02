@@ -235,7 +235,7 @@ EXT_ID        := cryolang.cryo-analyzer
 EXT_VSIX      := $(EXT_DIR)/cryo-analyzer.vsix
 
 .DEFAULT_GOAL := help
-.PHONY: help cryo cryoc cryo-exe selfhost-check test test-list test-census verify roster-check verify-selftest incremental-instance-check incremental-runtime-check file-order-check check-fast layers-check lsp-check tool-check cross-check systems-check vendor-check deps-flow registry-flow api-index api-index-check doc-coverage-check doc-coverage-update doc-snippets-check examples examples-golden valgrind-check verify-freestanding warnings-check runtime-abi-check pin \
+.PHONY: help cryo cryoc cryo-exe selfhost-check test test-list test-census verify roster-check verify-selftest incremental-instance-check incremental-runtime-check file-order-check check-fast layers-check lsp-check lsp-repository-check tool-check cross-check systems-check vendor-check deps-flow registry-flow api-index api-index-check doc-coverage-check doc-coverage-update doc-snippets-check examples examples-golden valgrind-check verify-freestanding warnings-check runtime-abi-check pin \
         pin-impl pin-linux-impl pin-windows-impl _pin-windows-do verify-pin verify-pin-clean incremental-check \
         install uninstall clean lsp install-lsp cryogate cryosmith cryosmith-selftest smith-corpus-pin smith-coverage release release-linux release-linux-aarch64 release-windows release-extension install-check
 
@@ -346,6 +346,14 @@ Tests and gates
                          (into its own directory; installs nothing), and
                          the binary passes its behavioural checks
                          (`cryogate lsp`).
+  make lsp-repository-check
+                         The same server opens about 1450 files of this
+                         repository and answers in them as
+                         tests/lsp-repository.txt records for this host,
+                         in about the time and memory recorded there
+                         (`cryogate lsp-repository`; ARGS=--record writes
+                         what it finds).  Needs 5 GB of memory and an idle
+                         host; no other target runs it.
   make tool-check        tools/CryoTool builds with the compiler under test,
                          links no LLVM, and answers every command line of
                          its recorded transcript as recorded (`cryogate
@@ -1151,6 +1159,13 @@ check-fast: verify-selftest layers-check verify-pin cryosmith-selftest
 # price of the coverage, and CI pays nothing extra: `make cryo` runs first.
 lsp-check: $(STAGE2_FILE) $(CRYOGATE)
 	@$(CRYOGATE_COMMAND) lsp --cryo "$(STAGE2_FILE)" $(ARGS)
+
+# The fixtures of `lsp-check` are small programs; this opens the files of a
+# large one.  Its times depend on what else the host does, so it is run by
+# hand, for a change of the server or of what an analysis costs.
+lsp-repository-check: $(STAGE2_FILE) $(CRYOGATE)
+	@$(CRYOGATE_COMMAND) lsp --cryo "$(STAGE2_FILE)" --no-run
+	@$(CRYOGATE_COMMAND) lsp-repository "$(ROOT)/tools/CryoLSP/build/gate/cryolsp$(EXE_SUFFIX)" $(ARGS)
 
 # The `cryo` tool is the other program built on the compiler's library, so
 # it too is built by the compiler under test and not only by the pin.  The

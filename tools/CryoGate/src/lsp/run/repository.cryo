@@ -1,0 +1,200 @@
+///! The language server over the files of this repository: whether it answers
+///! in each of them, and what that costs.
+///!
+///! One server opens the files one after another, as a person going through
+///! them would: each is opened before the last one is closed, so a project is
+///! analysed once for its files.  Every file ends as one of
+///!
+///!   ready     a program has it, and its names are asked about
+///!   alone     nothing the project builds imports it, so it is read by itself
+///!   excluded  it is in no build on this system, and is dimmed
+///!   failed    its project cannot be analysed
+///!   silent    nothing is said of it in time
+///!
+///! Which files are not `ready` is recorded, with the share of names that a
+///! hover answers, the time and the memory (`RepositoryRecord`).
+
+namespace cryogate::lsp::run::repository;
+
+import std::collections::array::{ Array };
+import std::collections::str::{ Str };
+import std::collections::string::{ String };
+import std::core::option::{ Option };
+import std::core::result::{ Result };
+import std::encoding::value::{ Value };
+import std::fs::file::{ File };
+import std::fs::path::{ Path, PathBuf };
+import std::time::clock::{ Instant };
+
+import cryogate::core::text::{ Scanner, Text };
+import cryogate::lsp::reading::{ Reading };
+import cryogate::lsp::repository_record::{ RepositoryRecord };
+import cryogate::lsp::run::server::{ Server };
+import cryogate::lsp::run::smoke::{ Smoke, Tally };
+import cryogate::lsp::wire::{ Locations, Position };
+
+/// A server taken through files of the repository.
+public type struct RepositoryRun {
+    repository: String;
+    program:    String;
+    stdlib:     String;
+
+    /// How many names of a file are asked about, spread over it.
+    private const NAMES_ASKED: i64 = 8;
+    private const LABEL: string = "the repository";
+    /// How many files nothing may be said of before the run ends: each is waited for
+    /// as long as a first analysis may take.
+    private const SILENT_ALLOWED: i64 = 2;
+
+    public static new(repository: Path, program: Str, stdlib: Str) -> RepositoryRun {
+        return RepositoryRun { repository: String::from_str(repository.as_str()), program: String::from_str(program), stdlib: String::from_str(stdlib) };
+    }
+
+    /// Open each of `files`, paths from the repository's root, and say how each was
+    /// answered.
+    public through(&this, files: &Array<String>) -> Result<RepositoryRecord, String> {
+        mut tally: Tally = Tally::new(false);
+        mut server: Server = match (this.start(&tally)) {
+            Result::Ok(server)  => { server }
+            Result::Err(reason) => { return Result::Err(reason); }
+        };
+        mut record: RepositoryRecord = RepositoryRecord::new();
+        const started: Instant = Instant::now();
+        mut before: Option<String> = Option::None;
+        mut silent: i64 = 0;
+        for (file in files.iterate_references()) {
+            const path: PathBuf = Path::from(this.repository.as_str()).join(file.as_str());
+            const text: String = match (File::read_text(path.as_path())) {
+                Result::Ok(text) => { text }
+                Result::Err(_)   => { continue; }
+            };
+            const uri: String = Locations::uri_for(path.as_path().as_str());
+            Smoke::open_document(&server, uri.as_str(), text.as_str());
+            const state: Str = RepositoryRun::state_of(&server, uri.as_str());
+            if (state == "ready" || state == "alone") {
+                for (position in RepositoryRun::names_in(text.as_str()).iterate_references()) {
+                    const answer: Option<Value> = server.request(Str::new("textDocument/hover"), Smoke::at_position(uri.as_str(), position).as_str(), Smoke::COLD_SECONDS);
+                    record.asked++;
+                    if (RepositoryRun::has_contents(&answer)) { record.answered++; }
+                }
+            }
+            if (state != "ready") { record.note(state, file.as_str()); }
+            RepositoryRun::close(&server, &before);
+            before = Option::Some(uri);
+            if (state == "silent") { silent++; }
+            if (silent > RepositoryRun::SILENT_ALLOWED) { return Result::Err(f"nothing was said of {silent} files in time, of which {file} is the last"); }
+            if (server.ended()) { return Result::Err(f"the server ended at {file}: {Text::joined(&server.errors, Str::new(" ")).as_str()}"); }
+        }
+        record.seconds = started.elapsed().as_milliseconds() as i64 / 1000;
+        Smoke::shutdown(&server, &tally, RepositoryRun::LABEL);
+        record.megabytes = (server.peak_memory_bytes().unwrap_or(0) / 1048576) as i64;
+        server.stop();
+        if (tally.failed > 0) { return Result::Err(tally.lines.get_reference(tally.lines.length() - 1).unwrap().clone()); }
+        return Result::Ok(record);
+    }
+
+    /// With the file `program` open, type a mistake into the library's file `library`, and
+    /// say whether it is shown there.
+    public shows_library_mistake(&this, program: Str, library: Str) -> Result<boolean, String> {
+        mut tally: Tally = Tally::new(false);
+        mut server: Server = match (this.start(&tally)) {
+            Result::Ok(server)  => { server }
+            Result::Err(reason) => { return Result::Err(reason); }
+        };
+        mut uris: Array<String> = Array::<String>::new();
+        mut text: String = String::new();
+        for (file in [program, library]) {
+            const path: PathBuf = Path::from(this.repository.as_str()).join(file);
+            text = File::read_text(path.as_path()).unwrap_or(String::new());
+            uris.push(Locations::uri_for(path.as_path().as_str()));
+            Smoke::open_document(&server, uris[uris.length() - 1].as_str(), text.as_str());
+            const _: Str = RepositoryRun::state_of(&server, uris[uris.length() - 1].as_str());
+        }
+        const mistake: string = "cryogate_mistake";
+        text.append(f"\nfunction spoiled() -> i32 {{ return {mistake}; }}\n".as_str());
+        server.take_waiting();
+        const typed: i64 = server.notifications.length() - 1;
+        Smoke::change(&server, uris[1].as_str(), 2, text.as_str(), true);
+        const said: Option<i64> = Smoke::wait_published_after(&server, uris[1].as_str(), typed, Smoke::COLD_SECONDS * 1000);
+        const is_shown: boolean = match (said) {
+            Option::Some(at) => {
+                Reading::elements(server.notifications.get_reference(at).unwrap(), Str::new("params.diagnostics")).iterate_references().any((one: &Value*) -> boolean {
+                    return Reading::text(*one, Str::new("message")).contains(mistake);
+                })
+            }
+            Option::None     => { false }
+        };
+        server.stop();
+        return Result::Ok(is_shown);
+    }
+
+    private start(&this, tally: mut &Tally) -> Result<Server, String> {
+        const no_arguments: Array<String> = Array::<String>::new();
+        mut server: Server = match (Server::start(Path::from(this.repository.as_str()), this.program.as_str(), &no_arguments, this.repository.as_str(), this.stdlib.as_str(), Option::None)) {
+            Result::Ok(server)  => { server }
+            Result::Err(reason) => { return Result::Err(reason); }
+        };
+        const _: Value = Smoke::initialize_with(&server, this.repository.as_str(), Str::new("null"), tally, RepositoryRun::LABEL);
+        return Result::Ok(server);
+    }
+
+    private static close(server: mut &Server, uri: &Option<String>) -> void {
+        match (uri) {
+            Option::Some(open) => { server.notify(Str::new("textDocument/didClose"), Smoke::document(open.as_str()).as_str()); }
+            Option::None       => { }
+        }
+    }
+
+    /// What the server comes to say of the document `uri`: the last state told of it
+    /// that is not "analysing".
+    private static state_of(server: mut &Server, uri: Str) -> Str {
+        const started: Instant = Instant::now();
+        loop {
+            server.take_waiting();
+            for (mut at: i64 = server.notifications.length() - 1; at >= 0; at--) {
+                const message: Value* = server.notifications.get_reference(at).unwrap();
+                if (Reading::text(message, Str::new("method")) == "textDocument/publishDiagnostics") { continue; }
+                if (!Reading::texts(message, Str::new("params.documents")).iterate_references().any((open: &String) -> boolean { return Locations::same_uri(open.as_str(), uri); })) { continue; }
+                match (Reading::text(message, Str::new("params.state"))) {
+                    "analysing" => { break; }
+                    "ready"     => { return if (Reading::text(message, Str::new("params.program")).starts_with("file:")) { Str::new("alone") } else { Str::new("ready") }; }
+                    "failed"    => { return Str::new("failed"); }
+                    "excluded"  => { return Str::new("excluded"); }
+                    _           => { }
+                }
+            }
+            if (server.ended() || !server.receive_before(&started, Smoke::COLD_SECONDS * 1000)) { return Str::new("silent"); }
+        }
+    }
+
+    private static has_contents(answer: &Option<Value>) -> boolean {
+        return match (answer) {
+            Option::Some(response) => { Reading::present(&response, Str::new("result.contents")) }
+            Option::None           => { false }
+        };
+    }
+
+    /// The places of some names in the code of `text`, spread over it: no comment, no
+    /// attribute and no text in quotes is code here.
+    public static names_in(text: Str) -> Array<Position> {
+        mut all: Array<Position> = Array::<Position>::new();
+        mut line: i64 = 0;
+        for (written in text.split("\n")) {
+            const code: Str = written.trim();
+            if (!code.starts_with("//") && !code.starts_with("![") && !written.contains("\"") && !written.contains("'") && !written.contains("//")) {
+                mut at: i64 = 0;
+                while (at < written.length()) {
+                    const start: i64 = at;
+                    while (at < written.length() && Scanner::is_word_byte(written.byte_at(at).unwrap_or(0))) { at++; }
+                    if (at == start) { at++; continue; }
+                    if (!written.byte_at(start).unwrap_or(0).is_digit()) { all.push(Position { line: line, character: start }); }
+                }
+            }
+            line++;
+        }
+        mut chosen: Array<Position> = Array::<Position>::new();
+        const count: i64 = if (all.length() < RepositoryRun::NAMES_ASKED) { all.length() } else { RepositoryRun::NAMES_ASKED };
+        for (mut index: i64 = 0; index < count; index++) { chosen.push(all[(2 * index + 1) * all.length() / (2 * count)]); }
+        return chosen;
+    }
+}

@@ -1205,3 +1205,26 @@ Adding a check: write the marker, add the check, run
 the server from before the change. Raise `--min-checks`' default in
 `tools/CryoGate/src/gates/lsp.cryo` to the new passing count in the same
 commit.
+
+The fixtures are small. `make lsp-repository-check` (`cryogate
+lsp-repository`) opens the files of this repository instead, about 1450 of
+them, in one server, and compares what it finds with
+`tests/lsp-repository.txt`, which has the facts of each system on lines that
+begin with its name:
+
+- each file that is not answered as part of a program: `excluded` from every
+  build on that system, read `alone` because nothing that is built imports it,
+  `failed` or `silent`. A file that is missing from the record, or that is
+  recorded and is answered now, fails the run;
+- how many of 100 names spread over the files a hover answers, which may fall
+  by 2;
+- the seconds the run took and the most memory the server held, which may grow
+  by half.
+
+It also types a mistake into a file of the standard library while a file of
+the compiler is open, which has to be shown there, and saves one file 200
+times, which has to leave the server no more than a third larger than 10
+saves do. Run it on an idle host after a change to the server or to what an
+analysis costs; no other gate runs it. When a difference is right - a new file
+for another system, say - write the record again with `ARGS=--record`, and say
+in the commit why it changed.
