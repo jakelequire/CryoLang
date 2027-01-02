@@ -59,6 +59,15 @@ LLVMContextRef LLVMContextCreate(void);
 LLVMContextRef LLVMGetGlobalContext(void);
 void           LLVMContextDispose(LLVMContextRef C);
 
+/* `Handler` is `void Handler(LLVMDiagnosticInfoRef, void *DiagnosticContext)`,
+ * a function of the C calling convention; null for LLVM's own, which prints
+ * an error and ends the process. */
+typedef void *LLVMDiagnosticInfoRef;
+void           LLVMContextSetDiagnosticHandler(LLVMContextRef C, void *Handler, void *DiagnosticContext);
+char          *LLVMGetDiagInfoDescription(LLVMDiagnosticInfoRef DI);
+/* 0 an error, 1 a warning, 2 a remark, 3 a note. */
+int            LLVMGetDiagInfoSeverity(LLVMDiagnosticInfoRef DI);
+
 
 /* ===================================================================
  * Module

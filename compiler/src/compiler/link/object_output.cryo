@@ -11,7 +11,7 @@ import std::fs::file::{ File };
 import std::fs::path::{ Path, PathBuf };
 
 import compiler::codegen::{
-    AbiKind, CodegenPasses, ctx_audit_module, dispose_codegen_context, IROutput, LFileType, llvm, LModule, LTargetMachine, ModuleContents, PhaseArtifacts,
+    AbiKind, CodegenPasses, ctx_audit_module, dispose_codegen_context, IROutput, LContext, LFileType, llvm, LModule, LTargetMachine, ModuleContents, PhaseArtifacts,
     ProgramCode, set_codegen_context_new, TestMainCodegen,
 };
 import compiler::typeck::{ CompilationContext };
@@ -304,6 +304,8 @@ type struct ModuleOutput {
     /// Where its object goes; none where it has none.
     target:       Option<EmitTarget>;
     failure:      Option<OutputFailure>;
+    /// What LLVM found wrong in the code, which is then not written.
+    refused:      String;
     /// None where no object is kept for the next build.
     key:          Option<ObjectKey>;
     startup:      Option<u32>;
@@ -322,7 +324,7 @@ type struct ModuleOutput {
     static of(ctx: CompilationContext*, module_index: i64) -> ModuleOutput {
         return ModuleOutput {
             module_index: module_index, module_name: ctx.intern_table.shown(ctx.module_graph.modules[module_index].path().decl_name()),
-            target: Option::None, failure: Option::None, key: Option::None, startup: Option::None, archived: Option::None,
+            target: Option::None, failure: Option::None, refused: String::new(), key: Option::None, startup: Option::None, archived: Option::None,
             generate_start_ns: 0, verify_start_ns: 0, optimize_start_ns: 0, emit_start_ns: 0, end_ns: 0, thread: 0,
         };
     }
@@ -349,6 +351,7 @@ type struct ModuleOutput {
         this.thread = OrderedJobs::thread();
         this.generate_start_ns = TimeTrace::now();
         set_codegen_context_new();
+        LContext::current().keep_errors(&this.refused);
         const generated: IROutput = CodegenPasses::run_ir_generation(ctx, code, this.module_index);
         this.verify_start_ns = TimeTrace::now();
         if (generated.is_valid()) {
@@ -360,6 +363,7 @@ type struct ModuleOutput {
                 Option::Some(target) => { this.write(ctx.options, &generated, &target, cache); }
                 Option::None         => { }
             }
+            if (this.failure.is_none() && !this.refused.is_empty()) { this.failure = Option::Some(OutputFailure::NotEmitted(this.refused.clone())); }
             mut written: LModule = LModule { raw: generated.llvm_module };
             written.dispose();
         } else if (!ctx.diagnostics.has_errors()) {
@@ -424,6 +428,8 @@ type struct ModuleOutput {
                 const known: ObjectKey = this.key_of(unit, target, cache);
                 this.key = Option::Some(known);
                 if (known.is_reused) { return; }
+                // Reading the code for its key reads its assembly.
+                if (!this.refused.is_empty()) { return; }
             }
             // An emit that writes nothing then leaves nothing, and is
             // refused, instead of leaving an earlier object to link.

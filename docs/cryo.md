@@ -3706,7 +3706,7 @@ An unsafe operation outside `unsafe` is reported as a warning (`W0025`) while ex
 
 ### 6.12 Inline Assembly
 
-`asm { ... }` embeds target assembly directly, lowering to an LLVM inline-assembly call. The block body is **raw assembly** - written without string quoting - and Cryo values are bound into it through `${ ... }` operand holes. Bare `{` and `}` are literal assembly text, so target syntax that uses braces (AVX-512 mask registers such as `{k1}`, for instance) passes straight through. A text or a character keeps its quotes and its escapes, which are the assembler's to read: `.section .rodata, "a"`, `.ascii "one\n"`.
+`asm { ... }` embeds target assembly directly, lowering to an LLVM inline-assembly call. The block body is **raw assembly** - written without string quoting - and Cryo values are bound into it through `${ ... }` operand holes. Bare `{` and `}` are literal assembly text, so target syntax that uses braces (AVX-512 mask registers such as `{k1}`, for instance) passes straight through. A text or a character keeps its quotes and its escapes, which are the assembler's to read: `.section .rodata, "a"`, `.ascii "one\n"`. What the assembler does not take is an error of the build (`E0647`), with the assembler's own words and the line within the block.
 
 A mandatory `![arch(<arch>, <dialect>)]` directive must appear immediately above the block. It names the processor the block is for, `x86_64` or `aarch64` (which *gates* the block - see below), and the assembly dialect (`intel` or `att`); any other name is refused (`E0152`):
 
