@@ -1,0 +1,99 @@
+///! `PlatformReadiness` of macOS: a `kqueue`.
+///!
+///! A queue has reading and writing of a descriptor apart, each told once. What
+///! it is given for each is the descriptor's number, and no address: an event
+///! that comes late names at worst a descriptor nobody waits for.
+
+namespace std::platform::macos::readiness;
+
+import std::core::cmp::{ min };
+import std::core::option::{ Option };
+import std::core::slice::{ Slice };
+import std::ffi::libc;
+import std::ffi::libc::{ kevent_t, timespec };
+import std::platform::macos::calls;
+import std::platform::readiness::{ INTEREST_READ, INTEREST_WRITE, PlatformReadiness, ReadyDescriptor };
+
+/// What names the event that `wake` sets off, of which a queue has one.
+private const WAKE: u64 = 0;
+
+/// How many events one wait takes.
+private const MOST_EVENTS: i64 = 64;
+
+/// What a `kqueue` tells through.
+internal type struct Readiness {
+    queue: i32;
+
+    private static event(ident: u64, filter: i16, flags: u16, fflags: u32) -> kevent_t {
+        return kevent_t { ident: ident, filter: filter, flags: flags, fflags: fflags, data: 0, udata: 0 };
+    }
+
+    /// Make one change, and answer whether that worked. No event is taken.
+    private change(&this, change: kevent_t) -> boolean {
+        mut given: kevent_t = change;
+        return libc::kevent(this.queue, &given, 1, null, 0, null) == 0;
+    }
+
+    /// Have `filter` of `descriptor` told once, or no longer. One that is not
+    /// watched cannot be taken away, which is as good.
+    private ask(&this, descriptor: i32, filter: i16, is_wanted: boolean) -> boolean {
+        if (is_wanted) { return this.change(Readiness::event(descriptor as u64, filter, libc::EV_ADD | libc::EV_ONESHOT, 0)); }
+        this.change(Readiness::event(descriptor as u64, filter, libc::EV_DELETE, 0));
+        return true;
+    }
+}
+
+implement trait PlatformReadiness for struct Readiness {
+    static open() -> Option<Readiness> {
+        const queue: i32 = libc::kqueue();
+        if (queue < 0) { return Option::None; }
+        const made: Readiness = Readiness { queue: queue };
+        if (calls::set_flags(queue, libc::O_CLOEXEC)
+            && made.change(Readiness::event(WAKE, libc::EVFILT_USER, libc::EV_ADD | libc::EV_CLEAR, 0))) {
+            return Option::Some(made);
+        }
+        libc::close(queue);
+        return Option::None;
+    }
+
+    close(mut &this) -> void { libc::close(this.queue); }
+
+    watch(&this, descriptor: i32, interest: u32, is_watched: boolean) -> boolean {
+        const reads: boolean = (interest & INTEREST_READ) != 0;
+        const writes: boolean = (interest & INTEREST_WRITE) != 0;
+        if ((reads || is_watched) && !this.ask(descriptor, libc::EVFILT_READ, reads)) { return false; }
+        if ((writes || is_watched) && !this.ask(descriptor, libc::EVFILT_WRITE, writes)) {
+            this.ask(descriptor, libc::EVFILT_READ, false);
+            return false;
+        }
+        return true;
+    }
+
+    forget(&this, descriptor: i32) -> void {
+        this.ask(descriptor, libc::EVFILT_READ, false);
+        this.ask(descriptor, libc::EVFILT_WRITE, false);
+    }
+
+    wake(&this) -> void { this.change(Readiness::event(WAKE, libc::EVFILT_USER, 0, libc::NOTE_TRIGGER)); }
+
+    wait(&this, ready: mut &Slice<ReadyDescriptor>, milliseconds: i32) -> i64 {
+        mut events: [kevent_t; MOST_EVENTS] = [Readiness::event(0, 0, 0, 0); MOST_EVENTS];
+        mut limit: timespec = timespec { tv_sec: (milliseconds / 1000) as i64, tv_nsec: (milliseconds % 1000) as i64 * 1000000 };
+        mut end: timespec* = null;
+        if (milliseconds >= 0) { end = &limit; }
+        const count: i32 = libc::kevent(this.queue, null, 0, &events[0], min(ready.length(), MOST_EVENTS) as i32, end);
+        mut found: i64 = 0;
+        for (mut i: i64 = 0; i < count; i++) {
+            const told: &kevent_t = &events[i];
+            if (told.filter == libc::EVFILT_USER) { continue; }
+            // A descriptor whose other end is gone is ready for both: whoever
+            // waits calls again and is told the reason.
+            const interest: u32 = if ((told.flags & libc::EV_EOF) != 0) { INTEREST_READ | INTEREST_WRITE }
+                                  else if (told.filter == libc::EVFILT_WRITE) { INTEREST_WRITE }
+                                  else { INTEREST_READ };
+            ready[found] = ReadyDescriptor { descriptor: told.ident as i32, interest: interest };
+            found++;
+        }
+        return found;
+    }
+}

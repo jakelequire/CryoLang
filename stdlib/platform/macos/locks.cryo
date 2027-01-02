@@ -1,0 +1,169 @@
+///! The locks of macOS: those of its C library, each as large as it is there.
+
+namespace std::platform::macos::locks;
+
+import std::core::atomic::{ Atomic, MemoryOrder };
+import std::core::option::{ Option };
+import std::core::result::{ Result };
+import std::ffi::libc;
+import std::ffi::libc::{ timespec };
+import std::platform::locks::{ PlatformBarrier, PlatformCondition, PlatformMutex, PlatformOnce, PlatformReadWriteLock };
+import std::time::duration::{ Duration };
+
+// What a mutex, a condition and a `pthread_once_t` begin with where nobody has
+// used them, as `PTHREAD_MUTEX_INITIALIZER` and its like write it. The rest of
+// each is zeros.
+private const UNUSED_MUTEX:     u64 = 0x32AAABA7;
+private const UNUSED_CONDITION: u64 = 0x3CB0B1BB;
+private const UNUSED_ONCE:      u64 = 0x30B1BCBA;
+
+/// Where a lock lies. One that is all zeros, as the library's globals start, is
+/// given `unused` for its beginning, which the C library asks for. Two threads
+/// may do that at once, and then one of them finds it done.
+private function place_of(beginning: mut Atomic<u64>*, unused: u64) -> mut u8* {
+    if (beginning.load(MemoryOrder::Relaxed) == 0) {
+        const _found: Result<u64, u64> = beginning.compare_exchange(0, unused, MemoryOrder::Relaxed, MemoryOrder::Relaxed);
+    }
+    return beginning as mut u8*;
+}
+
+/// A `pthread_mutex_t`.
+internal type struct SystemMutex {
+    private beginning: Atomic<u64>;
+    private rest:      [u64; libc::SIZEOF_PTHREAD_MUTEX_T / 8 - 1];
+
+    private place(mut &this) -> mut u8* { return place_of(&this.beginning, UNUSED_MUTEX); }
+}
+
+implement trait PlatformMutex for struct SystemMutex {
+    initialize(mut &this) -> boolean { return libc::pthread_mutex_init(&this.beginning as mut u8*, null) == 0; }
+
+    lock(mut &this) -> boolean { return libc::pthread_mutex_lock(this.place()) == 0; }
+
+    try_lock(mut &this) -> boolean { return libc::pthread_mutex_trylock(this.place()) == 0; }
+
+    unlock(mut &this) -> void { libc::pthread_mutex_unlock(this.place()); }
+
+    destroy(mut &this) -> void { libc::pthread_mutex_destroy(this.place()); }
+}
+
+/// The longest wait that is asked for: a hundred years. The system counts in
+/// nanoseconds, and a wait that is too long for that would end at once.
+private const LONGEST_WAIT_SECONDS: i64 = 3155760000;
+
+/// A `pthread_cond_t`.
+internal type struct SystemCondition {
+    private beginning: Atomic<u64>;
+    private rest:      [u64; libc::SIZEOF_PTHREAD_COND_T / 8 - 1];
+
+    private place(mut &this) -> mut u8* { return place_of(&this.beginning, UNUSED_CONDITION); }
+}
+
+implement trait PlatformCondition for struct SystemCondition {
+    type Mutex = SystemMutex;
+
+    initialize(mut &this) -> boolean { return libc::pthread_cond_init(&this.beginning as mut u8*, null) == 0; }
+
+    wait(mut &this, mutex: mut &SystemMutex) -> boolean { return libc::pthread_cond_wait(this.place(), mutex.place()) == 0; }
+
+    /// The end is given as how long the wait may take, so setting the time of
+    /// day during it changes nothing.
+    wait_for(mut &this, mutex: mut &SystemMutex, duration: &Duration) -> Option<boolean> {
+        mut limit: timespec = timespec { tv_sec: LONGEST_WAIT_SECONDS, tv_nsec: 0 };
+        if (duration.as_seconds() < LONGEST_WAIT_SECONDS as u64) {
+            limit = timespec { tv_sec: duration.as_seconds() as i64, tv_nsec: duration.subsecond_nanoseconds() as i64 };
+        }
+        return match (libc::pthread_cond_timedwait_relative_np(this.place(), mutex.place(), &limit)) {
+            0               => { Option::Some(false) }
+            libc::ETIMEDOUT => { Option::Some(true) }
+            _               => { Option::None }
+        };
+    }
+
+    wake_one(mut &this) -> void { libc::pthread_cond_signal(this.place()); }
+
+    wake_all(mut &this) -> void { libc::pthread_cond_broadcast(this.place()); }
+
+    destroy(mut &this) -> void { libc::pthread_cond_destroy(this.place()); }
+}
+
+/// A `pthread_rwlock_t`, which one call gives back however it is held.
+internal type struct SystemReadWriteLock {
+    private words: [u64; libc::SIZEOF_PTHREAD_RWLOCK_T / 8];
+
+    private place(mut &this) -> mut u8* { return &this.words[0] as mut u8*; }
+}
+
+implement trait PlatformReadWriteLock for struct SystemReadWriteLock {
+    initialize(mut &this) -> boolean { return libc::pthread_rwlock_init(this.place(), null) == 0; }
+
+    lock_shared(mut &this) -> boolean { return libc::pthread_rwlock_rdlock(this.place()) == 0; }
+
+    try_lock_shared(mut &this) -> boolean { return libc::pthread_rwlock_tryrdlock(this.place()) == 0; }
+
+    unlock_shared(mut &this) -> void { libc::pthread_rwlock_unlock(this.place()); }
+
+    lock_exclusive(mut &this) -> boolean { return libc::pthread_rwlock_wrlock(this.place()) == 0; }
+
+    try_lock_exclusive(mut &this) -> boolean { return libc::pthread_rwlock_trywrlock(this.place()) == 0; }
+
+    unlock_exclusive(mut &this) -> void { libc::pthread_rwlock_unlock(this.place()); }
+
+    destroy(mut &this) -> void { libc::pthread_rwlock_destroy(this.place()); }
+}
+
+/// A barrier, of which macOS has none: a count that a mutex guards, and the
+/// condition that those who came early wait on.
+internal type struct SystemBarrier {
+    private mutex:     SystemMutex;
+    private condition: SystemCondition;
+    /// How many have to come.
+    private count:     u32;
+    /// How many have, this time.
+    private arrived:   u32;
+    /// How many times all of them had come. Who waits goes on once it changes,
+    /// whatever `arrived` is by then: the next time may have begun.
+    private rounds:    u64;
+}
+
+implement trait PlatformBarrier for struct SystemBarrier {
+    initialize(mut &this, count: u32) -> boolean {
+        this.count = count;
+        this.arrived = 0;
+        this.rounds = 0;
+        return count > 0 && this.mutex.initialize() && this.condition.initialize();
+    }
+
+    wait(mut &this) -> boolean {
+        this.mutex.lock();
+        this.arrived += 1;
+        const is_last: boolean = this.arrived == this.count;
+        if (is_last) {
+            this.arrived = 0;
+            this.rounds += 1;
+            this.condition.wake_all();
+        } else {
+            const round: u64 = this.rounds;
+            while (this.rounds == round) { this.condition.wait(&this.mutex); }
+        }
+        this.mutex.unlock();
+        return is_last;
+    }
+
+    destroy(mut &this) -> void {
+        this.condition.destroy();
+        this.mutex.destroy();
+    }
+}
+
+/// A `pthread_once_t`.
+internal type struct SystemOnce {
+    private words: [u64; libc::SIZEOF_PTHREAD_ONCE_T / 8];
+}
+
+implement trait PlatformOnce for struct SystemOnce {
+    /// `PTHREAD_ONCE_INIT`.
+    initialize(mut &this) -> void { this.words = [UNUSED_ONCE, 0]; }
+
+    call(mut &this, run: () -> void) -> void { libc::pthread_once(&this.words[0] as mut u8*, run as void*); }
+}

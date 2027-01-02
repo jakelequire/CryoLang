@@ -23,7 +23,10 @@ import std::platform::processes::{
 };
 import std::process::command::{ Stdio };
 import std::process::signal::{ Signal };
+![linux] import std::ffi::libc::{ execvpe, pipe2 };
 ![linux] import std::sys::syscall;
+![macos] import std::platform::macos::calls;
+![macos] import std::platform::macos::calls::{ execvpe, pipe2 };
 
 /// A `sigset_t` is 128 bytes.
 private const SIGNAL_SET_WORDS: i64 = 16;
@@ -33,6 +36,20 @@ private const SIGNAL_SET_WORDS: i64 = 16;
 private const PEAK_UNIT: u64 = 1024;
 ![not(linux)]
 private const PEAK_UNIT: u64 = 1;
+
+// Where a `struct vm_statistics64` has its counts of pages: those that are free
+// and that were not used lately (`free_count`, `inactive_count`), those of
+// processes alone, and how many pages the compressed ones were
+// (`internal_page_count`, `total_uncompressed_pages_in_compressor`). The last is
+// a `u64`, and the others are `u32`.
+![macos]
+private const FREE_PAGES: u64 = 0;
+![macos]
+private const INACTIVE_PAGES: u64 = 8;
+![macos]
+private const OWN_PAGES: u64 = 140;
+![macos]
+private const COMPRESSED_PAGES: u64 = 144;
 
 // What a child failed at, which it writes to its parent before `errno`.
 private const STEP_SETUP:     i32 = 0;
@@ -69,7 +86,7 @@ private type struct Stream {
         return match (setting) {
             Stdio::Piped => {
                 mut ends: [i32; 2] = [0; 2];
-                if (libc::pipe2(&ends[0], libc::O_CLOEXEC) < 0) { return Result::Err(IoError::from_errno(libc::errno())); }
+                if (pipe2(&ends[0], libc::O_CLOEXEC) < 0) { return Result::Err(IoError::from_errno(libc::errno())); }
                 const child: i32 = if (is_input) { 0 } else { 1 };
                 Result::Ok(Stream { setting: setting, child_end: ends[child], parent_end: ends[1 - child] })
             }
@@ -137,7 +154,7 @@ internal type struct Processes {
         if (directory != null && libc::chdir(directory) < 0) { Processes::report(failures, STEP_DIRECTORY); }
         const program: u8* = arguments.addresses[0];
         if (request.clears_environment) {
-            libc::execvpe(program, arguments.addresses.as_pointer(), set.addresses.as_pointer());
+            execvpe(program, arguments.addresses.as_pointer(), set.addresses.as_pointer());
         } else {
             // `putenv` keeps the address and copies nothing. It may make the
             // list of variables longer, which cannot be helped without reading
@@ -251,7 +268,7 @@ implement trait PlatformProcesses for struct Processes {
         const directory_text: u8* = match (&directory) { Option::Some(path) => { path.as_pointer() } Option::None => { null } };
 
         mut failures: [i32; 2] = [0; 2];
-        if (libc::pipe2(&failures[0], libc::O_CLOEXEC) < 0) { return Result::Err(StartFailure::from(IoError::from_errno(libc::errno()))); }
+        if (pipe2(&failures[0], libc::O_CLOEXEC) < 0) { return Result::Err(StartFailure::from(IoError::from_errno(libc::errno()))); }
         const id: i32 = libc::fork();
         if (id == 0) { Processes::become(request, &input, &output, &errors, failures[1], directory_text, &arguments, &set, &removed); }
         const fork_error: i32 = libc::errno();
@@ -300,6 +317,20 @@ implement trait PlatformProcesses for struct Processes {
         return if (descriptor < 0) { Option::None } else { Option::Some(descriptor) };
     }
 
+    /// A queue that is told of the end, and can be waited for as what it tells.
+    /// None can be told of a process that has ended already.
+    ![macos]
+    static end_descriptor(process: &ProcessReference) -> Option<i32> {
+        const queue: i32 = libc::kqueue();
+        if (queue < 0) { return Option::None; }
+        mut end: libc::kevent_t = libc::kevent_t {
+            ident: process.id as u64, filter: libc::EVFILT_PROC, flags: libc::EV_ADD, fflags: libc::NOTE_EXIT, data: 0, udata: 0,
+        };
+        if (calls::set_flags(queue, libc::O_CLOEXEC) && libc::kevent(queue, &end, 1, null, 0, null) == 0) { return Option::Some(queue); }
+        libc::close(queue);
+        return Option::None;
+    }
+
     /// One that has ended keeps its number until somebody asks.
     static release(process: &ProcessReference, has_ended: boolean) -> void {
         if (!has_ended) { const _end: Result<Option<ProcessEnd>, IoError> = Processes::ask(process, libc::WNOHANG); }
@@ -313,6 +344,16 @@ implement trait PlatformProcesses for struct Processes {
     ![linux]
     static memory(process: &ProcessReference) -> Result<u64, IoError> {
         return Result::Ok(Processes::proc_numbers(f"/proc/{process.id}/status".as_str(), ["VmRSS"])?[0]);
+    }
+
+    /// What of it is in physical memory: `pti_resident_size`.
+    ![macos]
+    static memory(process: &ProcessReference) -> Result<u64, IoError> {
+        mut task: SystemStructure<12> = SystemStructure::zeroed();
+        if (libc::proc_pidinfo(process.id, libc::PROC_PIDTASKINFO, 0, task.as_mutable_pointer(), libc::SIZEOF_PROC_TASKINFO as i32) <= 0) {
+            return Result::Err(IoError::from_errno(libc::errno()));
+        }
+        return Result::Ok(*((task.as_pointer() + 8) as u64*));
     }
 
     /// That a pipe does not wait is set where it can be: one that refuses it is
@@ -373,5 +414,34 @@ implement trait PlatformProcesses for struct Processes {
     static machine_memory() -> Result<MachineMemory, IoError> {
         const found: [u64; 4] = Processes::proc_numbers("/proc/meminfo", ["MemTotal", "MemAvailable", "Committed_AS", "CommitLimit"])?;
         return Result::Ok(MachineMemory { total: found[0], available: found[1], committed: found[2], commit_limit: found[3] });
+    }
+
+    /// Nothing is promised there: memory is given as it is used, and what does
+    /// not fit is compressed and then written to disk. So what counts as
+    /// committed is what processes hold of their own, and the limit is the
+    /// memory with what the files for it have room for now.
+    ![macos]
+    static machine_memory() -> Result<MachineMemory, IoError> {
+        mut total: u64 = 0;
+        mut length: u64 = 8;
+        if (libc::sysctlbyname("hw.memsize", &total as mut u8*, &length, null, 0) < 0) { return Result::Err(IoError::from_errno(libc::errno())); }
+        // A `struct xsw_usage`, which begins with the room in those files.
+        mut swap: SystemStructure<4> = SystemStructure::zeroed();
+        length = 32;
+        if (libc::sysctlbyname("vm.swapusage", swap.as_mutable_pointer(), &length, null, 0) < 0) {
+            return Result::Err(IoError::from_errno(libc::errno()));
+        }
+        mut pages: SystemStructure<19> = SystemStructure::zeroed();
+        mut count: u32 = (libc::SIZEOF_VM_STATISTICS64 / 4) as u32;
+        if (libc::host_statistics64(libc::mach_host_self(), libc::HOST_VM_INFO64, pages.as_mutable_pointer(), &count) != 0) {
+            return Result::Err(IoError::new(IoErrorKind::Other, 0));
+        }
+        const at: u8* = pages.as_pointer();
+        const unused: u64 = *((at + FREE_PAGES) as u32*) as u64 + *((at + INACTIVE_PAGES) as u32*) as u64;
+        const held: u64 = *((at + OWN_PAGES) as u32*) as u64 + *((at + COMPRESSED_PAGES) as u64*);
+        const page: u64 = libc::getpagesize() as u64;
+        return Result::Ok(MachineMemory {
+            total: total, available: unused * page, committed: held * page, commit_limit: total + *(swap.as_pointer() as u64*),
+        });
     }
 }
