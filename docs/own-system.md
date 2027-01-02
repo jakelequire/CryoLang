@@ -88,7 +88,7 @@ asm {
     // A note of the owner "Xen", kind 18, tells the emulator where the kernel starts.
     .section .rodata.note
     .long 4, 4, 18
-    .long 0x006E6558
+    .asciz "Xen"
     .long start
 
     .text
