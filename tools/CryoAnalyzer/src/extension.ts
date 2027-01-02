@@ -10,7 +10,10 @@ import {
     State,
 } from 'vscode-languageclient/node';
 
+import { registerBuilds } from './builds';
 import { getConfig, resolveServerPath } from './config';
+import { registerCryoconfig } from './cryoconfig';
+import { cryoProgram } from './cryoPrograms';
 import { ProjectStates } from './projectState';
 import { REBUILD, rebuildableCheckout, rebuildServer } from './rebuild';
 import { prepareServer, ServerFile, watchServer } from './serverFile';
@@ -86,6 +89,10 @@ function appendMethodsHint(
     return hover;
 }
 
+/** How long the settings stay as they are before the server is started with
+ *  them: a number typed into one changes it with each digit. */
+const SETTINGS_SETTLED_MS = 1000;
+
 // Restart tracking
 const MAX_RESTARTS = 3;
 const RESTART_WINDOW_MS = 60_000; // 1 minute
@@ -142,6 +149,23 @@ export async function activate(
 
     context.subscriptions.push(
         vscode.commands.registerCommand('cryo.chooseCodeRuns', () => chooseCodeRuns(client, context))
+    );
+
+    registerBuilds(context, () => cryoProgram(server));
+    registerCryoconfig(context);
+
+    // The server reads its settings when it starts.
+    let settling: NodeJS.Timeout | undefined;
+    context.subscriptions.push(
+        vscode.workspace.onDidChangeConfiguration((event) => {
+            if (!event.affectsConfiguration('cryo.languageServer')) { return; }
+            clearTimeout(settling);
+            settling = setTimeout(() => {
+                outputChannel.appendLine('The settings changed, restarting CryoLSP...');
+                void restart();
+            }, SETTINGS_SETTLED_MS);
+        }),
+        { dispose: () => clearTimeout(settling) }
     );
 
     // Inactive-region dimming: create the fade decoration + keep newly-visible
@@ -283,7 +307,10 @@ async function startClient(context: vscode.ExtensionContext, restart: () => Prom
             runCode: storedAnswers(context),
             // The commands of the server's lenses and actions that this
             // extension carries out.
-            commands: ['cryo.openRenderedDiagnostic', 'cryo.showFilledCall', 'cryo.showImplementations'],
+            commands: [
+                'cryo.openRenderedDiagnostic', 'cryo.showFilledCall', 'cryo.showImplementations',
+                'cryo.runProgram', 'cryo.runTest',
+            ],
         },
         outputChannel: outputChannel,
         middleware: {

@@ -41,8 +41,42 @@ extension warns when the two differ.
 - **Folding** of blocks, comments, imports and `// #region` to
   `// #endregion`, and **Expand Selection** along the code: a name, the call
   it is in, the statement, the block.
+- **Run** above a program's `main` and **Run test** above each test.
+- `cryo build`, `cryo test` and `cryo check` as **tasks**, with their errors in
+  Problems.
+- **`cryoconfig`** files: colours, completion of sections, keys and values, and
+  what each is for when you point at it.
 - Code under a `![target(...)]` for another OS is dimmed.
 - Cryo code blocks are highlighted in the Markdown preview.
+
+## Building, testing and running
+
+**Run** above `main` builds the program and starts it in a terminal, where it
+can read what you type. **Run test** above a test runs that one, also when it
+is marked `![ignore]`. Neither is shown in a program built for another machine.
+
+**Terminal: Run Task** offers `build` and `test` for the project of the open file
+and for the folder you have open, and a `check` of the open file. An error
+or a warning that one of them prints is listed in Problems, for files that are
+not open too, until you change the file or build the project again. Closing the
+terminal, or `Ctrl+C` in it, stops the build and the tests it started.
+
+A task of your own, in `.vscode/tasks.json`:
+
+```json
+{
+  "type": "cryo",
+  "command": "build",
+  "project": "apps/server",
+  "arguments": ["--release"],
+  "group": { "kind": "build", "isDefault": true }
+}
+```
+
+`command` is `build`, `test` or `check`. `project` is the project's directory,
+from the folder you have open, and `file` the file to check, or to build on its
+own. The `cryo` that runs is the one that belongs to the language server: the
+one beside it, or the one on `PATH`.
 
 ## How analysis runs
 
@@ -99,6 +133,8 @@ itself. **Cryo: Choose Whether Compile-Time Code Runs on Save** changes it.
 Allow it only for a project you trust, as you would before building it.
 
 ## Settings
+
+A change holds at once: the language server is started again with it.
 
 | Setting | Default | What it does |
 | --- | --- | --- |

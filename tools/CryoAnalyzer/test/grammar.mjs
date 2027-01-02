@@ -53,24 +53,40 @@ const WANTED = [
     ["#build_table(3)", { "#": "keyword.control.directive", build_table: CALLED }],
 ];
 
-const grammar = JSON.parse(readFileSync(new URL("../syntaxes/cryo.tmGrammar.json", import.meta.url), "utf8"));
+const SECTION = "entity.name.section";
+const KEY = "support.type.property-name";
+const TEXT = "string.quoted.double";
+
+// The same of a `cryoconfig`.
+const WANTED_CONFIG = [
+    ["[project]", { project: SECTION }],
+    ["[[bin]]   # a program", { bin: SECTION, program: "comment.line.number-sign" }],
+    ["[native.zstd.bundled]", { native: SECTION, bundled: SECTION }],
+    ["project_name = \"app # one\" # two", { project_name: KEY, app: TEXT, one: TEXT, two: "comment.line.number-sign" }],
+    ["no_std = true", { no_std: KEY, true: "constant.language.boolean" }],
+    ["system = [\"ssl\", \"crypto\"]", { system: KEY, ssl: TEXT, crypto: TEXT }],
+    ["regex = { git = \"https://example.com\", version = \"0.1\" }", { regex: KEY, git: KEY, https: TEXT, version: KEY }],
+    ["codegen_threads = 4", { codegen_threads: KEY, 4: "constant.numeric" }],
+];
+
+const readGrammar = (name) => JSON.parse(readFileSync(new URL(`../syntaxes/${name}.tmGrammar.json`, import.meta.url), "utf8"));
 const highlighter = await createHighlighterCore({
-    langs: [{ ...grammar, name: "cryo" }],
+    langs: [{ ...readGrammar("cryo"), name: "cryo" }, { ...readGrammar("cryoconfig"), name: "cryoconfig" }],
     themes: [{ name: "plain", type: "dark", settings: [{ settings: { foreground: "#ffffff", background: "#000000" } }] }],
     engine: createOnigurumaEngine(import("shiki/wasm")),
 });
 
 /** The innermost scope of each character of `line`. */
-function scopesOf(line) {
-    const [tokens] = highlighter.codeToTokensBase(line, { lang: "cryo", theme: "plain", includeExplanation: "scopeName" });
+function scopesOf(line, language) {
+    const [tokens] = highlighter.codeToTokensBase(line, { lang: language, theme: "plain", includeExplanation: "scopeName" });
     return tokens.flatMap((token) => token.explanation).flatMap((part) =>
-        Array.from(part.content, () => part.scopes[part.scopes.length - 1].scopeName.replace(/\.cryo$/, "")));
+        Array.from(part.content, () => part.scopes[part.scopes.length - 1].scopeName.replace(/\.cryo(config)?$/, "")));
 }
 
 let failed = 0;
 let checked = 0;
-for (const [line, names] of WANTED) {
-    const scopes = scopesOf(line);
+for (const [line, names, language] of [...WANTED.map((one) => [...one, "cryo"]), ...WANTED_CONFIG.map((one) => [...one, "cryoconfig"])]) {
+    const scopes = scopesOf(line, language);
     for (const [name, wanted] of Object.entries(names)) {
         const at = line.search(new RegExp(`(?<![A-Za-z0-9_])${name}(?![A-Za-z0-9_])|^${name}`));
         checked++;

@@ -235,7 +235,7 @@ EXT_ID        := cryolang.cryo-analyzer
 EXT_VSIX      := $(EXT_DIR)/cryo-analyzer.vsix
 
 .DEFAULT_GOAL := help
-.PHONY: help cryo cryoc cryo-exe selfhost-check test test-list test-census verify roster-check verify-selftest incremental-instance-check incremental-runtime-check file-order-check check-fast layers-check lsp-check lsp-repository-check tool-check cross-check systems-check vendor-check deps-flow registry-flow api-index api-index-check doc-coverage-check doc-coverage-update doc-snippets-check examples examples-golden valgrind-check verify-freestanding warnings-check runtime-abi-check pin \
+.PHONY: help cryo cryoc cryo-exe selfhost-check test test-list test-census verify roster-check verify-selftest incremental-instance-check incremental-runtime-check file-order-check check-fast layers-check lsp-check lsp-repository-check extension-check tool-check cross-check systems-check vendor-check deps-flow registry-flow api-index api-index-check doc-coverage-check doc-coverage-update doc-snippets-check examples examples-golden valgrind-check verify-freestanding warnings-check runtime-abi-check pin \
         pin-impl pin-linux-impl pin-windows-impl _pin-windows-do verify-pin verify-pin-clean incremental-check \
         install uninstall clean lsp install-lsp cryogate cryosmith cryosmith-selftest smith-corpus-pin smith-coverage release release-linux release-linux-aarch64 release-windows release-extension install-check
 
@@ -354,6 +354,11 @@ Tests and gates
                          (`cryogate lsp-repository`; ARGS=--record writes
                          what it finds).  Needs 5 GB of memory and an idle
                          host; no other target runs it.
+  make extension-check   tools/CryoAnalyzer: its colours, the names it offers
+                         in a cryoconfig, and the extension itself in a VS
+                         Code of its own, with the bin/cryolsp that `make
+                         lsp` built.  Downloads that VS Code, unless
+                         CRYO_VSCODE names an installed one's program.
   make tool-check        tools/CryoTool builds with the compiler under test,
                          links no LLVM, and answers every command line of
                          its recorded transcript as recorded (`cryogate
@@ -1166,6 +1171,10 @@ lsp-check: $(STAGE2_FILE) $(CRYOGATE)
 lsp-repository-check: $(STAGE2_FILE) $(CRYOGATE)
 	@$(CRYOGATE_COMMAND) lsp --cryo "$(STAGE2_FILE)" --no-run
 	@$(CRYOGATE_COMMAND) lsp-repository "$(ROOT)/tools/CryoLSP/build/gate/cryolsp$(EXE_SUFFIX)" $(ARGS)
+
+# The editor's half.  It needs a screen, or `xvfb-run` in place of one.
+extension-check:
+	cd "$(EXT_DIR)" && npm ci && npm run check-types && npm test && npm run test:editor
 
 # The `cryo` tool is the other program built on the compiler's library, so
 # it too is built by the compiler under test and not only by the pin.  The

@@ -1234,6 +1234,16 @@ the server from before the change. Raise `--min-checks`' default in
 `tools/CryoGate/src/gates/lsp.cryo` to the new passing count in the same
 commit.
 
+`make extension-check` tests the VS Code extension, `tools/CryoAnalyzer`: the
+colours its grammars give names (`test/grammar.mjs`), that it offers the
+sections and keys of a `cryoconfig` that the compiler reads and no others
+(`test/cryoconfig.mjs`), and the extension itself in a VS Code with settings of
+its own (`test/editor/suite.cjs`, over the small project beside it), with the
+`bin/cryolsp` that `make lsp` built. That VS Code is downloaded, unless
+`CRYO_VSCODE` names the program of an installed one. A key added to
+`compiler/src/compiler/project/project_config.cryo` is added to
+`tools/CryoAnalyzer/language/cryoconfig-keys.json` in the same commit.
+
 The fixtures are small. `make lsp-repository-check` (`cryogate
 lsp-repository`) opens the files of this repository instead, about 1450 of
 them, in one server, and compares what it finds with
