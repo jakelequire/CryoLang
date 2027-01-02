@@ -62,7 +62,7 @@ import std::alloc::arena;
 import std::fs::directory::{ Directory, DirectoryEntries };
 import std::fs::file::{ File };
 import std::fs::path;
-import std::time::clock::{ Instant };
+import std::time::clock::{ Instant, SystemTime };
 
 import compiler::utils::{ cryo_alloc_arena_is_active, cryo_alloc_arena_set_active, Log, LogArea };
 
@@ -106,11 +106,13 @@ type struct Analysis {
     keep:  Array<String>;
     /// How many path/text pairs open `keep`.
     overlays: i64;
+    /// When it began, in seconds since the Unix epoch.
+    began: i64;
     /// Every stage ran: no error stopped the analysis early.
     finished: boolean;
 
     static none() -> Analysis {
-        return Analysis { ctx: null, host: null, arena: null, keep: Array::<String>::new(), overlays: 0, finished: false };
+        return Analysis { ctx: null, host: null, arena: null, keep: Array::<String>::new(), overlays: 0, began: SystemTime::now().unix_seconds(), finished: false };
     }
 
     /// The text this analysis read for the open buffer of file `path`.
@@ -395,6 +397,22 @@ type struct Project {
     /// Whether this project's current analysis holds file `path` as a module.
     holds(&this, path: str::Str) -> boolean {
         return this.current.ctx != null && this.current.ctx.module_graph.find_module_by_path(path) >= 0;
+    }
+
+    /// Whether this project's current analysis is known to have read in the file of
+    /// `document` what the document holds.  What it read from the disk it does not keep: a
+    /// file written since it began may have been another.
+    has_read(&this, document: &docs::Document) -> boolean {
+        const path: str::Str = document.path.as_str();
+        if (!this.holds(path)) { return false; }
+        match (this.current.text_read(path)) {
+            Option::Some(text) => { return text == document.text.as_str(); }
+            Option::None       => { }
+        }
+        return match (path::Path::from(path).metadata()) {
+            Result::Ok(file) => { file.modified_seconds() < this.current.began && document.is_as_on_disk() }
+            Result::Err(_)   => { false }
+        };
     }
 
     /// Whether this project's current analysis holds file `path` as a
@@ -809,7 +827,7 @@ type struct Projects {
     }
 
     /// Find the project of `document`, made when there is none.  It is analysed if it
-    /// never was, or if the document is not what its analysis read from the disk.
+    /// never was, or if the document is not what its analysis read.
     ///
     /// A library file outside the open folders never becomes a project of its own while an
     /// analysis holds it, so jumping into an installed library starts no analysis of the
@@ -844,7 +862,7 @@ type struct Projects {
         const p: mut Project* = this.with_key(&document.answered_by);
         if (p == null) { return; }
         if (p.holds_library(path)) { p.unpublished = true; }
-        else if (!p.analysed || !document.is_as_on_disk()) { Projects::owe(p, path); }
+        else if (!p.analysed || !p.has_read(&*document)) { Projects::owe(p, path); }
         else { p.republish(); }
     }
 
