@@ -10985,7 +10985,6 @@ cryo build --target=arm64-apple-macosx14.0
 - Two writes may be seen by other threads in another order, as on ARM64 Linux above.
 - `std::net::tls` needs OpenSSL built for macOS, which is not part of the system.
 - `SystemMemory` says of `committed_bytes` what processes hold of their own, since macOS promises no memory ahead of its use.
-- A thread names itself there, and `thread::Builder::name` has no effect yet.
 
 **No system.** A program for `x86_64-unknown-none-elf` or `aarch64-unknown-none-elf`, or for a target based on one, is always built with `no_std`, without the C runtime and with `panic = "abort"`; the cryoconfig need not say so. On x86-64 its code keeps no red zone, since an interrupt may be taken on the stack in use, and uses no vector or floating-point register, since a kernel does not save them. `f32` and `f64` therefore need a target file that switches the registers on: `features = "-soft-float,+x87,+mmx,+sse,+sse2"`.
 
