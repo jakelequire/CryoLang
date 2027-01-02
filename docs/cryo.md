@@ -10889,6 +10889,7 @@ The registry reads the cryoconfig as TOML, so a library's has every text value i
 | `x86_64-unknown-linux-musl` | tested | Linux, with the C library in the program                                         |
 | `aarch64-unknown-linux-gnu` | builds | Linux on ARM64                                                                   |
 | `aarch64-pc-windows-gnu`   | builds  | Windows on ARM64                                                                 |
+| `arm64-apple-macosx`       | builds  | macOS on ARM64                                                                   |
 | `x86_64-unknown-none-elf`  | builds  | no system at all: a kernel, or anything else that runs first on the machine      |
 | `aarch64-unknown-none-elf` | builds  | the same on ARM64                                                                |
 
@@ -10972,15 +10973,19 @@ The program needs nothing but what Windows 10 and later have. What differs from 
 
 **ARM64 macOS.** A program for `arm64-apple-macosx` is linked by Cryo alone, on Linux and on Windows, and signed as every program on those machines has to be. No Mac and nothing of Apple's is needed for that: the linker reads which functions macOS has from a list that comes with the standard library. A library of macOS that the list does not cover is named with a list of its own, a `.tbd` file, under `static` in `[link.aarch64-macos]`.
 
-Of the standard library only `std::core` is for macOS so far, so the project says `no_std = true`. A program runs on macOS 11 and later, or from the version on that the triple names:
+It has the whole standard library. A program runs on macOS 11 and later, or from the version on that the triple names:
 
 ```sh
-cryo build --no-std --target=arm64-apple-macosx14.0
+cryo build --target=arm64-apple-macosx14.0
 ```
 
 - A C function with variable arguments takes all of them on the stack. Declare it with `...` as C does: with the arguments named one by one it works on other systems, and reads something else there.
 - A weak definition is all the linker needs to keep one of several copies of generic code.
-- A report of a panic gives the address of each call and no name: the linker leaves the debug information in the object files.
+- The linker leaves debug information in the object files there, so Cryo puts those of a debug build into the program, which names functions and lines in its reports wherever it runs. `strip` takes the names away.
+- Two writes may be seen by other threads in another order, as on ARM64 Linux above.
+- `std::net::tls` needs OpenSSL built for macOS, which is not part of the system.
+- `SystemMemory` says of `committed_bytes` what processes hold of their own, since macOS promises no memory ahead of its use.
+- A thread names itself there, and `thread::Builder::name` has no effect yet.
 
 **No system.** A program for `x86_64-unknown-none-elf` or `aarch64-unknown-none-elf`, or for a target based on one, is always built with `no_std`, without the C runtime and with `panic = "abort"`; the cryoconfig need not say so. On x86-64 its code keeps no red zone, since an interrupt may be taken on the stack in use, and uses no vector or floating-point register, since a kernel does not save them. `f32` and `f64` therefore need a target file that switches the registers on: `features = "-soft-float,+x87,+mmx,+sse,+sse2"`.
 
@@ -11841,8 +11846,7 @@ Cryo targets x86-64 Linux (ELF, linked against glibc by `cc`, or with musl
 in it, or statically for a freestanding program), x86-64 Windows (`x86_64-pc-windows-gnu`, linked by the
 mingw-w64 toolchain), ARM64 Linux (linked by `cc` there and by
 `aarch64-linux-gnu-gcc` on x86-64 Linux), ARM64 Windows (linked by
-`aarch64-w64-mingw32-clang`), ARM64 macOS (linked by Cryo itself, with `std::core`
-alone so far), and x86-64 and ARM64 with no system at all
+`aarch64-w64-mingw32-clang`), ARM64 macOS (linked by Cryo itself), and x86-64 and ARM64 with no system at all
 ([section 23.9](#239-target-files)). Where the runtime's behaviour differs:
 
 | Behaviour                              | Linux                                              | Windows                                                       |
