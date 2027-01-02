@@ -1136,7 +1136,7 @@ can sit.
     {"name": "...", "method": "rename", "at": "...", "new_name": "...",
      "old": "name", "expect": ["src/main.cryo@marker", ...],
      "also": [{"old": "...", "new_name": "...", "expect": [...]}, ...],
-     "moves": {"src/old.cryo": "src/new.cryo", ...}},
+     "moves": {"src/old.cryo": "src/new.cryo", ...}, "still_compiles": true},
     {"name": "...", "method": "rename" | "prepareRename", "at": "...",
      "new_name": "...", "refused": "part of the reason"},
     {"name": "...", "method": "codeAction", "at": "...", "code": "W0001",
@@ -1158,6 +1158,9 @@ can sit.
   `also` names the places that get another text, a `module` line in lower case
   for one, and `moves` every file and folder that gets another name, which must
   come after the edits.
+- A rename check with `"still_compiles": true` makes the expected edits in the
+  open documents too, and fails where the program then has an error or a
+  warning. The documents are put back.
 - A symbol check names a nested symbol by its path, `Parent/child`, and a
   document symbol check also fails on a symbol whose `selectionRange` is not
   inside its `range` (an editor refuses the whole answer otherwise).

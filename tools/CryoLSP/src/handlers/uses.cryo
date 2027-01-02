@@ -13,10 +13,10 @@ import std::core::str::{ Str };
 import compiler::analysis::{ Analysis, ImportedName, Target };
 import compiler::typeck::{ CompilationContext };
 import compiler::ast::{
-    CallExpr, CodePass, CompileTimeForm, DeclarationNode, DeclKind, DirectiveNode, EnumPattern, ExpressionNode, ExprKind, FieldDecl, ForInStmt, FunctionDecl, Listed, MatchArmNode,
-    MemberAccessExpr, MethodDecl, Node, Pattern, PatternBinding, PatternKind, PieceOfCode, ProgramNode, Stmt, StmtKind, StructPattern, TypeAnnotation, UnaryExpr, VarDecl,
+    CallExpr, CodePass, CompileTimeForm, DeclarationNode, DeclKind, DirectiveNode, EnumPattern, ExpressionNode, ExprKind, FieldDecl, ForInStmt, FunctionDecl, GenericParamDecl, Listed, MatchArmNode,
+    MemberAccessExpr, MethodDecl, Node, Pattern, PatternBinding, PatternKind, PieceOfCode, ProgramNode, Stmt, StmtKind, StructPattern, TraitBound, TraitRef, TypeAnnotation, UnaryExpr, VarDecl,
 };
-import compiler::ast::node_locator::{ InsertedNames };
+import compiler::ast::node_locator::{ annotation_span, InsertedNames };
 import compiler::diag::{ SourceSpan };
 import compiler::modules::{ ModuleOrigin };
 import compiler::names::{ DefId };
@@ -123,7 +123,10 @@ type struct Uses {
         if (ann == null) { return; }
         match (*ann) {
             TypeAnnotation::Named(n) => {
-                if (n != null) { this.add(n.span, this.analysis.written_type(n), false); }
+                if (n != null) {
+                    this.add(this.analysis.named_span(n.id, &n.path), this.analysis.written_type(n), false);
+                    for (segment in n.path.segments.iterate_references()) { this.annotations(&segment.type_args); }
+                }
             }
             TypeAnnotation::Pointer(p)   => { if (p != null) { this.annotation(p.inner); } }
             TypeAnnotation::Reference(r) => { if (r != null) { this.annotation(r.inner); } }
@@ -151,6 +154,41 @@ type struct Uses {
 
     annotations(mut &this, anns: &[TypeAnnotation*]) -> void {
         for (mut i: i64 = 0; i < anns.length(); i++) { this.annotation(anns[i]); }
+    }
+
+    /// The type parameters `parameters`, and `bounds`: those written on them and those
+    /// after `where`.
+    generics(mut &this, parameters: &[DeclarationNode*], bounds: &[TraitBound]) -> void {
+        for (parameter in parameters.iter()) {
+            const declared: GenericParamDecl* = DeclarationNode::generic_param_of(parameter);
+            if (declared == null) { continue; }
+            this.add(parameter.name_span, this.analysis.declared_target(parameter), true);
+            this.annotation(declared.constant_annotation);
+            this.annotation(declared.default_annotation);
+        }
+        for (bound in bounds.iterate_references()) {
+            this.apart_from(bound.subject, parameters);
+            this.annotation(bound.signature);
+            this.traits(&bound.trait_refs);
+        }
+    }
+
+    /// The type `written`, but where it is the declaration of one of `parameters`: the
+    /// `T` of `<T: Ord>` declares it and is the subject of its bound too.
+    apart_from(mut &this, written: TypeAnnotation*, parameters: &[DeclarationNode*]) -> void {
+        const at: SourceSpan = annotation_span(written);
+        for (parameter in parameters.iter()) {
+            if (parameter.name_span.within(&at)) { return; }
+        }
+        this.annotation(written);
+    }
+
+    /// The traits that a bound or a supertrait list names, and what each is given.
+    traits(mut &this, written: &[TraitRef]) -> void {
+        for (named in written.iterate_references()) {
+            this.add(named.trait_path.span(), this.analysis.bounding_trait(named), false);
+            this.annotations(&named.type_args);
+        }
     }
 
     // -- Attributes --
@@ -211,14 +249,26 @@ type struct Uses {
             DeclKind::Function(_) => { this.function(h, false); }
             DeclKind::Trait(d) => {
                 this.add(h.name_span, this.analysis.declared_target(h), true);
+                this.generics(&d.generic_params, &[]);
+                this.traits(&d.base_traits);
+                for (member in d.assoc_types.iterate_references()) {
+                    this.generics(&member.as_written().parameters, &[]);
+                    this.traits(&member.as_written().bounds);
+                }
                 this.functions(&d.methods);
             }
             DeclKind::Impl(d) => {
                 if (d.target_shape.is_named()) { this.add(d.target_type_span, this.analysis.implementation_head(h), false); }
-                this.annotations(&d.target_args);
+                // The bounds of one that a `with` clause asked for are those of its type,
+                // which are written there.
+                if (d.asked_by == null) { this.generics(&d.generic_params, &d.where_bounds); }
+                for (argument in d.target_args.iter()) { this.apart_from(argument, &d.generic_params); }
                 this.annotation(d.trait_annotation);
                 this.annotation(d.derived_entry);
-                for (binding in d.assoc_bindings.iterate_references()) { this.annotation(binding.as_written().annotation); }
+                for (binding in d.assoc_bindings.iterate_references()) {
+                    this.generics(&binding.as_written().parameters, &[]);
+                    this.annotation(binding.as_written().annotation);
+                }
                 this.methods(&d.methods);
             }
             DeclKind::Destructure(d) => {
@@ -256,10 +306,12 @@ type struct Uses {
             }
             DeclKind::TypeAlias(d) => {
                 this.add(h.name_span, this.analysis.declared_target(h), true);
+                this.generics(&d.generic_params, &[]);
                 this.annotation(d.target_annotation);
             }
             DeclKind::Enum(d) => {
                 this.add(h.name_span, this.analysis.declared_target(h), true);
+                this.generics(&d.generic_params, &d.where_bounds);
                 this.expr(d.replaced, null);
                 for (mut i: i64 = 0; i < d.variants.length(); i++) {
                     const variant: DeclarationNode* = d.variants[i].as_written();
@@ -271,17 +323,20 @@ type struct Uses {
             }
             DeclKind::Union(d) => {
                 this.add(h.name_span, this.analysis.declared_target(h), true);
+                this.generics(&d.generic_params, &d.where_bounds);
                 this.fields(&d.fields, h);
                 this.methods(&d.methods);
             }
             DeclKind::Struct(d) => {
                 this.add(h.name_span, this.analysis.declared_target(h), true);
+                this.generics(&d.generic_params, &d.where_bounds);
                 this.expr(d.replaced, null);
                 this.fields(&d.fields, h);
                 this.methods(&d.methods);
             }
             DeclKind::Macro(d) => {
                 this.add(h.name_span, this.analysis.declared_target(h), true);
+                this.generics(&d.generic_params, &d.trait_bounds);
                 for (mut i: i64 = 0; i < d.parameters.length(); i++) { this.var_decl(d.parameters[i]); }
                 this.var_decl(d.target);
                 this.node(Node::Stmt(d.body));
@@ -379,6 +434,7 @@ type struct Uses {
         const f: FunctionDecl* = DeclarationNode::fn_of(f_decl);
         if (f == null) { return; }
         this.add(f_decl.name_span, this.analysis.declared_target(f_decl), true);
+        this.generics(&f.generic_params, &f.trait_bounds);
         for (mut i: i64 = 0; i < f.parameters.length(); i++) {
             const p_decl: DeclarationNode* = f.parameters[i];
             if (DeclarationNode::var_of(p_decl) == null) { continue; }
@@ -666,6 +722,10 @@ type struct Uses {
             }
             ExprKind::Tuple(tl)   => { this.exprs(&tl.elements); }
             ExprKind::New(ne)     => {
+                if (ne.names_path()) {
+                    this.add(this.analysis.allocated_span(e.id, &ne.type_path), this.analysis.name_target(e, null), false);
+                    for (segment in ne.type_path.segments.iterate_references()) { this.annotations(&segment.type_args); }
+                }
                 this.annotations(&ne.generic_args);
                 this.expr(ne.value, null);
                 this.expr(ne.array_size, null);
