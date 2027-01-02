@@ -1,0 +1,176 @@
+///! The attributes that are the compiler's own, and the words that each takes, with
+///! what the editor shows for them.  A word is looked up with the attribute it stands
+///! in: `windows` in `![config(windows)]` is no name of the program.
+///!
+///! Which attributes, systems, processors and warnings there are is the compiler's
+///! answer; one that has no text here is offered without one.
+
+namespace lsp::handlers::attribute_docs;
+
+import std::collections::str;
+
+import compiler::ast::{ Directive };
+import compiler::diag::{ ErrorCode };
+import compiler::lex::{ Lexer };
+import compiler::options::{ PlatformPart, Processor, TargetGate };
+
+/// A word of an attribute.
+type struct AttributeWord {
+    word:    string;
+    /// The attribute whose argument it is; "" for the name of an attribute.
+    within:  string;
+    /// What a hover on it shows, as markdown.
+    written: string;
+
+    private static all() -> [AttributeWord] {
+        return [
+            AttributeWord { word: "inline", within: "", written: "## ![inline]\nEvery call of the function is replaced by its body, in every build and across modules.\n\n### Syntax\n```cryo\n![inline]\nfunction half(n: i64) -> i64 { return n / 2; }\n```\n\n### Notes\n- It stands on a function or a method, a generic one too\n- The opposite is `![noinline]`" },
+            AttributeWord { word: "noinline", within: "", written: "## ![noinline]\nThe function is always called, and never replaced by its body.\n\n### Syntax\n```cryo\n![noinline]\nfunction report(code: i32) -> void { fmt::println(f\"error {code}\"); }\n```\n\n### Notes\n- It stands on a function or a method\n- The opposite is `![inline]`" },
+            AttributeWord { word: "caller_location", within: "", written: "## ![caller_location]\n`location()` in the function is the place of the call, so that a message names the line that is at fault.\n\n### Syntax\n```cryo\n![caller_location]\nfunction check(holds: boolean) -> void {\n    if (!holds) { fmt::println(location().file); }\n}\n```\n\n### Notes\n- It stands on a function, a method, or a method of a trait that has a body\n- Such a function is not variadic and is not taken as a value" },
+            AttributeWord { word: "entry", within: "", written: "## ![entry]\nMarks the function that the program starts with.\n\n### Syntax\n```cryo\n![entry]\nfunction main() -> i32 { return 0; }\n```\n\n### Notes\n- It stands on a function" },
+            AttributeWord { word: "test", within: "", written: "## ![test]\nA unit test, which `cryo test` finds and runs.\n\n### Syntax\n```cryo\n![test]\nfunction adds() -> Result<(), TestError> {\n    return expect_equal(1 + 1, 2);\n}\n```\n\n### Notes\n- It stands on a function with no parameters, `async` or not, that gives `Result<(), TestError>` (E0151)\n- Its file is marked `![config(testing)]`\n- `![ignore]` and `![should_panic]` go with it" },
+            AttributeWord { word: "ignore", within: "", written: "## ![ignore]\nThe test is skipped, unless `cryo test --ignored` asks for it.\n\n### Syntax\n```cryo\n![test]\n![ignore]\nfunction takes_an_hour() -> Result<(), TestError> { ... }\n```\n\n### Notes\n- It stands on a `![test]` function" },
+            AttributeWord { word: "should_panic", within: "", written: "## ![should_panic]\nThe test passes where it panics, and fails where it does not.\n\n### Syntax\n```cryo\n![test]\n![should_panic]\nfunction refuses_an_empty_list() -> Result<(), TestError> { ... }\n```\n\n### Notes\n- It stands on a `![test]` function" },
+            AttributeWord { word: "test_child", within: "", written: "## ![test_child]\nA function that a test starts as a program of its own, by its name.\n\n### Syntax\n```cryo\n![test_child]\nfunction ends_with_three() -> void { exit(3); }\n```\n\n### Notes\n- `TestChild::command` of `std::test::test_child` starts it\n- It is no test: it is neither run nor listed by itself" },
+            AttributeWord { word: "config", within: "", written: "## ![config(...)]\nKeeps the code only in the builds it names; in any other it is no part of the program.\n\n### Syntax\n```cryo\n![config(testing)]\nnamespace Parser::Tests;\n\n![config(windows)]\nfunction separator() -> char { return '\\\\'; }\n\n![config(not(windows))]\nfunction separator() -> char { return '/'; }\n```\n\n### Notes\n- It takes a system (`windows`, `linux`, `macos`, `unix`, `musl`, `custom`), a processor (`x86_64`, `aarch64`), a part of a system (`platform(files)`), `not(...)`, or `testing`\n- `![windows]` is a shorter way to write `![config(windows)]`\n- It stands on any declaration, a block and an `import`, and not on a field or a variant (E0151)" },
+            AttributeWord { word: "target", within: "", written: "## ![target(...)]\nKeeps the code only where the program is built for the system or the processor it names.\n\n### Syntax\n```cryo\n![target(linux)]\nfunction open_console() -> void { ... }\n```\n\n### Notes\n- `![linux]` is a shorter way to write it, and `![target(not(linux))]` the opposite\n- It stands on any declaration, a block and an `import`, and not on a field or a variant (E0151)" },
+            AttributeWord { word: "not", within: "", written: "## ![not(...)]\nKeeps the code where what it names does not hold.\n\n### Syntax\n```cryo\n![not(windows)]\nfunction separator() -> char { return '/'; }\n```\n\n### Notes\n- It takes one name: a system, a processor or `platform(...)`\n- It may also stand inside `![config(...)]` and `![target(...)]`" },
+            AttributeWord { word: "platform", within: "", written: "## ![platform(...)]\nKeeps the code where the system that the program is built for has the part it names, such as files or threads.\n\n### Syntax\n```cryo\n![platform(files)]\nfunction load(path: string) -> String { ... }\n\n![not(platform(files))]\nfunction load(path: string) -> String { return String::new(); }\n```\n\n### Notes\n- Windows and Linux have every part; a system that a target file brings has those the file names" },
+            AttributeWord { word: "windows", within: "", written: "## ![windows]\nKeeps the code only where the program is built for Windows.\n\n### Syntax\n```cryo\n![windows]\nfunction separator() -> char { return '\\\\'; }\n```\n\n### Notes\n- The opposite is `![not(windows)]`" },
+            AttributeWord { word: "linux", within: "", written: "## ![linux]\nKeeps the code only where the program is built for Linux.\n\n### Syntax\n```cryo\n![linux]\nfunction temporary_folder() -> string { return \"/tmp\"; }\n```\n\n### Notes\n- The opposite is `![not(linux)]`\n- `![unix]` holds for Linux and macOS" },
+            AttributeWord { word: "macos", within: "", written: "## ![macos]\nKeeps the code only where the program is built for macOS.\n\n### Syntax\n```cryo\n![macos]\nfunction cache_folder() -> string { return \"Library/Caches\"; }\n```\n\n### Notes\n- The opposite is `![not(macos)]`\n- `![unix]` holds for Linux and macOS" },
+            AttributeWord { word: "unix", within: "", written: "## ![unix]\nKeeps the code only where the program is built for Linux or macOS.\n\n### Syntax\n```cryo\n![unix]\nfunction separator() -> char { return '/'; }\n```\n\n### Notes\n- The opposite is `![not(unix)]`" },
+            AttributeWord { word: "musl", within: "", written: "## ![musl]\nKeeps the code only where the program is built for Linux with musl as its C library.\n\n### Syntax\n```cryo\n![musl]\nfunction library_name() -> string { return \"musl\"; }\n```\n\n### Notes\n- `![linux]` holds there too" },
+            AttributeWord { word: "custom", within: "", written: "## ![custom]\nKeeps the code only where a target file brings the system that the program is built for.\n\n### Syntax\n```cryo\n![custom]\nfunction start_console() -> void { ... }\n```\n\n### Notes\n- `![platform(...)]` asks which parts that system has" },
+            AttributeWord { word: "x86_64", within: "", written: "## ![x86_64]\nKeeps the code only where the program is built for a 64-bit Intel or AMD processor.\n\n### Syntax\n```cryo\n![x86_64]\nfunction has_vectors() -> boolean { return true; }\n```\n\n### Notes\n- The opposite is `![not(x86_64)]`" },
+            AttributeWord { word: "aarch64", within: "", written: "## ![aarch64]\nKeeps the code only where the program is built for a 64-bit ARM processor.\n\n### Syntax\n```cryo\n![aarch64]\nfunction has_vectors() -> boolean { return true; }\n```\n\n### Notes\n- The opposite is `![not(aarch64)]`" },
+            AttributeWord { word: "deprecated", within: "", written: "## ![deprecated]\nSays that a program should not use this any more: each place that names it is warned of (W0028).\n\n### Syntax\n```cryo\n![deprecated(\"use `load`\")]\nfunction read_all(path: string) -> String { ... }\n```\n\n### Notes\n- The text is part of the warning, and may be left out\n- It stands on any declaration, a field, a variant and a trait's method\n- `![allow(W0028)]` takes the warning away where a use is meant" },
+            AttributeWord { word: "allow", within: "", written: "## ![allow(...)]\nNothing is said of the warnings it names, in what it stands on.\n\n### Syntax\n```cryo\n![allow(W0028, reason = \"kept for old programs\")]\nfunction first_version() -> i32 { return old_total(); }\n```\n\n### Notes\n- It stands on a declaration, on a block, or on the `namespace` line for the whole file\n- The innermost attribute that names a warning decides: `![allow]`, `![warn]` or `![deny]`\n- It takes one code or several, and a `reason` that may be left out" },
+            AttributeWord { word: "warn", within: "", written: "## ![warn(...)]\nThe warnings it names are reported as warnings, where an attribute around this one says otherwise.\n\n### Syntax\n```cryo\n![warn(W0001)]\nfunction draft() -> void { const unused: i32 = 1; }\n```\n\n### Notes\n- It stands on a declaration, on a block, or on the `namespace` line for the whole file\n- The innermost attribute that names a warning decides: `![allow]`, `![warn]` or `![deny]`\n- It takes one code or several, and a `reason` that may be left out" },
+            AttributeWord { word: "deny", within: "", written: "## ![deny(...)]\nThe warnings it names are errors, in what it stands on.\n\n### Syntax\n```cryo\n![deny(W0001, W0017)]\nnamespace Parser;\n```\n\n### Notes\n- It stands on a declaration, on a block, or on the `namespace` line for the whole file\n- The innermost attribute that names a warning decides: `![allow]`, `![warn]` or `![deny]`\n- It takes one code or several, and a `reason` that may be left out" },
+            AttributeWord { word: "align", within: "", written: "## ![align(N)]\nWhat it stands on lies at an address that is a multiple of `N` bytes.\n\n### Syntax\n```cryo\n![align(64)]\ntype struct CacheLine { payload: [u8; 64]; }\n```\n\n### Notes\n- `N` is a power of two up to 65536\n- It stands on a struct, a union, an enum or a variable\n- A type is never aligned less than its fields need, and its size is rounded up to its alignment\n- It does not go with `![repr(packed)]`" },
+            AttributeWord { word: "repr", within: "", written: "## ![repr(...)]\nHow a type lies in memory.\n\n### Syntax\n```cryo\n![repr(C)]\ntype struct Point { x: i32; y: i32; }\n\n![repr(u8)]\ntype enum Color { Red; Green; Blue; }\n```\n\n### Notes\n- `C` is the layout of C, `packed` leaves no gaps, and `transparent` is the layout of the one field\n- An integer type, on an enum, is the type its numbers are stored in\n- It stands on a struct, a union or an enum" },
+            AttributeWord { word: "link", within: "", written: "## ![link(\"...\")]\nThe library that the functions of an `extern` block are in, which the program is linked with.\n\n### Syntax\n```cryo\n![link(\"sqlite3\")]\nextern \"C\" {\n    function sqlite3_libversion() -> u8*;\n}\n```\n\n### Notes\n- It stands on an `extern` block" },
+            AttributeWord { word: "functions_only", within: "", written: "## ![functions_only]\nTakes only the functions of a C header, and none of its types.\n\n### Syntax\n```cryo\n![functions_only]\nextern module c := \"C\" { #include <math.h> }\n```\n\n### Notes\n- It stands on an `extern module` that includes a header" },
+            AttributeWord { word: "constructor", within: "", written: "## ![constructor]\nThe function is called before `main`.\n\n### Syntax\n```cryo\n![constructor]\nprivate function fill_table() -> void { ... }\n```\n\n### Notes\n- It takes nothing, gives nothing, and is neither generic, `async` nor a method (E0151)\n- It runs after the globals of its module have their values, and after the constructors of every module it imports\n- `env::args()` is not known yet" },
+            AttributeWord { word: "destructor", within: "", written: "## ![destructor]\nThe function is called when the program ends: when `main` returns, or a panic ends it.\n\n### Syntax\n```cryo\n![destructor]\nprivate function say_goodbye() -> void { fmt::println(\"done\"); }\n```\n\n### Notes\n- It takes nothing, gives nothing, and is neither generic, `async` nor a method (E0151)\n- A program that `exit` or a signal ends may run none" },
+            AttributeWord { word: "symbol", within: "", written: "## ![symbol(\"...\")]\nThe name that the linker knows the function or the global by. Cryo code goes on using the name it is declared with.\n\n### Syntax\n```cryo\nextern \"C\" {\n    ![symbol(\"type\")]\n    mut type_: i32;\n}\n```\n\n### Notes\n- On something imported it names what is looked for; on a function with a body, what is written\n- To keep the name as it is declared, write `![no_mangle]`" },
+            AttributeWord { word: "no_mangle", within: "", written: "## ![no_mangle]\nThe linker knows the function by the name it is declared with, so that C code can call it.\n\n### Syntax\n```cryo\n![no_mangle]\nfunction plugin_version() -> i32 { return 3; }\n```\n\n### Notes\n- It stands on a function or a method\n- For another name, write `![symbol(\"...\")]`" },
+            AttributeWord { word: "weak", within: "", written: "## ![weak]\nAnother function with the same link name takes the place of this one.\n\n### Syntax\n```cryo\n![weak]\n![no_mangle]\nfunction on_failure() -> void { }\n```\n\n### Notes\n- It stands on a function or a method\n- Where no other is there, this one is called\n- On Linux a function of a C library may replace it too" },
+            AttributeWord { word: "naked", within: "", written: "## ![naked]\nThe compiler adds nothing before or after the body, which is assembly alone.\n\n### Syntax\n```cryo\n![naked]\n![no_mangle]\nfunction _start() -> void {\n    ![arch(x86_64, intel)]\n    asm { call main; ret }\n}\n```\n\n### Notes\n- It stands on a function, whose body is one `asm` block (E0151)\n- The block returns by itself" },
+            AttributeWord { word: "section", within: "", written: "## ![section(\"...\")]\nThe section of the program's file that the function is put in.\n\n### Syntax\n```cryo\n![section(\".text.startup\")]\nfunction start() -> void { ... }\n```\n\n### Notes\n- It stands on a function or a method" },
+            AttributeWord { word: "implicit", within: "", written: "## ![implicit]\nLets code leave out what the compiler can add. On a function with one parameter: a value of the parameter's type is turned into the result's type where that is declared. On a generic function: a call leaves out the type arguments that the expected type gives.\n\n### Syntax\n```cryo\ntype struct Meters {\n    value: f64;\n    ![implicit]\n    static of(value: f64) -> Meters { return Meters { value: value }; }\n}\nconst height: Meters = 1.8;     // Meters::of(1.8)\n```\n\n### Notes\n- It stands on a function or a static method\n- A value is turned once, and never through a second such function" },
+            AttributeWord { word: "language", within: "", written: "## ![language(\"...\")]\nThe library gives the language one of its parts with this: the trait behind an operator or behind `for`, or a function that the compiler calls.\n\n### Syntax\n```cryo\n![language(\"iterator\")]\ntype trait Iterator { ... }\n```\n\n### Notes\n- It belongs to the standard library; a program does not use it (E0151)\n- The compiler finds the part by this name, and each has one declaration (E0152)" },
+            AttributeWord { word: "must_use", within: "", written: "## ![must_use]\nA statement that does nothing with the value is warned of (W0017).\n\n### Syntax\n```cryo\n![must_use]\nfunction make_token() -> Token { ... }\n```\n\n### Notes\n- It stands on a function or a method, for what it returns, and on a struct, a union or an enum, for each value of it\n- `const _: Token = make_token();` drops a value on purpose" },
+            AttributeWord { word: "pure", within: "", written: "## ![pure]\nA call of the function does nothing but give its result, and the compiler checks it (E0368).\n\n### Syntax\n```cryo\n![pure]\nfunction square(n: i32) -> i32 { return n * n; }\n```\n\n### Notes\n- It changes only its own variables and what its `mut` parameters lead to\n- It reads no global that can change, and calls only functions that are pure too\n- It stands on a function, a method, a trait's method, and a function of an `extern` block, which is taken at its word" },
+            AttributeWord { word: "json", within: "", written: "## ![json(...)]\nHow a field is written to JSON and read from it, in a type `with [ToValue, FromValue]`.\n\n### Syntax\n```cryo\ntype struct User with [ToValue, FromValue] {\n    ![json(rename = \"userName\")]\n    name: String;\n    ![json(default, skip_none)]\n    email: Option<String>;\n}\n```\n\n### Notes\n- It takes `rename = \"...\"`, `skip`, `default` and `skip_none`\n- It stands on a field (E0151)" },
+            AttributeWord { word: "thread_local", within: "", written: "## ![thread_local]\nEach thread has a variable of its own here.\n\n### Syntax\n```cryo\n![thread_local]\nmut depth: i32 = 0;\n```\n\n### Notes\n- It stands on a global variable\n- A new thread begins with the value that is written" },
+            AttributeWord { word: "arch", within: "", written: "## ![arch(..., ...)]\nThe processor that an `asm` block is written for, and the form of its text.\n\n### Syntax\n```cryo\n![arch(x86_64, intel)]\nasm { pause }\n```\n\n### Notes\n- It stands right above the block, which is left out where the program is built for another processor\n- The form is `intel` or `att`; for `aarch64` it is `att`" },
+            AttributeWord { word: "clobber", within: "", written: "## ![clobber(...)]\nWhat an `asm` block changes without naming it as an operand, so that the compiler keeps nothing there.\n\n### Syntax\n```cryo\n![arch(x86_64, intel)]\n![clobber(rax, flags)]\nasm { xor rax, rax }\n```\n\n### Notes\n- It takes registers, `flags` and `memory`" },
+
+            AttributeWord { word: "testing", within: "config", written: "## testing\nThe file is part of the program only under `cryo test`.\n\n### Syntax\n```cryo\n![config(testing)]\nnamespace Parser::Tests;\n```\n\n### Notes\n- It stands on the `namespace` line" },
+            AttributeWord { word: "negative", within: "config", written: "## negative\nThe file is a test that must not compile: it passes where the compiler refuses it with the code named.\n\n### Syntax\n```cryo\n![config(negative, E0214)]\nnamespace Operators::Refused;\n```\n\n### Notes\n- It stands on the `namespace` line" },
+            AttributeWord { word: "native_alloc", within: "config", written: "## native_alloc\nHolds where the program's memory comes from the system's own allocator." },
+            AttributeWord { word: "no_runtime", within: "config", written: "## no_runtime\nHolds where the program is built without the C runtime (`--no-runtime`)." },
+            AttributeWord { word: "panic_unwind", within: "config", written: "## panic_unwind\nHolds where a panic releases what the functions it leaves hold, and can be caught (`--panic=unwind`)." },
+            AttributeWord { word: "C", within: "repr", written: "## C\nThe layout that C gives the same type: the fields in their order, each at its own alignment.\n\n### Syntax\n```cryo\n![repr(C)]\ntype struct timespec { tv_sec: i64; tv_nsec: i64; }\n```\n\n### Notes\n- It is what a type needs that C code reads or writes" },
+            AttributeWord { word: "packed", within: "repr", written: "## packed\nNo gaps between the fields, and no alignment.\n\n### Syntax\n```cryo\n![repr(packed)]\ntype struct Header { kind: u8; length: u32; }     // 5 bytes\n```\n\n### Notes\n- No reference is made to a field that may lie at the wrong address (E0466): copy the value first\n- It does not go with `![align(N)]`" },
+            AttributeWord { word: "transparent", within: "repr", written: "## transparent\nThe layout of the one field that the type holds, so that C code sees that field alone.\n\n### Syntax\n```cryo\n![repr(transparent)]\ntype struct ProcessNumber { value: i32; }\n```\n\n### Notes\n- Exactly one field has a size" },
+            AttributeWord { word: "rename", within: "json", written: "## rename\nThe key of the field in the JSON text.\n\n### Syntax\n```cryo\n![json(rename = \"userName\")]\nname: String;\n```" },
+            AttributeWord { word: "skip", within: "json", written: "## skip\nThe field is neither written nor read. Reading gives it the `default()` of its type." },
+            AttributeWord { word: "default", within: "json", written: "## default\nReading a text without the field gives it the `default()` of its type, and is no error." },
+            AttributeWord { word: "skip_none", within: "json", written: "## skip_none\nThe field is left out of the text where it would be written as `null`." },
+            AttributeWord { word: "reason", within: "allow", written: "## reason\nWhy the warnings are reported this way, for who reads the code.\n\n### Syntax\n```cryo\n![allow(W0028, reason = \"kept for old programs\")]\n```" },
+            AttributeWord { word: "intel", within: "arch", written: "## intel\nThe assembly is written with the place that is changed first: `mov rax, 1`.\n\n### Notes\n- Only for `x86_64`" },
+            AttributeWord { word: "att", within: "arch", written: "## att\nThe assembly is written with the place that is changed last: `movq $1, %rax`. The one form of the assembly of `aarch64` has this name too." },
+            AttributeWord { word: "flags", within: "clobber", written: "## flags\nThe block changes the processor's flags, which comparisons and arithmetic set." },
+            AttributeWord { word: "memory", within: "clobber", written: "## memory\nThe block reads or writes memory that no operand names, so the compiler keeps no value of it in a register." },
+
+            AttributeWord { word: "W0001", within: "allow", written: "## W0001\nA variable, a parameter of a loop or a name of a pattern is never read.\n\n### Notes\n- A name that begins with `_` is not warned of" },
+            AttributeWord { word: "W0002", within: "allow", written: "## W0002\nA `private` function or method is never used." },
+            AttributeWord { word: "W0009", within: "allow", written: "## W0009\nCode that is never reached: a statement after a `return`, or an arm of a `match` after one that takes every value." },
+            AttributeWord { word: "W0011", within: "allow", written: "## W0011\nOne function of C is declared in two `extern` blocks with different signatures, so at most one of them is right." },
+            AttributeWord { word: "W0012", within: "allow", written: "## W0012\nA number is too large for its signed type, and is stored as the negative value with the same bits." },
+            AttributeWord { word: "W0013", within: "allow", written: "## W0013\nThe text given to a `printf` function asks for other arguments than it is given." },
+            AttributeWord { word: "W0014", within: "allow", written: "## W0014\nThe type written after a number changes nothing, as the code around it says the type already." },
+            AttributeWord { word: "W0016", within: "allow", written: "## W0016\nA pattern is a constant that is not a number (NaN), which equals nothing, so it never matches." },
+            AttributeWord { word: "W0017", within: "allow", written: "## W0017\nA statement drops a value that has to be used: one marked `![must_use]`, or the result of a `![pure]` function." },
+            AttributeWord { word: "W0019", within: "allow", written: "## W0019\nA type's own method is called where a trait has one with the same name, which the call would fit too." },
+            AttributeWord { word: "W0023", within: "allow", written: "## W0023\nA variant holds a reference, and is given a value with no `&` written." },
+            AttributeWord { word: "W0024", within: "allow", written: "## W0024\nA message that the program reports of itself with `#warning`." },
+            AttributeWord { word: "W0026", within: "allow", written: "## W0026\nA `#for` goes through a range with no end, so the build never gets past it." },
+            AttributeWord { word: "W0027", within: "allow", written: "## W0027\nCode asks for an attribute on a kind of declaration that the attribute never stands on." },
+            AttributeWord { word: "W0028", within: "allow", written: "## W0028\nSomething marked `![deprecated]` is used." },
+        ];
+    }
+
+    /// What a hover on `word` shows where it is an argument of the attribute `within`,
+    /// or where `within` is "" the name of one; "" where nothing is known of it.
+    static shown(word: str::Str, within: str::Str) -> string {
+        const family: str::Str = AttributeWord::family(within);
+        for (known in AttributeWord::all().iter()) { if (word == known.word && family == known.within) { return known.written; } }
+        if (within == "platform") {
+            for (part in PlatformPart::every().iter()) { if (word == part.name()) { return "A part that a system may have or not. Windows and Linux have every part; a system that a target file brings has those the file names."; } }
+        }
+        const is_gate: boolean = (family == "config" || within == "arch") && (TargetGate::is_name(word) || word == "not" || word == "platform");
+        return if (is_gate) { AttributeWord::shown(word, "") } else { "" };
+    }
+
+    /// Each word that may be written where `within` takes its arguments, or where it is
+    /// "" each name of an attribute.  One may be there twice.
+    static offered(within: str::Str) -> [string] {
+        if (within == "") { return Directive::built_in(); }
+        const family: str::Str = AttributeWord::family(within);
+        mut words: [string] = [];
+        if (family == "config") {
+            for (gate in TargetGate::every()) { words.push(gate.name()); }
+            if (within != "not") { words.push("not"); }
+            words.push("platform");
+        }
+        if (family == "allow") { for (warning in ErrorCode::warnings()) { words.push(warning.format()); } }
+        if (within == "platform") { for (part in PlatformPart::every()) { words.push(part.name()); } }
+        if (within == "arch") { for (processor in Processor::every()) { words.push(processor.name()); } }
+        // `testing` and its like stand in `![config(...)]` alone.
+        if (within == "target" || within == "not") { return words; }
+        for (known in AttributeWord::all().iter()) { if (family == known.within) { words.push(known.word); } }
+        return words;
+    }
+
+    /// The attribute whose arguments are written as those of `within` are.
+    private static family(within: str::Str) -> str::Str {
+        if (within == "warn" || within == "deny") { return "allow"; }
+        if (within == "target" || within == "not") { return "config"; }
+        return within;
+    }
+
+    /// Where byte `at` of `text` is inside `![...]`, the attribute whose argument starts
+    /// there, or "" where its name does; none anywhere else, a string of it included.
+    static around(text: str::Str, at: i64) -> Option<str::Str> {
+        const bytes: u8* = text.as_pointer();
+        mut within: str::Str = "";
+        mut depth: i64 = 0;
+        mut is_quoted: boolean = false;
+        for (mut p: i64 = at; p > 0; p--) {
+            const byte: u8 = bytes[p - 1];
+            if (byte == '"' as u8) { is_quoted = !is_quoted; }
+            else if (byte == ')' as u8) { depth++; }
+            else if (byte == '(' as u8) {
+                if (depth == 0 && within == "") { within = AttributeWord::word_before(text, p - 1); }
+                depth = if (depth == 0) { 0 } else { depth - 1 };
+            }
+            else if (byte == '[' as u8) {
+                if (is_quoted || p < 2 || bytes[p - 2] != '!' as u8) { return Option::None; }
+                return Option::Some(within);
+            }
+            else if (byte == ']' as u8 || byte == ';' as u8 || byte == '{' as u8 || byte == '}' as u8) { return Option::None; }
+        }
+        return Option::None;
+    }
+
+    private static word_before(text: str::Str, end: i64) -> str::Str {
+        const bytes: u8* = text.as_pointer();
+        mut start: i64 = end;
+        while (start > 0 && Lexer::is_identifier_continue(bytes[start - 1] as char)) { start--; }
+        return text.byte_substring(start, end);
+    }
+}

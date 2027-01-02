@@ -5,9 +5,11 @@
 ///!     typing pauses, when it analyses within the typing limit
 ///!   - didSave   -> analyse the file's project again
 ///!   - didChangeWatchedFiles -> the same, for a `.cryo` file changed on disk
-///!     in a project that answers for an open document
-///!   - didClose  -> drop the buffer, clear its squiggles and dimming; the
-///!     projects it leaves answering no open document are released
+///!     in a project that answers for an open document; a cryoconfig is read
+///!     again
+///!   - didClose  -> drop the buffer and clear its dimming; what is wrong in
+///!     the file stays shown while its project lives, and the projects it
+///!     leaves answering no open document are released
 ///!
 ///! Analyses run in `flush`, when the server's input goes quiet, or sooner
 ///! when a request needs one (`Projects::analysis_for`); `flush` releases
@@ -32,8 +34,9 @@ import lsp::server::docs;
 import lsp::server::session;
 import lsp::server::code_runs::{ RunAnswer };
 import lsp::server::diag_render_cache;
-import lsp::handlers::diagnostics;
 import lsp::handlers::inactive_regions;
+import lsp::handlers::project_reports::{ ProjectReports };
+import lsp::handlers::project_state::{ ProjectState };
 import lsp::protocol::jsonrpc;
 import lsp::protocol::framing;
 import lsp::protocol::conv;
@@ -47,7 +50,7 @@ public function did_open(docs: mut &docs::Docs, projects: mut &session::Projects
             const version: i32    = TextFields::i32_field_or(td, "version", 1 as i32);
             const text:    String = TextFields::clone_string_field_or_empty(td, "text");
             mut doc: docs::Document = docs::Document::new(uri, text, version);
-            projects.note_open(doc.path.as_str());
+            projects.note_open(&doc);
             docs.insert(doc);
         }
         Option::None => { }
@@ -99,7 +102,8 @@ public function did_save(projects: mut &session::Projects, params: &value::Value
 
 
 /// `workspace/didChangeWatchedFiles`: a `.cryo` file created, changed or
-/// deleted on disk is a reason to analyse its project again.
+/// deleted on disk is a reason to analyse its project again, and a
+/// `cryoconfig` to read it again.
 public function did_change_watched_files(projects: mut &session::Projects,
                                          params: &value::Value) -> void {
     match (params.get(str::Str::from("changes"))) {
@@ -114,6 +118,8 @@ public function did_change_watched_files(projects: mut &session::Projects,
                                     mut path: String = conv::UriPath::uri_to_fs_path(uri.as_str());
                                     projects.note_saved(path.as_str());
                                     mem::drop(path);
+                                } else if (uri.as_str().ends_with(str::Str::from("/cryoconfig"))) {
+                                    projects.note_config_changed(conv::UriPath::uri_to_fs_path(uri.as_str()));
                                 }
                                 mem::drop(uri);
                             }
@@ -129,16 +135,17 @@ public function did_change_watched_files(projects: mut &session::Projects,
 }
 
 
-/// Run every owed analysis and publish the diagnostics and inactive regions
-/// of every analysis that ran, for each open document of its project, and
-/// the inactive regions of each open library file it holds: a library file
-/// gets no diagnostics of its own, its errors are published on each line of
-/// a project document importing it.  An analysis that did not parse publishes
+/// Run every owed analysis and publish what every analysis that ran says of
+/// its project's files (`ProjectReports`), its state, and the inactive regions
+/// of each open document, those of the library files it holds too: a library
+/// file gets no diagnostics of its own, its errors are published on each line
+/// of a project's file importing it.  An analysis that did not parse publishes
 /// its diagnostics measured against the buffers it read - the buffers as
 /// they are now - and is then released.
 public function flush(docs: mut &docs::Docs, projects: mut &session::Projects,
                       writer: mut &stdio::Stdout, cache: mut diag_render_cache::DiagRenderCache*,
                       outbound: mut &OutboundRequests) -> void {
+    projects.read_configs_again(docs);
     projects.release_unanswering(docs);
     mut ready: Array<mut session::Project*> = projects.take_unpublished(docs);
     for (mut i: i64 = 0; i < ready.length(); i++) {
@@ -147,20 +154,18 @@ public function flush(docs: mut &docs::Docs, projects: mut &session::Projects,
         const a: const session::Analysis* = p.published_analysis();
         a.publish_arena();
         docs.measure_buffers = (p.last.ctx != null);
+        ProjectReports::publish(writer, p, projects, docs, cache);
         for (d in docs.by_uri.value_references()) {
-            const owned: boolean = p.owns(d.path.as_str());
-            if (!owned && !p.holds_library(d.path.as_str())) { continue; }
-            if (owned) {
-                const lines: Array<conv::LineNotice> = p.import_notices(d.path.as_str());
-                diagnostics::DiagnosticPublisher::publish_for(writer, d, &p.found, &p.cut_short, a.ctx,
-                                                              p.file_notice(d.path.as_str()), &lines, cache, docs);
-            }
+            if (!p.owns(d.path.as_str()) && !p.holds_library(d.path.as_str())) { continue; }
             inactive_regions::InactiveRegionsPublisher::publish_for(writer, d.uri.as_str(),
                                                                     a.ctx, d.version, docs);
         }
         docs.measure_buffers = false;
+        p.announced = false;
+        ProjectState::ended(writer, p, docs);
         p.last.release();
     }
+    ProjectReports::withdraw(writer, projects, docs, cache);
     projects.start_code_runs(docs);
     for (project in projects.take_unasked()) { outbound.ask_to_run_code(writer, project.as_str()); }
     if (ready.length() > 0) { outbound.send_semantic_tokens_refresh(writer); }
@@ -182,10 +187,19 @@ public function did_close(docs: mut &docs::Docs, projects: mut &session::Project
     match (params.get(str::Str::from("textDocument"))) {
         Option::Some(td) => {
             const uri: String = TextFields::clone_string_field_or_empty(td, "uri");
+            const closed: Option<String> = match (docs.get(uri.as_str())) {
+                Option::Some(document) => { Option::Some(document.path.clone()) }
+                Option::None           => { Option::None }
+            };
+            const is_unsaved: boolean = match (docs.get(uri.as_str())) {
+                Option::Some(document) => { !document.is_as_on_disk() }
+                Option::None           => { false }
+            };
             docs.remove(uri.as_str());
-            projects.note_closed();
-            // Clear stale squiggles + dimming in the editor.
-            diagnostics::DiagnosticPublisher::publish_empty(writer, uri.as_str());
+            match (&closed) {
+                Option::Some(file) => { projects.note_closed(file.as_str(), is_unsaved); }
+                Option::None       => { }
+            }
             inactive_regions::InactiveRegionsPublisher::publish_empty(writer, uri.as_str());
             mut u: String = uri;  mem::drop(u);
         }
@@ -288,13 +302,15 @@ type struct OutboundRequests {
         const _: boolean = framing::FrameCodec::write_message(writer, body.as_str()).is_ok();
     }
 
-    /// Ask the client to tell of each Cryo source that changes on disk, whoever changes
-    /// it (`workspace/didChangeWatchedFiles`).
+    /// Ask the client to tell of each Cryo source and cryoconfig that changes on disk,
+    /// whoever changes it (`workspace/didChangeWatchedFiles`).
     watch_files(mut &this, writer: mut &stdio::Stdout) -> void {
-        mut watcher: value::Object = value::Object::new();
-        watcher.put("globPattern", value::Value::from("**/*.cryo"));
         mut watchers: Array<value::Value> = Array::<value::Value>::new();
-        watchers.push(value::Value::Object(watcher));
+        for (pattern in ["**/*.cryo", "**/cryoconfig"]) {
+            mut watcher: value::Object = value::Object::new();
+            watcher.put("globPattern", value::Value::from(pattern));
+            watchers.push(value::Value::Object(watcher));
+        }
         mut options: value::Object = value::Object::new();
         options.put("watchers", value::Value::Array(watchers));
         mut registration: value::Object = value::Object::new();

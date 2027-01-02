@@ -25,6 +25,7 @@ import std::encoding::value;
 
 import lsp::server::docs;
 import lsp::server::line_index;
+import lsp::handlers::attribute_docs::{ AttributeWord };
 import lsp::handlers::compile_time_docs::{ CompileTimeWord };
 import lsp::protocol::lsp;
 import std::ffi::libc;
@@ -48,6 +49,9 @@ public function try_keyword_hover(positions: &docs::Docs, doc: docs::Document*,
     if (byte_off > len) { return Option::None; }
     // A `#` is part of the word after it.
     if (byte_off < len && ptr[byte_off] == '#' as u8) { byte_off += 1; }
+    // `![` is of the attribute after it.
+    if (byte_off + 1 < len && ptr[byte_off] == '!' as u8 && ptr[byte_off + 1] == '[' as u8) { byte_off += 2; }
+    else if (byte_off > 0 && byte_off < len && ptr[byte_off - 1] == '!' as u8 && ptr[byte_off] == '[' as u8) { byte_off += 1; }
 
     // Walk back, then forward, over the identifier-shaped run that
     // brackets `byte_off`.  If `byte_off` sits one past the end of a
@@ -63,6 +67,7 @@ public function try_keyword_hover(positions: &docs::Docs, doc: docs::Document*,
     // Identifiers can't start with a digit.  Bail before the table
     // lookup so number-literal cursors don't waste effort.
     if (ptr[start].is_digit()) { return Option::None; }
+    if (KeywordLookup::is_in_text_or_comment(text, start)) { return Option::None; }
 
     // Build a NUL-terminated copy of the word so we can compare it
     // against `string` literals in `lookup_keyword_doc`.
@@ -98,7 +103,13 @@ public function try_keyword_hover(positions: &docs::Docs, doc: docs::Document*,
     const is_marked: boolean = start > 0 && ptr[start - 1] == '#' as u8;
     const word: str::Str = text.byte_substring(start, end);
     const asking: string = CompileTimeWord::function_shown(word);
-    const md: string = if (asking != "") {
+    const of_attribute: string = match (AttributeWord::around(text, start)) {
+        Option::Some(within) => { AttributeWord::shown(word, within) }
+        Option::None         => { "" }
+    };
+    const md: string = if (of_attribute != "") {
+        of_attribute
+    } else if (asking != "") {
         asking
     } else if (word == "with_allocator" && !KeywordLookup::opens_block(text, end)) {
         ""
@@ -161,6 +172,27 @@ static keyword_begins_this_receiver(ptr: u8*, len: i64, after_keyword: i64) -> b
         return false;
     }
     return true;
+}
+
+/// Whether byte `at` of `text` is in a string or in a `//` comment of its line, where a
+/// word is no keyword.
+static is_in_text_or_comment(text: str::Str, at: i64) -> boolean {
+    const bytes: u8* = text.as_pointer();
+    mut p: i64 = at;
+    while (p > 0 && bytes[p - 1] != '\n' as u8) { p--; }
+    mut is_quoted: boolean = false;
+    while (p < at) {
+        const byte: u8 = bytes[p];
+        if (is_quoted && byte == '\\' as u8) { p += 2; continue; }
+        if (byte == '"' as u8) { is_quoted = !is_quoted; }
+        if (!is_quoted) {
+            if (byte == '/' as u8 && bytes[p + 1] == '/' as u8) { return true; }
+            // The quote of `'"'` opens no string.
+            if (byte == '\'' as u8 && p + 2 < at && bytes[p + 2] == '\'' as u8) { p += 3; continue; }
+        }
+        p++;
+    }
+    return is_quoted;
 }
 
 /// True when the bytes ending at `word_start` (the first byte of the hovered
@@ -410,6 +442,12 @@ static lookup_keyword_doc(s: string) -> string {
     }
     if (s == "u64") {
         return "## u64\nUnsigned 64-bit integer. Range: 0 to ~1.8 x 10^19.\n\n### Notes\n- Used for hash codes, bit patterns, and sizes passed to C; lengths and positions are `i64`\n- Be careful comparing against literals exceeding `i64::MAX` - hoist into a `const u64` to avoid wraparound";
+    }
+    if (s == "isize") {
+        return "## isize\nSigned integer as wide as an address: 64 bits where addresses are.\n\n### Notes\n- For the distance between two addresses; lengths and positions are `i64`";
+    }
+    if (s == "usize") {
+        return "## usize\nUnsigned integer as wide as an address: 64 bits where addresses are.\n\n### Notes\n- For an address as a number; lengths and positions are `i64`";
     }
     if (s == "u128") {
         return "## u128\nUnsigned 128-bit integer.";

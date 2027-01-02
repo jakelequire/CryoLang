@@ -11,7 +11,10 @@ import {
 } from 'vscode-languageclient/node';
 
 import { getConfig, resolveServerPath } from './config';
-import { createStatusBar, updateStatus, disposeStatusBar } from './statusBar';
+import { ProjectStates } from './projectState';
+import { REBUILD, rebuildableCheckout, rebuildServer } from './rebuild';
+import { prepareServer, ServerFile, watchServer } from './serverFile';
+import { createStatusBar, updateStatus, disposeStatusBar, refreshStatus, showServer } from './statusBar';
 import { registerCommands } from './commands';
 import { chooseCodeRuns, registerCodeRuns, storedAnswers } from './codeRuns';
 import { registerDiagnosticView } from './diagnosticView';
@@ -21,6 +24,21 @@ import { initInactiveRegions, registerInactiveRegions } from './inactiveRegions'
 
 let client: LanguageClient | undefined;
 let outputChannel: vscode.OutputChannel;
+
+/** The server that was started last, and what stops looking for a newer one. */
+let server: ServerFile | undefined;
+let stopWatching: () => void = () => { };
+const projects = new ProjectStates();
+/** Whether the user has been told that this server does not fit. */
+let toldOfMisfit = false;
+
+/** Starts and stops are carried out one after another: a build can end while
+ *  the server is being restarted by hand. */
+let changing: Promise<void> = Promise.resolve();
+function inTurn(change: () => Promise<void>): Promise<void> {
+    changing = changing.then(change, change);
+    return changing;
+}
 
 // Hover verbosity: when true, struct type hovers additionally list the
 // type's method signatures.  VS Code's native Hover Verbosity API is still a
@@ -80,24 +98,39 @@ export async function activate(
     outputChannel = vscode.window.createOutputChannel('CryoLSP');
     context.subscriptions.push(outputChannel);
 
-    const statusBar = createStatusBar();
-    context.subscriptions.push(statusBar);
+    createStatusBar(context, projects);
+    context.subscriptions.push({ dispose: () => stopWatching() });
+
+    const restart = (): Promise<void> => inTurn(async () => {
+        // Whoever asks for a restart gets one, however often the server
+        // has ended by itself.
+        restartTimestamps = [];
+        await stopClient();
+        await startClient(context, restart);
+    });
 
     // Register commands
     registerCommands(
         context,
         outputChannel,
-        async () => {
-            // Manual restart: reset retry tracking
-            restartTimestamps = [];
-            restartInProgress = false;
-            await stopClient();
-            await startClient(context);
-        },
-        async () => {
+        restart,
+        () => inTurn(async () => {
             await stopClient();
             updateStatus('stopped');
+        }),
+        async () => {
+            const checkout = rebuildableCheckout(server?.checkout);
+            if (checkout === undefined) {
+                vscode.window.showWarningMessage(
+                    'A language server can be built only in a source tree of Cryo, and none is open.'
+                );
+                return;
+            }
+            if (await rebuildServer(checkout)) { await restart(); }
         }
+    );
+    vscode.commands.executeCommand(
+        'setContext', 'cryo.canRebuildServer', rebuildableCheckout(undefined) !== undefined
     );
 
     // Diagnostic view: register the `cryo-diagnostic:` content
@@ -160,7 +193,7 @@ export async function activate(
     }
 
     // Start the language server
-    await startClient(context);
+    await inTurn(() => startClient(context, restart));
 
     // Expose the Markdown-preview highlighter. VS Code calls extendMarkdownIt
     // on the preview's markdown-it instance (gated by the
@@ -168,7 +201,7 @@ export async function activate(
     return { extendMarkdownIt };
 }
 
-async function startClient(context: vscode.ExtensionContext): Promise<void> {
+async function startClient(context: vscode.ExtensionContext, restart: () => Promise<void>): Promise<void> {
     const config = getConfig();
 
     if (!config.enabled) {
@@ -189,8 +222,28 @@ async function startClient(context: vscode.ExtensionContext): Promise<void> {
         return;
     }
 
-    outputChannel.appendLine(`Starting CryoLSP: ${serverPath}`);
+    try {
+        server = prepareServer(serverPath, path.join(context.globalStorageUri.fsPath, 'servers'));
+    } catch (error) {
+        outputChannel.appendLine(`Failed to prepare CryoLSP at ${serverPath}: ${error}`);
+        updateStatus('error');
+        return;
+    }
+    const started = server;
+    outputChannel.appendLine(
+        `Starting CryoLSP: ${started.built}` + (started.run === started.built ? '' : ` (as ${started.run})`)
+    );
+    if (started.checkout !== undefined) {
+        vscode.commands.executeCommand('setContext', 'cryo.canRebuildServer', true);
+    }
+    projects.clear();
+    toldOfMisfit = false;
+    showServer(started);
     updateStatus('starting');
+    stopWatching = watchServer(started, () => {
+        outputChannel.appendLine('A newer CryoLSP was built, restarting...');
+        void restart();
+    });
 
     // The server's logging flags: `--debug` logs every area at debug level
     // to its error stream, which is this extension's output channel, or to
@@ -205,14 +258,16 @@ async function startClient(context: vscode.ExtensionContext): Promise<void> {
 
     const serverOptions: ServerOptions = {
         run: {
-            command: serverPath,
+            command: started.run,
             args: args,
             transport: TransportKind.stdio,
+            options: { env: started.environment },
         },
         debug: {
-            command: serverPath,
+            command: started.run,
             args: [...args, '--debug'],
             transport: TransportKind.stdio,
+            options: { env: started.environment },
         },
     };
 
@@ -232,6 +287,15 @@ async function startClient(context: vscode.ExtensionContext): Promise<void> {
         },
         outputChannel: outputChannel,
         middleware: {
+            handleDiagnostics: (uri, diagnostics, next) => {
+                if (!projects.heard) {
+                    tellOfMisfit(
+                        started,
+                        'The Cryo language server is older than this extension, and cannot say when it fails to analyse a project.'
+                    );
+                }
+                next(uri, diagnostics);
+            },
             // Emulate hover verbosity: on a type hover, append a "Show/Hide
             // methods" toggle.  When expanded, bypass the standard hover and
             // ask the server for the method-listing variant via the custom
@@ -312,6 +376,17 @@ async function startClient(context: vscode.ExtensionContext): Promise<void> {
         clientOptions
     );
 
+    context.subscriptions.push(projects.register(client, (state) => {
+        refreshStatus();
+        if (state.library !== undefined) {
+            tellOfMisfit(
+                started,
+                `The Cryo language server cannot read the standard library in ${state.library}: ` +
+                `it was built from another version of Cryo. ${state.reason ?? ''}`
+            );
+        }
+    }));
+
     // Track state changes for status bar
     client.onDidChangeState((event) => {
         switch (event.newState) {
@@ -336,7 +411,8 @@ async function startClient(context: vscode.ExtensionContext): Promise<void> {
         // Subscribe to inactive-region notifications for this client instance.
         context.subscriptions.push(registerInactiveRegions(client));
         context.subscriptions.push(registerCodeRuns(client, context));
-        reportServerVersion(client, serverPath, context, outputChannel);
+        reportServerVersion(client, started, context, outputChannel);
+        showServer(started, client.initializeResult?.serverInfo?.version);
         updateStatus('ready');
     } catch (error) {
         const message = error instanceof Error ? error.message : String(error);
@@ -344,6 +420,23 @@ async function startClient(context: vscode.ExtensionContext): Promise<void> {
         updateStatus('error');
         client = undefined;
     }
+}
+
+/**
+ * Say once for each start that the server does not fit what it has to work
+ * with, and offer the way out: in a source tree of Cryo a new one is built.
+ */
+function tellOfMisfit(server: ServerFile, message: string): void {
+    if (toldOfMisfit) { return; }
+    toldOfMisfit = true;
+    outputChannel.appendLine(`${message} (${server.built})`);
+    if (server.checkout === undefined) {
+        vscode.window.showWarningMessage(`${message} Install the version of Cryo that fits: the server is ${server.built}.`);
+        return;
+    }
+    vscode.window.showWarningMessage(message, REBUILD).then((picked) => {
+        if (picked === REBUILD) { vscode.commands.executeCommand('cryo.rebuildLanguageServer'); }
+    });
 }
 
 /**
@@ -363,7 +456,7 @@ async function startClient(context: vscode.ExtensionContext): Promise<void> {
  */
 function reportServerVersion(
     client: LanguageClient,
-    serverPath: string,
+    server: ServerFile,
     context: vscode.ExtensionContext,
     outputChannel: vscode.OutputChannel
 ): void {
@@ -373,11 +466,10 @@ function reportServerVersion(
     // A server old enough to omit `serverInfo` predates the handshake
     // entirely, which is itself the staleness this check exists to catch.
     if (!serverInfo?.version) {
-        const hint =
-            `CryoLSP at ${serverPath} reported no version; it is older than ` +
-            `this extension (${clientVersion}) and may be stale.`;
-        outputChannel.appendLine(hint);
-        vscode.window.showWarningMessage(hint);
+        tellOfMisfit(
+            server,
+            `The Cryo language server reports no version: it is older than this extension (${clientVersion}).`
+        );
         return;
     }
 
@@ -390,12 +482,10 @@ function reportServerVersion(
     // compared by the release number before any `-` or `+`.
     const releaseNumber = (version: string): string => version.split(/[-+]/)[0];
     if (releaseNumber(serverInfo.version) !== releaseNumber(clientVersion)) {
-        const hint =
-            `CryoLSP version mismatch: server ${serverInfo.version} at ` +
-            `${serverPath}, extension ${clientVersion}. Rebuild the server ` +
-            `or set cryo.languageServer.path to the matching binary.`;
-        outputChannel.appendLine(hint);
-        vscode.window.showWarningMessage(hint);
+        tellOfMisfit(
+            server,
+            `The Cryo language server is version ${serverInfo.version}, and this extension ${clientVersion}.`
+        );
     }
 }
 
@@ -417,6 +507,8 @@ function canRestart(): boolean {
 }
 
 async function stopClient(): Promise<void> {
+    stopWatching();
+    stopWatching = () => { };
     if (client) {
         restartInProgress = true;
         try {
@@ -430,6 +522,6 @@ async function stopClient(): Promise<void> {
 }
 
 export async function deactivate(): Promise<void> {
-    await stopClient();
+    await inTurn(stopClient);
     disposeStatusBar();
 }

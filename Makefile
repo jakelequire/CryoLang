@@ -224,6 +224,11 @@ endif
 LSP_BUILD_DIR := $(ROOT)/tools/CryoLSP/build
 LSP_BIN       := $(LSP_BUILD_DIR)/cryolsp$(EXE_SUFFIX)
 LSP_PIN       := $(ROOT)/bin/cryolsp$(EXE_SUFFIX)
+# Where a server is built and checked before it replaces the installed ones.
+LSP_NEXT      := $(LSP_BUILD_DIR)/next/cryolsp$(EXE_SUFFIX)
+# The checks a server passes first: that it answers for a small project, and for
+# `install-lsp` all of them.
+LSP_CHECKS    := --fixture two_modules
 
 EXT_DIR       := $(ROOT)/tools/CryoAnalyzer
 EXT_ID        := cryolang.cryo-analyzer
@@ -252,10 +257,13 @@ Build
   make cryoc             The compiler alone.
   make cryo-exe          Cross-build compiler/build/cryoc.exe and cryo.exe
                          from Linux, and stamp them.
-  make lsp               Build tools/CryoLSP from the current tree with the pin
-                         and install it as bin/cryolsp.
-  make install-lsp       lsp, the server's behavioural checks on the installed
-                         binary, then package tools/CryoAnalyzer and install
+  make lsp               Build tools/CryoLSP from the current tree with the pin,
+                         stamp it with its commit, check that it answers for a
+                         small project, and install it as bin/cryolsp.  One
+                         that fails replaces nothing.
+  make install-lsp       lsp, with all of the server's behavioural checks
+                         before it is installed, then package
+                         tools/CryoAnalyzer and install
                          it into VS Code, REPLACING the installed extension.
                          No gates; reload the VS Code window afterwards.
   make cryogate          Build the gate runner tools/CryoGate with the pin
@@ -765,35 +773,34 @@ endif
 # the project build always compiles from the tree; the pin only does the
 # compiling.
 ifeq ($(HOST_OS),windows)
-# Windows host: recipes run under cmd, which has no `cp`.  `$(PIN)` (bin/cryo,
-# no extension) launches via PATHEXT -> bin/cryo.exe.  The built binary is
-# `cryolsp.exe`; copy it to the pin with the `copy` builtin (backslash paths,
-# stdout silenced).
-#
 # A running server holds its binary open, and Windows refuses to overwrite it
 # but allows renaming it, so both installed copies are moved into
 # build\retired\ first; the running servers keep the old code until the
 # editor restarts them.  A retired copy still held stays until a later run
-# can delete it.  A failed build leaves no server installed, so the editor
-# reports a missing server rather than starting a stale one.
+# can delete it.  They are moved only once the new one is built and checked:
+# a failure leaves the editor the server it has.
 LSP_RETIRED := tools\CryoLSP\build\retired
-lsp:
+lsp: $(CRYOGATE) | $(LLD)
 	@echo "==> Building CryoLSP via bin/cryo.exe"
+	cd tools/CryoLSP && "$(subst /,\,$(PIN_EXE))" build --build-dir=build/next
+	@"$(subst /,\,$(PIN_EXE))" stamp "$(LSP_NEXT)" --profile=$(CRYO_PROFILE) --exclude=$(STAMP_EXCLUDE)
+	@$(CRYOGATE_COMMAND) lsp-smoke "$(LSP_NEXT)" $(LSP_CHECKS)
 	-@if exist $(LSP_RETIRED) del /Q $(LSP_RETIRED)\*
 	@if not exist $(LSP_RETIRED) mkdir $(LSP_RETIRED)
 	@if exist tools\CryoLSP\build\cryolsp.exe move /Y tools\CryoLSP\build\cryolsp.exe $(LSP_RETIRED)\build-%RANDOM%.exe
 	@if exist bin\cryolsp.exe move /Y bin\cryolsp.exe $(LSP_RETIRED)\bin-%RANDOM%.exe
-	cd tools/CryoLSP && "$(PIN)" build
-	copy /Y "$(subst /,\,$(LSP_BIN))" "$(subst /,\,$(LSP_PIN))" >NUL
+	@copy /Y "$(subst /,\,$(LSP_NEXT))" "$(subst /,\,$(LSP_BIN))" >NUL
+	@copy /Y "$(subst /,\,$(LSP_NEXT))" "$(subst /,\,$(LSP_PIN))" >NUL
 	@echo "==> bin/cryolsp.exe ready"
 else
 # `mv` over the installed copy replaces its directory entry, so a running
 # server keeps the file it has open and the next start gets the new one.
-lsp: $(PIN)
+lsp: $(PIN) $(CRYOGATE) | $(LLD)
 	@echo "==> Building CryoLSP via bin/cryo"
-	@cd tools/CryoLSP && "$(PIN)" build
-	@cp "$(LSP_BIN)" "$(LSP_PIN).new"
-	@mv -f "$(LSP_PIN).new" "$(LSP_PIN)"
+	@cd tools/CryoLSP && "$(PIN)" build --build-dir=build/next
+	@"$(PIN)" stamp "$(LSP_NEXT)" --profile=$(CRYO_PROFILE) --exclude=$(STAMP_EXCLUDE)
+	@$(CRYOGATE_COMMAND) lsp-smoke "$(LSP_NEXT)" $(LSP_CHECKS)
+	@for installed in "$(LSP_BIN)" "$(LSP_PIN)"; do cp "$(LSP_NEXT)" "$$installed.new" && mv -f "$$installed.new" "$$installed" || exit 1; done
 	@echo "==> bin/cryolsp ready"
 endif
 
@@ -881,14 +888,15 @@ smith-coverage: cryo $(CRYOGATE) $(CRYOSMITH)
 	@$(CRYOGATE_HEAVY) $(CRYOGATE_COMMAND) smith-coverage --cryo "$(STAGE2_FILE)" --stdlib "$(ROOT)/stdlib" --work .verify/smith-coverage --first-seed 1 --count 12 $(ARGS)
 
 # ---- CryoAnalyzer VS Code extension -----------------------------------
-# Builds and installs the server from the current tree (`lsp`), runs its
-# behavioural checks on the installed binary, then packages
+# Builds the server from the current tree and installs it once it passes all
+# of its behavioural checks (`lsp`, with every check), then packages
 # tools/CryoAnalyzer/ into a .vsix and installs it into VS Code, evicting any
 # previously installed copy and any stale .vsix artifacts so the install
 # always reflects the current source.  The extension finds the server itself
 # (tools/CryoLSP/build/ in this workspace, bin/ through PATH elsewhere), and
 # `lsp` writes both, so neither can be left behind.
-install-lsp: lsp $(CRYOGATE)
+install-lsp: LSP_CHECKS :=
+install-lsp: lsp
 ifeq ($(HOST_OS),windows)
 # Windows host: the POSIX recipe below (`command -v`, `{ ... }`, `[ -d ]`,
 # `rm`, `./node_modules/.bin/...`) is unparseable by cmd, so the whole job
@@ -896,11 +904,9 @@ ifeq ($(HOST_OS),windows)
 # `where`/`if exist`/`del` and the `.cmd` shims (`code.cmd`, `npm.cmd`,
 # `vsce.cmd`) that npm installs on Windows.
 install-lsp:
-	@$(CRYOGATE_COMMAND) lsp-smoke "$(LSP_PIN)"
 	scripts\install-lsp-windows.cmd
 else
 install-lsp:
-	@$(CRYOGATE_COMMAND) lsp-smoke "$(LSP_PIN)"
 	@command -v code >/dev/null 2>&1 || { echo "ERROR: 'code' CLI not found on PATH"; exit 1; }
 	@echo "==> Ensuring CryoAnalyzer node_modules are present"
 	@cd "$(EXT_DIR)" && [ -d node_modules ] || npm install

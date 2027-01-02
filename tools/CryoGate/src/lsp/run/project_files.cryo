@@ -1,0 +1,339 @@
+///! Checks of what the server says of a project beyond its open documents: of
+///! its other files, of its cryoconfig, and of whether it could be analysed.
+///!
+///! The project is written in a scratch directory and changed there, and the
+///! server is told of each change as an editor tells it.
+
+namespace cryogate::lsp::run::project_files;
+
+import std::collections::array::{ Array };
+import std::collections::str::{ Str };
+import std::collections::string::{ String };
+import std::core::option::{ Option };
+import std::encoding::value::{ Value };
+import std::fs::directory::{ Directory };
+import std::fs::file::{ File };
+import std::fs::path::{ Path, PathBuf };
+import std::time::clock::{ Instant };
+
+import cryogate::core::tree::{ Tree };
+import cryogate::lsp::reading::{ Reading };
+import cryogate::lsp::run::server::{ Server };
+import cryogate::lsp::run::smoke::{ Smoke, Tally };
+import cryogate::lsp::wire::{ Frames, Locations };
+
+/// One project in a directory of its own.
+public type struct ProjectFileChecks {
+    private directory: PathBuf;
+    private label: String;
+    private version: i64;
+
+    private const SETTINGS: string = "[project]\nproject_name = \"files\"\noutput_dir   = \"build\"\ntarget_type  = \"executable\"\nsource_dir   = \"src\"\nentry_point  = \"src/main.cryo\"\n";
+    private const PROGRAMS: string = "[project]\nproject_name = \"files\"\noutput_dir   = \"build\"\n\n[[bin]]\nname        = \"first\"\nentry_point = \"src/first.cryo\"\n\n[[bin]]\nname        = \"second\"\nentry_point = \"src/second.cryo\"\n";
+    private const MAIN: string = "namespace Files;\nimport Files::Used;\nfunction main() -> i32 { return Used::used(); }\n";
+    private const USED: string = "namespace Files::Used;\npublic function used() -> i32 { return 0; }\n";
+    private const BROKEN: string = "namespace Files::Used;\npublic function used() -> i32 { return \"text\"; }\n";
+    private const MISMATCH: string = "mismatched types";
+
+    public static new(directory: Path, label: Str) -> ProjectFileChecks {
+        return ProjectFileChecks { directory: directory.join(Str::new("project")), label: String::from_str(label), version: 1 };
+    }
+
+    /// The files of the project that are not open.
+    public unopened(mut &this, server: mut &Server, tally: mut &Tally) -> void {
+        this.write("cryoconfig", ProjectFileChecks::SETTINGS);
+        this.write("src/used.cryo", ProjectFileChecks::BROKEN);
+        this.write("src/main.cryo", ProjectFileChecks::MAIN);
+        this.open(server, "src/main.cryo", ProjectFileChecks::MAIN);
+        this.expect(server, tally, "an error in a file that is not open is shown", "src/used.cryo", ProjectFileChecks::MISMATCH);
+        this.expect_state(server, tally, "a project whose analysis ends is ready", "ready", "src/main.cryo");
+
+        this.change_on_disk(server, "src/used.cryo", ProjectFileChecks::USED);
+        this.expect_clear(server, tally, "it goes once the file is mended on disk", "src/used.cryo");
+
+        const typed: string = ProjectFileChecks::BROKEN;
+        this.open(server, "src/used.cryo", typed);
+        this.expect(server, tally, "a file opened with unsaved text is analysed as it is", "src/used.cryo", ProjectFileChecks::MISMATCH);
+        this.close(server, "src/used.cryo");
+        this.expect_clear(server, tally, "closed unsaved, it is the file on disk again", "src/used.cryo");
+
+        this.change_on_disk(server, "src/used.cryo", ProjectFileChecks::BROKEN);
+        this.expect(server, tally, "a mistake made on disk is shown", "src/used.cryo", ProjectFileChecks::MISMATCH);
+        const opened: i64 = server.notifications.length();
+        this.open(server, "src/used.cryo", ProjectFileChecks::BROKEN);
+        tally.check(this.wait_saying(server, opened, "src/used.cryo", ProjectFileChecks::MISMATCH).is_some(),
+                    this.named("a second file opened of an analysed project shows its errors").as_str(), this.last(server, "src/used.cryo").as_str());
+        const closed: i64 = server.notifications.length();
+        this.close(server, "src/used.cryo");
+        tally.check(this.wait_saying(server, closed, "src/used.cryo", ProjectFileChecks::MISMATCH).is_some(),
+                    this.named("a file closed with an error in it still shows it").as_str(), this.last(server, "src/used.cryo").as_str());
+
+        this.close(server, "src/main.cryo");
+        this.expect_clear(server, tally, "nothing is shown of a project with no file open", "src/used.cryo");
+    }
+
+    /// More files with errors than an editor is told of.
+    public over_the_limit(mut &this, server: mut &Server, tally: mut &Tally) -> void {
+        mut imports: String = String::from("namespace Files;\n");
+        for (mut at: i64 = 0; at < 103; at++) {
+            imports.append(f"import Files::Used{at};\n");
+            this.write(f"src/used{at}.cryo".as_str(), f"namespace Files::Used{at};\npublic function used() -> i32 {{ return \"text\"; }}\n".as_str());
+        }
+        imports.append("function main() -> i32 { return 0; }\n");
+        this.write("cryoconfig", ProjectFileChecks::SETTINGS);
+        this.write("src/main.cryo", imports.as_str());
+        this.open(server, "src/main.cryo", imports.as_str());
+        this.expect_state(server, tally, "a project with many files is ready", "ready", "src/main.cryo");
+        mut shown: i64 = 0;
+        mut is_counted: boolean = false;
+        for (mut at: i64 = 0; at < 103; at++) {
+            const last: Option<i64> = this.newest(server, f"src/used{at}.cryo".as_str());
+            if (this.says(server, last, ProjectFileChecks::MISMATCH)) { shown++; }
+            is_counted = is_counted || this.says(server, last, "3 more files of this project have problems that are not listed");
+        }
+        tally.check(shown == 100 && is_counted, this.named("past a hundred files the rest are counted").as_str(), f"{shown} files shown, counted: {is_counted}".as_str());
+    }
+
+    /// The project's cryoconfig.
+    public settings(mut &this, server: mut &Server, tally: mut &Tally) -> void {
+        this.write("cryoconfig", ProjectFileChecks::SETTINGS);
+        this.write("src/used.cryo", ProjectFileChecks::USED);
+        this.write("src/main.cryo", ProjectFileChecks::MAIN);
+        this.open(server, "src/main.cryo", ProjectFileChecks::MAIN);
+        this.expect_state(server, tally, "a project is ready", "ready", "src/main.cryo");
+
+        this.change_on_disk(server, "cryoconfig", f"{ProjectFileChecks::SETTINGS}souce_paths = []\n".as_str());
+        this.expect(server, tally, "a key that is not known is shown in the cryoconfig", "cryoconfig", "ignores unknown key 'souce_paths'");
+        tally.check(this.line_of(server, "cryoconfig", "ignores unknown key") == 6, this.named("on its line").as_str(), this.last(server, "cryoconfig").as_str());
+
+        const before: i64 = server.notifications.length();
+        this.change_on_disk(server, "cryoconfig", f"{ProjectFileChecks::SETTINGS}\n  target = \"x\"\n".as_str());
+        this.expect(server, tally, "a mistake in the cryoconfig is shown", "cryoconfig", "target is no longer supported\nrename it to `target_triple`");
+        tally.check(this.line_of(server, "cryoconfig", "no longer supported") == 7, this.named("on its line, too").as_str(), this.last(server, "cryoconfig").as_str());
+        const failed: Option<i64> = this.wait_state(server, before, "failed", "src/main.cryo");
+        tally.check(failed.is_some() && this.text_at(server, failed, "params.reason").contains("cryoconfig:8: [project] target is no longer supported"),
+                    this.named("a project with a mistake in its cryoconfig is not ready, and says why").as_str(), this.text_at(server, failed, "params.reason"));
+
+        this.change_on_disk(server, "cryoconfig", ProjectFileChecks::SETTINGS);
+        this.expect_clear(server, tally, "it goes once the cryoconfig is mended", "cryoconfig");
+        this.expect_state(server, tally, "and the project is ready again", "ready", "src/main.cryo");
+
+        this.write("src/other.cryo", "namespace Files;\nfunction main() -> i32 { return \"text\"; }\n");
+        this.change_on_disk(server, "cryoconfig", String::from(ProjectFileChecks::SETTINGS).replace("src/main.cryo", "src/other.cryo").as_str());
+        this.expect(server, tally, "another entry point in the cryoconfig is taken up", "src/other.cryo", ProjectFileChecks::MISMATCH);
+    }
+
+    /// A file that two programs of one cryoconfig share.
+    public shared(mut &this, server: mut &Server, tally: mut &Tally) -> void {
+        this.write("cryoconfig", ProjectFileChecks::PROGRAMS);
+        this.write("src/used.cryo", ProjectFileChecks::BROKEN);
+        for (name in ["src/first.cryo", "src/second.cryo"]) {
+            this.write(name, ProjectFileChecks::MAIN);
+            this.open(server, name, ProjectFileChecks::MAIN);
+            this.expect_state(server, tally, "each program of a cryoconfig is ready", "ready", name);
+        }
+        this.expect(server, tally, "an error in a file that two programs share is shown", "src/used.cryo", ProjectFileChecks::MISMATCH);
+        const closed: i64 = server.notifications.length();
+        this.close(server, "src/first.cryo");
+        this.expect_state(server, tally, "one of them closed, the other is ready", "ready", "src/second.cryo");
+        const again: Option<i64> = this.wait_saying(server, closed, "src/used.cryo", ProjectFileChecks::MISMATCH);
+        tally.check(again.is_some() && this.says(server, this.newest(server, "src/used.cryo"), ProjectFileChecks::MISMATCH),
+                    this.named("and the error is still shown").as_str(), this.last(server, "src/used.cryo").as_str());
+        this.change_on_disk(server, "src/used.cryo", ProjectFileChecks::USED);
+        this.expect_clear(server, tally, "until the file is mended", "src/used.cryo");
+    }
+
+    /// A project that takes longer than the limit for analysing while typing,
+    /// as every project does where the limit is a millisecond.
+    public slow(mut &this, server: mut &Server, tally: mut &Tally) -> void {
+        const broken: string = "namespace Files;\nfunction main() -> i32 { return \"text\"; }\n";
+        this.write("cryoconfig", ProjectFileChecks::SETTINGS);
+        this.write("src/main.cryo", broken);
+        this.open(server, "src/main.cryo", broken);
+        this.expect(server, tally, "a slow project shows an error", "src/main.cryo", ProjectFileChecks::MISMATCH);
+        this.version++;
+        Smoke::change(server, this.uri("src/main.cryo").as_str(), this.version, Str::new("namespace Files;\nfunction main() -> i32 { return 0; }\n"), false);
+        this.expect_clear(server, tally, "an edit that mends it is analysed, though the project is slow", "src/main.cryo");
+    }
+
+    /// A library this server cannot read: a copy of `stdlib` with a line that
+    /// is no Cryo.  Returns where it is.
+    public unreadable_library(&this, stdlib: Path, tally: mut &Tally) -> PathBuf {
+        const copy: PathBuf = this.directory.as_path().join(Str::new("library"));
+        const _: boolean = Directory::create_all(this.directory.as_path()).is_ok();
+        mut excluded: Array<String> = Array::<String>::new();
+        for (name in [".bin", ".claude"]) { excluded.push(String::from(name)); }
+        match (Tree::copy(stdlib, copy.as_path(), &excluded)) {
+            Result::Ok(_)       => { }
+            Result::Err(reason) => { tally.check(false, this.named("the library is copied").as_str(), reason.as_str()); }
+        }
+        const file: PathBuf = copy.as_path().join(Str::new("core/mem.cryo"));
+        const text: String = File::read_text(file.as_path()).unwrap_or(String::new());
+        const _: boolean = File::write_text(file.as_path(), f"{text}\nfunction of ( the next version {{\n".as_str()).is_ok();
+        return copy;
+    }
+
+    public with_unreadable_library(mut &this, server: mut &Server, tally: mut &Tally) -> void {
+        this.write("cryoconfig", ProjectFileChecks::SETTINGS);
+        this.write("src/used.cryo", ProjectFileChecks::USED);
+        this.write("src/main.cryo", ProjectFileChecks::MAIN);
+        this.open(server, "src/main.cryo", ProjectFileChecks::MAIN);
+        const failed: Option<i64> = this.wait_state(server, 0, "failed", "src/main.cryo");
+        tally.check(failed.is_some() && this.text_at(server, failed, "params.library").ends_with("library"),
+                    this.named("a library the server cannot read is named").as_str(), this.text_at(server, failed, "params.library"));
+        tally.check(this.text_at(server, failed, "params.reason").contains("core/mem.cryo:"),
+                    this.named("with the place it could not read").as_str(), this.text_at(server, failed, "params.reason"));
+    }
+
+    private named(&this, check: string) -> String { return f"{this.label}: {check}"; }
+
+    private path(&this, name: Str) -> PathBuf { return this.directory.as_path().join(name); }
+
+    private uri(&this, name: Str) -> String { return Locations::uri_for(this.path(name).as_path().as_str()); }
+
+    private write(&this, name: Str, text: Str) -> void {
+        const _: boolean = Directory::create_all(this.path("src").as_path()).is_ok();
+        const _: boolean = File::write_text(this.path(name).as_path(), text).is_ok();
+    }
+
+    private change_on_disk(&this, server: mut &Server, name: Str, text: Str) -> void {
+        this.write(name, text);
+        server.notify(Str::new("workspace/didChangeWatchedFiles"), f"{{\"changes\":[{{\"uri\":{Frames::quoted(this.uri(name).as_str())},\"type\":2}}]}}".as_str());
+    }
+
+    private open(&this, server: mut &Server, name: Str, text: Str) -> void { Smoke::open_document(server, this.uri(name).as_str(), text); }
+
+    private close(&this, server: mut &Server, name: Str) -> void {
+        server.notify(Str::new("textDocument/didClose"), f"{{\"textDocument\":{{\"uri\":{Frames::quoted(this.uri(name).as_str())}}}}}".as_str());
+    }
+
+    private expect(&this, server: mut &Server, tally: mut &Tally, check: string, name: Str, message: Str) -> void {
+        const started: Instant = Instant::now();
+        while (!this.says(server, this.newest(server, name), message)) {
+            if (server.ended() || !server.receive_before(&started, ProjectFileChecks::WAIT_MILLISECONDS)) { break; }
+        }
+        tally.check(this.says(server, this.newest(server, name), message), this.named(check).as_str(), this.last(server, name).as_str());
+    }
+
+    /// Check that the last published of the file `name` comes to be nothing.
+    private expect_clear(&this, server: mut &Server, tally: mut &Tally, check: string, name: Str) -> void {
+        const started: Instant = Instant::now();
+        while (!this.is_clear(server, this.newest(server, name))) {
+            if (server.ended() || !server.receive_before(&started, ProjectFileChecks::WAIT_MILLISECONDS)) { break; }
+        }
+        tally.check(this.is_clear(server, this.newest(server, name)), this.named(check).as_str(), this.last(server, name).as_str());
+    }
+
+    /// Check that the last said of the state of the project of `name` comes to
+    /// be `state`.
+    private expect_state(&this, server: mut &Server, tally: mut &Tally, check: string, state: Str, name: Str) -> void {
+        const started: Instant = Instant::now();
+        mut found: boolean = false;
+        while (!found) {
+            server.take_waiting();
+            for (mut at: i64 = server.notifications.length() - 1; at >= 0; at--) {
+                if (!this.is_state_of(server, at, name)) { continue; }
+                found = this.text_at(server, Option::Some(at), "params.state") == state;
+                break;
+            }
+            if (!found && (server.ended() || !server.receive_before(&started, ProjectFileChecks::WAIT_MILLISECONDS))) { break; }
+        }
+        tally.check(found, this.named(check).as_str(), f"no cryo/projectState last says '{state}'".as_str());
+    }
+
+    /// The first state `state` of the project of `name` said at or after index
+    /// `from`.
+    private wait_state(&this, server: mut &Server, from: i64, state: Str, name: Str) -> Option<i64> {
+        const started: Instant = Instant::now();
+        mut next: i64 = from;
+        loop {
+            server.take_waiting();
+            while (next < server.notifications.length()) {
+                if (this.is_state_of(server, next, name) && this.text_at(server, Option::Some(next), "params.state") == state) { return Option::Some(next); }
+                next++;
+            }
+            if (server.ended() || !server.receive_before(&started, ProjectFileChecks::WAIT_MILLISECONDS)) { return Option::None; }
+        }
+    }
+
+    private is_state_of(&this, server: &Server, at: i64, name: Str) -> boolean {
+        const message: Value* = server.notifications.get_reference(at).unwrap();
+        if (Reading::text(message, Str::new("method")) != "cryo/projectState") { return false; }
+        const uri: String = this.uri(name);
+        for (document in Reading::texts(message, Str::new("params.documents")).iterate_references()) {
+            if (Locations::same_uri(document.as_str(), uri.as_str())) { return true; }
+        }
+        return false;
+    }
+
+    /// The first published at or after index `from` of the file `name` that says
+    /// `message`.
+    private wait_saying(&this, server: mut &Server, from: i64, name: Str, message: Str) -> Option<i64> {
+        const started: Instant = Instant::now();
+        const uri: String = this.uri(name);
+        mut next: i64 = from;
+        loop {
+            server.take_waiting();
+            while (next < server.notifications.length()) {
+                const found: Value* = server.notifications.get_reference(next).unwrap();
+                if (Reading::text(found, Str::new("method")) == "textDocument/publishDiagnostics"
+                        && Locations::same_uri(Reading::text(found, Str::new("params.uri")), uri.as_str())
+                        && this.says(server, Option::Some(next), message)) { return Option::Some(next); }
+                next++;
+            }
+            if (server.ended() || !server.receive_before(&started, ProjectFileChecks::WAIT_MILLISECONDS)) { return Option::None; }
+        }
+    }
+
+    /// A project of a few lines: an analysis of it is the library's.
+    private const WAIT_MILLISECONDS: i64 = 60000;
+
+    private newest(&this, server: mut &Server, name: Str) -> Option<i64> {
+        return Smoke::newest(server, Str::new("textDocument/publishDiagnostics"), this.uri(name).as_str());
+    }
+
+    private says(&this, server: &Server, index: Option<i64>, message: Str) -> boolean {
+        const published: &Value = match (server.notifications.get_reference(index.unwrap_or(-1))) {
+            Option::Some(found) => { found }
+            Option::None        => { return false; }
+        };
+        for (diagnostic in Reading::elements(published, Str::new("params.diagnostics")).iterate_references()) {
+            if (Reading::text(*diagnostic, Str::new("message")).contains(message)) { return true; }
+        }
+        return false;
+    }
+
+    private is_clear(&this, server: &Server, index: Option<i64>) -> boolean {
+        return match (index) {
+            Option::Some(at) => { Reading::elements(server.notifications.get_reference(at).unwrap(), Str::new("params.diagnostics")).is_empty() }
+            Option::None     => { false }
+        };
+    }
+
+    /// The line of what was last published of the file `name` that says
+    /// `message`; -1 where nothing does.
+    private line_of(&this, server: mut &Server, name: Str, message: Str) -> i64 {
+        const published: &Value = match (server.notifications.get_reference(this.newest(server, name).unwrap_or(-1))) {
+            Option::Some(found) => { found }
+            Option::None        => { return -1; }
+        };
+        for (diagnostic in Reading::elements(published, Str::new("params.diagnostics")).iterate_references()) {
+            if (Reading::text(*diagnostic, Str::new("message")).contains(message)) { return Reading::integer(*diagnostic, Str::new("range.start.line")).unwrap_or(-1); }
+        }
+        return -1;
+    }
+
+    private text_at(&this, server: &Server, index: Option<i64>, path: Str) -> Str {
+        return match (index) {
+            Option::Some(at) => { Reading::text(server.notifications.get_reference(at).unwrap(), path) }
+            Option::None     => { Str::new("") }
+        };
+    }
+
+    private last(&this, server: mut &Server, name: Str) -> String {
+        return match (this.newest(server, name)) {
+            Option::Some(index) => { f"last published {Reading::shown(server.notifications.get_reference(index))}" }
+            Option::None        => { f"nothing published of {name}" }
+        };
+    }
+}

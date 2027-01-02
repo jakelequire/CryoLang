@@ -41,6 +41,7 @@ import cryogate::core::host::{ Host };
 import cryogate::core::text::{ Text };
 import cryogate::core::tree::{ Tree };
 import cryogate::lsp::run::code_runs::{ CodeRunChecks };
+import cryogate::lsp::run::project_files::{ ProjectFileChecks };
 import cryogate::lsp::fixture::{ Fixture };
 import cryogate::lsp::judges::{ Judgement, Judges, SaidText };
 import cryogate::lsp::reading::{ Reading };
@@ -125,6 +126,7 @@ public type struct Smoke {
             run.during_analysis(&tally);
             run.while_typing(&tally);
             run.code_runs(&tally);
+            run.project_files(&tally);
             run.outside_project(&tally);
             run.retention(&tally);
             const jump: PathBuf = fixtures.as_path().join(Str::new("stdlib_jump"));
@@ -433,6 +435,41 @@ public type struct Smoke {
                 tally.check(Smoke::published_any(&server, saved),
                             f"{label}: its save is analysed".as_str(),
                             f"got {Smoke::notification_shown(&server, saved).as_str()}".as_str());
+            }
+            Smoke::shutdown(&server, tally, label);
+            server.stop();
+            Smoke::report_errors(&server, tally, failed_before);
+        }
+    }
+
+    /// What the server says of a project beyond its open documents
+    /// (`ProjectFileChecks`), each part with a server and a project of its own.
+    private project_files(&this, tally: mut &Tally) -> void {
+        const label: Str = Str::new("a project's other files");
+        tally.say(String::from_str(label));
+        const failed_before: i64 = tally.failed;
+        for (part in ["unopened", "over the limit", "settings", "shared", "slow", "library"]) {
+            const scratch: TemporaryDirectory = match (TemporaryDirectory::create()) {
+                Result::Ok(directory) => { directory }
+                Result::Err(error)    => { tally.check(false, f"{label}: a scratch directory".as_str(), error.describe()); return; }
+            };
+            mut checks: ProjectFileChecks = ProjectFileChecks::new(scratch.path(), label);
+            const library: String = if (part == "library") {
+                String::from_str(checks.unreadable_library(Path::from(this.stdlib.as_str()), tally).as_path().as_str())
+            } else { this.stdlib.clone() };
+            mut server: Server = match (this.start(tally, scratch.path().as_str(), library.as_str(), Option::None)) {
+                Option::Some(server) => { server }
+                Option::None         => { return; }
+            };
+            const limit: i64 = if (part == "slow") { 1 } else { 600000 };
+            const _: Value = Smoke::initialize_with(&server, scratch.path().as_str(), f"{{\"analyseWhileTypingLimit\":{limit}}}".as_str(), tally, label);
+            match (part) {
+                "unopened"       => { checks.unopened(&server, tally); }
+                "over the limit" => { checks.over_the_limit(&server, tally); }
+                "settings"       => { checks.settings(&server, tally); }
+                "shared"         => { checks.shared(&server, tally); }
+                "slow"           => { checks.slow(&server, tally); }
+                _                => { checks.with_unreadable_library(&server, tally); }
             }
             Smoke::shutdown(&server, tally, label);
             server.stop();
@@ -915,6 +952,7 @@ public type struct Smoke {
             }
             if (!Reading::present(*check, Str::new("edit"))) {
                 Smoke::run_check(&server, &fixture, *check, tally, label.as_str());
+                if (Reading::present(*check, Str::new("still_compiles"))) { Smoke::run_renamed(&server, &fixture, *check, tally, label.as_str(), &version); }
                 continue;
             }
             // The check asks about a buffer being typed: change the document
@@ -1135,6 +1173,59 @@ public type struct Smoke {
         };
         if (method == "prepareRename") { tally.judged(Judges::prepare_rename(fixture, check, result), label); return; }
         tally.judged(Judges::rename(fixture, check, result), label);
+    }
+
+    /// Do what a `rename` check expects in the open documents, and ask that the program
+    /// has no error then; the documents are put back.
+    private static run_renamed(server: mut &Server, fixture: mut &Fixture, check: Value*, tally: mut &Tally, label: Str, version: mut &i64) -> void {
+        const open: Array<String> = Reading::texts(&fixture.specification, Str::new("open"));
+        server.take_waiting();
+        const changed: i64 = server.notifications.length();
+        for (relative in open.iterate_references()) {
+            const text: String = match (fixture.renamed(relative.as_str(), check)) {
+                Result::Ok(text)    => { text }
+                Result::Err(reason) => { tally.check(false, label, reason.as_str()); return; }
+            };
+            *version = *version + 1;
+            Smoke::change(server, fixture.uri(relative.as_str()).as_str(), *version, text.as_str(), true);
+        }
+        mut wrong: Array<String> = Array::<String>::new();
+        if (!Smoke::wait_analysed(server, changed)) { wrong.push(String::from_string("no analysis of the changed text")); }
+        for (relative in open.iterate_references()) {
+            const uri: String = fixture.uri(relative.as_str());
+            match (Smoke::newest(server, Str::new("textDocument/publishDiagnostics"), uri.as_str())) {
+                Option::Some(index) => {
+                    const said: Option<&Value> = Reading::at(server.notifications.get_reference(index).unwrap(), Str::new("params"));
+                    if (Reading::elements(said.unwrap(), Str::new("diagnostics")).length() > 0) { wrong.push(Judges::described_diagnostics(said)); }
+                }
+                Option::None        => { wrong.push(f"nothing was published of {relative.as_str()}"); }
+            }
+        }
+        tally.check(wrong.length() == 0, f"{label}, and the program compiles".as_str(), f"renamed, it has {Judges::listed(&wrong).as_str()}".as_str());
+        const restored: i64 = server.notifications.length();
+        for (relative in open.iterate_references()) {
+            *version = *version + 1;
+            Smoke::change(server, fixture.uri(relative.as_str()).as_str(), *version, fixture.text(relative.as_str()).unwrap_or(String::new()).as_str(), true);
+        }
+        // What an analysis of this text says must not be taken for what is said of a later one.
+        const _: boolean = Smoke::wait_analysed(server, restored);
+    }
+
+    /// Wait for an analysis to end that is told of at or after index `from`; false when
+    /// none does.  What it says of each file is published before its end is told.
+    private static wait_analysed(server: mut &Server, from: i64) -> boolean {
+        const started: Instant = Instant::now();
+        mut next: i64 = from;
+        loop {
+            server.take_waiting();
+            while (next < server.notifications.length()) {
+                const message: Value* = server.notifications.get_reference(next).unwrap();
+                if (Reading::text(message, Str::new("method")) == "cryo/projectState"
+                        && Reading::text(message, Str::new("params.state")) != "analysing") { return true; }
+                next++;
+            }
+            if (server.ended() || !server.receive_before(&started, Smoke::COLD_SECONDS * 1000)) { return false; }
+        }
     }
 
     /// Ask what the macro call at the check's place becomes, and whether the

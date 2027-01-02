@@ -102,9 +102,24 @@ Allow it only for a project you trust, as you would before building it.
 | `cryo.languageServer.analyseWhileTypingLimit` | empty (3000) | Analyse a project while you type when its analysis takes at most this many milliseconds; `0` analyses only on save. |
 | `cryo.languageServer.codeRunLimit` | empty (5000) | How long a project's compile-time code may run after each save, in milliseconds, once you have allowed it; `0` gives it any time. |
 
+## The status bar
+
+**CryoLSP** in the status bar turns while the open file's project is analysed
+and has a tick once it is. A warning sign means the project could not be
+analysed; point at it for the reason, such as a mistake in the `cryoconfig`.
+It also says which server runs: its version with the commit, when it was built
+and where it is.
+
+When a newer server is put in place of the running one, the extension starts
+it by itself. On Windows, where a running program cannot be replaced, it runs a
+copy of a server that belongs to a source tree of Cryo, so a build is never
+in its way.
+
 ## Commands
 
 - **Cryo: Restart Language Server**, **Cryo: Shutdown Language Server**
+- **Cryo: Rebuild Language Server**: in a source tree of Cryo, `make lsp` in a
+  terminal, and a restart once the new server is in place.
 - **Cryo: Show Output**: the server's log.
 - **Cryo: Choose Whether Compile-Time Code Runs on Save**: for the folder the
   open file is in.

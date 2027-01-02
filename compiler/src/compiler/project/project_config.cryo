@@ -33,6 +33,43 @@ private function native_target_subdir() -> string { return "host"; }
 private function native_target_subdir() -> string { return "host-windows"; }
 
 
+/// What is wrong on a line of a cryoconfig.
+type struct ConfigNotice with [Clone] {
+    /// Counted from 1.
+    line:     i64;
+    is_error: boolean;
+    /// What is wrong, and what to write instead where that is known.
+    message:  String;
+}
+
+/// What is wrong in a cryoconfig: printed as it is found, and kept with its
+/// line for an editor to show.
+type struct ConfigReports with [Clone] {
+    notices: [ConfigNotice];
+    /// The line being read, which what is found is on.
+    line:    i64;
+
+    static new() -> ConfigReports { return ConfigReports { notices: [], line: 0 }; }
+
+    error(mut &this, message: String) -> void {
+        fmt::eprintln(f"error: {message}");
+        this.notices.push(ConfigNotice { line: this.line, is_error: true, message: message });
+    }
+
+    warning(mut &this, message: String) -> void {
+        fmt::eprintln(f"warning: {message}");
+        this.notices.push(ConfigNotice { line: this.line, is_error: false, message: message });
+    }
+
+    /// What to do about the last one.
+    advice(mut &this, text: String) -> void {
+        fmt::eprintln(f"  {text}");
+        const last: i64 = this.notices.length() - 1;
+        if (last < 0) { return; }
+        this.notices[last].message.append(f"\n{text}");
+    }
+}
+
 /// What kind of output the project produces.
 type enum TargetType {
     /// Produces an executable with a main() entry point.
@@ -348,11 +385,13 @@ type struct NativeLibrary with [Clone] {
     /// What the section's `use` asks for.  Only the program's own cryoconfig
     /// decides it, for every package's library of this name.
     choice:  NativeUse;
+    /// The line of the section's header.
+    line:    i64;
 
-    static named(name: Str) -> NativeLibrary {
+    static named(name: Str, line: i64) -> NativeLibrary {
         return NativeLibrary {
             name: String::from_str(name), headers: [], system: [],
-            bundled: Option::None, choice: NativeUse::SystemFirst,
+            bundled: Option::None, choice: NativeUse::SystemFirst, line: line,
         };
     }
 
@@ -366,51 +405,52 @@ type struct NativeLibrary with [Clone] {
     /// that was.  Every name and path here reaches a C compiler's command
     /// line or the cache, so each is held to its own small alphabet, and a
     /// path stays inside the package.
-    report_errors(&this) -> i64 {
+    report_errors(&this, reports: mut ConfigReports*) -> i64 {
+        reports.line = this.line;
         const section: String = f"[native.{this.name}]";
         mut errors: i64 = 0;
         if (!NativeLibrary::is_identifier(this.name.as_str())) {
-            fmt::eprintln(f"error: {section}: `{this.name}` cannot be imported as `vendor::{this.name}`");
-            fmt::eprintln("  help: a native library's name is letters, digits and `_`, and does not start with a digit");
+            reports.error(f"{section}: `{this.name}` cannot be imported as `vendor::{this.name}`");
+            reports.advice(f"help: a native library's name is letters, digits and `_`, and does not start with a digit");
             errors++;
         }
         if (!this.declares()) { return errors; }
         if (this.headers.length() == 0) {
-            fmt::eprintln(f"error: {section} names no headers");
-            fmt::eprintln("  help: name the headers its bindings are generated from: `headers = [\"zstd.h\"]`");
+            reports.error(f"{section} names no headers");
+            reports.advice(f"help: name the headers its bindings are generated from: `headers = [\"zstd.h\"]`");
             errors++;
         }
         for (mut i: i64 = 0; i < this.headers.length(); i++) {
-            errors += NativeLibrary::report_path(section.as_str(), "headers", this.headers[i].as_str());
+            errors += NativeLibrary::report_path(section.as_str(), "headers", this.headers[i].as_str(), reports);
         }
         for (mut i: i64 = 0; i < this.system.length(); i++) {
             if (!NativeLibrary::is_library_name(this.system[i].as_str())) {
-                fmt::eprintln(f"error: {section} system: `{this.system[i]}` is not a library's name");
-                fmt::eprintln("  help: write the name the linker takes after `-l`: `system = \"zstd\"`");
+                reports.error(f"{section} system: `{this.system[i]}` is not a library's name");
+                reports.advice(f"help: write the name the linker takes after `-l`: `system = \"zstd\"`");
                 errors++;
             }
         }
         if (this.system.length() == 0 && this.bundled.is_none()) {
-            fmt::eprintln(f"error: {section} names no copy of the library to use");
-            fmt::eprintln(f"  help: name the system's library with `system = \"...\"`, or the source the package bundles in [native.{this.name}.bundled]");
+            reports.error(f"{section} names no copy of the library to use");
+            reports.advice(f"help: name the system's library with `system = \"...\"`, or the source the package bundles in [native.{this.name}.bundled]");
             errors++;
         }
         match (&this.bundled) {
             Option::Some(source) => {
                 const bundled: String = f"[native.{this.name}.bundled]";
                 if (source.source_dir.is_empty() || source.files.length() == 0) {
-                    fmt::eprintln(f"error: {bundled} needs both `source_dir` and `files`");
-                    fmt::eprintln("  help: `source_dir = \"native/zstd\"` and `files = [\"lib/common/*.c\"]`");
+                    reports.error(f"{bundled} needs both `source_dir` and `files`");
+                    reports.advice(f"help: `source_dir = \"native/zstd\"` and `files = [\"lib/common/*.c\"]`");
                     errors++;
                 }
                 if (source.source_dir.length() > 0) {
-                    errors += NativeLibrary::report_path(bundled.as_str(), "source_dir", source.source_dir.as_str());
+                    errors += NativeLibrary::report_path(bundled.as_str(), "source_dir", source.source_dir.as_str(), reports);
                 }
                 for (mut i: i64 = 0; i < source.files.length(); i++) {
-                    errors += NativeLibrary::report_source_file(bundled.as_str(), source.files[i].as_str());
+                    errors += NativeLibrary::report_source_file(bundled.as_str(), source.files[i].as_str(), reports);
                 }
                 for (mut i: i64 = 0; i < source.include_dirs.length(); i++) {
-                    errors += NativeLibrary::report_path(bundled.as_str(), "include_dirs", source.include_dirs[i].as_str());
+                    errors += NativeLibrary::report_path(bundled.as_str(), "include_dirs", source.include_dirs[i].as_str(), reports);
                 }
                 for (mut i: i64 = 0; i < source.defines.length(); i++) {
                     const macro_name: Str = match (source.defines[i].split_once("=")) {
@@ -418,8 +458,8 @@ type struct NativeLibrary with [Clone] {
                         Option::None        => { source.defines[i].as_str() }
                     };
                     if (!NativeLibrary::is_identifier(macro_name)) {
-                        fmt::eprintln(f"error: {bundled} defines: `{source.defines[i]}` defines no macro");
-                        fmt::eprintln("  help: write `NAME` or `NAME=VALUE`");
+                        reports.error(f"{bundled} defines: `{source.defines[i]}` defines no macro");
+                        reports.advice(f"help: write `NAME` or `NAME=VALUE`");
                         errors++;
                     }
                 }
@@ -427,11 +467,11 @@ type struct NativeLibrary with [Clone] {
             Option::None => { }
         }
         if (errors == 0 && this.choice == NativeUse::System && this.system.length() == 0) {
-            fmt::eprintln(f"error: {section} asks for the system's copy and names no `system` library");
+            reports.error(f"{section} asks for the system's copy and names no `system` library");
             errors++;
         }
         if (errors == 0 && this.choice == NativeUse::Bundled && this.bundled.is_none()) {
-            fmt::eprintln(f"error: {section} asks for the bundled source, and the package bundles none");
+            reports.error(f"{section} asks for the bundled source, and the package bundles none");
             errors++;
         }
         return errors;
@@ -462,7 +502,7 @@ type struct NativeLibrary with [Clone] {
     /// Report `path`, a value of `key` in `section`, when it is not a path
     /// below the directory it is written from, and answer how many errors
     /// that was.
-    static report_path(section: Str, key: Str, path: Str) -> i64 {
+    static report_path(section: Str, key: Str, path: Str, reports: mut ConfigReports*) -> i64 {
         mut inside: boolean = !path.is_empty() && !path.starts_with("-")
             && !path.starts_with("/") && !Path::is_absolute_str(path);
         const bytes: &Slice<u8> = path.as_bytes();
@@ -474,22 +514,22 @@ type struct NativeLibrary with [Clone] {
             if (segment == "..") { inside = false; }
         }
         if (inside) { return 0; }
-        fmt::eprintln(f"error: {section} {key}: `{path}` is not a path inside the package");
-        fmt::eprintln("  help: write it relative, with `/`, from letters, digits and `.`, `_`, `+`, `-`, and without `..`");
+        reports.error(f"{section} {key}: `{path}` is not a path inside the package");
+        reports.advice(f"help: write it relative, with `/`, from letters, digits and `.`, `_`, `+`, `-`, and without `..`");
         return 1;
     }
 
     /// `report_path` for a value of `files`: a C or assembly file, whose
     /// last segment may hold `*`.
-    static report_source_file(section: Str, pattern: Str) -> i64 {
+    static report_source_file(section: Str, pattern: Str, reports: mut ConfigReports*) -> i64 {
         const slash: i64 = pattern.find_last("/").unwrap_or(-1);
         const directory: Str = pattern.byte_substring(0, slash + 1);
         const name: String = pattern.byte_substring(slash + 1, pattern.length()).replace("*", "x");
-        const errors: i64 = NativeLibrary::report_path(section, "files", f"{directory}{name}".as_str());
+        const errors: i64 = NativeLibrary::report_path(section, "files", f"{directory}{name}".as_str(), reports);
         if (errors > 0) { return errors; }
         if (name.ends_with(".c") || name.ends_with(".s") || name.ends_with(".S")) { return 0; }
-        fmt::eprintln(f"error: {section} files: `{pattern}` is not C source");
-        fmt::eprintln("  help: a bundled library is built from `.c`, `.s` and `.S` files; name them, not a directory or an archive");
+        reports.error(f"{section} files: `{pattern}` is not C source");
+        reports.advice(f"help: a bundled library is built from `.c`, `.s` and `.S` files; name them, not a directory or an archive");
         return 1;
     }
 }
@@ -686,9 +726,9 @@ type struct ProjectConfig {
 
     /// Number of schema errors detected while parsing this cryoconfig.
     /// Non-zero values indicate the build cannot proceed safely.
-    /// Diagnostics are written to stderr at parse time; this counter
-    /// lets downstream code detect the failure without re-scanning.
     error_count: i64;
+    /// What is wrong in it, line by line.
+    reports: ConfigReports;
 
     /// Create a default configuration.
     static default() -> ProjectConfig {
@@ -744,6 +784,7 @@ type struct ProjectConfig {
             test_format:  "",
             test_color:   "",
             error_count:  0,
+            reports:      ConfigReports::new(),
         };
     }
 
@@ -887,6 +928,7 @@ type struct ProjectConfig {
 
         mut config: ProjectConfig = ProjectConfig::default();
         config.project_root = project_root;
+        const reports: mut ConfigReports* = &config.reports;
 
         // Parse INI-like format line by line.
         // Section names use a small extended vocabulary:
@@ -928,6 +970,7 @@ type struct ProjectConfig {
             }
             const line: Str = content_text.byte_substring(line_start, pos);
             if (pos < len) { pos += 1; }  // skip '\n'
+            reports.line++;
 
             // Skip empty lines and comments
             const trimmed: string = String::from_str(line.trim()).into_raw();
@@ -978,7 +1021,7 @@ type struct ProjectConfig {
                             match (Str::new(current_section).strip_prefix("link.")) {
                                 Option::Some(target) => {
                                     current_link_idx = config.link_section(target);
-                                    if (!LinkSection::names_a_target(target)) { ProjectConfig::report_unknown_link_section(target); }
+                                    if (!LinkSection::names_a_target(target)) { ProjectConfig::report_unknown_link_section(target, reports); }
                                 }
                                 Option::None => { }
                             }
@@ -987,7 +1030,7 @@ type struct ProjectConfig {
                     match (Str::new(current_section).strip_prefix("native.")) {
                         Option::Some(rest) => {
                             const name: Str = rest.strip_suffix(".bundled").unwrap_or(rest);
-                            current_native_idx = config.native_section(name);
+                            current_native_idx = config.native_section(name, reports.line);
                             if (name.length() < rest.length() && config.natives[current_native_idx].bundled.is_none()) {
                                 config.natives[current_native_idx].bundled = Option::Some(BundledSource::empty());
                             }
@@ -1032,7 +1075,7 @@ type struct ProjectConfig {
             if (current_vendor_idx >= 0) {
                 match (key) {
                     "triple" => { config.vendor_pins[current_vendor_idx].triple = val; }
-                    _ => { ProjectConfig::report_unknown_key(current_section, key); }
+                    _ => { ProjectConfig::report_unknown_key(current_section, key, reports); }
                 }
                 continue;
             }
@@ -1042,13 +1085,13 @@ type struct ProjectConfig {
                     "system" => { section.system = ProjectConfig::parse_string_array(raw_val); }
                     "search" => { section.search = ProjectConfig::parse_string_array(raw_val); }
                     "static" => { section.static_archives = ProjectConfig::parse_string_array(raw_val); }
-                    _ => { ProjectConfig::report_unknown_key(current_section, key); }
+                    _ => { ProjectConfig::report_unknown_key(current_section, key, reports); }
                 }
                 continue;
             }
             if (current_native_idx >= 0) {
                 config.error_count += ProjectConfig::parse_native_key(
-                    &config.natives[current_native_idx], current_section, key, val, raw_val);
+                    &config.natives[current_native_idx], current_section, key, val, raw_val, reports);
                 continue;
             }
             if (current_profile_idx >= 0) {
@@ -1057,7 +1100,7 @@ type struct ProjectConfig {
                         config.profile_tables[current_profile_idx].overflow_checks =
                             Option::Some(ProjectConfig::parse_bool(val));
                     }
-                    _ => { ProjectConfig::report_unknown_key(current_section, key); }
+                    _ => { ProjectConfig::report_unknown_key(current_section, key, reports); }
                 }
                 continue;
             }
@@ -1077,15 +1120,15 @@ type struct ProjectConfig {
                         // Renamed in the v1.0 schema:
                         "target" => {
                             config.error_count += ProjectConfig::report_removed_key("project", "target",
-                                "rename it to `target_triple` (it set the cross-compile triple)");
+                                "rename it to `target_triple` (it set the cross-compile triple)", reports);
                         }
-                        _ => { ProjectConfig::report_unknown_key("project", key); }
+                        _ => { ProjectConfig::report_unknown_key("project", key, reports); }
                     }
                 }
                 "low_level" => {
                     match (key) {
                         "native_alloc" => { config.native_alloc = ProjectConfig::parse_bool(val); }
-                        _ => { ProjectConfig::report_unknown_key("low_level", key); }
+                        _ => { ProjectConfig::report_unknown_key("low_level", key, reports); }
                     }
                 }
                 "compiler" => {
@@ -1106,8 +1149,8 @@ type struct ProjectConfig {
                         "compile_time_memory" => {
                             config.compile_time_memory = ProjectConfig::parse_megabytes(val);
                             if (config.compile_time_memory.is_none()) {
-                                fmt::eprintln(f"error: [compiler] compile_time_memory \"{val}\" is not a number of megabytes from 1 to {ProjectConfig::MOST_MEGABYTES}");
-                                fmt::eprintln("  help: write it as digits alone: `compile_time_memory = 4096` is 4 GB");
+                                reports.error(f"[compiler] compile_time_memory \"{val}\" is not a number of megabytes from 1 to {ProjectConfig::MOST_MEGABYTES}");
+                                reports.advice(f"help: write it as digits alone: `compile_time_memory = 4096` is 4 GB");
                                 config.error_count += 1;
                             }
                         }
@@ -1118,23 +1161,23 @@ type struct ProjectConfig {
                         // Removed in the v1.0 schema:
                         "link_libs" => {
                             config.error_count += ProjectConfig::report_removed_key("compiler", "link_libs",
-                                "use [link] system = [...] (or [link] static for local archives)");
+                                "use [link] system = [...] (or [link] static for local archives)", reports);
                         }
                         "link_paths" => {
                             config.error_count += ProjectConfig::report_removed_key("compiler", "link_paths",
-                                "use [link] search = [...]");
+                                "use [link] search = [...]", reports);
                         }
                         "include_paths" => {
                             config.error_count += ProjectConfig::report_removed_key("compiler", "include_paths",
-                                "use [project] source_paths = [...]");
+                                "use [project] source_paths = [...]", reports);
                         }
-                        _ => { ProjectConfig::report_unknown_key("compiler", key); }
+                        _ => { ProjectConfig::report_unknown_key("compiler", key, reports); }
                     }
                 }
                 "experimental" => {
                     match (key) {
                         "cxx_ffi" => { config.cxx_ffi = ProjectConfig::parse_bool(val); }
-                        _ => { ProjectConfig::report_unknown_key("experimental", key); }
+                        _ => { ProjectConfig::report_unknown_key("experimental", key, reports); }
                     }
                 }
                 "link" => {
@@ -1142,7 +1185,7 @@ type struct ProjectConfig {
                         "system" => { config.link_system = ProjectConfig::parse_string_array(raw_val); }
                         "search" => { config.link_search = ProjectConfig::parse_string_array(raw_val); }
                         "static" => { config.link_static = ProjectConfig::parse_string_array(raw_val); }
-                        _ => { ProjectConfig::report_unknown_key("link", key); }
+                        _ => { ProjectConfig::report_unknown_key("link", key, reports); }
                     }
                 }
                 // Per-OS overlays.  `[link.unix]` / `[link.windows]` carry the
@@ -1154,7 +1197,7 @@ type struct ProjectConfig {
                         "system" => { config.link_system_unix = ProjectConfig::parse_string_array(raw_val); }
                         "search" => { config.link_search_unix = ProjectConfig::parse_string_array(raw_val); }
                         "static" => { config.link_static_unix = ProjectConfig::parse_string_array(raw_val); }
-                        _ => { ProjectConfig::report_unknown_key("link.unix", key); }
+                        _ => { ProjectConfig::report_unknown_key("link.unix", key, reports); }
                     }
                 }
                 "link.windows" => {
@@ -1162,7 +1205,7 @@ type struct ProjectConfig {
                         "system" => { config.link_system_windows = ProjectConfig::parse_string_array(raw_val); }
                         "search" => { config.link_search_windows = ProjectConfig::parse_string_array(raw_val); }
                         "static" => { config.link_static_windows = ProjectConfig::parse_string_array(raw_val); }
-                        _ => { ProjectConfig::report_unknown_key("link.windows", key); }
+                        _ => { ProjectConfig::report_unknown_key("link.windows", key, reports); }
                     }
                 }
                 "link.release-static" => {
@@ -1170,7 +1213,7 @@ type struct ProjectConfig {
                         "system" => { config.link_system_release_static = ProjectConfig::parse_string_array(raw_val); }
                         "search" => { config.link_search_release_static = ProjectConfig::parse_string_array(raw_val); }
                         "static" => { config.link_static_release_static = ProjectConfig::parse_string_array(raw_val); }
-                        _ => { ProjectConfig::report_unknown_key("link.release-static", key); }
+                        _ => { ProjectConfig::report_unknown_key("link.release-static", key, reports); }
                     }
                 }
                 "lib" => {
@@ -1180,7 +1223,7 @@ type struct ProjectConfig {
                         match (key) {
                             "name"       => { config.libs[current_lib_idx].name = val; }
                             "source_dir" => { config.libs[current_lib_idx].source_dir = val; }
-                            _ => { ProjectConfig::report_unknown_key("lib", key); }
+                            _ => { ProjectConfig::report_unknown_key("lib", key, reports); }
                         }
                     } else {
                         match (key) {
@@ -1189,19 +1232,19 @@ type struct ProjectConfig {
                             "version"    => {
                                 config.lib.version = val;
                                 if (Version::parse(str::Str::from(val)).is_none()) {
-                                    fmt::eprintln(f"error: [lib] version \"{val}\" is not a version");
+                                    reports.error(f"[lib] version \"{val}\" is not a version");
                                     match (Version::nearest(str::Str::from(val))) {
                                         Option::Some(meant) => {
-                                            fmt::eprintln(f"  help: write it as MAJOR.MINOR.PATCH: `version = \"{meant.text()}\"`");
+                                            reports.advice(f"help: write it as MAJOR.MINOR.PATCH: `version = \"{meant.text()}\"`");
                                         }
                                         Option::None => {
-                                            fmt::eprintln("  help: a version is MAJOR.MINOR.PATCH, optionally with a pre-release: `version = \"0.1.0\"`, `version = \"1.0.0-rc.1\"`");
+                                            reports.advice(f"help: a version is MAJOR.MINOR.PATCH, optionally with a pre-release: `version = \"0.1.0\"`, `version = \"1.0.0-rc.1\"`");
                                         }
                                     }
                                     config.error_count += 1;
                                 }
                             }
-                            _ => { ProjectConfig::report_unknown_key("lib", key); }
+                            _ => { ProjectConfig::report_unknown_key("lib", key, reports); }
                         }
                     }
                 }
@@ -1210,7 +1253,7 @@ type struct ProjectConfig {
                         match (key) {
                             "name"        => { config.bins[current_bin_idx].name = val; }
                             "entry_point" => { config.bins[current_bin_idx].entry_point = val; }
-                            _ => { ProjectConfig::report_unknown_key("bin", key); }
+                            _ => { ProjectConfig::report_unknown_key("bin", key, reports); }
                         }
                     }
                 }
@@ -1221,7 +1264,7 @@ type struct ProjectConfig {
                     config.dependencies.push(Dependency::named(str::Str::from(key)));
                     const idx: i64 = config.dependencies.length() as i64 - 1;
                     config.error_count = config.error_count
-                        + ProjectConfig::parse_dependency_value(raw_val, &config.dependencies[idx]);
+                        + ProjectConfig::parse_dependency_value(raw_val, &config.dependencies[idx], reports);
                 }
                 "profile" => {
                     // `[profile] default = "debug"|"release"` selects the
@@ -1231,7 +1274,7 @@ type struct ProjectConfig {
                     // `[profile.<name>]` table is read above.
                     match (key) {
                         "default" => { config.profile = val; }
-                        _ => { ProjectConfig::report_unknown_key("profile", key); }
+                        _ => { ProjectConfig::report_unknown_key("profile", key, reports); }
                     }
                 }
                 "test" => {
@@ -1242,7 +1285,7 @@ type struct ProjectConfig {
                     match (key) {
                         "format" => { config.test_format = val; }
                         "color"  => { config.test_color  = val; }
-                        _ => { ProjectConfig::report_unknown_key("test", key); }
+                        _ => { ProjectConfig::report_unknown_key("test", key, reports); }
                     }
                 }
                 _ => { }
@@ -1258,25 +1301,25 @@ type struct ProjectConfig {
             config.output_dir = Path::from(project_root).join(config.output_dir).into_raw();
         }
         for (mut i: i64 = 0; i < config.natives.length(); i++) {
-            config.error_count += config.natives[i].report_errors();
+            config.error_count += config.natives[i].report_errors(reports);
         }
         return config;
     }
 
     /// The index in `natives` of the library `name`, added when no section
-    /// has named it yet.
-    private native_section(mut &this, name: Str) -> i64 {
+    /// has named it yet: the section on `line` is then where it is declared.
+    private native_section(mut &this, name: Str, line: i64) -> i64 {
         for (mut i: i64 = 0; i < this.natives.length(); i++) {
             if (this.natives[i].name.as_str() == name) { return i; }
         }
-        this.natives.push(NativeLibrary::named(name));
+        this.natives.push(NativeLibrary::named(name, line));
         return this.natives.length() - 1;
     }
 
     /// Read one `key = value` of `section`, `[native.<name>]` or its
     /// `.bundled`, into `library`; returns the number of errors reported.
     private static parse_native_key(library: mut NativeLibrary*, section: string, key: string,
-                                    val: string, raw_val: string) -> i64 {
+                                    val: string, raw_val: string, reports: mut ConfigReports*) -> i64 {
         mut values: [String] = [];
         for (text in ProjectConfig::parse_string_array(raw_val)) { values.push(String::from_string(text)); }
         if (Str::new(section).ends_with(".bundled")) {
@@ -1287,7 +1330,7 @@ type struct ProjectConfig {
                         "files"        => { source.files = values; }
                         "include_dirs" => { source.include_dirs = values; }
                         "defines"      => { source.defines = values; }
-                        _ => { ProjectConfig::report_unknown_key(section, key); }
+                        _ => { ProjectConfig::report_unknown_key(section, key, reports); }
                     }
                 }
                 Option::None => { }
@@ -1302,13 +1345,13 @@ type struct ProjectConfig {
                     "system"  => { library.choice = NativeUse::System; }
                     "bundled" => { library.choice = NativeUse::Bundled; }
                     _ => {
-                        fmt::eprintln(f"error: [{section}] use: `{val}` is not a copy of the library");
-                        fmt::eprintln("  help: write `use = \"system\"` or `use = \"bundled\"`, or leave it out to take the system's copy when it has one");
+                        reports.error(f"[{section}] use: `{val}` is not a copy of the library");
+                        reports.advice(f"help: write `use = \"system\"` or `use = \"bundled\"`, or leave it out to take the system's copy when it has one");
                         return 1;
                     }
                 }
             }
-            _ => { ProjectConfig::report_unknown_key(section, key); }
+            _ => { ProjectConfig::report_unknown_key(section, key, reports); }
         }
         return 0;
     }
@@ -1722,29 +1765,29 @@ type struct ProjectConfig {
     /// Report a key that was renamed or removed in the cryoconfig v1.0 schema.
     /// Prints a hard error naming the replacement and returns 1 so the caller
     /// can fold it into `ProjectConfig.error_count` (which aborts the build).
-    static report_removed_key(section: string, key: string, hint: string) -> i64 {
-        fmt::eprintln(f"error: [{section}] {key} is no longer supported");
-        fmt::eprintln(f"  {hint}");
+    static report_removed_key(section: string, key: string, hint: string, reports: mut ConfigReports*) -> i64 {
+        reports.error(f"[{section}] {key} is no longer supported");
+        reports.advice(f"{hint}");
         return 1;
     }
 
     /// Warn about a key the parser doesn't recognize.  Non-fatal: catches typos
     /// and dead config (e.g. the removed `stdlib_mode` / `stdlib` keys) instead of
     /// silently ignoring them.  The build still proceeds.
-    static report_unknown_key(section: string, key: string) -> void {
-        fmt::eprintln(f"warning: [{section}] ignores unknown key '{key}'");
+    static report_unknown_key(section: string, key: string, reports: mut ConfigReports*) -> void {
+        reports.warning(f"[{section}] ignores unknown key '{key}'");
     }
 
-    static report_unknown_link_section(target: Str) -> void {
-        fmt::eprintln(f"warning: [link.{target}] is not read for any target; a [link] section is for `unix`, `windows`, `release-static` or one of {LinkSection::targets().join(", ")}");
+    static report_unknown_link_section(target: Str, reports: mut ConfigReports*) -> void {
+        reports.warning(f"[link.{target}] is not read for any target; a [link] section is for `unix`, `windows`, `release-static` or one of {LinkSection::targets().join(", ")}");
     }
 
     /// Parse a `[dependencies]` value, a quoted version requirement or an
     /// inline table, into `dep`; returns the number of errors reported.  A
     /// quoted requirement means what the table `{ version = "..." }` does.
-    static parse_dependency_value(raw_text: string, dep: mut Dependency*) -> i64 {
+    static parse_dependency_value(raw_text: string, dep: mut Dependency*, reports: mut ConfigReports*) -> i64 {
         const value: Str = Str::new(raw_text).trim();
-        if (!value.starts_with("\"")) { return ProjectConfig::parse_inline_table_into_dep(raw_text, dep); }
+        if (!value.starts_with("\"")) { return ProjectConfig::parse_inline_table_into_dep(raw_text, dep, reports); }
         // A comment may follow the closing quote, as it may a table's brace.
         mut end: i64 = value.length();
         match (value.byte_substring(1, value.length()).find("\"")) {
@@ -1754,7 +1797,7 @@ type struct ProjectConfig {
             Option::None => { }
         }
         const table: String = f"{{ version = {value.byte_substring(0, end)} }}";
-        return ProjectConfig::parse_inline_table_into_dep(table.into_raw(), dep);
+        return ProjectConfig::parse_inline_table_into_dep(table.into_raw(), dep, reports);
     }
 
     /// Parse a `[dependencies]` inline-table value into the supplied
@@ -1773,7 +1816,7 @@ type struct ProjectConfig {
     /// ref selector for a git dep.  All diagnostics go to stderr.
     ///
     /// Whitespace and missing `{}` braces are tolerated.
-    static parse_inline_table_into_dep(raw_text: string, dep: mut Dependency*) -> i64 {
+    static parse_inline_table_into_dep(raw_text: string, dep: mut Dependency*, reports: mut ConfigReports*) -> i64 {
         const raw: string = raw_text;
         mut errors: i64 = 0;
 
@@ -1861,16 +1904,16 @@ type struct ProjectConfig {
                 dep.subdir = String::from_string(value);
                 saw_subdir = true;
             } else if (key.eq("alias")) {
-                fmt::eprintln(f"error: dependency '{dep.name}' uses the key `alias`, which a dependency does not take");
-                fmt::eprintln(f"  help: an import names a dependency's modules by the namespace its files declare; remove `alias = \"{value}\"`");
+                reports.error(f"dependency '{dep.name}' uses the key `alias`, which a dependency does not take");
+                reports.advice(f"help: an import names a dependency's modules by the namespace its files declare; remove `alias = \"{value}\"`");
                 errors += 1;
             } else {
-                fmt::eprintln(f"error: dependency '{dep.name}' uses unknown key '{key}'");
+                reports.error(f"dependency '{dep.name}' uses unknown key '{key}'");
                 const known: [Str] = [Str::new("path"), Str::new("git"), Str::new("version"), Str::new("tag"),
                                       Str::new("branch"), Str::new("rev"), Str::new("subdir")];
                 match (find_best_candidate(Str::from(key), &known)) {
-                    Option::Some(at) => { fmt::eprintln(f"  help: write `{known[at]} = \"{value}\"`; the keys are path, git, version, tag, branch, rev and subdir"); }
-                    Option::None     => { fmt::eprintln("  help: the keys are path, git, version, tag, branch, rev and subdir"); }
+                    Option::Some(at) => { reports.advice(f"help: write `{known[at]} = \"{value}\"`; the keys are path, git, version, tag, branch, rev and subdir"); }
+                    Option::None     => { reports.advice(f"help: the keys are path, git, version, tag, branch, rev and subdir"); }
                 }
                 errors += 1;
             }
@@ -1879,7 +1922,7 @@ type struct ProjectConfig {
         // ---- Cross-key validation ----
 
         if (saw_path && saw_git) {
-            fmt::eprintln(f"error: dependency '{dep.name}' specifies both `path` and `git`; pick one");
+            reports.error(f"dependency '{dep.name}' specifies both `path` and `git`; pick one");
             errors += 1;
         }
 
@@ -1887,24 +1930,24 @@ type struct ProjectConfig {
         // package of the registry, which only its version selects.
         const in_registry: boolean = !saw_path && !saw_git;
         if (in_registry && (saw_tag || saw_branch || saw_rev || saw_subdir)) {
-            fmt::eprintln(f"error: dependency '{dep.name}' uses `tag`/`branch`/`rev`/`subdir` without `git` (those are git-only)");
-            fmt::eprintln(f"  help: name the repository, `git = \"...\"`, or write `{dep.name} = \"<version>\"` for the registry's package of that name");
+            reports.error(f"dependency '{dep.name}' uses `tag`/`branch`/`rev`/`subdir` without `git` (those are git-only)");
+            reports.advice(f"help: name the repository, `git = \"...\"`, or write `{dep.name} = \"<version>\"` for the registry's package of that name");
             errors += 1;
         } else if (in_registry && !saw_version) {
-            fmt::eprintln(f"error: dependency '{dep.name}' does not say where it comes from");
-            fmt::eprintln(f"  help: write `{dep.name} = \"<version>\"` for a package of the registry, `{{ path = \"...\" }}` for a directory, or `{{ git = \"...\" }}` for a repository");
+            reports.error(f"dependency '{dep.name}' does not say where it comes from");
+            reports.advice(f"help: write `{dep.name} = \"<version>\"` for a package of the registry, `{{ path = \"...\" }}` for a directory, or `{{ git = \"...\" }}` for a repository");
             errors += 1;
         } else if (in_registry && !ProjectConfig::is_package_name(dep.name.as_str())) {
-            fmt::eprintln(f"error: dependency '{dep.name}' is not the name of a package of the registry");
-            fmt::eprintln("  help: a package's name is 1 to 64 characters of `a`-`z`, `0`-`9` and `-`, not starting with `-`; an entry of any other name says its `path` or its `git`");
+            reports.error(f"dependency '{dep.name}' is not the name of a package of the registry");
+            reports.advice(f"help: a package's name is 1 to 64 characters of `a`-`z`, `0`-`9` and `-`, not starting with `-`; an entry of any other name says its `path` or its `git`");
             errors += 1;
         }
 
         // Catch the most common authoring mistake: someone pasted a URL
         // into the `path` field instead of using `git`.
         if (saw_path && ProjectConfig::looks_like_url(dep.path.as_str())) {
-            fmt::eprintln(f"error: dependency '{dep.name}' has a URL in `path`; use `git = \"...\"` for remote sources");
-            fmt::eprintln(f"  e.g. `{dep.name} = {{ git = \"{dep.path}\", version = \"0.1.0\" }}`");
+            reports.error(f"dependency '{dep.name}' has a URL in `path`; use `git = \"...\"` for remote sources");
+            reports.advice(f"e.g. `{dep.name} = {{ git = \"{dep.path}\", version = \"0.1.0\" }}`");
             errors += 1;
         }
 
@@ -1914,13 +1957,13 @@ type struct ProjectConfig {
         if (saw_rev)     { ref_count += 1; }
 
         if (saw_version && Requirement::parse(dep.version_requirement.as_str()).is_none()) {
-            fmt::eprintln(f"error: dependency '{dep.name}' has the version requirement \"{dep.version_requirement}\", which is not one");
+            reports.error(f"dependency '{dep.name}' has the version requirement \"{dep.version_requirement}\", which is not one");
             match (Version::nearest(dep.version_requirement.as_str())) {
                 Option::Some(meant) => {
-                    fmt::eprintln(f"  help: write `version = \"{meant.text()}\"`, which accepts {meant.text()} and the later versions that do not break it");
+                    reports.advice(f"help: write `version = \"{meant.text()}\"`, which accepts {meant.text()} and the later versions that do not break it");
                 }
                 Option::None => {
-                    fmt::eprintln("  help: a requirement is a version, whole or in part, after an optional `^`, `~`, `=`, `>`, `>=`, `<` or `<=`: `\"0.1\"`, `\"^1.2.3\"`, `\"~1.2\"`; `\">=1.2, <1.5\"` joins two, and `\"^1 || ^2\"` accepts either");
+                    reports.advice(f"help: a requirement is a version, whole or in part, after an optional `^`, `~`, `=`, `>`, `>=`, `<` or `<=`: `\"0.1\"`, `\"^1.2.3\"`, `\"~1.2\"`; `\">=1.2, <1.5\"` joins two, and `\"^1 || ^2\"` accepts either");
                 }
             }
             errors += 1;
@@ -1929,19 +1972,19 @@ type struct ProjectConfig {
         if (saw_git) {
             dep.kind = DepKind::Git;
             if (ref_count > 1) {
-                fmt::eprintln(f"error: git dependency '{dep.name}' names more than one of `tag`, `branch`, `rev`");
-                fmt::eprintln("  help: keep one of them; with none, the dependency is the head of the repository's default branch");
+                reports.error(f"git dependency '{dep.name}' names more than one of `tag`, `branch`, `rev`");
+                reports.advice(f"help: keep one of them; with none, the dependency is the head of the repository's default branch");
                 errors += 1;
             }
             if (dep.git_url.length() == 0) {
-                fmt::eprintln(f"error: git dependency '{dep.name}' has empty `git` URL");
+                reports.error(f"git dependency '{dep.name}' has empty `git` URL");
                 errors += 1;
             } else {
                 match (GitUrl::transport_of(dep.git_url.as_str())) {
                     Result::Ok(_) => { }
                     Result::Err(reason) => {
-                        fmt::eprintln(f"error: git dependency '{dep.name}' is refused: its URL `{dep.git_url}` {reason}");
-                        fmt::eprintln("  help: a git dependency's URL is `https://host/path`, `ssh://host/path`, `user@host:path`, or `file:///path` for a repository on this machine");
+                        reports.error(f"git dependency '{dep.name}' is refused: its URL `{dep.git_url}` {reason}");
+                        reports.advice(f"help: a git dependency's URL is `https://host/path`, `ssh://host/path`, `user@host:path`, or `file:///path` for a repository on this machine");
                         errors += 1;
                     }
                 }
@@ -1950,7 +1993,7 @@ type struct ProjectConfig {
                 match (GitUrl::ref_refusal(dep.ref_val.as_str())) {
                     Option::Some(reason) => {
                         const ref_key: str::Str = GitRefKind::key_name(dep.ref_kind);
-                        fmt::eprintln(f"error: git dependency '{dep.name}' is refused: its `{ref_key}` value `{dep.ref_val}` {reason}");
+                        reports.error(f"git dependency '{dep.name}' is refused: its `{ref_key}` value `{dep.ref_val}` {reason}");
                         errors += 1;
                     }
                     Option::None => { }
@@ -1959,8 +2002,8 @@ type struct ProjectConfig {
         } else if (saw_path) {
             dep.kind = DepKind::Path;
             if (ref_count > 0 || saw_subdir) {
-                fmt::eprintln(f"error: path dependency '{dep.name}' may not use `tag`/`branch`/`rev`/`subdir` (those are git-only)");
-                fmt::eprintln(f"  help: a path dependency is the directory it names: `{dep.name} = {{ path = \"{dep.path}\" }}`");
+                reports.error(f"path dependency '{dep.name}' may not use `tag`/`branch`/`rev`/`subdir` (those are git-only)");
+                reports.advice(f"help: a path dependency is the directory it names: `{dep.name} = {{ path = \"{dep.path}\" }}`");
                 errors += 1;
             }
         } else {
@@ -2099,6 +2142,7 @@ implement trait Clone for struct ProjectConfig {
             test_format:   this.test_format,
             test_color:    this.test_color,
             error_count:   this.error_count,
+            reports:       this.reports.clone(),
         };
     }
 }

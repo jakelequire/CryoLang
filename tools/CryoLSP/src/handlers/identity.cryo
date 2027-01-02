@@ -1,8 +1,4 @@
-///! What the name at a position refers to.  Definition and hover both
-///! answer from here.
-///!
-///! The position finds the innermost node holding it in its module's tree.
-///! `Analysis` says what that node names.
+///! What the name at a position refers to, and the nodes that hold a position.
 namespace lsp::handlers::identity;
 
 import std::core::option;
@@ -14,15 +10,11 @@ import lsp::server::docs;
 import lsp::server::session;
 import lsp::protocol::conv;
 import lsp::handlers::module_paths::{ ModuleAt };
+import lsp::handlers::uses::{ Spelling, Uses };
 
-import compiler::analysis::{ Analysis, ImportedName, Target };
+import compiler::analysis::{ Analysis, Target };
 import compiler::typeck::{ CompilationContext };
-import compiler::ast::{
-    DeclarationNode, DeclKind, DestructureBinding, DestructureDecl, EnumDecl, EnumPattern, ExpressionNode, ExprKind, FieldDecl, IdentifierExpr, ImplBlock,
-    ImportDecl, Listed, MemberAccessExpr, ModuleDecl, NamedAnnotation, Node, node_locator, NodeLocator, OptionalAnnotation, Pattern, PatternBinding, PatternKind,
-    ProgramNode, ScopeResolutionExpr, StmtKind, StructDecl, StructExpr, StructPattern, TypeAnnotation, UnionDecl, VarDecl,
-};
-import compiler::modules::{ ModulePath };
+import compiler::ast::{ Node, node_locator, NodeLocator, ProgramNode };
 import compiler::diag::{ SourceSpan };
 import compiler::names::{ DefId, DefKind };
 import compiler::types::{ TypeRef };
@@ -30,21 +22,19 @@ import compiler::types::{ TypeRef };
 
 /// The target at a position, where its name is written, and the type the
 /// compiler gave the expression written there (invalid when it gave none).
-/// `receiver` is set for `this`, whose target is the type it is a receiver
-/// of.
 type struct Answer {
     target:   Target;
     span:     SourceSpan;
     ty:       TypeRef;
-    receiver: boolean;
+    spelling: Spelling;
 
     static nothing() -> Answer {
         return Answer { target: Target::Nothing, span: SourceSpan::none(),
-                        ty: TypeRef::invalid(), receiver: false };
+                        ty: TypeRef::invalid(), spelling: Spelling::Name };
     }
 
     static of(target: Target, span: SourceSpan, ty: TypeRef) -> Answer {
-        return Answer { target: target, span: span, ty: ty, receiver: false };
+        return Answer { target: target, span: span, ty: ty, spelling: Spelling::Name };
     }
 }
 
@@ -101,7 +91,11 @@ type struct Asked {
         // Where the analysis has the position: asked after the analysis is
         // refreshed, since an edit it has not seen moves the answer.
         asked.cursor = docs.to_compiler(asked.uri, asked.line, asked.character);
-        asked.answer = Locator::answer_at(asked.ctx, asked.module_idx, asked.cursor.line, asked.cursor.col);
+        if (asked.module_idx < 0 || asked.cursor.line == 0) { return asked; }
+        match (Uses::at(asked.ctx, asked.module_idx, asked.cursor.line, asked.cursor.col)) {
+            Option::Some(written) => { asked.answer = Answer { target: written.target, span: written.span, ty: written.ty, spelling: written.spelling }; }
+            Option::None          => { }
+        }
         if (asked.answer.target.is_nothing() || asked.names_module()) { asked.read_module_name(); }
         return asked;
     }
@@ -144,7 +138,7 @@ type struct Asked {
 }
 
 
-/// Finds the answer at a position in one analysis.
+/// Finds the nodes that hold a position in one analysis.
 type struct Locator {
     ctx:      CompilationContext*;
     analysis: Analysis;
@@ -153,22 +147,9 @@ type struct Locator {
     /// The nodes from the top-level statement down to the innermost one
     /// holding the position, then a name `$` inserts there and what it holds.
     chain: [Node];
-    /// The module the position is in, when the caller named it.
-    module: ModulePath;
 
     static new(ctx: CompilationContext*, line: u32, col: u32) -> Locator {
-        return Locator { ctx: ctx, analysis: Analysis::of(ctx), line: line, col: col, chain: [],
-                         module: ModulePath::none() };
-    }
-
-    /// The answer at (`line`, `col`), compiler coordinates, in module
-    /// `module_idx`.
-    static answer_at(ctx: CompilationContext*, module_idx: i64, line: u32, col: u32) -> Answer {
-        if (ctx == null || module_idx < 0 || line == 0) { return Answer::nothing(); }
-        mut loc: Locator = Locator::new(ctx, line, col);
-        loc.module = ctx.module_graph.get_module(module_idx).path();
-        loc.descend(ctx.module_graph.get_module_ast(module_idx as u32));
-        return loc.answer();
+        return Locator { ctx: ctx, analysis: Analysis::of(ctx), line: line, col: col, chain: [] };
     }
 
     /// The innermost node holding the position in `program`, or none.
@@ -220,354 +201,5 @@ type struct Locator {
     innermost(&this) -> Node? {
         if (this.chain.length() == 0) { return Option::None; }
         return Option::Some(this.chain[this.chain.length() - 1]);
-    }
-
-    /// The declaration directly holding the innermost node, or null.
-    parent_decl(&this) -> DeclarationNode* {
-        if (this.chain.length() < 2) { return null; }
-        return this.chain[this.chain.length() - 2].as_decl();
-    }
-
-    /// The call `callee` is the callee of, or null: a call written with its
-    /// arguments, or a pipe into a function given none.
-    call_of(&this, callee: ExpressionNode*) -> ExpressionNode* {
-        if (this.chain.length() < 2) { return null; }
-        const around: ExpressionNode* = this.chain[this.chain.length() - 2].as_expr();
-        if (around == null) { return null; }
-        const called: ExpressionNode* = match (around.kind) {
-            ExprKind::Call(call) => { call.callee }
-            ExprKind::Pipe(pipe) => { pipe.callable }
-            _                    => { null }
-        };
-        return if (called == callee) { around } else { null };
-    }
-
-    /// The call the innermost node is written directly in, or null.
-    call_around(&this) -> ExpressionNode* {
-        if (this.chain.length() < 2) { return null; }
-        const around: ExpressionNode* = this.chain[this.chain.length() - 2].as_expr();
-        return if (ExpressionNode::call_of(around) == null) { null } else { around };
-    }
-
-    /// The call or the struct literal that the innermost node, `name: value`, is given to,
-    /// through the forms around it; null for none.
-    given_to(&this) -> ExpressionNode* {
-        for (mut i: i64 = this.chain.length() - 2; i >= 0; i--) {
-            const around: ExpressionNode* = this.chain[i].as_expr();
-            if (around == null) { return null; }
-            match (around.kind) {
-                ExprKind::Form(_)                     => { }
-                ExprKind::Call(_) | ExprKind::Struct(_) => { return around; }
-                _                                     => { return null; }
-            }
-        }
-        return null;
-    }
-
-    answer(&this) -> Answer {
-        const at: Node? = this.innermost();
-        if (at.is_none()) { return Answer::nothing(); }
-        match (at.unwrap()) {
-            Node::Expr(e) => {
-                match (e.kind) {
-                    ExprKind::MemberAccess(m) => { return this.member(e, m); }
-                    ExprKind::Identifier(id) => { return this.identifier(e, id); }
-                    ExprKind::ScopeResolution(s) => { return this.path(e, s); }
-                    ExprKind::New(_) => {
-                        return Answer::of(this.analysis.name_target(e, null), e.span, this.analysis.type_of(e));
-                    }
-                    ExprKind::Struct(sl) => { return this.struct_literal(e, sl); }
-                    ExprKind::Cast(c) => { return this.annotation(c.target_annotation); }
-                    ExprKind::NamedArgument(argument) => {
-                        if (!this.holds(argument.name_span)) { return Answer::nothing(); }
-                        return Answer::of(this.analysis.name_target(e, this.given_to()), argument.name_span, this.analysis.type_of(argument.value));
-                    }
-                    // A type written in the call's type arguments: `f::<String>()`.
-                    ExprKind::Call(c) => { return this.annotation_in(&c.generic_args); }
-                    // Nothing here names a definition the editor can answer.
-                    ExprKind::Sizeof(_) | ExprKind::Alignof(_) | ExprKind::Typeof(_)
-                    | ExprKind::Delete(_) | ExprKind::Yield(_) | ExprKind::Try(_)
-                    | ExprKind::Pipe(_) | ExprKind::Coalesce(_) | ExprKind::FormatString(_)
-                    | ExprKind::Range(_) | ExprKind::ThreeWayComparison(_)
-                    | ExprKind::Tuple(_) | ExprKind::Array(_) | ExprKind::Literal(_)
-                    | ExprKind::Ternary(_) | ExprKind::If(_) | ExprKind::PatternTest(_) | ExprKind::StaticMatch(_)
-                    | ExprKind::Match(_) | ExprKind::Unary(_) | ExprKind::Binary(_)
-                    | ExprKind::ArrayAccess(_) | ExprKind::Lambda(_) | ExprKind::Await(_)
-                    | ExprKind::Insertion(_) | ExprKind::Block(_) | ExprKind::Executed(_) | ExprKind::Code(_)
-                    | ExprKind::Run(_) | ExprKind::CompileTimeFunction(_) | ExprKind::Original | ExprKind::Form(_)
-                    | ExprKind::Attribute(_) | ExprKind::Applied(_) => {
-                        return Answer::nothing();
-                    }
-                }
-            }
-            Node::Pattern(p) => { return this.pattern(p); }
-            Node::Stmt(s) => {
-                match (s.kind) {
-                    StmtKind::ForIn(loop_) if (this.holds(loop_.binding_span)) => {
-                        return Answer::of(this.analysis.loop_target(loop_), loop_.binding_span, this.analysis.loop_type(loop_));
-                    }
-                    _ => { return Answer::nothing(); }
-                }
-            }
-            Node::Decl(d) => {
-                match (d.kind) {
-                    DeclKind::Method(m) => {
-                        if (m.func == null) { return Answer::nothing(); }
-                        if (this.holds(m.func.name_span)) { return this.function_decl(m.func, m.func.name_span); }
-                        return this.annotation(DeclarationNode::fn_of(m.func).return_type_annotation);
-                    }
-                    DeclKind::Function(f) => {
-                        if (this.holds(d.name_span)) { return this.function_decl(d, d.name_span); }
-                        return this.annotation(f.return_type_annotation);
-                    }
-                    DeclKind::Impl(ib) => { return this.impl_head(d, ib); }
-                    DeclKind::TypeAlias(ta) => {
-                        if (this.holds(d.name_span)) { return this.type_decl(d); }
-                        return this.annotation(ta.target_annotation);
-                    }
-                    DeclKind::Enum(_) => { return this.type_decl(d); }
-                    DeclKind::Trait(_) => { return this.type_decl(d); }
-                    DeclKind::Union(_) => { return this.type_decl(d); }
-                    DeclKind::Struct(_) => { return this.type_decl(d); }
-                    DeclKind::Import(imp) => { return this.import(d, imp); }
-                    DeclKind::Module(md) => { return this.submodule(md); }
-                    DeclKind::Variant(_) => { return this.variant_decl(d); }
-                    DeclKind::Field(f) => { return this.field_decl(d, f); }
-                    DeclKind::Variable(v) => { return this.var_decl(d, v); }
-                    DeclKind::Destructure(dd) => { return this.destructure_decl(dd); }
-                    DeclKind::Macro(_) => {
-                        return if (this.holds(d.name_span)) { this.function_decl(d, d.name_span) } else { Answer::nothing() };
-                    }
-                    DeclKind::Extern(_) | DeclKind::Intrinsic(_)
-                    | DeclKind::GenericParam(_) | DeclKind::Form(_) => {
-                        return Answer::nothing();
-                    }
-                }
-            }
-            _ => { return Answer::nothing(); }
-        }
-    }
-
-    // -- Expressions --
-
-    identifier(&this, e: ExpressionNode*, id: IdentifierExpr*) -> Answer {
-        const ty: TypeRef = this.analysis.type_of(e);
-        if (id.is_this_keyword) {
-            // The receiver's target is the type it receives.
-            const d: DefId = this.analysis.carried_def(ty);
-            if (!d.is_valid()) { return Answer::nothing(); }
-            mut a: Answer = Answer::of(Target::Def(d), e.span, ty);
-            a.receiver = true;
-            return a;
-        }
-        return Answer::of(this.analysis.name_target(e, this.call_of(e)), e.span, ty);
-    }
-
-    path(&this, e: ExpressionNode*, s: ScopeResolutionExpr*) -> Answer {
-        for (mut i: i64 = 0; i < s.scope.length(); i++) {
-            const argument: Answer = this.annotation_in(&s.scope.segments[i].type_args);
-            if (!argument.target.is_nothing()) { return argument; }
-        }
-        const scope: SourceSpan = s.scope.span();
-        if (this.holds(scope)) { return Answer::of(this.analysis.name_target(e, null), scope, TypeRef::invalid()); }
-        if (!this.holds(s.member_span)) {
-            // A type written in the member's type arguments: `String` in
-            // `f::<String>`.
-            return this.annotation_in(&s.generic_args);
-        }
-        return Answer::of(this.analysis.member_target(e, this.call_of(e)), s.member_span, this.analysis.type_of(e));
-    }
-
-    member(&this, e: ExpressionNode*, m: MemberAccessExpr*) -> Answer {
-        if (!this.holds(m.member_span)) { return Answer::nothing(); }
-        return Answer::of(this.analysis.member_target(e, this.call_of(e)), m.member_span, this.analysis.type_of(e));
-    }
-
-    struct_literal(&this, e: ExpressionNode*, sl: StructExpr*) -> Answer {
-        for (mut i: i64 = 0; i < sl.field_inits.length(); i++) {
-            if (!this.holds(sl.field_inits[i].span)) { continue; }
-            return Answer::of(this.analysis.initialized_field(e, &sl.field_inits[i].field_name, sl.field_inits[i].value), sl.field_inits[i].span, TypeRef::invalid());
-        }
-        return Answer::of(this.analysis.name_target(e, null), e.span, this.analysis.type_of(e));
-    }
-
-    // -- Patterns --
-
-    pattern(&this, p: Pattern*) -> Answer {
-        match (p.kind) {
-            PatternKind::Binding(_) => {
-                return Answer::of(this.analysis.pattern_target(p), p.span, this.analysis.pattern_type(p));
-            }
-            PatternKind::Enum(ep) => { return this.enum_pattern(p, ep); }
-            PatternKind::Tuple(_) => { return this.pattern_elements(p); }
-            PatternKind::Struct(taken) => { return this.struct_pattern(p, taken); }
-            _ => { return Answer::nothing(); }
-        }
-    }
-
-    /// A pattern the compiler wrote (a `for` loop's `Some(x)`) has no type
-    /// or variant written at its spans, which are the binding's: only its
-    /// elements answer.
-    enum_pattern(&this, p: Pattern*, ep: EnumPattern*) -> Answer {
-        const generated: boolean = p.generated;
-        if (!generated && this.holds(ep.enum_span)) {
-            return Answer::of(this.analysis.pattern_target(p), ep.enum_span, TypeRef::invalid());
-        }
-        if (!generated && this.holds(ep.variant_span)) {
-            return Answer::of(this.analysis.pattern_variant(p), ep.variant_span, TypeRef::invalid());
-        }
-        for (segment in ep.enum_path.segments.iterate_references()) {
-            const argument: Answer = this.annotation_in(&segment.type_args);
-            if (!argument.target.is_nothing()) { return argument; }
-        }
-        return this.pattern_elements(p);
-    }
-
-    /// The struct a pattern takes apart, a field it names, or what takes one.
-    /// A name that is a field's and a local's is the local's.
-    struct_pattern(&this, p: Pattern*, taken: StructPattern*) -> Answer {
-        if (this.holds(taken.path.span())) { return Answer::of(this.analysis.pattern_target(p), taken.path.span(), TypeRef::invalid()); }
-        for (field in taken.fields.iterate_references()) {
-            if (field.is_renamed && this.holds(field.name_span)) {
-                return Answer::of(this.analysis.pattern_field(p, &field.name), field.name_span, TypeRef::invalid());
-            }
-        }
-        return this.pattern_elements(p);
-    }
-
-    /// The name or nested pattern among an enum, a tuple or a struct pattern's elements
-    /// that holds the position.
-    pattern_elements(&this, p: Pattern*) -> Answer {
-        for (mut i: i64 = 0; i < p.element_count(); i++) {
-            const b: PatternBinding* = p.binding_element(i);
-            if (b != null) {
-                if (!b.generated && this.holds(b.span)) {
-                    return Answer::of(this.analysis.element_target(b), b.span, this.analysis.element_type(b));
-                }
-                continue;
-            }
-            const sub: Pattern* = p.sub_element(i);
-            if (sub != null && this.holds(sub.span)) { return this.pattern(sub); }
-        }
-        return Answer::nothing();
-    }
-
-    // -- Declarations --
-
-    var_decl(&this, d: DeclarationNode*, v: VarDecl*) -> Answer {
-        if (this.holds(d.name_span)) {
-            return Answer::of(this.analysis.declared_target(d), d.name_span, this.analysis.declared_type(d));
-        }
-        return this.annotation(v.type_annotation);
-    }
-
-    /// A name a destructuring binds, or a type in its annotation.  A `_`
-    /// element names nothing.
-    destructure_decl(&this, dd: DestructureDecl*) -> Answer {
-        for (mut i: i64 = 0; i < dd.bindings.length(); i++) {
-            const b: &DestructureBinding = &dd.bindings[i];
-            if (!b.discards && this.holds(b.name_span)) {
-                return Answer::of(this.analysis.destructured_target(b), b.name_span, this.analysis.destructured_type(b));
-            }
-        }
-        return this.annotation(dd.type_annotation);
-    }
-
-    function_decl(&this, f_decl: DeclarationNode*, at: SourceSpan) -> Answer {
-        return Answer::of(this.analysis.declared_target(f_decl), at, TypeRef::invalid());
-    }
-
-    field_decl(&this, fd: DeclarationNode*, f: FieldDecl*) -> Answer {
-        if (!this.holds(fd.name_span)) { return this.annotation(f.type_annotation); }
-        const p: DeclarationNode* = this.parent_decl();
-        if (p == null) { return Answer::nothing(); }
-        const target: Target = this.analysis.member_target(p, fd);
-        return if (target.is_nothing()) { Answer::nothing() } else { Answer::of(target, fd.name_span, this.analysis.declared_type(fd)) };
-    }
-
-    variant_decl(&this, v: DeclarationNode*) -> Answer {
-        const p: DeclarationNode* = this.parent_decl();
-        const ed: EnumDecl* = DeclarationNode::enum_of(p);
-        if (!this.holds(v.name_span) || ed == null) {
-            return Answer::nothing();
-        }
-        const target: Target = this.analysis.member_target(p, v);
-        return if (target.is_nothing()) { Answer::nothing() } else { Answer::of(target, v.name_span, TypeRef::invalid()) };
-    }
-
-    type_decl(&this, n: DeclarationNode*) -> Answer {
-        const at: SourceSpan = n.name_span;
-        if (!this.holds(at)) { return Answer::nothing(); }
-        return Answer::of(this.analysis.declared_target(n), at, TypeRef::invalid());
-    }
-
-    impl_head(&this, d: DeclarationNode*, ib: ImplBlock*) -> Answer {
-        // The elements of a tuple, and an array, are among `target_args`.
-        if (ib.target_shape.is_named() && this.holds(ib.target_type_span)) {
-            return Answer::of(this.analysis.implementation_head(d), ib.target_type_span, TypeRef::invalid());
-        }
-        const a: Answer = this.annotation(ib.trait_annotation);
-        if (!a.target.is_nothing()) { return a; }
-        // A `with [...]` entry derived through another trait is written at
-        // the clause, apart from the head, which names the other trait.
-        const entry: Answer = this.annotation(ib.derived_entry);
-        if (!entry.target.is_nothing()) { return entry; }
-        for (binding in ib.assoc_bindings.iterate_references()) {
-            const given: Answer = this.annotation(binding.as_written().annotation);
-            if (!given.target.is_nothing()) { return given; }
-        }
-        return this.annotation_in(&ib.target_args);
-    }
-
-    /// The module an import's path names, from its last segment, or the
-    /// definition a brace entry (or its alias) names.  An entry naming
-    /// several answers with the first it bound.
-    import(&this, d: DeclarationNode*, imp: ImportDecl*) -> Answer {
-        const names: [ImportedName] = this.analysis.imported_names(d);
-        for (mut k: i64 = 0; k < names.length(); k++) {
-            const e: i64 = names[k].entry;
-            if (this.holds(imp.specific_spans[e])) {
-                return Answer::of(names[k].target, imp.specific_spans[e], TypeRef::invalid());
-            }
-            if (this.holds(imp.specific_alias_spans[e])) {
-                return Answer::of(names[k].target, imp.specific_alias_spans[e], TypeRef::invalid());
-            }
-        }
-        const last: i64 = imp.path_segment_spans.length() - 1;
-        if (last < 0 || !this.holds(imp.path_segment_spans[last])) { return Answer::nothing(); }
-        return Answer::of(this.analysis.module_target(this.analysis.imported_module(d)), imp.path_segment_spans[last], TypeRef::invalid());
-    }
-
-    /// The module a `module` line names, from its path's last
-    /// segment: the one the loader found where the path is written.
-    submodule(&this, md: ModuleDecl*) -> Answer {
-        const last: i64 = md.path_segment_spans.length() - 1;
-        if (md.is_namespace || last < 0 || !this.holds(md.path_segment_spans[last])) {
-            return Answer::nothing();
-        }
-        const first: SourceSpan = md.path_segment_spans[0];
-        const m: ModulePath = this.ctx.module_graph.submodule_written_at(
-            this.module, first.start_line, first.start_col);
-        return Answer::of(this.analysis.module_target(m), md.path_segment_spans[last], TypeRef::invalid());
-    }
-
-    /// The written type name at the position inside one of `anns`.
-    annotation_in(&this, anns: &[TypeAnnotation*]) -> Answer {
-        for (mut i: i64 = 0; i < anns.length(); i++) {
-            const t: Answer = this.annotation(anns[i]);
-            if (!t.target.is_nothing()) { return t; }
-        }
-        return Answer::nothing();
-    }
-
-    /// The written type name at the position inside `ann`.
-    annotation(&this, ann: TypeAnnotation*) -> Answer {
-        const named: NamedAnnotation* = node_locator::find_named_annotation_at(ann, this.line, this.col);
-        if (named == null) {
-            const marked: OptionalAnnotation* = node_locator::find_optional_annotation_at(ann, this.line, this.col);
-            if (marked == null) { return Answer::nothing(); }
-            return Answer::of(this.analysis.optional_type(marked), marked.question, TypeRef::invalid());
-        }
-        return Answer::of(this.analysis.written_type(named), named.span, TypeRef::invalid());
     }
 }
