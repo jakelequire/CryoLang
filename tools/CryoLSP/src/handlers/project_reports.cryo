@@ -1,0 +1,226 @@
+///! What is wrong in the files of a project, each file's told to the editor
+///! whether or not it is open.
+///!
+///! A file is reported by the project it is a file of.  One that several
+///! programs of a cryoconfig share is a file of none of them, and is reported
+///! by each that reads it while no open document made a project for it.  The
+///! mistakes of the cryoconfig itself are reported by each of its projects.
+///! Library files are left to the lines that import them
+///! (`Project::import_notices`).
+
+namespace lsp::handlers::project_reports;
+
+import std::collections::array::{ Array };
+import std::collections::hashmap::{ HashMap };
+import std::collections::str;
+import std::collections::string::{ String };
+import std::encoding::value;
+import std::fs::file::{ File };
+import std::fs::path;
+import std::io::stdio;
+
+import compiler::diag::{ Severity };
+import compiler::modules::{ ModuleOrigin };
+import compiler::project::{ ConfigNotice };
+import compiler::typeck::compilation_context;
+
+import lsp::handlers::diagnostics::{ DiagnosticPublisher };
+import lsp::protocol::conv;
+import lsp::protocol::lsp;
+import lsp::server::diag_render_cache::{ DiagRenderCache };
+import lsp::server::docs;
+import lsp::server::line_index::{ Columns, LineIndex };
+import lsp::server::session;
+
+
+/// A file the editor was told something of.
+type struct ReportedFile {
+    path:       String;
+    has_errors: boolean;
+}
+
+type struct ProjectReports {
+    /// An editor's list of problems is read from the top: past these it is
+    /// slow to show and nobody reads it.
+    const MOST_FILES:   i64 = 100;
+    const MOST_REPORTS: i64 = 1000;
+
+    /// Publish what the last analysis of `project` says of each of its files,
+    /// and what is wrong in its cryoconfig.  A file reported before of which
+    /// nothing is said now is withdrawn (`withdraw`).
+    static publish(writer: mut &stdio::Stdout, project: mut session::Project*, projects: mut &session::Projects,
+                   docs: &docs::Docs, cache: mut DiagRenderCache*) -> void {
+        mut reported: Array<ReportedFile> = Array::<ReportedFile>::new();
+        const ctx: compilation_context::CompilationContext* = project.published_analysis().ctx;
+        for (document in docs.by_uri.value_references()) {
+            const file: str::Str = document.path.as_str();
+            if (!project.owns(file)) { continue; }
+            const lines: Array<conv::LineNotice> = project.import_notices(file);
+            const has_errors: boolean = DiagnosticPublisher::publish_for(writer, document, &project.found, &project.cut_short, ctx,
+                                                                         project.file_notice(file), &lines, cache, docs);
+            reported.push(ReportedFile { path: String::from_str(file), has_errors: has_errors });
+        }
+        if (!project.config.is_empty() && project.layout.reports.notices.length() > 0) {
+            const file: str::Str = project.config.as_str();
+            DiagnosticPublisher::send(writer, ProjectReports::uri_of(file).as_str(),
+                                      ProjectReports::of_config(file, &project.layout.reports.notices, docs));
+            reported.push(ReportedFile { path: String::from_str(file), has_errors: project.layout.error_count > 0 });
+        }
+        ProjectReports::publish_unopened(writer, project, projects, docs, cache, &reported);
+        for (before in project.reported.iterate_references()) {
+            const again: boolean = reported.iterate_references().any((now: &ReportedFile) -> boolean { return now.path.as_str() == before.path.as_str(); });
+            if (!again) { projects.withdrawn.push(before.path.clone()); }
+        }
+        project.reported = reported;
+    }
+
+    /// Publish what is said of the files that are not open, those with errors
+    /// first, and count what is over the limits on the last of them.
+    private static publish_unopened(writer: mut &stdio::Stdout, project: const session::Project*, projects: &session::Projects,
+                                    docs: &docs::Docs, cache: mut DiagRenderCache*, reported: mut &Array<ReportedFile>) -> void {
+        const ctx: compilation_context::CompilationContext* = project.published_analysis().ctx;
+        const files: Array<ReportedFile> = ProjectReports::unopened(project, projects, docs);
+        mut published: i64 = 0;
+        for (mut at: i64 = 0; at < files.length(); at++) {
+            const file: str::Str = files[at].path.as_str();
+            const uri: String = ProjectReports::uri_of(file);
+            cache.begin_publish(uri.as_str());
+            const lines: Array<conv::LineNotice> = project.import_notices(file);
+            mut said: Array<value::Value> = conv::DiagnosticConverter::of_file(file, ctx, Option::None, &lines, cache, docs);
+            if (project.found.of_file(file).is_some() || project.cut_short.of_file(file).is_some()) {
+                const shown: docs::Document = docs::Document::new(uri.clone(), File::read_text(path::Path::from(file)).unwrap_or(String::new()), 0);
+                for (found in project.found.shown_in(&shown, cache)) { said.push(found); }
+                for (found in project.cut_short.shown_in(&shown, cache)) { said.push(found); }
+            }
+            published += said.length();
+            const left: i64 = files.length() - at - 1;
+            const is_last: boolean = at + 1 >= ProjectReports::MOST_FILES || published >= ProjectReports::MOST_REPORTS;
+            if (is_last && left > 0) {
+                const start: lsp::Position = lsp::Position::new(0, 0);
+                const message: String = if (left == 1) {
+                    String::from_str("1 more file of this project has problems that are not listed")
+                } else {
+                    f"{left} more files of this project have problems that are not listed"
+                };
+                said.push(conv::DiagnosticConverter::notice_json(lsp::Range::new(start, start), Severity::Warning, message));
+            }
+            DiagnosticPublisher::send(writer, uri.as_str(), said);
+            reported.push(ReportedFile { path: String::from_str(file), has_errors: files[at].has_errors });
+            if (is_last) { return; }
+        }
+    }
+
+    /// The files of `project` that are not open and of which something is
+    /// said, those with errors first.
+    private static unopened(project: const session::Project*, projects: &session::Projects, docs: &docs::Docs) -> Array<ReportedFile> {
+        mut named: FilesNamed = FilesNamed::new();
+        const ctx: compilation_context::CompilationContext* = project.published_analysis().ctx;
+        if (ctx != null) {
+            for (diagnostic in ctx.diagnostics.diagnostics.iterate_references()) {
+                if (!diagnostic.span.has_location()) { continue; }
+                const is_error: boolean = match (diagnostic.severity) {
+                    Severity::Error => { true }
+                    _               => { false }
+                };
+                named.add(str::Str::new(diagnostic.span.file), is_error);
+            }
+            // A file that imports a library with errors has an error of its own.
+            if (named.files.iterate_references().any((file: &ReportedFile) -> boolean { return file.has_errors && project.holds_library(file.path.as_str()); })) {
+                for (mut at: i64 = 0; at < ctx.module_graph.module_count(); at++) {
+                    const file: str::Str = str::Str::from(ctx.module_graph.get_module(at).file_path);
+                    if (ProjectReports::is_local(ctx, file) && !project.import_notices(file).is_empty()) { named.add(file, true); }
+                }
+            }
+        }
+        for (file in project.found.files.iterate_references()) { if (!file.found.is_empty()) { named.add(file.path.as_str(), true); } }
+        for (file in project.cut_short.files.iterate_references()) { if (!file.found.is_empty()) { named.add(file.path.as_str(), true); } }
+        mut files: Array<ReportedFile> = Array::<ReportedFile>::new();
+        for (with_errors in [true, false]) {
+            for (file in named.files.iterate_references()) {
+                const name: str::Str = file.path.as_str();
+                if (file.has_errors != with_errors || docs.by_path(name).is_some()) { continue; }
+                if (!ProjectReports::reports(project, projects, name)) { continue; }
+                files.push(ReportedFile { path: file.path.clone(), has_errors: with_errors });
+            }
+        }
+        return files;
+    }
+
+    /// Whether `project` is the one to report file `file`.
+    private static reports(project: const session::Project*, projects: &session::Projects, file: str::Str) -> boolean {
+        if (project.owns(file)) { return true; }
+        const ctx: compilation_context::CompilationContext* = project.published_analysis().ctx;
+        if (ctx == null || !ProjectReports::is_local(ctx, file)) { return false; }
+        for (other in projects.by_key.value_references()) { if (other.owns(file)) { return false; } }
+        return true;
+    }
+
+    private static is_local(ctx: compilation_context::CompilationContext*, file: str::Str) -> boolean {
+        const at: i64 = ctx.module_graph.find_module_by_path(file);
+        if (at < 0) { return false; }
+        return match (ctx.module_graph.get_module(at).origin) {
+            ModuleOrigin::Local => { true }
+            _                   => { false }
+        };
+    }
+
+    /// Clear each file a project reported and reports no longer, unless
+    /// another project reports it.
+    static withdraw(writer: mut &stdio::Stdout, projects: mut &session::Projects, docs: &docs::Docs, cache: mut DiagRenderCache*) -> void {
+        const withdrawn: Array<String> = projects.take_withdrawn();
+        for (file in withdrawn.iterate_references()) {
+            if (projects.reports(file.as_str())) { continue; }
+            const uri: String = match (docs.by_path(file.as_str())) {
+                Option::Some(document) => { document.uri.clone() }
+                Option::None           => { ProjectReports::uri_of(file.as_str()) }
+            };
+            cache.begin_publish(uri.as_str());
+            DiagnosticPublisher::publish_empty(writer, uri.as_str());
+        }
+    }
+
+    /// The mistakes `notices` of the cryoconfig `file`, each on its line's text.
+    private static of_config(file: str::Str, notices: &[ConfigNotice], docs: &docs::Docs) -> Array<value::Value> {
+        const text: String = File::read_text(path::Path::from(file)).unwrap_or(String::new());
+        const lines: LineIndex = LineIndex::build(text.as_str());
+        mut said: Array<value::Value> = Array::<value::Value>::new();
+        for (notice in notices.iterate_references()) {
+            const line: u32 = if (notice.line > 0) { (notice.line - 1) as u32 } else { 0 };
+            const written: str::Str = Columns::line_of(text.as_str(), &lines, line);
+            const from: i64 = written.length() - written.trim_start().length();
+            const to: i64 = written.trim_end().length();
+            const range: lsp::Range = lsp::Range::new(
+                lsp::Position::new(line, Columns::byte_to_wire(written, from, docs.utf8)),
+                lsp::Position::new(line, Columns::byte_to_wire(written, to, docs.utf8)));
+            const severity: Severity = if (notice.is_error) { Severity::Error } else { Severity::Warning };
+            said.push(conv::DiagnosticConverter::notice_json(range, severity, notice.message.clone()));
+        }
+        return said;
+    }
+
+    static uri_of(file: str::Str) -> String {
+        return conv::UriPath::uri_string_from_fs_path(session::PathFinder::build_cstring_buffer(file).as_pointer() as string);
+    }
+}
+
+/// The files something is said of, each once, in the order they are first
+/// named.
+type struct FilesNamed {
+    files:  Array<ReportedFile>;
+    places: HashMap<String, i64>;
+
+    static new() -> FilesNamed {
+        return FilesNamed { files: Array::<ReportedFile>::new(), places: HashMap::<String, i64>::new() };
+    }
+
+    add(mut &this, file: str::Str, is_error: boolean) -> void {
+        const key: String = String::from_str(file);
+        match (this.places.get(&key)) {
+            Option::Some(place) => { if (is_error) { this.files[place].has_errors = true; } }
+            Option::None        => {
+                this.places.insert(key, this.files.length());
+                this.files.push(ReportedFile { path: String::from_str(file), has_errors: is_error });
+            }
+        }
+    }
+}

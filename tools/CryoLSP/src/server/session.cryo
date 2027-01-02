@@ -20,10 +20,11 @@
 ///! project ever opened or touched on disk.
 ///!
 ///! An analysis runs when a project's first file is opened, when one of its
-///! files is saved, and when a `.cryo` file of it changes on disk.  An edit
-///! analyses the project again once typing pauses, when the project
-///! analyses within the typing limit (`Projects::typing_limit_milliseconds`);
-///! a larger project's edits change only the buffers until a save.
+///! files is saved, and when a `.cryo` file of it or its cryoconfig changes on
+///! disk.  An edit analyses the project again once typing pauses, when the
+///! project analyses within the typing limit
+///! (`Projects::typing_limit_milliseconds`) or the edited file shows errors;
+///! a larger project's other edits change only the buffers until a save.
 ///! Positions are carried between a buffer and the text its analysis read
 ///! by `docs::Document`.  Every analysis
 ///! reads every open buffer in place of its file.  While one runs, the
@@ -73,6 +74,7 @@ import compiler::ast::node_locator;
 import compiler::ast::declaration;
 
 import lsp::handlers::filled_call::{ CallPlace };
+import lsp::handlers::project_reports::{ ReportedFile };
 import lsp::protocol::conv;
 import lsp::protocol::jsonrpc;
 import lsp::server::docs;
@@ -146,13 +148,20 @@ implement trait Drop for Analysis {
 }
 
 
+/// What is told that an analysis of a project begins.  Its end is what
+/// `Projects::take_unpublished` returns the project for.
+type trait AnalysisListener {
+    analysis_begins(mut &this, project: const Project*) -> void;
+}
+
+
 type struct Project {
     /// Which analysis a file belongs to (`Projects::key_for`).
     key:     String;
     /// NUL-terminated cryoconfig path; empty for a lone file.
     config:  String;
-    /// The cryoconfig as parsed when the project was made; the defaults for
-    /// a lone file.
+    /// The cryoconfig as last read without errors, with what is wrong in it
+    /// now; the defaults for a lone file.
     layout:  ProjectConfig;
     /// The analysis that answers questions; `ctx` null until one parsed.
     current: Analysis;
@@ -161,10 +170,15 @@ type struct Project {
     /// A buffer of the project was edited since its last analysis began:
     /// one is owed once typing pauses (`Projects::owe_edited`).
     edited:  boolean;
-    /// How long the project takes to analyse, in milliseconds: the last
-    /// analysis that ran every stage, or a longer one an error stopped; 0
-    /// until a whole tree has parsed.
-    analysis_milliseconds: u64;
+    /// How long each of the last three analyses took, in milliseconds: those
+    /// that ran every stage, and longer ones an error stopped.
+    times:   Array<u64>;
+    /// The last analysis read the whole program, and is the one that answers.
+    adopted: boolean;
+    /// The editor was told that an analysis began, and not yet of its end.
+    announced: boolean;
+    /// The files the editor was told something of.
+    reported: Array<ReportedFile>;
     /// An analysis has run, whether or not it parsed.
     analysed: boolean;
     /// When the last analysis ran, as the number of analyses run before it
@@ -204,7 +218,10 @@ type struct Project {
             current:     Analysis::none(),
             owed:        false,
             edited:      false,
-            analysis_milliseconds: 0,
+            times:       Array::<u64>::new(),
+            adopted:     false,
+            announced:   false,
+            reported:    Array::<ReportedFile>::new(),
             analysed:    false,
             analysed_at: 0,
             unpublished: false,
@@ -290,7 +307,8 @@ type struct Project {
         this.analysed = true;
         this.unpublished = true;
         this.last.release();
-        if (a.ctx != null && a.ctx.frontend_complete) {
+        this.adopted = a.ctx != null && a.ctx.frontend_complete;
+        if (this.adopted) {
             this.adopt(&a, milliseconds, docs);
         } else {
             mem::swap(&this.last, &a);
@@ -303,8 +321,9 @@ type struct Project {
     private adopt(mut &this, a: mut &Analysis, milliseconds: u64, docs: mut &docs::Docs) -> void {
         // An analysis an error stopped early is quicker than the
         // project: it can show the project slower, never quicker.
-        if (a.finished || milliseconds > this.analysis_milliseconds) {
-            this.analysis_milliseconds = milliseconds;
+        if (a.finished || milliseconds > this.typical_milliseconds()) {
+            if (this.times.length() == 3) { const _: u64 = this.times.remove(0); }
+            this.times.push(milliseconds);
         }
         this.current.release();
         mem::swap(&this.current, a);
@@ -315,6 +334,55 @@ type struct Project {
             const read: Option<str::Str> = this.current.text_read(d.path.as_str());
             if (read.is_some()) { d.adopt_text(read.unwrap_or(str::Str::from(""))); }
         }
+    }
+
+    /// How long the project takes to analyse, in milliseconds: the middle one
+    /// of the last three times, or the shorter of two, so that one analysis
+    /// run while the machine was busy does not count; 0 until a whole tree has
+    /// parsed.
+    typical_milliseconds(&this) -> u64 {
+        if (this.times.is_empty()) { return 0; }
+        mut sorted: Array<u64> = this.times.clone();
+        sorted.sort();
+        return sorted[(sorted.length() - 1) / 2];
+    }
+
+    /// Whether the editor shows an error in file `path`.
+    shows_errors_in(&this, path: str::Str) -> boolean {
+        return this.reported.iterate_references().any((file: &ReportedFile) -> boolean { return file.has_errors && file.path.as_str() == path; });
+    }
+
+    /// Owe the publishing of what the last analysis found: again where it
+    /// still answers, and after another analysis where it was released.
+    republish(mut &this) -> void {
+        if (!this.analysed) { return; }
+        if (this.adopted) { this.unpublished = true; } else { this.owed = true; }
+    }
+
+    /// Whether the last analysis ended before it had a context.
+    stopped_early(&this) -> boolean { return this.analysed && !this.adopted && this.last.ctx == null; }
+
+    /// Why it did: what is wrong in the cryoconfig, where that may be it.
+    why_stopped(&this) -> String {
+        return this.mistake_in_config().unwrap_or(String::from_str("the compiler stopped before it began analysing the project; the server's output says why"));
+    }
+
+    /// The first mistake in the cryoconfig for which the project is not built.
+    mistake_in_config(&this) -> Option<String> {
+        for (notice in this.layout.reports.notices.iterate_references()) {
+            if (!notice.is_error) { continue; }
+            const first: str::Str = match (notice.message.as_str().split_once("\n")) {
+                Option::Some(parts) => { parts.first }
+                Option::None        => { notice.message.as_str() }
+            };
+            return Option::Some(f"{this.config}:{notice.line}: {first}");
+        }
+        return Option::None;
+    }
+
+    /// Whether this project's current analysis holds file `path` as a module.
+    holds(&this, path: str::Str) -> boolean {
+        return this.current.ctx != null && this.current.ctx.module_graph.find_module_by_path(path) >= 0;
     }
 
     /// Whether this project's current analysis holds file `path` as a
@@ -378,10 +446,8 @@ type struct Project {
     file_notice(&this, path: str::Str) -> Option<String> {
         if (!this.analysed) { return Option::None; }
         const ctx: compilation_context::CompilationContext* = this.published_analysis().ctx;
-        if (ctx == null) {
-            return Option::Some(String::from_str(
-                "Cryo did not analyse this file: the compiler stopped before it began analysing the project"));
-        }
+        if (this.stopped_early()) { return Option::Some(f"Cryo did not analyse this file: {this.why_stopped()}"); }
+        if (ctx == null) { return Option::None; }
         const found: boolean = ctx.module_graph.find_module_by_path(path) >= 0;
         if (!found && ctx.modules_discovered) {
             return Option::Some(String::from_str(if (ctx.names.has_undecided) {
@@ -551,6 +617,8 @@ type struct Projects {
     /// Called by the compiler between modules of an analysis: the server
     /// answering what it can meanwhile.
     yield_hook:   virtual YieldHook*;
+    /// Told of each analysis that begins.
+    listener:     virtual AnalysisListener*;
     /// An analysis is running: a request answered from inside it is
     /// answered from the last analysis, never by starting another.
     analysing: boolean;
@@ -562,6 +630,11 @@ type struct Projects {
     /// A document was closed: a project may now answer no open document,
     /// and is owed its release (`release_unanswering`).
     release_owed: boolean;
+    /// Each cryoconfig changed on disk since it was read.
+    changed_configs: Array<String>;
+    /// Each file a project reported and reports no longer, to be cleared in
+    /// the editor unless another project reports it.
+    withdrawn: Array<String>;
     /// The user allowed code to run that waits for it.
     run_owed: boolean;
     /// A project whose analysis takes at most this many milliseconds is
@@ -590,8 +663,9 @@ type struct Projects {
     const TYPING_LIMIT_MILLISECONDS: u64 = 3000;
 
     static new() -> Projects {
-        return Projects { by_key: HashMap::<String, Project>::new(), yield_hook: null,
+        return Projects { by_key: HashMap::<String, Project>::new(), yield_hook: null, listener: null,
                           analysing: false, analyses: 0, indexes: NamespaceIndexes::new(), release_owed: false, run_owed: false,
+                          changed_configs: Array::<String>::new(), withdrawn: Array::<String>::new(),
                           typing_limit_milliseconds: Projects::TYPING_LIMIT_MILLISECONDS,
                           permissions: RunPermissions::new(), filled_calls: Array::<FilledCallRun>::new(),
                           run_limit_milliseconds: Projects::RUN_LIMIT_MILLISECONDS };
@@ -604,6 +678,10 @@ type struct Projects {
         this.analyses = this.analyses + 1;
         p.analysed_at = this.analyses;
         p.instance.indexes = &this.indexes;
+        if (this.listener != null) {
+            p.announced = true;
+            this.listener.analysis_begins(p);
+        }
         p.refresh(docs, this.yield_hook);
         this.analysing = false;
     }
@@ -613,7 +691,10 @@ type struct Projects {
     /// none is being built, and allocations go to the heap again.
     abandon_analysis(mut &this) -> void {
         this.analysing = false;
-        for (p in this.by_key.values_mutable()) { p.building = null; }
+        for (p in this.by_key.values_mutable()) {
+            if (p.building != null) { p.adopted = false; }
+            p.building = null;
+        }
         cryo_alloc_arena_set_active(false);
     }
 
@@ -719,17 +800,60 @@ type struct Projects {
         }
     }
 
-    /// A document was opened: its project is analysed if it never was.  A
-    /// library file the analysis holds is analysed with it already, and
-    /// only what is published for it is owed.
-    note_open(mut &this, path: str::Str) -> void {
+    /// A document was opened: its project is analysed if it never was, or if
+    /// the document is not what the analysis read from the disk.  A library
+    /// file the analysis holds is analysed with it already, and only what is
+    /// published for it is owed.
+    note_open(mut &this, document: &docs::Document) -> void {
+        const path: str::Str = document.path.as_str();
         const p: mut Project* = this.project_for(path);
         if (p == null) { return; }
         if (p.holds_library(path)) {
             p.unpublished = true;
             return;
         }
-        if (!p.analysed) { Projects::owe(p, path); }
+        if (!p.analysed || !document.is_as_on_disk()) { Projects::owe(p, path); } else { p.republish(); }
+    }
+
+    /// The cryoconfig at `config` was written, made or deleted.
+    note_config_changed(mut &this, config: String) -> void { this.changed_configs.push(config); }
+
+    /// Read each changed cryoconfig again: its projects are analysed as it is
+    /// now.  One with errors describes no project, so its projects stay as
+    /// they were and say what is wrong in it.  The open documents may be files
+    /// of other projects than before.
+    read_configs_again(mut &this, docs: &docs::Docs) -> void {
+        if (this.changed_configs.is_empty() || this.analysing) { return; }
+        mut changed: Array<String> = Array::<String>::new();
+        mem::swap(&changed, &this.changed_configs);
+        for (config in changed.iterate_references()) {
+            if (!path::Path::from(config.as_str()).is_file()) { continue; }
+            const layout: ProjectConfig = ProjectConfig::parse(PathFinder::build_cstring_buffer(config.as_str()).as_pointer() as string);
+            for (p in this.by_key.values_mutable()) {
+                if (p.config.as_str() != config.as_str()) { continue; }
+                if (layout.error_count > 0) { p.layout.reports = layout.reports.clone(); } else { p.layout = layout.clone(); }
+                p.owed = true;
+            }
+        }
+        for (d in docs.by_uri.value_references()) {
+            const p: mut Project* = this.project_for(d.path.as_str());
+            if (p != null && !p.analysed) { Projects::owe(p, d.path.as_str()); }
+        }
+        this.release_owed = true;
+    }
+
+    /// Whether a project reports file `path`.
+    reports(&this, path: str::Str) -> boolean {
+        for (p in this.by_key.value_references()) {
+            if (p.reported.iterate_references().any((file: &ReportedFile) -> boolean { return file.path.as_str() == path; })) { return true; }
+        }
+        return false;
+    }
+
+    take_withdrawn(mut &this) -> Array<String> {
+        mut taken: Array<String> = Array::<String>::new();
+        mem::swap(&taken, &this.withdrawn);
+        return taken;
     }
 
     /// A file was saved, or changed on disk: its project is analysed again.
@@ -738,10 +862,19 @@ type struct Projects {
     /// file no project answers for is no reason to make one: an analysis
     /// answers only for open documents, and a change on disk to a project
     /// with none open (a build's output, a rewrite across many projects)
-    /// would otherwise keep a whole analysis per project touched.
+    /// would otherwise keep a whole analysis per project touched.  A file that
+    /// several programs of a cryoconfig share is reported by each of them
+    /// while it is not open, and each is analysed again.
     note_saved(mut &this, path: str::Str) -> void {
         const p: mut Project* = this.existing_project_for(path);
-        if (p == null) { return; }
+        if (p == null) {
+            for (program in this.by_key.values_mutable()) {
+                if (!program.holds(path)) { continue; }
+                program.saved = true;
+                program.owed = true;
+            }
+            return;
+        }
         p.saved = true;
         if (p.holds_library(path)) {
             p.owed = true;
@@ -867,12 +1000,14 @@ type struct Projects {
 
     /// A buffer was edited: its project is analysed again once typing
     /// pauses (`owe_edited`) when it analyses within the typing limit, and
-    /// otherwise when it is saved.  A project never analysed yet is owed
-    /// its first analysis by the open already.
+    /// otherwise when it is saved.  Where the editor shows an error in the
+    /// file, or the last analysis failed, the edit may be what mends it, and
+    /// is analysed however long that takes.
     note_changed(mut &this, path: str::Str) -> void {
         const p: mut Project* = this.existing_project_for(path);
-        if (p == null || !p.analysed || this.typing_limit_milliseconds == 0
-                || p.analysis_milliseconds > this.typing_limit_milliseconds) { return; }
+        if (p == null || this.typing_limit_milliseconds == 0) { return; }
+        const is_slow: boolean = p.typical_milliseconds() > this.typing_limit_milliseconds;
+        if (is_slow && p.adopted && !p.shows_errors_in(path)) { return; }
         p.edited = true;
         if (!p.holds_library(path)) { p.set_focus(path); }
     }
@@ -896,9 +1031,17 @@ type struct Projects {
         p.set_focus(path);
     }
 
-    /// A document was closed: release, at the next flush, every project it
-    /// leaves answering no open document.
-    note_closed(mut &this) -> void { this.release_owed = true; }
+    /// The document of file `path` was closed: release, at the next flush,
+    /// every project it leaves answering no open document.  One that lives on
+    /// reports the file as it is on disk, which is another text when the
+    /// document `is_unsaved`.
+    note_closed(mut &this, path: str::Str, is_unsaved: boolean) -> void {
+        this.release_owed = true;
+        const p: mut Project* = this.existing_project_for(path);
+        if (p == null) { return; }
+        p.republish();
+        if (is_unsaved) { p.owed = true; }
+    }
 
     /// Release every project that answers no open document
     /// (`Project::answers_open`), with its analyses: one is made again when
@@ -913,14 +1056,21 @@ type struct Projects {
             if (!p.answers_open(docs)) { unanswering.push(String::from_str(p.key.as_str())); }
         }
         for (key in unanswering.iterate_references()) {
-            mut released: Option<Project> = this.by_key.remove(&*key);
-            mem::drop(released);
+            const released: Project = match (this.by_key.remove(&*key)) {
+                Option::Some(project) => { project }
+                Option::None          => { continue; }
+            };
+            for (file in released.reported.iterate_references()) { this.withdrawn.push(file.path.clone()); }
+            // What it alone reported may be for another program of its
+            // cryoconfig to report now.
+            if (released.config.is_empty()) { continue; }
+            for (p in this.by_key.values_mutable()) { if (p.config.as_str() == released.config.as_str()) { p.republish(); } }
         }
         mem::drop(unanswering);
     }
 
     has_owed(&this) -> boolean {
-        if (this.release_owed || this.run_owed) { return true; }
+        if (this.release_owed || this.run_owed || !this.changed_configs.is_empty()) { return true; }
         for (p in this.by_key.value_references()) {
             if (p.owed || p.unpublished) { return true; }
         }

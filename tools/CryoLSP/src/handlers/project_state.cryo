@@ -1,0 +1,148 @@
+///! The state of each project's analysis, told to the editor as
+///! `cryo/projectState`:
+///!
+///!   { "project":      the URI of its cryoconfig, or of a file under none,
+///!     "documents":    the URIs of the open documents it answers for,
+///!     "state":        "analysing", "ready" or "failed",
+///!     "milliseconds": how long an analysis of it takes, once one has ended,
+///!     "reason":       why it failed, on one line,
+///!     "library":      the standard library, where this server cannot read it }
+///!
+///! Every analysis that begins ends in a "ready" or a "failed", a panic in it
+///! included, so an editor that shows the state never shows an old one.
+
+namespace lsp::handlers::project_state;
+
+import std::collections::array::{ Array };
+import std::collections::str;
+import std::collections::string::{ String };
+import std::encoding::value;
+import std::io::stdio;
+
+import compiler::diag::{ Severity };
+import compiler::diag::diagnostic;
+import compiler::modules::{ ModuleOrigin };
+import compiler::typeck::compilation_context;
+
+import lsp::handlers::project_reports::{ ProjectReports };
+import lsp::protocol::framing;
+import lsp::protocol::jsonrpc;
+import lsp::server::docs;
+import lsp::server::session;
+
+
+/// Why a project's answers are missing or old.
+type struct Trouble {
+    reason:  String;
+    /// The standard library's directory, where that is what cannot be read.
+    library: Option<String>;
+}
+
+type struct ProjectState {
+    /// The codes below this one are of a text that is not Cryo, and the codes of
+    /// this hundred of modules that are not found.  Any other is of what a
+    /// program means.
+    private const FIRST_CODE_OF_MEANING: u32 = 200;
+    private const HUNDRED_OF_MODULES: u32 = 5;
+
+    static analysing(writer: mut &stdio::Stdout, project: const session::Project*, docs: &docs::Docs) -> void {
+        ProjectState::send(writer, project, docs, "analysing", Option::None);
+    }
+
+    /// What the last analysis ended as, its context not yet released.
+    static ended(writer: mut &stdio::Stdout, project: const session::Project*, docs: &docs::Docs) -> void {
+        const trouble: Option<Trouble> = ProjectState::trouble_of(project, docs);
+        const state: string = if (trouble.is_some()) { "failed" } else { "ready" };
+        ProjectState::send(writer, project, docs, state, trouble);
+    }
+
+    /// An analysis was stopped by a panic.
+    static stopped(writer: mut &stdio::Stdout, project: const session::Project*, docs: &docs::Docs, reason: String) -> void {
+        ProjectState::send(writer, project, docs, "failed", Option::Some(Trouble { reason: reason, library: Option::None }));
+    }
+
+    private static send(writer: mut &stdio::Stdout, project: const session::Project*, docs: &docs::Docs, state: string, trouble: Option<Trouble>) -> void {
+        mut documents: Array<value::Value> = Array::<value::Value>::new();
+        for (document in docs.by_uri.value_references()) {
+            const file: str::Str = document.path.as_str();
+            if (project.owns(file) || project.holds_library(file)) { documents.push(value::Value::from(document.uri.as_str())); }
+        }
+        const named: str::Str = if (project.config.is_empty()) { project.key.as_str() } else { project.config.as_str() };
+        mut params: value::Object = value::Object::new();
+        params.put("project", value::Value::String(ProjectReports::uri_of(named)));
+        params.put("documents", value::Value::Array(documents));
+        params.put("state", value::Value::from(state));
+        if (!project.times.is_empty()) {
+            params.put("milliseconds", value::Value::integer_value(project.typical_milliseconds() as i64));
+        }
+        match (trouble) {
+            Option::Some(found) => {
+                params.put("reason", value::Value::from(found.reason.as_str()));
+                match (&found.library) {
+                    Option::Some(library) => { params.put("library", value::Value::from(library.as_str())); }
+                    Option::None          => { }
+                }
+            }
+            Option::None => { }
+        }
+        const body: String = jsonrpc::JsonRpcCodec::encode_notification(str::Str::from("cryo/projectState"), value::Value::Object(params));
+        const _: boolean = framing::FrameCodec::write_message(writer, body.as_str()).is_ok();
+    }
+
+    private static trouble_of(project: const session::Project*, docs: &docs::Docs) -> Option<Trouble> {
+        // An analysis makes what it can of a cryoconfig with a mistake in it,
+        // and a build refuses it.
+        match (project.mistake_in_config()) {
+            Option::Some(reason) => { return Option::Some(Trouble { reason: reason, library: Option::None }); }
+            Option::None         => { }
+        }
+        if (project.stopped_early()) { return Option::Some(Trouble { reason: project.why_stopped(), library: Option::None }); }
+        const ctx: compilation_context::CompilationContext* = project.published_analysis().ctx;
+        if (ctx == null) { return Option::None; }
+        mut first: Option<String> = Option::None;
+        mut library_fails: boolean = false;
+        for (found in ctx.diagnostics.diagnostics.iterate_references()) {
+            const is_error: boolean = match (found.severity) {
+                Severity::Error => { true }
+                _               => { false }
+            };
+            if (!is_error) { continue; }
+            const in_library: boolean = ProjectState::is_in_unopened_library(ctx, found, docs);
+            if (in_library && ProjectState::is_unread(found)) {
+                return Option::Some(Trouble { reason: ProjectState::placed(found), library: Option::Some(String::from_str(str::Str::new(ctx.options.stdlib_root))) });
+            }
+            if (first.is_none() || (in_library && !library_fails)) { first = Option::Some(ProjectState::placed(found)); }
+            library_fails = library_fails || in_library;
+        }
+        if (project.adopted && !library_fails) { return Option::None; }
+        const reason: String = first.unwrap_or(String::from_str("the analysis stopped early; the server's output says why"));
+        return Option::Some(Trouble { reason: reason, library: Option::None });
+    }
+
+    /// Whether the error `found` is that this server's compiler does not
+    /// understand a file, which is then of another version of Cryo.
+    private static is_unread(found: &diagnostic::Diagnostic) -> boolean {
+        const code: u32 = found.code.to_u32();
+        return code < ProjectState::FIRST_CODE_OF_MEANING || code / 100 == ProjectState::HUNDRED_OF_MODULES;
+    }
+
+    /// Whether the error `found` is in a file of the standard library that is
+    /// not open.  One that is open is being written, and shows its own errors;
+    /// of the others only the lines that import them do, and the prelude is
+    /// imported by none.
+    private static is_in_unopened_library(ctx: compilation_context::CompilationContext*, found: &diagnostic::Diagnostic, docs: &docs::Docs) -> boolean {
+        if (!found.span.has_location()) { return false; }
+        const file: str::Str = str::Str::new(found.span.file);
+        const at: i64 = ctx.module_graph.find_module_by_path(file);
+        if (at < 0 || docs.by_path(file).is_some()) { return false; }
+        return match (ctx.module_graph.get_module(at).origin) {
+            ModuleOrigin::Stdlib => { true }
+            _                    => { false }
+        };
+    }
+
+    private static placed(found: &diagnostic::Diagnostic) -> String {
+        if (!found.span.has_location()) { return found.message.clone(); }
+        return f"{found.span.file}:{found.span.start_line}: {found.message}";
+    }
+}
