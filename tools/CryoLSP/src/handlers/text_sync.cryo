@@ -1,7 +1,7 @@
 ///! Text-document synchronization.
 ///!
 ///!   - didOpen   -> store the buffer; analyse its project if it never was
-///!   - didChange -> replace the buffer; its project is analysed again once
+///!   - didChange -> change the buffer; its project is analysed again once
 ///!     typing pauses, when it analyses within the typing limit
 ///!   - didSave   -> analyse the file's project again
 ///!   - didChangeWatchedFiles -> the same, for a `.cryo` file changed on disk
@@ -16,9 +16,8 @@
 ///! the projects a close left answering nothing, then publishes the
 ///! diagnostics of every analysis that ran.
 ///!
-///! The advertised `textDocumentSync` change kind is `1 = Full`, so editors
-///! send the whole document on every didChange; the LAST entry of
-///! `contentChanges` is the new text.
+///! A didChange lists changes, each made to the text that the ones before it left: a
+///! range and what replaces it, or without a range the whole new text.
 
 namespace lsp::handlers::text_sync;
 
@@ -35,6 +34,7 @@ import lsp::server::session;
 import lsp::server::code_runs::{ RunAnswer };
 import lsp::server::diag_render_cache;
 import lsp::handlers::diagnostics::{ DiagnosticPublisher };
+import lsp::handlers::identity::{ Asked };
 import lsp::handlers::inactive_regions;
 import lsp::handlers::project_reports::{ ProjectReports };
 import lsp::handlers::lifecycle::{ LspCapabilities };
@@ -66,23 +66,19 @@ public function did_change(docs: mut &docs::Docs, projects: mut &session::Projec
         Option::Some(td) => {
             const uri:     String = TextFields::clone_string_field_or_empty(td, "uri");
             const version: i32    = TextFields::i32_field_or(td, "version", 1 as i32);
-            const new_text: String = match (params.get(str::Str::from("contentChanges"))) {
-                Option::Some(changes) => { TextFields::last_change_text(changes) }
-                Option::None          => { String::new() }
+            const changes: &value::Value = match (params.get(str::Str::from("contentChanges"))) {
+                Option::Some(listed) => { listed }
+                Option::None         => { return; }
             };
+            const utf8: boolean = docs.utf8;
             match (docs.get_mutable(uri.as_str())) {
                 Option::Some(doc_ptr) => {
-                    doc_ptr.replace_text(new_text, version);
+                    for (mut i: i64 = 0; i < changes.length(); i++) { doc_ptr.replace_text(TextFields::changed(doc_ptr, changes.at(i).unwrap(), utf8), version); }
                     doc_ptr.is_untold = doc_ptr.kept_out.is_some();
                     projects.note_changed(doc_ptr);
                 }
-                Option::None => {
-                    // didChange before didOpen - accept it as an open.
-                    mut fresh: docs::Document = docs::Document::new(
-                        String::from_str(uri.as_str()), new_text, version);
-                    docs.insert(fresh);
-                    projects.note_open();
-                }
+                // Nothing says what the ranges of one that is not open are in.
+                Option::None => { }
             }
             mem::drop(uri);
         }
@@ -282,24 +278,25 @@ type struct TextFields {
         }
     }
 
-    /// Pull the `text` field out of the LAST change entry.  Treats every
-    /// change as a whole-document replacement; `range`-bearing entries are
-    /// silently overridden by whichever entry sits last in the array.
-    static last_change_text(changes: &value::Value) -> String {
-        match (changes) {
-            value::Value::Array(arr) => {
-                if (arr.length() == 0) { return String::new(); }
-                // Value owns resources (not Copy): borrow the last element in
-                // place with get_reference rather than copying it out with get.
-                match (arr.get_reference(arr.length() - 1)) {
-                    Option::Some(last) => {
-                        return TextFields::clone_string_field_or_empty(last, "text");
-                    }
-                    Option::None => { return String::new(); }
-                }
-            }
-            _ => { return String::new(); }
-        }
+    /// The text of `document` with `change` made in it.
+    static changed(document: &docs::Document, change: &value::Value, utf8: boolean) -> String {
+        const inserted: String = TextFields::clone_string_field_or_empty(change, "text");
+        const range: &value::Value = match (change.get(str::Str::from("range"))) {
+            Option::Some(range) => { range }
+            Option::None        => { return inserted; }
+        };
+        const text: str::Str = document.text.as_str();
+        const start: i64 = TextFields::byte_at(document, range, "start", utf8);
+        const end: i64 = TextFields::byte_at(document, range, "end", utf8);
+        return f"{text.byte_substring(0, start)}{inserted.as_str()}{text.byte_substring(if (end < start) { start } else { end }, text.length())}";
+    }
+
+    /// The byte of `document` at the end `name` of `range`.
+    private static byte_at(document: &docs::Document, range: &value::Value, name: string, utf8: boolean) -> i64 {
+        return match (range.get(str::Str::from(name))) {
+            Option::Some(at) => { document.byte_offset(Asked::u32_field(at, "line"), Asked::u32_field(at, "character"), utf8) }
+            Option::None     => { 0 }
+        };
     }
 }
 

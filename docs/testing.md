@@ -1205,7 +1205,8 @@ can sit.
   sends one the typed character triggered).
 - Any check may carry `"edit": {"file", "from", "to"}`: the document is
   changed by replacing the first `from` with `to`, the check runs against the
-  changed text and its markers, and the document is changed back; with
+  changed text and its markers, and the document is changed back. The server
+  is told what changed, as an editor tells it, not the whole text; with
   `"save": true` each change is followed by a save.
 - A position check may carry `"quiet_stderr": true`: it then also fails when
   the server writes to its error stream while answering.
