@@ -288,9 +288,13 @@ The VS Code extension, `cryo-analyzer-<version>.vsix`, is attached to each
 release; install it with `code --install-extension cryo-analyzer-<version>.vsix`.
 It runs the `cryolsp` an install puts on your `PATH` and gives diagnostics
 (re-analysed as you type for a project whose analysis takes up to three
-seconds, on save above that), hover, go to definition, references, rename,
-completion, signature help, symbols, semantic highlighting, formatting and the
-compiler's fixes as code actions. The language server analyses a project
+seconds, on save above that), hover, go to definition, type and
+implementations, references, call hierarchy, rename across a project's
+programs and tests, completion with the `import` of names you have not
+imported, signature help, symbols, semantic highlighting, folding, formatting
+and the compiler's fixes as code actions. It builds and runs programs and
+single tests, lists the errors of a build in Problems, and knows the sections
+and keys of a `cryoconfig`. The language server analyses a project
 together with the whole standard library, which takes about 300 megabytes for
 the first open project and 100 to 200 for each one after it, and about two
 gigabytes for a project as large as the compiler. See [its README](./tools/CryoAnalyzer/README.md).

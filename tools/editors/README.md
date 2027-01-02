@@ -16,12 +16,21 @@ it:
 | Project root | the folder that holds `cryoconfig` |
 | Settings | none are needed |
 
-It gives diagnostics, hover, completion, signature help, definitions,
-references, rename, symbols, semantic highlighting, inlay hints, quick fixes
-and formatting. The compiler's fixes work in every editor. An action that only
+It gives diagnostics, hover, completion, signature help, definitions, type
+definitions, implementations, references, call hierarchy, rename, symbols,
+semantic highlighting, inlay hints, folding, selection ranges, quick fixes and
+formatting, of a file or of selected lines. The compiler's fixes work in every editor. An action that only
 the VS Code extension can carry out is offered nowhere else. If your editor can
 watch files, the server asks it to, and so notices a source that changes
 outside the editor.
+
+An editor that can run a program and a test says so with `"commands":
+["cryo.runProgram", "cryo.runTest"]` in the `initializationOptions`, and then
+gets a code lens above `main` and above each test. `cryo.runProgram` has two
+arguments: what to give `cryo build`, a project's folder or a file, and the
+program that is there once it is built. `cryo.runTest` has three: the
+project's folder, the test's name for `cryo test --exact`, and whether the test
+also needs `--ignored`.
 
 Two limits can be set in the `initializationOptions`, both in milliseconds:
 

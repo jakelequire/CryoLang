@@ -163,9 +163,7 @@ A forced unwind will also release what the frame that catches it owns.
   and a few gigabytes for a project the size of the compiler. One standard
   library analysis will be shared across projects, and modules that did not
   change will not be analysed again.
-- Language server: recovery after a parse error, completion on more
-  receivers, renaming modules and trait methods, inlay hints, and clients for
-  editors other than VS Code.
+- Debugging a program and a test from VS Code, where they can be run now.
 - A linter with lints that can be denied or allowed.
 - The test runner prints its counts per suite and lists every suite.
 
