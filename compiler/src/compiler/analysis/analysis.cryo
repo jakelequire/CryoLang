@@ -13,14 +13,14 @@ namespace compiler::analysis::analysis;
 
 import compiler::analysis::{ CheckedAnswers, Target };
 import compiler::ast::{
-    BinaryExpr, CodePass, DeclarationNode, DeclKind, DestructureBinding, ExpressionNode, ExprKind, ForInStmt, FunctionDecl, MethodDecl, ImplBlock, Listed, MacroDecl, NamedAnnotation, NodeId,
-    NodeInPass, OptionalAnnotation, Pattern, PatternBinding, PatternKind, TraitRef, TypeAnnotation, WrittenName, WrittenPath,
+    AssocTypeDeclNode, BinaryExpr, CodePass, DeclarationNode, DeclKind, DestructureBinding, ExpressionNode, ExprKind, ForInStmt, FunctionDecl, MethodDecl, ImplBlock, Listed, MacroDecl, NamedAnnotation, NodeId,
+    NodeInPass, OptionalAnnotation, Pattern, PatternBinding, PatternKind, ProjectionAnnotation, TraitDecl, TraitRef, TypeAnnotation, WrittenName, WrittenPath,
 };
 import compiler::diag::{ SourceSpan };
-import compiler::hir::{ HirArrayLength, HirEnvironments, HirItem, HirItemKind, HirLowering, HirMemberCode, HirOwner, HirTypeId, HirTypeKind };
+import compiler::hir::{ HirArrayLength, HirBound, HirEnvironments, HirGenericParameter, HirItem, HirItemKind, HirLowering, HirMemberCode, HirOwner, HirTypeId, HirTypeKind };
 import compiler::typeck::{ BodyChecker, CompilationContext };
 import compiler::modules::{ ModulePath };
-import compiler::types::{ AssociatedType, FamilyOwner, HeadBound, OverloadId, TypeKind, TypeRef };
+import compiler::types::{ AssociatedType, FamilyOwner, HeadBound, OverloadId, TraitType, TypeKind, TypeRef };
 import compiler::names::{ DefId, LangItem, Res, ResBase, ResSlot, SymbolID, SymbolStr };
 import compiler::resolver::{ Reading };
 import compiler::types;
@@ -31,6 +31,12 @@ type struct ImportedName {
     /// The entry's position in the braces.  An entry naming several
     /// definitions has one `ImportedName` for each.
     entry:  i64;
+    target: Target;
+}
+
+/// A name that follows another in a path, and what it names.
+type struct PathMember {
+    span:   SourceSpan;
     target: Target;
 }
 
@@ -147,6 +153,124 @@ type struct Analysis {
             _                                   => { return this.named_span(node, path); }
         };
         return named.span();
+    }
+
+    /// The associated types that end the path `path`, which the node `node` writes: of
+    /// `T::Item::Row` those are `Item` and `Row`.  The last `beyond` names that follow
+    /// the type are not in `path`.
+    associated_types_in(&this, node: NodeId, path: &WrittenPath, beyond: i64) -> [PathMember] {
+        mut found: [PathMember] = [];
+        const (base, count): (ResBase, i64) = match (this.ctx.resolutions.name(CodePass::as_written().of(node))) {
+            ResSlot::Answered(Res::TypeRelative(named, members)) => { (named, members as i64 - beyond) }
+            _                                                    => { return found; }
+        };
+        mut giving: [DefId] = match (base) {
+            ResBase::GenericParam(parameter) => { this.traits_bounding(parameter) }
+            ResBase::TraitThis(trait_)       => { [trait_] }
+            _                                => { [] }
+        };
+        for (mut i: i64 = path.length() - count; i < path.length(); i++) {
+            const target: Target = this.associated_type_among(&giving, path.segments[i].name.spelling(CodePass::as_written()));
+            found.push(PathMember { span: path.segments[i].span, target: target });
+            giving = this.traits_bounding_associated(&target);
+        }
+        return found;
+    }
+
+    /// The associated type that `projection`, `Base::Member`, names.
+    projected_type(&this, projection: ProjectionAnnotation*) -> Target {
+        const giving: [DefId] = match (*projection.base) {
+            TypeAnnotation::ThisType(_)       => { const around: DefId = this.named(projection.id).def_id(); if (around.is_valid()) { [around] } else { [] } }
+            TypeAnnotation::Named(name)       => {
+                match (this.named(name.id)) {
+                    Target::TypeParam(parameter) => { this.traits_bounding(parameter) }
+                    _                            => { [] }
+                }
+            }
+            TypeAnnotation::Projection(inner) => {
+                mut traits: [DefId] = this.traits_bounding_associated(&this.projected_type(inner));
+                this.add_traits_where(inner, &traits);
+                traits
+            }
+            _                                 => { [] }
+        };
+        return this.associated_type_among(&giving, projection.member.spelling(CodePass::as_written()));
+    }
+
+    /// The associated type `name` of the trait `trait_`, or of one it inherits.
+    associated_type(&this, trait_: DefId, name: SymbolStr) -> Target { return this.associated_type_among(&[trait_], name); }
+
+    private associated_type_among(&this, traits: &[DefId], name: SymbolStr) -> Target {
+        for (trait_ in traits.iter()) {
+            match (this.ctx.type_resolver.recorded_associated_type(trait_, name)) {
+                Option::Some(found) => { return Target::AssociatedType(found.declared_in, found.slot); }
+                Option::None        => { }
+            }
+        }
+        return Target::Nothing;
+    }
+
+    /// Add to `found` the traits that the where-clauses around `projection` bound it by,
+    /// and those they inherit.
+    private add_traits_where(&this, projection: ProjectionAnnotation*, found: mut &[DefId]) -> void {
+        const parameter: SymbolID = match (*projection.base) {
+            TypeAnnotation::Named(name) => { this.ctx.resolutions.name(CodePass::as_written().of(name.id)).generic_param_sym() }
+            _                           => { SymbolID::invalid() }
+        };
+        const around: DefId = this.named(projection.id).def_id();
+        const member: SymbolStr = projection.member.spelling(CodePass::as_written());
+        for (id in this.ctx.program.written_owners().iterate_references()) {
+            const owner: &HirOwner = this.ctx.program.owner(*id);
+            const bounds: &Slice<HirBound> = owner.item.bounds();
+            if (bounds.is_empty() || !this.is_around(&owner.item, &projection.span)) { continue; }
+            for (mut i: i64 = 0; i < bounds.length(); i++) {
+                const (base, named): (ResBase, SymbolStr) = match (&owner.type_at(bounds[i].subject).kind) {
+                    HirTypeKind::Path(path) if (path.relative.length() == 1) => { (path.base, path.relative[0].name) }
+                    HirTypeKind::Projection(given) => {
+                        match (&owner.type_at(given.base).kind) {
+                            HirTypeKind::Path(path) if (path.relative.is_empty()) => { (path.base, given.member.name) }
+                            HirTypeKind::ThisType                                 => { (ResBase::TraitThis(given.declared_in), given.member.name) }
+                            _                                                     => { continue; }
+                        }
+                    }
+                    _ => { continue; }
+                };
+                const is_same_base: boolean = match (base) {
+                    ResBase::GenericParam(other) => { other == parameter }
+                    ResBase::TraitThis(trait_)   => { !parameter.is_valid() && trait_ == around }
+                    _                            => { false }
+                };
+                if (!is_same_base || named != member) { continue; }
+                for (mut k: i64 = 0; k < bounds[i].traits.length(); k++) { if (bounds[i].traits[k].definition.is_valid()) { this.add_trait(bounds[i].traits[k].definition, found); } }
+            }
+        }
+    }
+
+    /// The traits that an associated type is declared with, and those they inherit.
+    private traits_bounding_associated(&this, target: &Target) -> [DefId] {
+        mut found: [DefId] = [];
+        const declared: AssocTypeDeclNode* = this.associated_declaration(target);
+        if (declared == null) { return found; }
+        for (bound in declared.bounds.iterate_references()) {
+            const trait_: DefId = this.bounding_trait(bound).def_id();
+            if (trait_.is_valid()) { this.add_trait(trait_, &found); }
+        }
+        return found;
+    }
+
+    /// Where the associated type `target` is declared; null for any other target.
+    associated_declaration(&this, target: &Target) -> AssocTypeDeclNode* {
+        const (owner, slot): (DefId, i64) = match (target) {
+            Target::AssociatedType(trait_, position) => { (trait_, position) }
+            _                                        => { return null; }
+        };
+        const declared: TraitDecl* = DeclarationNode::trait_of(this.ctx.declared.declaration_of(owner));
+        const recorded: TraitType* = this.ctx.type_resolver.recorded_trait(owner);
+        if (declared == null || recorded == null) { return null; }
+        for (each in declared.assoc_types.iterate_references()) {
+            if (each.as_written().name.spelling(CodePass::as_written()) == recorded.assoc_type_names[slot]) { return each.as_written(); }
+        }
+        return null;
     }
 
     /// The trait that `written`, a bound or a supertrait, names.
@@ -495,6 +619,39 @@ type struct Analysis {
             this.add_trait(this.ctx.program.owner(bound.owner).item.bounds()[bound.bound].traits[bound.position].definition, &found);
         }
         return found;
+    }
+
+    /// Where each bound is written on `parameter`, or on a type it gives (`I::Item`),
+    /// by a trait or by the function type it must be callable as, that holds at `at`:
+    /// those of what declares it, and of the members around `at`.
+    bounds_written_on(&this, parameter: SymbolID, at: &SourceSpan) -> [SourceSpan] {
+        mut written: [SourceSpan] = [];
+        for (id in this.ctx.program.written_owners().iterate_references()) {
+            const owner: &HirOwner = this.ctx.program.owner(*id);
+            const bounds: &Slice<HirBound> = owner.item.bounds();
+            if (bounds.is_empty() || !this.reaches(&owner.item, parameter, at)) { continue; }
+            for (mut i: i64 = 0; i < bounds.length(); i++) {
+                const is_on_it: boolean = match (&owner.type_at(bounds[i].subject).kind) {
+                    HirTypeKind::Path(path) => { match (path.base) { ResBase::GenericParam(named) => { named == parameter } _ => { false } } }
+                    _                       => { false }
+                };
+                if (is_on_it) { written.push(bounds[i].span); }
+            }
+        }
+        return written;
+    }
+
+    /// Whether the bounds `item` is written with hold for `parameter` at `at`.
+    private reaches(&this, item: &HirItem, parameter: SymbolID, at: &SourceSpan) -> boolean {
+        const declared: &Slice<HirGenericParameter> = item.generics();
+        for (mut i: i64 = 0; i < declared.length(); i++) { if (declared[i].symbol == parameter) { return true; } }
+        return this.is_around(item, at);
+    }
+
+    /// Whether `at` is written in the declaration of `item`.
+    private is_around(&this, item: &HirItem, at: &SourceSpan) -> boolean {
+        const declaration: DeclarationNode* = this.ctx.declared.declaration_of(item.definition);
+        return declaration != null && at.within(&declaration.span);
     }
 
     /// Add `trait_` to `found`, and each trait it inherits.

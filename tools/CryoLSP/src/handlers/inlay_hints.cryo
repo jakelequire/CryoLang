@@ -1,7 +1,7 @@
 ///! Inlay hints: the type the compiler gave each `const` or `mut` declared
 ///! with no type written, shown after its name.  Read from the uses index
-///! (a declaration's `inferred` type) of the last analysis; a line edited
-///! since it gets none.
+///! (a declaration's type) of the last analysis; a line edited
+///! since it gets none.  Each type named in a hint leads to where it is declared.
 namespace lsp::handlers::inlay_hints;
 
 import std::core::option;
@@ -11,11 +11,15 @@ import std::collections::array::{ Array };
 import std::encoding::value;
 
 import compiler::analysis::{ Analysis };
+import compiler::diag::{ SourceSpan };
+import compiler::lex::{ Lexer };
 import compiler::names::{ DefId, NameOrigin };
 
-import lsp::handlers::names::{ Names };
+import lsp::handlers::definition::{ Declared };
+import lsp::handlers::names::{ Names, Place };
 import lsp::handlers::identity::{ Asked };
 import lsp::handlers::uses::{ Use, Uses };
+import lsp::protocol::conv;
 import lsp::protocol::lsp;
 import lsp::server::docs;
 import lsp::server::session;
@@ -52,10 +56,10 @@ public function handle_inlay_hints(docs: mut &docs::Docs, projects: mut &session
     const analysis: Analysis = Analysis::of(asked.ctx);
     const all: [Use] = Uses::in_module(asked.ctx, asked.module_idx);
     for (mut i: i64 = 0; i < all.length(); i++) {
-        if (!all[i].decl || !all[i].inferred.is_valid()) { continue; }
+        if (!all[i].decl || !all[i].is_inferred || !all[i].ty.is_valid()) { continue; }
         // A type the compiler wrote (a lambda's closure struct) has no name
         // the source could write.
-        const d: DefId = analysis.carried_def(all[i].inferred);
+        const d: DefId = analysis.carried_def(all[i].ty);
         if (d.is_valid() && asked.ctx.defs.origin_of(d) == NameOrigin::Generated) { continue; }
         const line: i64 = doc.buffer_line_of(all[i].span.start_line - 1);
         if (line < 0 || line < first || (last >= 0 && line > last)) { continue; }
@@ -63,13 +67,60 @@ public function handle_inlay_hints(docs: mut &docs::Docs, projects: mut &session
         // Written as the scope where the binding is declared writes it.
         const names: Names = Names::in_module(asked.ctx, asked.module_idx,
                                               all[i].span.start_line, all[i].span.start_col);
-        mut label: String = String::from_string(": ");
-        label.append(str::Str::from(names.type_text(all[i].inferred)));
+        mut label: HintLabel = HintLabel { docs: docs, names: names, parts: [] };
+        label.add(": ", Option::None);
+        label.add_type(names.type_text(all[i].ty));
         mut hint: value::Object = value::Object::new();
         hint.put("position", at.to_json());
-        hint.put("label", value::Value::from(label.as_str()));
+        hint.put("label", value::Value::Array(label.parts));
         hint.put("kind", value::Value::integer_value(HINT_TYPE));
         out.push(value::Value::Object(hint));
     }
     return value::Value::Array(out);
+}
+
+
+/// The label of a hint, in the parts that the editor shows one after another.
+type struct HintLabel {
+    docs:  const docs::Docs*;
+    /// How the place of the hint writes types.
+    names: Names;
+    parts: [value::Value];
+
+    add(mut &this, text: str::Str, place: Option<SourceSpan>) -> void {
+        if (text.is_empty()) { return; }
+        mut part: value::Object = value::Object::new();
+        part.put("value", value::Value::from(text));
+        match (place) {
+            Option::Some(span) => {
+                const location: lsp::Location = lsp::Location { uri: conv::UriPath::uri_string_from_fs_path(span.file), range: this.docs.range_of_span(span) };
+                part.put("location", location.to_json());
+            }
+            Option::None       => { }
+        }
+        this.parts.push(value::Value::Object(part));
+    }
+
+    /// Add a type, written as the place of the hint writes it: each path of it that
+    /// names a type there leads to that type.
+    add_type(mut &this, text: str::Str) -> void {
+        const bytes: u8* = text.as_pointer();
+        mut plain: i64 = 0;
+        mut at: i64 = 0;
+        while (at < text.length()) {
+            if (!Lexer::is_identifier_continue(bytes[at] as char)) { at++; continue; }
+            const start: i64 = at;
+            while (at < text.length() && (Lexer::is_identifier_continue(bytes[at] as char) || bytes[at] == ':' as u8)) { at++; }
+            const path: str::Str = text.byte_substring(start, at);
+            const span: SourceSpan = match (this.names.place_of_path(path)) {
+                Place::Type(named) => { Declared::def_span(this.names.ctx, named) }
+                _                  => { SourceSpan::none() }
+            };
+            if (span.start_line == 0 || span.file == null || span.file.length() == 0) { continue; }
+            this.add(text.byte_substring(plain, start), Option::None);
+            this.add(path, Option::Some(span));
+            plain = at;
+        }
+        this.add(text.byte_substring(plain, text.length()), Option::None);
+    }
 }

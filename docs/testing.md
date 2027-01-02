@@ -1128,7 +1128,8 @@ can sit.
     {"name": "...", "method": "semanticTokens", "file": "src/main.cryo",
      "expect": {"src/main.cryo@marker": "variable.readonly", "...": null}},
     {"name": "...", "method": "inlayHints", "file": "src/main.cryo",
-     "expect": {"src/main.cryo@marker+4": ": i32", "...": null}},
+     "expect": {"src/main.cryo@marker+4": ": i32", "...": null},
+     "places": {"src/main.cryo@marker+4": {"Cell": "src/b.cryo@Cell", "i32": null}}},
     {"name": "...", "method": "signatureHelp", "at": "...", "contains": [...],
      "excludes": [...], "active": 1, "param": "b: i32", "count": 2}  or "expect": null
     {"name": "...", "method": "prepareRename", "at": "...",
@@ -1166,7 +1167,8 @@ can sit.
   inside its `range` (an editor refuses the whole answer otherwise).
 - A semantic-tokens check names, per position, the token that must start
   there - its type, then modifiers it must carry (it may carry more) - or
-  `null` for none; an inlay-hints check names the hint's label there.
+  `null` for none; an inlay-hints check names the hint's label there, and in
+  `places` where a part of the label leads, or `null` for nowhere.
 - A signature check reads the active signature's label, the active
   parameter's index, that parameter's label as its offsets cut it, and
   `count`, how many signatures (every overload) the answer offers.
@@ -1177,8 +1179,9 @@ can sit.
 - A formatting check passes on one edit replacing the whole of the file's
   text with `expect`, or with `null` on no edit at all.
 - A completion check may carry `"details": {"label": "text"}` (the item's
-  detail holds the text) and `"trigger": ":"` (sent as the editor sends one
-  the typed character triggered).
+  detail holds the text), `"documented": true` (every keyword offered has a
+  documentation, and one is offered) and `"trigger": ":"` (sent as the editor
+  sends one the typed character triggered).
 - Any check may carry `"edit": {"file", "from", "to"}`: the document is
   changed by replacing the first `from` with `to`, the check runs against the
   changed text and its markers, and the document is changed back; with

@@ -17,7 +17,7 @@ import std::encoding::value;
 import compiler::analysis::{ Analysis, Target };
 import compiler::typeck::{ CompilationContext, FilledComments };
 import compiler::ast::{
-    CodePass, DeclarationNode, DeclKind, DirectiveNode, EnumVariant, ExpressionNode, FieldDecl, FormatPiece, FormatStringExpr, FunctionDecl, ImportDecl,
+    AssocTypeDeclNode, CodePass, DeclarationNode, DeclKind, DirectiveNode, EnumVariant, ExpressionNode, FieldDecl, FormatPiece, FormatStringExpr, FunctionDecl, ImportDecl,
     LiteralExpr, LiteralKind, MethodDecl, Node, Stmt, TypeAnnotation, VarDecl, Visibility, Walk,
 };
 import compiler::modules::{ ModulePath };
@@ -32,6 +32,7 @@ import lsp::handlers::identity::{ Answer, Asked, Locator };
 import lsp::handlers::keyword_docs;
 import lsp::handlers::members::{ Member, Members };
 import lsp::handlers::names::{ Names };
+import lsp::handlers::uses::{ Spelling };
 import lsp::server::docs;
 import lsp::server::session;
 import lsp::protocol::lsp;
@@ -70,13 +71,15 @@ type struct Shown {
     doc:   String;
     /// How paths and types are written: by their own name, or in full.
     names: Names;
+    /// Where what is shown is written, whose bounds on a type parameter are shown.
+    place: SourceSpan;
     /// The editor's longer hover: a type's methods and constants are listed
     /// with its fields.
     expanded: boolean;
 
     static new(docs: const docs::Docs*, names: Names) -> Shown {
         return Shown { ctx: names.ctx, docs: docs, text: String::new(), preface: String::new(),
-                       directives: String::new(), doc: String::new(), names: names, expanded: false };
+                       directives: String::new(), doc: String::new(), names: names, place: SourceSpan::none(), expanded: false };
     }
 
     /// The hover at the request's position; `expanded`, a type's members
@@ -119,14 +122,24 @@ type struct Shown {
     }
 
     answer(mut &this, a: &Answer) -> void {
-        match (&a.target) {
-            Target::Def(d) => {
-                if (a.receiver) {
-                    this.text = f"this: {this.type_text(a.ty)}";
-                    return;
-                }
-                this.def(d);
+        this.place = a.span;
+        match (&a.spelling) {
+            Spelling::Receiver(taken_as) => {
+                // The signature of a method with no body gives no type for its receiver,
+                // which is of the type around it.
+                this.text = f"this: {taken_as}{if (a.ty.is_valid()) { this.type_text(a.ty) } else { "This" }}";
+                this.add_bounds(a.ty);
+                return;
             }
+            Spelling::ThisType if (DeclarationNode::trait_of(this.ctx.declared.declaration_of(a.target.def_id())) != null) => {
+                this.text = String::from_string("This");
+                this.doc = f"The type that implements `{this.path(a.target.def_id())}`.";
+                return;
+            }
+            _ => { }
+        }
+        match (&a.target) {
+            Target::Def(d)        => { this.def(d); }
             Target::Local(s)      => { this.local(s, a.ty); }
             Target::TypeParam(s)  => {
                 const name: string = this.ctx.intern_table.resolve(this.ctx.resolver.get_symbol(s).name);
@@ -135,12 +148,58 @@ type struct Shown {
                     Option::Some(spelling) => { f"const {name}: {this.ctx.intern_table.resolve(spelling)}" }
                     Option::None           => { f"type parameter {name}" }
                 };
+                this.add_where(&this.bounds_as_written(&[s]));
             }
             Target::Prim(p)       => { this.text = String::from_string(this.ctx.intern_table.resolve(p)); }
             Target::Field(o, i)   => { this.field(o, i); }
             Target::Variant(o, i) => { this.variant(o, i); }
+            Target::AssociatedType(owner, _) => { this.associated_type(owner, Analysis::of(this.ctx).associated_declaration(&a.target)); }
             Target::Part(of, i)   => { this.text = f"{this.type_text(of)}.{i}: {this.type_text(this.ctx.type_arena.part_at(of, i))}"; }
             Target::Nothing       => { }
+        }
+    }
+
+    /// Add what bounds the type parameters that `ty` is made of.
+    private add_bounds(mut &this, ty: TypeRef) -> void {
+        mut parameters: [SymbolID] = [];
+        this.parameters_in(ty, &parameters);
+        this.add_where(&this.bounds_as_written(&parameters));
+    }
+
+    /// Add to `found` each type parameter that `ty` is made of, in the order it is
+    /// written with them.
+    private parameters_in(&this, ty: TypeRef, found: mut &[SymbolID]) -> void {
+        const made: Type* = this.ctx.type_arena.lookup(ty);
+        if (made == null) { return; }
+        match (made.kind) {
+            TypeKind::GenericParam => {
+                const symbol: SymbolID = made.as_generic_param().param_sym;
+                if (symbol.is_valid() && !found.contains(&symbol)) { found.push(symbol); }
+            }
+            TypeKind::AssocProjection => { this.parameters_in(made.as_assoc_projection().base, found); }
+            _ => { for (mut i: i64 = 0; i < this.ctx.type_arena.part_count(ty); i++) { this.parameters_in(this.ctx.type_arena.part_at(ty, i), found); } }
+        }
+    }
+
+    /// Each bound on one of `parameters`, as its source writes it.
+    private bounds_as_written(&this, parameters: &Slice<SymbolID>) -> [String] {
+        mut bounds: [String] = [];
+        for (mut i: i64 = 0; i < parameters.length(); i++) {
+            for (at in Analysis::of(this.ctx).bounds_written_on(parameters[i], &this.place).iter()) {
+                match (this.written_text(at, at.end_line, at.end_col, false)) {
+                    Option::Some(bound) => { if (!bounds.contains(&bound)) { bounds.push(bound); } }
+                    Option::None        => { }
+                }
+            }
+        }
+        return bounds;
+    }
+
+    /// Add `where` and `bounds`, one a line, when there are any.
+    private add_where(mut &this, bounds: &[String]) -> void {
+        for (mut i: i64 = 0; i < bounds.length(); i++) {
+            this.text.append(if (i == 0) { "\nwhere " } else { ",\n      " });
+            this.text.append(bounds[i].as_str());
         }
     }
 
@@ -159,6 +218,9 @@ type struct Shown {
     def(mut &this, d: DefId) -> void {
         if (this.ctx.defs.kind_of(d) == DefKind::Module) {
             this.text = f"module {this.path(d)}";
+            const index: i64 = this.ctx.module_graph.find_module_index(this.ctx.module_graph.module_of_def(d));
+            const line: DeclarationNode* = if (index >= 0) { Declared::namespace_line(this.ctx, index) } else { null };
+            if (line != null) { this.doc = String::from_string(line.documentation); }
             return;
         }
         const decl: DeclarationNode* = this.ctx.declared.declaration_of(d);
@@ -643,10 +705,20 @@ type struct Shown {
         const declared: VarDecl* = if (at != null) { DeclarationNode::var_of(at) } else { null };
         if (declared != null) {
             this.text = f"{kw}{name}: {this.names.type_text_written(ty, declared.type_annotation)}";
+            this.add_bounds(ty);
             return;
         }
         // What a `#for` names has a type of its own in each pass.
         this.text = if (ty.is_valid()) { f"{kw}{name}: {this.type_text(ty)}" } else { f"{kw}{name}" };
+        this.add_bounds(ty);
+    }
+
+    /// The type `declared` of the trait `owner`, with the bounds it is declared with.
+    private associated_type(mut &this, owner: DefId, declared: AssocTypeDeclNode*) -> void {
+        if (declared == null) { return; }
+        const head: Option<String> = this.written_text(declared.name_span, declared.span.end_line, declared.span.end_col, false);
+        this.text = f"type {this.path(owner)}::{head.unwrap_or(String::from_string(declared.name.text(this.ctx.intern_table, CodePass::as_written())))}";
+        this.doc = FilledComments::above(this.ctx, declared.documentation, &declared.span);
     }
 
     field(mut &this, owner: DefId, index: i64) -> void {
@@ -655,7 +727,9 @@ type struct Shown {
         if (fd == null) { return; }
         this.show_directives(&h.attached_directives);
         const name: string = Members::field_name(this.ctx, owner, index);
-        this.text = f"{fd.visibility.label()} field {this.path(owner)}.{name}: {this.names.type_text_written(Analysis::of(this.ctx).field_type(owner, index), fd.type_annotation)}";
+        const held: TypeRef = Analysis::of(this.ctx).field_type(owner, index);
+        this.text = f"{fd.visibility.label()} {this.path(owner)}.{name}: {this.names.type_text_written(held, fd.type_annotation)}";
+        this.add_bounds(held);
         this.doc = FilledComments::above_member(this.ctx, h.documentation, owner, index);
     }
 

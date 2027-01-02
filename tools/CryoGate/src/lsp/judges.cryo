@@ -176,7 +176,8 @@ public type struct Judges {
     }
 
     /// A `completion` check: every `includes` label offered, no `excludes`
-    /// label, and each `details` label's detail holding its text.
+    /// label, each `details` label's detail holding its text, and with
+    /// `documented` a documentation on every keyword offered.
     public static completion(check: Value*, result: Value*) -> Judgement {
         const labels: Array<String> = Judges::completion_labels(result);
         mut missing: Array<String> = Array::<String>::new();
@@ -196,6 +197,16 @@ public type struct Judges {
                 if (Reading::text(*item, Str::new("label")) == label.as_str()) { detail = Reading::text(*item, Str::new("detail")); }
             }
             if (!detail.contains(wanted)) { wrong.push(f"{label.as_str()}: detail '{detail}', want it to hold '{wanted}'"); }
+        }
+        if (Reading::present(check, Str::new("documented"))) {
+            mut keywords: i64 = 0;
+            for (item in items.iterate_references()) {
+                // 14 is the protocol's kind of a keyword.
+                if (Reading::integer(*item, Str::new("kind")).unwrap_or(0) != 14) { continue; }
+                keywords++;
+                if (!Reading::has_text(*item, Str::new("documentation.value"))) { wrong.push(f"{Reading::text(*item, Str::new("label"))}: no documentation"); }
+            }
+            if (keywords == 0) { wrong.push(String::from("no keyword is offered")); }
         }
         return Judgement::when(missing.is_empty() && unwanted.is_empty() && wrong.is_empty(),
                                f"items {Judges::listed_first(&labels, 30).as_str()}; missing {Judges::listed(&missing).as_str()}, unwanted {Judges::listed(&unwanted).as_str()}; {Text::joined(&wrong, Str::new("; ")).as_str()}");
@@ -421,8 +432,16 @@ public type struct Judges {
         return true;
     }
 
+    /// The label of an inlay hint, a text or the parts of one.
+    private static hint_label(hint: Value*) -> String {
+        if (Reading::has_text(hint, Str::new("label"))) { return String::from_str(Reading::text(hint, Str::new("label"))); }
+        mut label: String = String::new();
+        for (part in Reading::elements(hint, Str::new("label")).iterate_references()) { label.append(Reading::text(*part, Str::new("value"))); }
+        return label;
+    }
+
     /// An `inlayHints` check: at each marker the label of the hint there,
-    /// or none.
+    /// or none; and for each part that `places` names, the marker it leads to, or none.
     public static inlay_hints(fixture: mut &Fixture, check: Value*, result: Value*) -> Result<Judgement, String> {
         mut bad: Array<String> = Array::<String>::new();
         for (reference in Reading::keys(check, Str::new("expect")).iterate_references()) {
@@ -430,13 +449,34 @@ public type struct Judges {
             mut got: Option<String> = Option::None;
             for (hint in Reading::elements(result, Str::new("")).iterate_references()) {
                 if (place.second.matches(Reading::at(*hint, Str::new("position")))) {
-                    got = Option::Some(String::from_str(Reading::text(*hint, Str::new("label"))));
+                    got = Option::Some(Judges::hint_label(*hint));
                 }
             }
             const expectation: Value* = Reading::at(check, Str::new("expect")).unwrap().get(reference.as_str()).unwrap();
             const want: Option<String> = if (expectation.is_null()) { Option::None } else { Option::Some(String::from_str(expectation.as::<Str>().unwrap_or(Str::new("")))) };
             if (got != want) {
                 bad.push(f"{reference.as_str()}: want {Judges::maybe(&want).as_str()}, got {Judges::maybe(&got).as_str()}");
+            }
+        }
+        for (reference in Reading::keys(check, Str::new("places")).iterate_references()) {
+            const hinted: Pair<String, Position> = fixture.at(reference.as_str())?;
+            const wanted: Value* = Reading::at(check, Str::new("places")).unwrap().get(reference.as_str()).unwrap();
+            for (name in Reading::keys(wanted, Str::new("")).iterate_references()) {
+                mut got: String = String::from("none");
+                for (hint in Reading::elements(result, Str::new("")).iterate_references()) {
+                    if (!hinted.second.matches(Reading::at(*hint, Str::new("position")))) { continue; }
+                    for (part in Reading::elements(*hint, Str::new("label")).iterate_references()) {
+                        if (Reading::text(*part, Str::new("value")) != name.as_str() || !Reading::present(*part, Str::new("location"))) { continue; }
+                        const start: Position = Position::read(Reading::at(*part, Str::new("location.range.start"))).unwrap_or(Position { line: -1, character: -1 });
+                        got = Locations::position_key(Reading::text(*part, Str::new("location.uri")), start.line, start.character);
+                    }
+                }
+                mut want: String = String::from("none");
+                if (Reading::has_text(wanted, name.as_str())) {
+                    const place: Pair<String, Position> = fixture.at(Reading::text(wanted, name.as_str()))?;
+                    want = Locations::position_key(fixture.uri(place.first.as_str()).as_str(), place.second.line, place.second.character);
+                }
+                if (got != want) { bad.push(f"{reference.as_str()}: `{name.as_str()}` leads to {got.as_str()}, want {want.as_str()}"); }
             }
         }
         return Result::Ok(Judgement::when(bad.is_empty(), Text::joined(&bad, Str::new("; "))));

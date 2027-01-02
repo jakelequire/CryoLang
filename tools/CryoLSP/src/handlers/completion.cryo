@@ -20,7 +20,7 @@ import std::encoding::value;
 
 import compiler::analysis::{ Analysis };
 import compiler::typeck::{ CompilationContext, MacroReceiver };
-import compiler::ast::{ AskedOfCode, CodePass, DeclarationNode, DeclKind, Directive, EnumDecl, EnumVariant, FieldDecl, ProgramNode };
+import compiler::ast::{ AskedOfCode, CodePass, DeclarationNode, DeclKind, EnumDecl, EnumVariant, FieldDecl, ProgramNode };
 import compiler::modules::{ ModulePath };
 import compiler::lex::{ Lexer };
 import compiler::names::{ DefId, LangItem, QualifiedName, SymbolID, SymbolStr };
@@ -29,6 +29,7 @@ import compiler::types::{ OverloadId, TypeKind, TypeRef };
 import compiler::types;
 import compiler::types::type_base;
 
+import lsp::handlers::attribute_docs::{ AttributeWord };
 import lsp::handlers::compile_time_docs::{ CompileTimeWord };
 import lsp::handlers::definition::{ Declared };
 import lsp::handlers::hover::{ Shown };
@@ -38,6 +39,7 @@ import lsp::handlers::names::{ Names, Place };
 import lsp::handlers::signature_help::{ Offered, OpenCall, Signatures };
 import lsp::handlers::typed_code::{ ReachedType, TypedCode };
 import lsp::handlers::written_code::{ WrittenCode };
+import lsp::protocol::lsp;
 import lsp::server::docs;
 import lsp::server::line_index::{ Columns };
 import lsp::server::session;
@@ -169,9 +171,16 @@ type struct Completer {
         }
         if (Completer::after_attribute_mark(line, p)) {
             this.in_attribute = true;
-            for (name in Directive::built_in().iter()) { this.push(name, str::Str::from(""), CK_KEYWORD); }
+            this.words_of_attribute("");
             this.bare();
             return;
+        }
+        match (AttributeWord::around(line, p)) {
+            Option::Some(within) => {
+                this.words_of_attribute(within);
+                if (!this.items.is_empty()) { return; }
+            }
+            Option::None => { }
         }
         if (Completer::after_import(line, p)) {
             this.modules_under(ModulePath::none());
@@ -191,9 +200,15 @@ type struct Completer {
         this.parameter_names(line, p);
         this.bare();
         if (p >= 1 && b[p - 1] == '#' as u8) {
-            for (known in CompileTimeWord::all().iter()) { this.push(known.word, str::Str::from(""), CK_KEYWORD); }
+            for (known in CompileTimeWord::all().iter()) { this.push_documented(known.word, known.written, CK_KEYWORD); }
         } else { this.keywords(); }
-        for (known in CompileTimeWord::functions().iter()) { this.push(known.word, str::Str::from(""), CK_FUNCTION); }
+        for (known in CompileTimeWord::functions().iter()) { this.push_documented(known.word, known.written, CK_FUNCTION); }
+    }
+
+    /// The names of the compiler's own attributes, or where `within` is one of them the
+    /// words that it takes.
+    private words_of_attribute(mut &this, within: str::Str) -> void {
+        for (word in AttributeWord::offered(within).iter()) { this.push_documented(word, AttributeWord::shown(word, within), CK_KEYWORD); }
     }
 
     /// Take the cursor's scope from where the analysis has it, `pos`.
@@ -772,11 +787,16 @@ type struct Completer {
 
     /// Add an item, unless one already carries `label`: an inner binding
     /// hides an outer one of the same name.
-    push(mut &this, label: str::Str, detail: str::Str, kind: i64) -> void { this.push_written(label, "", detail, kind); }
+    push(mut &this, label: str::Str, detail: str::Str, kind: i64) -> void { this.push_item(label, "", detail, "", kind); }
+
+    /// `push`, for one that the editor shows `documentation` of, as markdown.
+    push_documented(mut &this, label: str::Str, documentation: str::Str, kind: i64) -> void { this.push_item(label, "", "", documentation, kind); }
 
     /// `push`, for one that writes `text`, where that is not empty, and not its
     /// label.
-    push_written(mut &this, label: str::Str, text: str::Str, detail: str::Str, kind: i64) -> void {
+    push_written(mut &this, label: str::Str, text: str::Str, detail: str::Str, kind: i64) -> void { this.push_item(label, text, detail, "", kind); }
+
+    private push_item(mut &this, label: str::Str, text: str::Str, detail: str::Str, documentation: str::Str, kind: i64) -> void {
         mut key: String = String::from_str(label);
         match (this.labels.get_reference(&key)) {
             Option::Some(_) => { mem::drop(key); return; }
@@ -790,6 +810,7 @@ type struct Completer {
         if (detail.length() > 0) {
             o.put("detail", value::Value::String(String::from_str(detail)));
         }
+        if (documentation.length() > 0) { o.put("documentation", lsp::MarkupContent::markdown(String::from_str(documentation)).to_json()); }
         this.items.push(value::Value::Object(o));
     }
 
