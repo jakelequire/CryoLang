@@ -4,7 +4,8 @@ export function registerCommands(
     context: vscode.ExtensionContext,
     outputChannel: vscode.OutputChannel,
     restartCallback: () => Promise<void>,
-    shutdownCallback: () => Promise<void>
+    shutdownCallback: () => Promise<void>,
+    rebuildCallback: () => Promise<void>
 ): void {
     context.subscriptions.push(
         vscode.commands.registerCommand('cryo.restartLanguageServer', async () => {
@@ -18,6 +19,10 @@ export function registerCommands(
             outputChannel.appendLine('Shutting down CryoLSP...');
             await shutdownCallback();
         })
+    );
+
+    context.subscriptions.push(
+        vscode.commands.registerCommand('cryo.rebuildLanguageServer', rebuildCallback)
     );
 
     context.subscriptions.push(
