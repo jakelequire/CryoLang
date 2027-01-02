@@ -49,15 +49,12 @@ internal type struct Network {
         return if (answer < 0) { Result::Err(IoError::last_os_error()) } else { Result::Ok(()) };
     }
 
-    /// The socket that a call answered with, closed by `exec`, without waits and
-    /// without signals, or the call's error.
+    /// The socket that a call answered with, closed by `exec` and without waits, or
+    /// the call's error.
     ![macos]
     private static prepared(socket: i32) -> Result<i32, IoError> {
         if (socket < 0) { return Result::Err(IoError::last_os_error()); }
-        const flags: i32 = libc::O_CLOEXEC | libc::O_NONBLOCK;
-        if (calls::set_flags(socket, flags) && Network::set(socket, libc::SocketLevel::SOL_SOCKET, libc::SO_NOSIGPIPE, true).is_ok()) {
-            return Result::Ok(socket);
-        }
+        if (calls::set_flags(socket, libc::O_CLOEXEC | libc::O_NONBLOCK)) { return Result::Ok(socket); }
         const error: IoError = IoError::last_os_error();
         libc::close(socket);
         return Result::Err(error);
@@ -66,6 +63,33 @@ internal type struct Network {
     private static set(socket: i32, level: libc::SocketLevel, option: i32, enabled: boolean) -> Result<(), IoError> {
         const value: i32 = if (enabled) { 1 } else { 0 };
         return Network::done(libc::setsockopt(socket, level, option, &value as u8*, 4));
+    }
+
+    /// The connection is asked for again, which tells how the first time went.
+    private static ask_again(socket: i32, remote: &SocketAddress) -> ConnectStatus {
+        return match (Network::connect(socket, remote)) {
+            Result::Ok(_)      => { ConnectStatus::Connected }
+            Result::Err(error) => {
+                match (error.os_code) {
+                    libc::EISCONN     => { ConnectStatus::Connected }
+                    libc::EINPROGRESS => { ConnectStatus::Pending }
+                    libc::EALREADY    => { ConnectStatus::Pending }
+                    libc::EINTR       => { ConnectStatus::Pending }
+                    _                 => { ConnectStatus::Failed(error) }
+                }
+            }
+        };
+    }
+
+    /// Why the connection of `socket` failed, which is told once.
+    ![macos]
+    private static kept_failure(socket: i32) -> Option<IoError> {
+        mut reason: i32 = 0;
+        mut length: u32 = 4;
+        if (libc::getsockopt(socket, libc::SocketLevel::SOL_SOCKET, libc::SO_ERROR, &reason as mut u8*, &length) < 0) {
+            return Option::Some(IoError::last_os_error());
+        }
+        return if (reason == 0) { Option::None } else { Option::Some(IoError::from_errno(reason)) };
     }
 }
 
@@ -88,7 +112,16 @@ implement trait PlatformNetwork for struct Network {
             SocketKind::Stream   => { libc::socket(family, libc::SOCK_STREAM, libc::Protocol::IPPROTO_IP) }
             SocketKind::Datagram => { libc::socket(family, libc::SOCK_DGRAM, libc::Protocol::IPPROTO_UDP) }
         };
-        return Network::prepared(socket);
+        const made: i32 = Network::prepared(socket)?;
+        // What a listening socket accepts has this from it. It could not be asked
+        // for there, where a connection may have ended already.
+        match (Network::set(made, libc::SocketLevel::SOL_SOCKET, libc::SO_NOSIGPIPE, true)) {
+            Result::Ok(_)      => { return Result::Ok(made); }
+            Result::Err(error) => {
+                libc::close(made);
+                return Result::Err(error);
+            }
+        }
     }
 
     static close(socket: i32) -> void { file_descriptor::close_file_descriptor(socket); }
@@ -135,35 +168,22 @@ implement trait PlatformNetwork for struct Network {
         return Network::done(libc::connect(socket, address.as_pointer(), address.length));
     }
 
-    /// The connection is asked for again, which tells how the first time went.
     ![linux]
-    static connect_status(socket: i32, remote: &SocketAddress) -> ConnectStatus {
-        return match (Network::connect(socket, remote)) {
-            Result::Ok(_)      => { ConnectStatus::Connected }
-            Result::Err(error) => {
-                match (error.os_code) {
-                    libc::EISCONN     => { ConnectStatus::Connected }
-                    libc::EINPROGRESS => { ConnectStatus::Pending }
-                    libc::EALREADY    => { ConnectStatus::Pending }
-                    libc::EINTR       => { ConnectStatus::Pending }
-                    _                 => { ConnectStatus::Failed(error) }
-                }
-            }
-        };
-    }
+    static connect_status(socket: i32, remote: &SocketAddress) -> ConnectStatus { return Network::ask_again(socket, remote); }
 
-    /// The socket keeps why it failed, and has another end once it did not.
+    /// Why a connection failed is kept in the socket there, and asking again
+    /// does not tell it. Asking tells why none was begun, which is not kept.
     ![macos]
-    static connect_status(socket: i32, _remote: &SocketAddress) -> ConnectStatus {
-        mut reason: i32 = 0;
-        mut length: u32 = 4;
-        if (libc::getsockopt(socket, libc::SocketLevel::SOL_SOCKET, libc::SO_ERROR, &reason as mut u8*, &length) < 0) {
-            return ConnectStatus::Failed(IoError::last_os_error());
+    static connect_status(socket: i32, remote: &SocketAddress) -> ConnectStatus {
+        match (Network::kept_failure(socket)) {
+            Option::Some(error) => { return ConnectStatus::Failed(error); }
+            Option::None        => { }
         }
-        if (reason != 0) { return ConnectStatus::Failed(IoError::from_errno(reason)); }
-        return match (Network::peer_address(socket)) {
-            Result::Ok(_)      => { ConnectStatus::Connected }
-            Result::Err(error) => { if (error.os_code == libc::ENOTCONN) { ConnectStatus::Pending } else { ConnectStatus::Failed(error) } }
+        const status: ConnectStatus = Network::ask_again(socket, remote);
+        return match (status) {
+            // It may have failed since it was looked for.
+            ConnectStatus::Failed(error) => { ConnectStatus::Failed(Network::kept_failure(socket).unwrap_or(error)) }
+            _                            => { status }
         };
     }
 
