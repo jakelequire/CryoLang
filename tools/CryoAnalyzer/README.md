@@ -36,6 +36,7 @@ extension warns when the two differ.
   **document and workspace symbols**.
 - **Format Document**: the layout `cryo fmt` gives a file, and **Format
   Selection** the same for the selected statements.
+- **Show Call Hierarchy**: what calls a function, and what it calls.
 - **Folding** of blocks, comments, imports and `// #region` to
   `// #endregion`, and **Expand Selection** along the code: a name, the call
   it is in, the statement, the block.

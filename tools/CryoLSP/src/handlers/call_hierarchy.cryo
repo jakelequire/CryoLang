@@ -1,0 +1,197 @@
+///! The functions that call one, and those it calls.
+///!
+///! An item stands for a declaration by the place of its name.  What the editor asks next
+///! of it is answered in the analysis as it is then, so each item carries the document the
+///! hierarchy was asked in, whose project answers.
+namespace lsp::handlers::call_hierarchy;
+
+import std::collections::str::{ Str };
+import std::collections::string::{ String };
+import std::encoding::value::{ Object, Value };
+
+import compiler::analysis::{ Analysis, Target };
+import compiler::ast::{ DeclarationNode, DeclKind, NodeLocator, ProgramNode };
+import compiler::diag::{ SourceSpan };
+import compiler::names::{ DefId };
+import compiler::typeck::{ CompilationContext };
+
+import lsp::handlers::definition::{ Declared };
+import lsp::handlers::identity::{ Asked };
+import lsp::handlers::symbols::{ Outline };
+import lsp::handlers::uses::{ Uses };
+import lsp::protocol::conv::{ UriPath };
+import lsp::protocol::lsp::{ Range };
+import lsp::server::docs::{ CompilerPos, Docs };
+import lsp::server::session::{ Projects };
+
+
+/// `textDocument/prepareCallHierarchy`: the function that the name at the position is of.
+public function handle_prepare(docs: mut &Docs, projects: mut &Projects, params: &Value) -> Value {
+    const asked: Asked = Asked::from(docs, projects, params);
+    if (asked.ctx == null) { return Value::Null; }
+    return match (DeclaredCode::function_of(asked.ctx, &asked.answer.target)) {
+        Option::Some(found) => { Value::Array([found.item(docs, asked.uri)]) }
+        Option::None        => { Value::Null }
+    };
+}
+
+/// `callHierarchy/incomingCalls`: what calls the function of `item`, in its project and
+/// in the others that are analysed.
+public function handle_incoming(docs: mut &Docs, projects: mut &Projects, params: &Value) -> Value {
+    const asked: AskedItem = match (AskedItem::of(docs, projects, params)) {
+        Option::Some(asked) => { asked }
+        Option::None        => { return Value::Null; }
+    };
+    const target: Target = match (Uses::at(asked.ctx, asked.module_index, asked.at.line, asked.at.col)) {
+        Option::Some(use) => { use.target }
+        Option::None      => { return Value::Null; }
+    };
+    mut calls: [SourceSpan] = Uses::calls_of(asked.ctx, &target);
+    const declared: SourceSpan = Declared::span_of(asked.ctx, &target);
+    if (declared.has_location()) { for (span in Uses::elsewhere(projects, asked.ctx, declared, Uses::calls_of).iter()) { calls.push(span); } }
+    mut callers: [Calls] = [];
+    for (span in calls.iter()) {
+        match (DeclaredCode::around(projects.analysis_with(asked.ctx, Str::new(span.file)), span)) {
+            Option::Some(caller) => { Calls::add(&callers, caller, span); }
+            Option::None         => { }
+        }
+    }
+    return Calls::listed(&callers, docs, "from", asked.document);
+}
+
+/// `callHierarchy/outgoingCalls`: the functions that the code of `item` calls.
+public function handle_outgoing(docs: mut &Docs, projects: mut &Projects, params: &Value) -> Value {
+    const asked: AskedItem = match (AskedItem::of(docs, projects, params)) {
+        Option::Some(asked) => { asked }
+        Option::None        => { return Value::Null; }
+    };
+    const at: SourceSpan = SourceSpan::new(asked.ctx.module_graph.modules[asked.module_index].file_path, asked.at.line, asked.at.col, asked.at.line, asked.at.col);
+    const caller: DeclaredCode = match (DeclaredCode::around(asked.ctx, at)) {
+        Option::Some(caller) => { caller }
+        Option::None         => { return Value::Null; }
+    };
+    Projects::read_left(asked.ctx, asked.module_index);
+    const whole: SourceSpan = caller.outline.whole_span(caller.declaration);
+    mut called: [Calls] = [];
+    for (use in Uses::in_module(asked.ctx, asked.module_index).iter()) {
+        if (!use.is_called || !use.span.within(&whole)) { continue; }
+        match (DeclaredCode::function_of(asked.ctx, &use.target)) {
+            Option::Some(callee) => { Calls::add(&called, callee, use.span); }
+            Option::None         => { }
+        }
+    }
+    return Calls::listed(&called, docs, "to", asked.document);
+}
+
+
+/// The item a request is about: its name is at `at` in the module `module_index` of `ctx`.
+type struct AskedItem {
+    ctx:          mut CompilationContext*;
+    module_index: i64;
+    at:           CompilerPos;
+    /// The URI of the document the hierarchy was asked in.
+    document:     Str;
+
+    static of(docs: mut &Docs, projects: mut &Projects, params: &Value) -> Option<AskedItem> {
+        const item: &Value = params.get(Str::new("item"))?;
+        const document: Str = item.get(Str::new("data"))?.as::<Str>()?;
+        const uri: Str = item.get(Str::new("uri"))?.as::<Str>()?;
+        const start: &Value = item.get(Str::new("selectionRange"))?.get(Str::new("start"))?;
+        const asked: mut CompilationContext* = projects.analysis_for(docs, document);
+        if (asked == null) { return Option::None; }
+        const path: String = UriPath::uri_to_fs_path(uri);
+        const ctx: mut CompilationContext* = projects.analysis_with(asked, path.as_str());
+        if (ctx == null) { return Option::None; }
+        const at: CompilerPos = docs.to_compiler(uri, Asked::u32_field(start, "line"), Asked::u32_field(start, "character"));
+        if (at.line == 0) { return Option::None; }
+        return Option::Some(AskedItem { ctx: ctx, module_index: ctx.module_graph.find_module_by_path(path.as_str()), at: at, document: document });
+    }
+}
+
+
+/// A declaration with the outline of the file it is in.
+type struct DeclaredCode {
+    outline:     Outline;
+    declaration: DeclarationNode*;
+
+    /// The function, method or macro that `target` is, where a file has it.
+    static function_of(ctx: CompilationContext*, target: &Target) -> Option<DeclaredCode> {
+        const declaration: DeclarationNode* = Analysis::of(ctx).target_declaration(target);
+        if (declaration == null || !declaration.span.has_location()) { return Option::None; }
+        match (declaration.kind) {
+            DeclKind::Function(_) | DeclKind::Method(_) | DeclKind::Macro(_) | DeclKind::Intrinsic(_) => { }
+            _                                                                                        => { return Option::None; }
+        }
+        const home: i64 = ctx.module_graph.find_module_by_path(Str::new(declaration.span.file));
+        return if (home < 0) { Option::None } else { Option::Some(DeclaredCode { outline: Outline::new(ctx, home), declaration: declaration }) };
+    }
+
+    /// The innermost declaration of a file of `ctx` that holds `span`: a function, or what a
+    /// type or a module holds besides, whose value is code too.
+    static around(ctx: CompilationContext*, span: SourceSpan) -> Option<DeclaredCode> {
+        const home: i64 = if (ctx == null) { -1 } else { ctx.module_graph.find_module_by_path(Str::new(span.file)) };
+        const program: ProgramNode* = if (home < 0) { null } else { ctx.module_graph.get_module_ast(home as u32) };
+        if (program == null) { return Option::None; }
+        const outline: Outline = Outline::new(ctx, home);
+        mut within: [DeclarationNode*] = [];
+        for (statement in program.statements.iter()) { within.push(NodeLocator::unwrap_decl_stmt(statement).as_decl()); }
+        mut innermost: DeclarationNode* = null;
+        mut i: i64 = 0;
+        while (i < within.length()) {
+            const one: DeclarationNode* = within[i];
+            i++;
+            if (!outline.written_here(one) || one.generated || !span.within(&outline.whole_span(one))) { continue; }
+            if (Outline::kind_of(one) != 0) { innermost = one; }
+            within = Outline::members(one);
+            i = 0;
+        }
+        return if (innermost == null) { Option::None } else { Option::Some(DeclaredCode { outline: outline, declaration: innermost }) };
+    }
+
+    /// The protocol's item of it, asked about in the document `asked_in`.
+    item(&this, docs: &Docs, asked_in: Str) -> Value {
+        const selection: Range = docs.range_of_span(this.outline.name_span(this.declaration));
+        mut item: Object = Object::new();
+        item.put("name", Value::from(this.outline.name_of(this.declaration)));
+        item.put("kind", Value::integer_value(Outline::kind_of(this.declaration)));
+        const ctx: CompilationContext* = this.outline.ctx;
+        const holder: DefId = ctx.defs.parent_of(Analysis::of(ctx).declared_def(this.declaration));
+        if (holder.is_valid()) { item.put("detail", Value::from(ctx.intern_table.shown(ctx.defs.path_of(holder)))); }
+        item.put("uri", Value::String(UriPath::uri_string_from_fs_path(this.outline.file)));
+        // An edit since the analysis can move the name out of the declaration's range, which
+        // the protocol requires to hold it.
+        item.put("range", docs.range_of_span(this.outline.whole_span(this.declaration)).covering(&selection).to_json());
+        item.put("selectionRange", selection.to_json());
+        item.put("data", Value::from(asked_in));
+        return Value::Object(item);
+    }
+}
+
+
+/// A function at one end of calls, and where each is written.
+type struct Calls {
+    code:   DeclaredCode;
+    places: [SourceSpan];
+
+    /// Add to `found` the call at `place`, whose other end is `code`.
+    static add(found: mut &[Calls], code: DeclaredCode, place: SourceSpan) -> void {
+        for (mut i: i64 = 0; i < found.length(); i++) {
+            if (found[i].code.declaration == code.declaration) { found[i].places.push(place); return; }
+        }
+        found.push(Calls { code: code, places: [place] });
+    }
+
+    /// The protocol's list of `found`, each item under `end`.
+    static listed(found: &[Calls], docs: &Docs, end: string, asked_in: Str) -> Value {
+        mut listed: [Value] = [];
+        for (calls in found.iterate_references()) {
+            mut ranges: [Value] = [];
+            for (place in calls.places.iter()) { ranges.push(docs.range_of_span(place).to_json()); }
+            mut one: Object = Object::new();
+            one.put(end, calls.code.item(docs, asked_in));
+            one.put("fromRanges", Value::Array(ranges));
+            listed.push(Value::Object(one));
+        }
+        return Value::Array(listed);
+    }
+}

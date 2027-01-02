@@ -1151,6 +1151,9 @@ can sit.
      "expect": "the whole laid-out text" | null},
     {"name": "...", "method": "rangeFormatting", "from": "src/b.cryo@marker",
      "to": "src/b.cryo@marker", "expect": "the whole text then" | null},
+    {"name": "...", "method": "incomingCalls" | "outgoingCalls", "at": "...",
+     "expect": [{"name": "sum", "at": "src/b.cryo@marker",
+                 "calls": ["src/main.cryo@marker", ...]}, ...] | null},
     {"name": "...", "method": "foldingRange", "file": "src/main.cryo",
      "expect": ["5-10 imports", "13-15", ...]},
     {"name": "...", "method": "selectionRange", "at": "...",
@@ -1173,6 +1176,8 @@ can sit.
 - A symbol check names a nested symbol by its path, `Parent/child`, and a
   document symbol check also fails on a symbol whose `selectionRange` is not
   inside its `range` (an editor refuses the whole answer otherwise).
+- A call check names each function at the other end of a call, where its name is
+  written, and each call of it; `null` says that the position is of no function.
 - A folding check lists the first and the last line of every fold of the file,
   counted from 1, with its kind where it has one. A selection check lists the text of each range
   around the position, but for the whole document, which must come last.
