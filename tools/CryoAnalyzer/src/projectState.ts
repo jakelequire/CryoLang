@@ -6,13 +6,17 @@ import { LanguageClient } from 'vscode-languageclient/node';
 export interface ProjectState {
     /** The project's `cryoconfig`, or the file that is a program by itself. */
     project: string;
+    /** Which program of the `cryoconfig` it is; empty for the only one. */
+    program?: string;
     /** The open files the analysis covers. */
     documents: string[];
-    state: 'analysing' | 'ready' | 'failed';
+    state: 'analysing' | 'ready' | 'failed' | 'excluded';
     /** How long the project's last analyses took. */
     milliseconds?: number;
-    /** Why it failed. */
+    /** Why it failed or is excluded. */
     reason?: string;
+    /** What to say of an excluded file, in a few words. */
+    title?: string;
     /** The standard library, when that is what the server cannot read. */
     library?: string;
 }
@@ -44,13 +48,13 @@ export class ProjectStates {
 
     register(client: LanguageClient, changed: (state: ProjectState) => void): vscode.Disposable {
         return client.onNotification('cryo/projectState', (state: ProjectState) => {
-            this.states.set(state.project, state);
+            this.states.set(`${state.project}#${state.program ?? ''}`, state);
             changed(state);
         });
     }
 }
 
-const RANK: Record<ProjectState['state'], number> = { ready: 0, analysing: 1, failed: 2 };
+const RANK: Record<ProjectState['state'], number> = { excluded: 0, ready: 1, analysing: 2, failed: 3 };
 
 /** What to call a project: its directory's name, or its one file's. */
 export function projectName(state: ProjectState): string {

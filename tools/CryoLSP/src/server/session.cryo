@@ -2,8 +2,12 @@
 ///!
 ///! A project is the cryoconfig a file's directory or one of its parents
 ///! holds, or, for a file under no cryoconfig, the file alone as its own
-///! entry point.  A workspace's `[[lib]]` members are separate libraries,
-///! so a file under a member's source_dir is a project of that member.  A file an analysed project holds as a library module (the
+///! entry point.  Each target of a cryoconfig is a program, and so a project
+///! here, and a file belongs to the one whose files include it
+///! (`CompilerInstance::program_of`).  A test is a project of its own, with what
+///! it imports, and so is a file that nothing builds; a file that is not in
+///! this build, such as one for another system, belongs to none and is
+///! analysed by none.  A file an analysed project holds as a library module (the
 ///! standard library's, a dependency's) is answered from that project's
 ///! analysis instead, and is never analysed as a project of its own while
 ///! one holds it: a jump into the standard library lands in the analysis
@@ -66,7 +70,7 @@ import compiler::project::{ ProjectConfig };
 import compiler::diag::diagnostic;
 import compiler::diag::{ Severity };
 import compiler::hir::{ HirOwner };
-import compiler::driver::{ HostProgram };
+import compiler::driver::{ FileProgram, HostProgram };
 import compiler::driver::instance;
 import compiler::ast::node_arena;
 import compiler::ast::node;
@@ -156,10 +160,13 @@ type trait AnalysisListener {
 
 
 type struct Project {
-    /// Which analysis a file belongs to (`Projects::key_for`).
+    /// What a document says of the project that answers for it: the cryoconfig and the
+    /// program of it, or the lone file.
     key:     String;
     /// NUL-terminated cryoconfig path; empty for a lone file.
     config:  String;
+    /// Which program of the cryoconfig it is.
+    program: FileProgram;
     /// The cryoconfig as last read without errors, with what is wrong in it
     /// now; the defaults for a lone file.
     layout:  ProjectConfig;
@@ -190,8 +197,7 @@ type struct Project {
     /// The last analysis when it was not adopted (its tree did not parse):
     /// held only until its diagnostics are published.
     last:    Analysis;
-    /// The file whose open or save made the analysis owed; it picks the
-    /// target view of a configuration with several.
+    /// The file whose open or save made the analysis owed.
     focus:   String;
     instance: instance::CompilerInstance;
     /// The arena of the analysis running now, null between analyses: the
@@ -210,10 +216,11 @@ type struct Project {
     /// is then what an earlier one found.
     cut_short: Findings;
 
-    static new(key: str::Str, config: str::Str, layout: ProjectConfig) -> Project {
+    static new(key: str::Str, config: str::Str, program: FileProgram, layout: ProjectConfig) -> Project {
         return Project {
             key:         String::from_str(key),
             config:      PathFinder::build_cstring_buffer(config),
+            program:     program,
             layout:      layout,
             current:     Analysis::none(),
             owed:        false,
@@ -263,7 +270,6 @@ type struct Project {
         } else {
             ""
         };
-        const focus_s: string = focus_c.as_pointer() as string;
         a.keep.push(focus_c);
         a.keep.push(stdlib_c);
 
@@ -282,7 +288,7 @@ type struct Project {
             });
         }
         const build: instance::ProjectBuild = this.instance.compile_for_lsp_project(
-            this.config.as_pointer() as string, focus_s, overlays, this.runs_code);
+            this.config.as_pointer() as string, &this.program, overlays, this.runs_code);
         cryo_alloc_arena_set_active(false);
         this.building = null;
         a.ctx = build.ctx;
@@ -330,7 +336,7 @@ type struct Project {
         // A buffer edited while the analysis ran has moved on from the
         // text it read: the snapshot is the text read.
         for (d in docs.by_uri.values_mutable()) {
-            if (!this.owns(d.path.as_str()) && !this.holds_library(d.path.as_str())) { continue; }
+            if (!this.answers(d)) { continue; }
             const read: Option<str::Str> = this.current.text_read(d.path.as_str());
             if (read.is_some()) { d.adopt_text(read.unwrap_or(str::Str::from(""))); }
         }
@@ -400,35 +406,33 @@ type struct Project {
         };
     }
 
-    /// Whether file `path` belongs to this project: it is under the same
-    /// cryoconfig and its key is this project's.
-    owns(&this, path: str::Str) -> boolean {
-        mut cfg: String = PathFinder::discover_project_cryoconfig(path);
-        const yes: boolean = this.owns_under(cfg.as_str(), path);
-        mem::drop(cfg);
-        return yes;
-    }
+    /// Whether `document` is answered from this project: one of its own files, or a
+    /// library file its analysis holds.
+    answers(&this, document: &docs::Document) -> boolean { return document.answered_by == this.key; }
 
-    /// Whether file `path`, whose nearest cryoconfig is `cfg` (empty for
-    /// none), belongs to this project.
-    owns_under(&this, cfg: str::Str, path: str::Str) -> boolean {
-        mut key: String = if (cfg.length() == 0 || cfg == this.config.as_str()) {
-            Projects::key_for(cfg, &this.layout, path)
-        } else {
-            String::new()
-        };
-        const yes: boolean = key.as_str() == this.key.as_str();
-        mem::drop(key);
-        return yes;
-    }
-
-    /// Whether an open document is answered from this project: one of its
-    /// own files, or a library file its analysis holds.
     answers_open(&this, docs: &docs::Docs) -> boolean {
         for (d in docs.by_uri.value_references()) {
-            if (this.owns(d.path.as_str()) || this.holds_library(d.path.as_str())) { return true; }
+            if (this.answers(d)) { return true; }
         }
         return false;
+    }
+
+    /// Whether this project's current analysis holds file `path` as one of the project's
+    /// own modules.
+    holds_own(&this, path: str::Str) -> boolean { return this.holds(path) && !this.holds_library(path); }
+
+    /// Whether the last analysis found every module of the project, file `path` not
+    /// among them.
+    is_without(&this, path: str::Str) -> boolean {
+        return this.adopted && this.current.ctx.modules_discovered && !this.holds(path);
+    }
+
+    /// Whether this project is the program of the one file `path` that nothing builds.
+    is_alone(&this, path: str::Str) -> boolean {
+        return match (&this.program) {
+            FileProgram::Alone(file) => { file.as_str() == path }
+            _                        => { false }
+        };
     }
 
     /// The analysis whose diagnostics are owed: the last one, adopted or not.
@@ -449,6 +453,9 @@ type struct Project {
         if (this.stopped_early()) { return Option::Some(f"Cryo did not analyse this file: {this.why_stopped()}"); }
         if (ctx == null) { return Option::None; }
         const found: boolean = ctx.module_graph.find_module_by_path(path) >= 0;
+        if (this.is_alone(path)) {
+            return Option::Some(String::from_str("Cryo analysed this file by itself: nothing the project builds imports it, unless code does: an `#if`, a `#for` or a macro may still do so"));
+        }
         if (!found && ctx.modules_discovered) {
             return Option::Some(String::from_str(if (ctx.names.has_undecided) {
                 "Cryo did not analyse this file: nothing imports it that is known before the project's code has run, and an `#if`, a `#for` or a macro may still do so"
@@ -635,6 +642,10 @@ type struct Projects {
     /// Each file a project reported and reports no longer, to be cleared in
     /// the editor unless another project reports it.
     withdrawn: Array<String>;
+    /// The project of an open document is to be found (`place_documents`).
+    place_owed: boolean;
+    /// Each project released since the editor was last told of the projects.
+    released: Array<Project>;
     /// The user allowed code to run that waits for it.
     run_owed: boolean;
     /// A project whose analysis takes at most this many milliseconds is
@@ -664,7 +675,8 @@ type struct Projects {
 
     static new() -> Projects {
         return Projects { by_key: HashMap::<String, Project>::new(), yield_hook: null, listener: null,
-                          analysing: false, analyses: 0, indexes: NamespaceIndexes::new(), release_owed: false, run_owed: false,
+                          analysing: false, analyses: 0, indexes: NamespaceIndexes::new(), release_owed: false,
+                          place_owed: false, released: Array::<Project>::new(), run_owed: false,
                           changed_configs: Array::<String>::new(), withdrawn: Array::<String>::new(),
                           typing_limit_milliseconds: Projects::TYPING_LIMIT_MILLISECONDS,
                           permissions: RunPermissions::new(), filled_calls: Array::<FilledCallRun>::new(),
@@ -684,6 +696,7 @@ type struct Projects {
         }
         p.refresh(docs, this.yield_hook);
         this.analysing = false;
+        this.place_again(p, docs);
     }
 
     /// An analysis was stopped by a panic, which unwound past the end of
@@ -704,28 +717,6 @@ type struct Projects {
             if (p.building != null) { return p.building; }
         }
         return null;
-    }
-
-    /// The key of the analysis file `path` belongs to, under cryoconfig
-    /// `config` as `layout` parses it: the cryoconfig, then the `[[bin]]`
-    /// whose entry point the file is or the `[[lib]]` member holding it,
-    /// each analysed apart because each is a program of its own; or the
-    /// path itself when there is no cryoconfig.
-    static key_for(config: str::Str, layout: &ProjectConfig, path: str::Str) -> String {
-        if (config.length() == 0) { return String::from_str(path); }
-        mut key: String = String::from_str(config);
-        mut c: String = PathFinder::build_cstring_buffer(path);
-        const binary: i64 = layout.binary_with_entry(c.as_pointer() as string);
-        const member: i64 = layout.library_member_holding(c.as_pointer() as string);
-        mem::drop(c);
-        if (binary >= 0) {
-            key.append("#bin:");
-            key.append(str::Str::new(layout.bins[binary].name));
-        } else if (member >= 0) {
-            key.append("#lib:");
-            key.append(str::Str::new(layout.libs[member].name));
-        }
-        return key;
     }
 
     /// The parsed cryoconfig at `config`: an existing project's, or else
@@ -762,58 +753,159 @@ type struct Projects {
         };
     }
 
-    /// The project already made whose analysis answers for file `path`: an
-    /// analysed project holding it as a library module, or else the
-    /// project its own directory names; null when there is none.
-    existing_project_for(mut &this, path: str::Str) -> mut Project* {
-        const held: mut Project* = this.library_holder(path);
-        if (held != null) { return held; }
-        mut cfg: String = PathFinder::discover_project_cryoconfig(path);
-        mut found: mut Project* = null;
-        for (p in this.by_key.values_mutable()) {
-            if (p.owns_under(cfg.as_str(), path)) { found = p; break; }
-        }
-        mem::drop(cfg);
-        return found;
-    }
-
-    /// The project whose analysis answers for file `path`
-    /// (`existing_project_for`), made when there is none.  A library file
-    /// never becomes a project of its own while an analysis holds it, so
-    /// jumping into the standard library starts no analysis of the library.
-    project_for(mut &this, path: str::Str) -> mut Project* {
-        const existing: mut Project* = this.existing_project_for(path);
-        if (existing != null) { return existing; }
-        mut cfg: String = PathFinder::discover_project_cryoconfig(path);
-        const layout: ProjectConfig = if (cfg.length() > 0) {
-            this.layout_of(cfg.as_str())
-        } else {
-            ProjectConfig::default()
+    /// The project of `key`, or null.
+    with_key(mut &this, key: &String) -> mut Project* {
+        return match (this.by_key.get_mutable(key)) {
+            Option::Some(found) => { found }
+            Option::None        => { null }
         };
-        mut key: String = Projects::key_for(cfg.as_str(), &layout, path);
-        const p: Project = Project::new(key.as_str(), cfg.as_str(), layout);
-        mem::drop(cfg);
-        this.by_key.insert(String::from_str(key.as_str()), p);
-        match (this.by_key.get_mutable(&key)) {
-            Option::Some(q) => { mem::drop(key); return q; }
-            Option::None    => { mem::drop(key); return null; }
+    }
+
+    /// The project whose analysis answers for the open document of file `path`; null where
+    /// none does.
+    answering(mut &this, docs: &docs::Docs, path: str::Str) -> mut Project* {
+        return match (docs.by_path(path)) {
+            Option::Some(document) => { this.with_key(&document.answered_by) }
+            Option::None           => { null }
+        };
+    }
+
+    /// Find the project of each open document it is to be found for.
+    place_documents(mut &this, docs: mut &docs::Docs) -> void {
+        if (!this.place_owed) { return; }
+        this.place_owed = false;
+        // What the compiler is given of the buffers ends each text with a NUL.
+        mut texts: Array<String> = Array::<String>::new();
+        mut overlays: [SourceOverride] = [];
+        mut unplaced: Array<String> = Array::<String>::new();
+        for (document in docs.by_uri.value_references()) {
+            const path: String = PathFinder::build_cstring_buffer(document.path.as_str());
+            const text: String = PathFinder::build_cstring_buffer(document.text.as_str());
+            overlays.push(SourceOverride { path: path.as_pointer() as string, content: text.as_pointer() as string });
+            texts.push(path);
+            texts.push(text);
+            if (document.is_unplaced) { unplaced.push(document.uri.clone()); }
+        }
+        for (uri in unplaced.iterate_references()) {
+            match (docs.get_mutable(uri.as_str())) {
+                Option::Some(document) => { this.place(document, &overlays); }
+                Option::None           => { }
+            }
         }
     }
 
-    /// A document was opened: its project is analysed if it never was, or if
-    /// the document is not what the analysis read from the disk.  A library
-    /// file the analysis holds is analysed with it already, and only what is
+    /// Find the project of `document`, made when there is none.  It is analysed if it
+    /// never was, or if the document is not what its analysis read from the disk.
+    ///
+    /// A library file never becomes a project of its own while an analysis holds it, so
+    /// jumping into the standard library starts no analysis of the library.  Only what is
     /// published for it is owed.
-    note_open(mut &this, document: &docs::Document) -> void {
+    private place(mut &this, document: mut docs::Document*, overlays: &[SourceOverride]) -> void {
+        document.is_unplaced = false;
         const path: str::Str = document.path.as_str();
-        const p: mut Project* = this.project_for(path);
-        if (p == null) { return; }
-        if (p.holds_library(path)) {
-            p.unpublished = true;
-            return;
+        const before: String = document.answered_by.clone();
+        document.kept_out = Option::None;
+        const holder: mut Project* = this.library_holder(path);
+        if (holder != null) {
+            document.answered_by = holder.key.clone();
+        } else {
+            const config: String = PathFinder::discover_project_cryoconfig(path);
+            const program: FileProgram = this.program_of(&config, path, overlays);
+            match (&program) {
+                FileProgram::LeftOut(kept) => {
+                    document.kept_out = Option::Some(kept.clone());
+                    document.is_untold = true;
+                    document.answered_by = String::new();
+                }
+                FileProgram::Itself(_) => {
+                    document.answered_by = String::from_str(path);
+                    this.make("", path, program.clone());
+                }
+                _ => {
+                    document.answered_by = f"{config}#{program.label()}";
+                    this.make(config.as_str(), document.answered_by.as_str(), program.clone());
+                }
+            }
         }
-        if (!p.analysed || !document.is_as_on_disk()) { Projects::owe(p, path); } else { p.republish(); }
+        if (document.answered_by == before) { return; }
+        const left: mut Project* = this.with_key(&before);
+        if (left != null) {
+            left.republish();
+            this.release_owed = true;
+        }
+        const p: mut Project* = this.with_key(&document.answered_by);
+        if (p == null) { return; }
+        if (p.holds_library(path)) { p.unpublished = true; }
+        else if (!p.analysed || !document.is_as_on_disk()) { Projects::owe(p, path); }
+        else { p.republish(); }
     }
+
+    /// Make the project of `key` unless there is one.
+    private make(mut &this, config: str::Str, key: str::Str, program: FileProgram) -> void {
+        const named: String = String::from_str(key);
+        if (this.by_key.contains_key(&named)) { return; }
+        const layout: ProjectConfig = if (config.is_empty()) { ProjectConfig::default() } else { this.layout_of(config) };
+        const made: Project = Project::new(key, config, program, layout);
+        this.by_key.insert(named, made);
+    }
+
+    /// Which program of the cryoconfig `config` has the file `path`, with `overlays` in
+    /// place of the files they name.  What the compiler reads to find out lies in an arena
+    /// of its own, and goes with it.
+    private program_of(mut &this, config: &String, path: str::Str, overlays: &[SourceOverride]) -> FileProgram {
+        mut known: [String] = [];
+        for (p in this.by_key.value_references()) {
+            if (p.config == *config && p.program.is_target() && p.holds_own(path)) { known.push(p.program.label()); }
+        }
+        const written: String = PathFinder::build_cstring_buffer(path);
+        const configured: String = PathFinder::build_cstring_buffer(config.as_str());
+        mut instance: instance::CompilerInstance = instance::CompilerInstance::new(instance::CompilerConfig::default());
+        instance.indexes = &this.indexes;
+        const published: mut arena::Arena* = node_arena::cryo_ast_arena_current();
+        const routed: boolean = cryo_alloc_arena_is_active();
+        mut own: arena::Arena = arena::Arena::with_chunk_size(1024 * 1024);
+        node_arena::cryo_ast_arena_set_current(&own);
+        const program: FileProgram = Projects::asked(&instance, configured.as_pointer() as string, written.as_pointer() as string, overlays, known);
+        node_arena::cryo_ast_arena_retract(&own);
+        node_arena::cryo_ast_arena_set_current(published);
+        own.release();
+        cryo_alloc_arena_set_active(routed);
+        return program;
+    }
+
+    /// The compiler's answer, on the heap, all else of it in the published arena.
+    private static asked(compiler: &instance::CompilerInstance, config: string, path: string, overlays: &[SourceOverride], known: [String]) -> FileProgram {
+        cryo_alloc_arena_set_active(true);
+        const found: FileProgram = compiler.program_of(config, path, overlays.clone(), known);
+        cryo_alloc_arena_set_active(false);
+        return found.clone();
+    }
+
+    /// Place again each document that `p`, just analysed, has come to have or has no
+    /// longer.
+    private place_again(mut &this, p: const Project*, docs: mut &docs::Docs) -> void {
+        for (document in docs.by_uri.values_mutable()) {
+            const path: str::Str = document.path.as_str();
+            const is_gone: boolean = p.answers(document) && p.is_without(path);
+            const is_found: boolean = p.program.is_target() && this.is_outside(document) && p.holds_own(path);
+            if (!is_gone && !is_found) { continue; }
+            document.is_unplaced = true;
+            this.place_owed = true;
+        }
+    }
+
+    /// Whether no program that the project of `document` builds has its file, as far as
+    /// is known.
+    private is_outside(&this, document: &docs::Document) -> boolean {
+        if (document.kept_out.is_some()) { return true; }
+        return match (this.by_key.get_reference(&document.answered_by)) {
+            Option::Some(p) => { p.is_alone(document.path.as_str()) }
+            Option::None    => { false }
+        };
+    }
+
+    /// A document was opened.
+    note_open(mut &this) -> void { this.place_owed = true; }
 
     /// The cryoconfig at `config` was written, made or deleted.
     note_config_changed(mut &this, config: String) -> void { this.changed_configs.push(config); }
@@ -822,7 +914,7 @@ type struct Projects {
     /// now.  One with errors describes no project, so its projects stay as
     /// they were and say what is wrong in it.  The open documents may be files
     /// of other projects than before.
-    read_configs_again(mut &this, docs: &docs::Docs) -> void {
+    read_configs_again(mut &this, docs: mut &docs::Docs) -> void {
         if (this.changed_configs.is_empty() || this.analysing) { return; }
         mut changed: Array<String> = Array::<String>::new();
         mem::swap(&changed, &this.changed_configs);
@@ -835,10 +927,8 @@ type struct Projects {
                 p.owed = true;
             }
         }
-        for (d in docs.by_uri.value_references()) {
-            const p: mut Project* = this.project_for(d.path.as_str());
-            if (p != null && !p.analysed) { Projects::owe(p, d.path.as_str()); }
-        }
+        for (document in docs.by_uri.values_mutable()) { document.is_unplaced = true; }
+        this.place_owed = true;
         this.release_owed = true;
     }
 
@@ -850,37 +940,66 @@ type struct Projects {
         return false;
     }
 
+    /// Whether `project` is the one to report file `path`, which is not open: of the
+    /// programs of its cryoconfig that have it, a target before a program of one file, and
+    /// of several targets the one that the file's place suggests.
+    reports_unopened(&this, project: const Project*, path: str::Str) -> boolean {
+        if (!project.holds_own(path)) { return false; }
+        const rank: i64 = Projects::rank(project, path);
+        for (other in this.by_key.value_references()) {
+            if (other.config != project.config || other.key == project.key || !other.holds_own(path)) { continue; }
+            const others: i64 = Projects::rank(other, path);
+            if (others < rank || (others == rank && other.key.as_str() < project.key.as_str())) { return false; }
+        }
+        return true;
+    }
+
+    private static rank(project: const Project*, path: str::Str) -> i64 {
+        const written: String = PathFinder::build_cstring_buffer(path);
+        const programs: [FileProgram] = instance::CompilerInstance::programs_by_place(&project.layout, written.as_pointer() as string);
+        const label: String = project.program.label();
+        return programs.iterate_references().position((program: &FileProgram) -> boolean { return program.label() == label; }).unwrap_or(programs.length());
+    }
+
     take_withdrawn(mut &this) -> Array<String> {
         mut taken: Array<String> = Array::<String>::new();
         mem::swap(&taken, &this.withdrawn);
         return taken;
     }
 
-    /// A file was saved, or changed on disk: its project is analysed again.
-    /// A library file saved is analysed again as part of the project that
-    /// holds it, whose focus (its entry, or its target view) stays put.  A
-    /// file no project answers for is no reason to make one: an analysis
+    /// A file was saved, or changed on disk: every project that holds it is analysed
+    /// again.  One that holds it as a library file keeps its focus.  Where none holds it,
+    /// an import that no file answered may name it, so the targets of its cryoconfig are
+    /// analysed again.  A file no project answers for is no reason to make one: an analysis
     /// answers only for open documents, and a change on disk to a project
     /// with none open (a build's output, a rewrite across many projects)
-    /// would otherwise keep a whole analysis per project touched.  A file that
-    /// several programs of a cryoconfig share is reported by each of them
-    /// while it is not open, and each is analysed again.
-    note_saved(mut &this, path: str::Str) -> void {
-        const p: mut Project* = this.existing_project_for(path);
-        if (p == null) {
-            for (program in this.by_key.values_mutable()) {
-                if (!program.holds(path)) { continue; }
-                program.saved = true;
-                program.owed = true;
-            }
-            return;
-        }
-        p.saved = true;
-        if (p.holds_library(path)) {
+    /// would otherwise keep a whole analysis per project touched.
+    note_saved(mut &this, docs: mut &docs::Docs, path: str::Str) -> void {
+        mut is_held: boolean = false;
+        for (p in this.by_key.values_mutable()) {
+            const is_own: boolean = match (docs.by_path(path)) {
+                Option::Some(document) => { p.answers(document) && !p.holds_library(path) }
+                Option::None           => { false }
+            };
+            if (!is_own && !p.holds(path)) { continue; }
+            is_held = true;
+            p.saved = true;
             p.owed = true;
-            return;
+            if (is_own) { p.set_focus(path); }
         }
-        Projects::owe(p, path);
+        const config: String = PathFinder::discover_project_cryoconfig(path);
+        if (config.is_empty()) { return; }
+        for (p in this.by_key.values_mutable()) {
+            if (is_held || p.config != config || !p.program.is_target()) { continue; }
+            p.saved = true;
+            p.owed = true;
+        }
+        // Its lines may now name a file that nothing named.
+        for (document in docs.by_uri.values_mutable()) {
+            if (!this.is_outside(document) || PathFinder::discover_project_cryoconfig(document.path.as_str()) != config) { continue; }
+            document.is_unplaced = true;
+            this.place_owed = true;
+        }
     }
 
     /// Start running the code of each project saved since its last run, where
@@ -945,7 +1064,7 @@ type struct Projects {
     /// `name` there becomes, which answers the request `id`.  Not where the
     /// code may not run: the user is then asked, once.
     start_filled_call(mut &this, docs: &docs::Docs, id: &value::Value, place: &CallPlace, name: str::Str) -> boolean {
-        const p: mut Project* = this.project_for(place.path.as_str());
+        const p: mut Project* = this.answering(docs, place.path.as_str());
         if (p == null) { return false; }
         match (this.permissions.of(p.directory())) {
             Option::Some(allowed) => { if (!allowed) { return false; } }
@@ -1003,8 +1122,9 @@ type struct Projects {
     /// otherwise when it is saved.  Where the editor shows an error in the
     /// file, or the last analysis failed, the edit may be what mends it, and
     /// is analysed however long that takes.
-    note_changed(mut &this, path: str::Str) -> void {
-        const p: mut Project* = this.existing_project_for(path);
+    note_changed(mut &this, document: &docs::Document) -> void {
+        const path: str::Str = document.path.as_str();
+        const p: mut Project* = this.with_key(&document.answered_by);
         if (p == null || this.typing_limit_milliseconds == 0) { return; }
         const is_slow: boolean = p.typical_milliseconds() > this.typing_limit_milliseconds;
         if (is_slow && p.adopted && !p.shows_errors_in(path)) { return; }
@@ -1031,13 +1151,13 @@ type struct Projects {
         p.set_focus(path);
     }
 
-    /// The document of file `path` was closed: release, at the next flush,
-    /// every project it leaves answering no open document.  One that lives on
+    /// A document that the project of `key` answered for was closed: release, at the next
+    /// flush, every project it leaves answering no open document.  One that lives on
     /// reports the file as it is on disk, which is another text when the
     /// document `is_unsaved`.
-    note_closed(mut &this, path: str::Str, is_unsaved: boolean) -> void {
+    note_closed(mut &this, key: &String, is_unsaved: boolean) -> void {
         this.release_owed = true;
-        const p: mut Project* = this.existing_project_for(path);
+        const p: mut Project* = this.with_key(key);
         if (p == null) { return; }
         p.republish();
         if (is_unsaved) { p.owed = true; }
@@ -1056,21 +1176,26 @@ type struct Projects {
             if (!p.answers_open(docs)) { unanswering.push(String::from_str(p.key.as_str())); }
         }
         for (key in unanswering.iterate_references()) {
-            const released: Project = match (this.by_key.remove(&*key)) {
+            mut released: Project = match (this.by_key.remove(&*key)) {
                 Option::Some(project) => { project }
                 Option::None          => { continue; }
             };
             for (file in released.reported.iterate_references()) { this.withdrawn.push(file.path.clone()); }
             // What it alone reported may be for another program of its
             // cryoconfig to report now.
-            if (released.config.is_empty()) { continue; }
-            for (p in this.by_key.values_mutable()) { if (p.config.as_str() == released.config.as_str()) { p.republish(); } }
+            if (!released.config.is_empty()) {
+                for (p in this.by_key.values_mutable()) { if (p.config.as_str() == released.config.as_str()) { p.republish(); } }
+            }
+            released.current.release();
+            released.last.release();
+            released.run = Option::None;
+            this.released.push(released);
         }
         mem::drop(unanswering);
     }
 
     has_owed(&this) -> boolean {
-        if (this.release_owed || this.run_owed || !this.changed_configs.is_empty()) { return true; }
+        if (this.release_owed || this.place_owed || this.run_owed || !this.changed_configs.is_empty()) { return true; }
         for (p in this.by_key.value_references()) {
             if (p.owed || p.unpublished) { return true; }
         }
@@ -1081,11 +1206,12 @@ type struct Projects {
     /// first when an open or a save is owed; null when none has parsed.  Its
     /// arena is published on return.
     analysis_for(mut &this, docs: mut &docs::Docs, uri: str::Str) -> mut compilation_context::CompilationContext* {
+        this.place_documents(docs);
         const d: &docs::Document = match (docs.get(uri)) {
             Option::Some(found) => { found }
             Option::None => { return null; }
         };
-        const p: mut Project* = this.project_for(d.path.as_str());
+        const p: mut Project* = this.with_key(&d.answered_by);
         if (p == null) { return null; }
         this.refresh(p, docs);
         p.current.publish_arena();

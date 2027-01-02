@@ -43,7 +43,7 @@ export function refreshStatus(): void {
         ? projects?.of(vscode.window.activeTextEditor?.document.uri)
         : undefined;
     const shown = project === undefined ? ofServer(status) : ofProject(project);
-    statusBarItem.text = `$(${shown.icon}) CryoLSP`;
+    statusBarItem.text = `$(${shown.icon}) ${shown.title ?? 'CryoLSP'}`;
     statusBarItem.backgroundColor = shown.background === undefined
         ? undefined
         : new vscode.ThemeColor(`statusBarItem.${shown.background}Background`);
@@ -52,6 +52,8 @@ export function refreshStatus(): void {
 
 interface Shown {
     icon: string;
+    /** What the item reads, in place of the server's name. */
+    title?: string;
     says: string;
     background?: 'error' | 'warning';
 }
@@ -83,6 +85,12 @@ function ofProject(project: ProjectState): Shown {
                 icon: 'warning',
                 says: `${name} could not be analysed: ${project.reason ?? 'the output says why'}`,
                 background: 'warning',
+            };
+        case 'excluded':
+            return {
+                icon: 'circle-slash',
+                title: project.title,
+                says: `${project.title}: ${project.reason}`,
             };
     }
 }

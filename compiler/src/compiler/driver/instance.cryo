@@ -51,8 +51,8 @@ import compiler::ast::{ ASTDumper, CodePass, DeclarationNode, ImportDecl, NodeNu
 import compiler::options::{
     BuildOptions, CompileMode, EmittedForm, HeapBackend, MirPass, MirPhase, OutputKind, OutputOverride, PanicMode, RunSources, Runtime, SourceOverride, System, YieldHook,
 };
-import compiler::modules::{ ModuleInfo, ModuleLoader, ModuleOrigin, ModulePackage, ModulePath, NamespaceIndexes, PackageLibrary, PackageRoots, PathLine };
-import compiler::driver::{ CompileTimeRuns, HeldConstants, HostProgram, HostReader, PassID, PassRegistry, ProgramModules, Provision, ProvisionSet, Rounds, RunWatch };
+import compiler::modules::{ ImportWalk, ModuleInfo, ModuleLoader, ModuleOrigin, ModulePackage, ModulePath, NamespaceIndexes, PackageLibrary, PackageRoots, PathLine, Reach };
+import compiler::driver::{ CompileTimeRuns, FileProgram, HeldConstants, HostProgram, HostReader, KeptOut, PassID, PassRegistry, ProgramModules, Provision, ProvisionSet, Rounds, RunWatch };
 
 type struct CompilerConfig {
     show_ast:           boolean;
@@ -443,11 +443,10 @@ type struct CompilationResult {
     }
 }
 
-/// The project a file is analysed in, and whether the file is one of its
-/// `tests/`.
+/// The project a file is analysed in, and which of its sources it is a file of.
 type struct FileView {
-    config:   ProjectConfig;
-    in_tests: boolean;
+    config:  ProjectConfig;
+    sources: RunSources;
 }
 
 /// What `cryo expand` prints of a file, read as the file is.
@@ -741,10 +740,8 @@ type struct CompilerInstance {
     /// Analyse a whole project for the language server: every module the
     /// project reaches is parsed and checked, with each file an `overlays`
     /// entry names read from that editor buffer instead of the disk.  The
-    /// project is the cryoconfig at `config_path_text`, or, when that is
-    /// empty, the single file `focus_path_text` as its own entry point.
-    /// For a configuration with several targets, `focus_path_text` also
-    /// picks the view whose graph reaches the file being edited.
+    /// project is the cryoconfig at `config_path_text`, "" for a file under
+    /// none, as its program `program` (`program_of`).
     ///
     /// The resulting `CompilationContext` has the same populated AST,
     /// resolver, type arena, and decl index that a real build would.
@@ -752,28 +749,31 @@ type struct CompilerInstance {
     /// cleanly after the checks.  The code that runs while compiling is
     /// checked, and run only where `runs_code`.
     compile_for_lsp_project(&this, config_path_text: string,
-                            focus_path_text: string,
+                            program: &FileProgram,
                             overlays: [SourceOverride], runs_code: boolean) -> ProjectBuild {
         mangled_name::set_lsp_safe(true);
-        const mode: CompileMode = if (runs_code) { CompileMode::LspRuns } else { CompileMode::Lsp };
-        return this.compile_project_to_context(this.view_reaching(config_path_text, focus_path_text), mode, overlays);
+        const sources: RunSources = program.sources();
+        const mode: CompileMode = if (runs_code) { CompileMode::LspRuns(sources) } else { CompileMode::Lsp(sources) };
+        const config: ProjectConfig = if (config_path_text.length() == 0) { ProjectConfig::default() } else { this.project_at(config_path_text) };
+        return this.compile_project_to_context(this.view_as(config, program), mode, overlays);
     }
 
-    /// Analyse `file` as `cryo check` does, in the project it is a file of,
-    /// or on its own where no directory above it has a cryoconfig.  A file of
-    /// the project's `tests/` is analysed with the sources of its test build,
-    /// the one build that has it.
+    /// Analyse `file` as `cryo check` does, in the program of its project that has it
+    /// (`program_of`), or on its own where no directory above it has a cryoconfig.
     compile_for_expand(&this, file: string) -> ProjectBuild {
         const view: FileView = this.view_of(file);
-        return this.compile_project_to_context(view.config, if (view.in_tests) { CompileMode::CheckTests } else { CompileMode::Check }, []);
+        const mode: CompileMode = match (view.sources) {
+            RunSources::Tests => { CompileMode::CheckTests }
+            _                 => { CompileMode::Check }
+        };
+        return this.compile_project_to_context(view.config, mode, []);
     }
 
     /// Read the program `compile_for_expand` analyses for `file` again, once `file`,
     /// which the program names `named`, has `text`.
     read_again(&this, file: string, named: string, text: string) -> RereadText {
         const view: FileView = this.view_of(file);
-        const sources: RunSources = if (view.in_tests) { RunSources::Tests } else { RunSources::Program };
-        const build: ProjectBuild = this.compile_project_to_context(view.config, CompileMode::Reread(sources), [SourceOverride { path: named, content: text }]);
+        const build: ProjectBuild = this.compile_project_to_context(view.config, CompileMode::Reread(view.sources), [SourceOverride { path: named, content: text }]);
         mut refusals: [Diagnostic] = [];
         mut suffixes: FixApplier = FixApplier::new("");
         if (build.ctx == null) { return RereadText { text: String::from_str(text), refusals: refusals }; }
@@ -796,8 +796,8 @@ type struct CompilerInstance {
         return RereadText { text: source.edited(0, source.length(), &edits), refusals: refusals };
     }
 
-    /// The project `file` is a file of, or the file on its own where no
-    /// directory above it has a cryoconfig.
+    /// The project `file` is a file of, as the program that has it, or the file on its
+    /// own where no directory above it has a cryoconfig.
     private view_of(&this, file: string) -> FileView {
         // A project whose directory is this one writes its files from `.`.
         const given: Path = Path::from(file);
@@ -805,17 +805,19 @@ type struct CompilerInstance {
         const written: string = if (from_here) { Path::from(".").join(file).into_raw() } else { file };
         const directory: Path = Path::from(written).parent().unwrap_or(Path::from("."));
         const config_path: string = ProjectConfig::find_cryoconfig(String::from_str(directory.as_str()).into_raw());
-        const config: ProjectConfig = this.view_reaching(config_path, written);
-        const in_tests: boolean = config_path.length() > 0 && Path::from(written).starts_with(Path::from(config.project_root).join("tests").as_path());
-        return FileView { config: config, in_tests: in_tests };
+        const config: ProjectConfig = if (config_path.length() == 0) { ProjectConfig::default() } else { this.project_at(config_path) };
+        const program: FileProgram = match (this.program_of(config_path, written, [], [])) {
+            // What is said of the file is that the program has no such file.
+            FileProgram::LeftOut(_) | FileProgram::Alone(_) => { CompilerInstance::programs_by_place(&config, written)[0].clone() }
+            found => { found }
+        };
+        return FileView { config: this.view_as(config, &program), sources: program.sources() };
     }
 
-    /// The project of the cryoconfig at `config_path_text`, as its target that
-    /// reaches the file `focus_path`; with no cryoconfig, that file as its own
-    /// entry point.
-    private view_reaching(&this, config_path_text: string, focus_path: string) -> ProjectConfig {
-        if (config_path_text.length() == 0) { return this.single_file_config(focus_path); }
-        mut config: ProjectConfig = ProjectConfig::parse(config_path_text);
+    /// The project of the cryoconfig at `config_path`, with what the command line says
+    /// instead of it.
+    private project_at(&this, config_path: string) -> ProjectConfig {
+        mut config: ProjectConfig = ProjectConfig::parse(config_path);
         config.no_std = config.no_std || this.config.no_std;
         config.no_core = config.no_core || this.config.no_core;
         config.no_runtime = config.no_runtime || this.config.no_runtime;
@@ -824,47 +826,98 @@ type struct CompilerInstance {
             config.output_dir = this.config.output_dir_override;
         }
         config.choose_target(this.config.target_triple_override);
-        // Multi-target projects ([lib] + [[bin]]) need a single view
-        // picked: the orchestrator only handles one target at a time
-        // and `compile_project_multi` builds them in sequence.  The
-        // LSP picks the view whose discovery graph actually reaches
-        // the file the user is editing; picking the lib unconditionally
-        // would miss bin entry points (e.g. `src/main.cryo`) that no
-        // module under the lib's `lib.cryo` imports.
-        //
-        // Heuristic:
-        //   1. If the focus is a `[[bin]]` entry_point, use that bin view.
-        //   2. Else if the focus lies under a `[[lib]]` member's source_dir,
-        //      use that member's view.
-        //   3. Else if a `[lib]` is present, use the lib view.
-        //   4. Else use the first `[[bin]]`, or else the first `[[lib]]`
-        //      member: a file every member shares (a `source_paths` tree)
-        //      is reached from any of them.
-        // Single-target configs fall through unchanged.  A workspace left
-        // unviewed has no source_dir and no entry point, so its discovery
-        // finds nothing to compile.
-        if (config.is_multi_target()) {
-            const chosen: i64 = config.binary_with_entry(focus_path);
-            const member: i64 = config.library_member_holding(focus_path);
-            if (chosen >= 0) {
-                // BinTarget is Copy; pull the selection out before `config`
-                // is moved into make_bin_view so the read isn't after-move.
-                const sel: BinTarget = config.bins[chosen];
-                config = CompilerInstance::make_bin_view(config, sel);
-            } else if (member >= 0) {
-                const sel: LibTarget = config.libs[member];
-                config = CompilerInstance::make_lib_member_view(config, sel);
-            } else if (config.lib.is_present()) {
-                config = CompilerInstance::make_lib_view(config);
-            } else if (config.bins.length() > 0) {
-                const sel: BinTarget = config.bins[0];
-                config = CompilerInstance::make_bin_view(config, sel);
-            } else if (config.libs.length() > 0) {
-                const sel: LibTarget = config.libs[0];
-                config = CompilerInstance::make_lib_member_view(config, sel);
+        return config;
+    }
+
+    /// `config` as its program `program`.  A build takes one target at a time, and
+    /// `compile_project_multi` builds them in sequence.
+    private view_as(&this, config: ProjectConfig, program: &FileProgram) -> ProjectConfig {
+        match (program) {
+            FileProgram::Itself(file) => { return this.single_file_config(file.clone().into_raw()); }
+            FileProgram::Library      => { return CompilerInstance::make_lib_view(config); }
+            FileProgram::Member(name) => {
+                const at: i64 = config.libs.iterate_references().position((member: &LibTarget) -> boolean { return name.as_str() == member.name; }).unwrap_or(-1);
+                if (at < 0) { return config; }
+                const member: LibTarget = config.libs[at];
+                return CompilerInstance::make_lib_member_view(config, member);
+            }
+            FileProgram::Binary(name) => {
+                const at: i64 = config.bins.iterate_references().position((binary: &BinTarget) -> boolean { return name.as_str() == binary.name; }).unwrap_or(-1);
+                if (at < 0) { return config; }
+                const binary: BinTarget = config.bins[at];
+                return CompilerInstance::make_bin_view(config, binary);
+            }
+            FileProgram::Test(file) | FileProgram::Alone(file) => {
+                const beside: FileProgram = CompilerInstance::programs_by_place(&config, file.clone().into_raw())[0].clone();
+                mut view: ProjectConfig = this.view_as(config, &beside);
+                view.sole_file = file.clone().into_raw();
+                if (program.is_test()) { view.source_paths.push("tests"); }
+                return view;
+            }
+            _ => { return config; }
+        }
+    }
+
+    /// The targets of `config`, the one that the place of `file` suggests first: the
+    /// executable whose entry point it is, or the library whose directory holds it.
+    static programs_by_place(config: &ProjectConfig, file: string) -> [FileProgram] {
+        if (!config.is_multi_target()) { return [FileProgram::Only]; }
+        mut programs: [FileProgram] = [];
+        const entry: i64 = config.binary_with_entry(file);
+        const member: i64 = config.library_member_holding(file);
+        if (entry >= 0) { programs.push(FileProgram::Binary(String::from_string(config.bins[entry].name))); }
+        if (member >= 0) { programs.push(FileProgram::Member(String::from_string(config.libs[member].name))); }
+        if (config.lib.is_present()) { programs.push(FileProgram::Library); }
+        for (mut i: i64 = 0; i < config.bins.length(); i++) { if (i != entry) { programs.push(FileProgram::Binary(String::from_string(config.bins[i].name))); } }
+        for (mut i: i64 = 0; i < config.libs.length(); i++) { if (i != member) { programs.push(FileProgram::Member(String::from_string(config.libs[i].name))); } }
+        return programs;
+    }
+
+    /// The program that has the file `file` of the project whose cryoconfig is at
+    /// `config_path`, "" for a file under none.  Each file that `overlays` names is read
+    /// from there.  The programs whose labels are `known` are known to have the file
+    /// without following their imports.
+    ///
+    /// It is the first of these that there is: a target whose files include it; a test;
+    /// none, where only what is not in this build names it; the file alone.
+    program_of(&this, config_path: string, file: string, overlays: [SourceOverride], known: [String]) -> FileProgram {
+        const itself: String = String::from_str(file);
+        if (config_path.length() == 0) { return FileProgram::Itself(itself); }
+        const config: ProjectConfig = this.project_at(config_path);
+        const tests: PathBuf = Path::from(config.project_root).join("tests");
+        const is_in_tests: boolean = Path::from(file).starts_with(tests.as_path());
+        if (is_in_tests && ModuleLoader::is_outside_tests(tests.as_path(), Path::from(file))) { return FileProgram::Itself(itself); }
+        mut left_out: Option<FileProgram> = Option::None;
+        for (program in CompilerInstance::programs_by_place(&config, file).iterate_references()) {
+            if (known.contains(&program.label())) { return program.clone(); }
+            match (this.reach(this.view_as(config.clone(), program), file, overlays.clone())) {
+                Reach::Has               => { return program.clone(); }
+                Reach::LeftOut(gate, holder, line) => {
+                    if (left_out.is_some()) { continue; }
+                    left_out = Option::Some(FileProgram::LeftOut(KeptOut {
+                        gate: gate.text(), is_about_target: gate.asks_about_target(), system: String::from_string(HostLlvm::target_for(config.target).system_called()),
+                        file: String::from_string(holder), line: line,
+                    }));
+                }
+                Reach::Nothing           => { }
             }
         }
-        return config;
+        if (is_in_tests) { return FileProgram::Test(itself); }
+        return left_out.unwrap_or(FileProgram::Alone(itself));
+    }
+
+    /// How the program `view` reaches the file `file`.
+    private reach(&this, view: ProjectConfig, file: string, overlays: [SourceOverride]) -> Reach {
+        const first: string = view.discovery_root_path();
+        mut options: BuildOptions = this.options_for(&view, CompileMode::Lsp(RunSources::Program), LibraryPart::left_by(view.no_std, view.no_core), "");
+        // No library is indexed: what a path of one names is no file of the project.
+        mut loader: ModuleLoader = ModuleLoader::new(view.project_root, first, "", LibraryPart::Nothing, view.source_paths.clone());
+        loader.set_lsp_overrides(overlays);
+        loader.set_options(&options);
+        loader.hold_indexes(this.indexes);
+        mut names: InternTable = InternTable::new();
+        mut walk: ImportWalk = ImportWalk { loader: loader, intern: &names };
+        return walk.reach(first, file);
     }
 
     /// The project of the cryoconfig at `config_path_text`, with what the
@@ -1138,6 +1191,22 @@ type struct CompilerInstance {
             }
         }
 
+        mut options: BuildOptions = this.options_for(&config, mode, library, stdlib_root);
+        options.source_overrides = overlays;
+        options.yield_hook = this.yield_hook;
+
+        // An independent clone, so the local `config` stays usable below.
+        const _box_config: Box<ProjectConfig> = Box::<ProjectConfig>::new(config.clone());
+        const _box_ctx: Box<CompilationContext> = Box::<CompilationContext>::new(
+            CompilationContext::new(options, config.discovery_root_path(), _box_config.into_raw()));
+        mut build: ProjectBuild = ProjectBuild { result: CompilationResult::failed(1, 0), ctx: _box_ctx.into_raw(), program: null, host: null };
+        build.result = this.run_project(&build, config);
+        return build;
+    }
+
+    /// What a build of `config` in `mode` is asked for, with the part `library` of the
+    /// standard library, which is at `stdlib_root`.
+    private options_for(&this, config: &ProjectConfig, mode: CompileMode, library: LibraryPart, stdlib_root: string) -> BuildOptions {
         mut options: BuildOptions = BuildOptions::defaults(mode, HostLlvm::target_for(config.target));
         options.header_target = config.header_target.unwrap_or(options.target);
         options.output = OutputOverride::from_cli(this.config.output_kind,
@@ -1181,21 +1250,12 @@ type struct CompilerInstance {
         options.trace_releases = this.config.trace_releases;
         options.warnings_as_errors = this.config.warnings_as_errors;
         options.promoted_warnings = this.config.promoted_warnings.clone();
-        options.source_overrides = overlays;
-        options.threads = this.thread_count(&config);
+        options.threads = this.thread_count(config);
         match (config.compile_time_memory) {
             Option::Some(megabytes) => { options.compile_time_memory = megabytes * BuildOptions::MEGABYTE; }
             Option::None            => { }
         }
-        options.yield_hook = this.yield_hook;
-
-        // An independent clone, so the local `config` stays usable below.
-        const _box_config: Box<ProjectConfig> = Box::<ProjectConfig>::new(config.clone());
-        const _box_ctx: Box<CompilationContext> = Box::<CompilationContext>::new(
-            CompilationContext::new(options, config.discovery_root_path(), _box_config.into_raw()));
-        mut build: ProjectBuild = ProjectBuild { result: CompilationResult::failed(1, 0), ctx: _box_ctx.into_raw(), program: null, host: null };
-        build.result = this.run_project(&build, config);
-        return build;
+        return options;
     }
 
     /// Drive the multi-module orchestration in the context of `build`, made
@@ -1247,6 +1307,7 @@ type struct CompilerInstance {
         // Main-thread time generating IR, inside "codegen and objects".
 
         const root_path: string = config.discovery_root_path();
+        const first_path: string = if (config.sole_file.length() > 0) { config.sole_file } else { root_path };
         const stdlib_root: string = ctx.options.stdlib_root;
 
         // NB (LSP): the language server owns each analysis's arena: it makes a
@@ -1408,15 +1469,15 @@ type struct CompilerInstance {
         // The language server writes nothing into the project, and holds its
         // indexes itself.  A program read again writes nothing either.
         match (ctx.options.mode) {
-            CompileMode::Lsp | CompileMode::LspRuns | CompileMode::ForRuns(_) | CompileMode::Reread(_) => { }
-            CompileMode::Check | CompileMode::CheckTests => { loader.set_namespace_index_directory(config.namespace_index_dir(false)); }
-            _                                            => { loader.set_namespace_index_directory(config.namespace_index_dir(true)); }
+            CompileMode::Lsp(_) | CompileMode::LspRuns(_) | CompileMode::ForRuns(_) | CompileMode::Reread(_) => { }
+            CompileMode::Check | CompileMode::CheckTests                                                     => { loader.set_namespace_index_directory(config.namespace_index_dir(false)); }
+            _                                                                                                => { loader.set_namespace_index_directory(config.namespace_index_dir(true)); }
         }
 
         stage_start = TimeTrace::now();
         const discovery_ok: boolean = loader.discover_project(
             ctx.intern_table, ctx.module_graph, ctx.diagnostics,
-            root_path);
+            first_path);
         TimeTrace::span("stage", Str::new("discover modules"), Str::new(config.project_name), stage_start);
 
         // An editor's program is read as far as it was found.
@@ -1493,7 +1554,9 @@ type struct CompilerInstance {
         // which does not exist otherwise.
         if (ctx.options.mode.skip_user_main()) {
             const tests_dir: string = String::from_str(modules.loader.tests_root.as_path().as_str()).into_raw();
-            if (Path::from(tests_dir).exists()) {
+            if (config.sole_file.length() > 0) {
+                Log::debug(LogArea::Loader, f"the program is the test {config.sole_file}");
+            } else if (Path::from(tests_dir).exists()) {
                 modules.loader.scan_all_project_files(ctx.intern_table, tests_dir);
                 modules.loader.report_module_lines(ctx.intern_table, ctx.diagnostics);
                 modules.loader.discover_tests_directory(
@@ -1523,8 +1586,8 @@ type struct CompilerInstance {
         modules.end_search();
         // Only the language server asks which modules exist unloaded.
         match (ctx.options.mode) {
-            CompileMode::Lsp => { ctx.module_graph.indexed = modules.loader.indexed_modules(ctx.intern_table); }
-            _                => { }
+            CompileMode::Lsp(_) => { ctx.module_graph.indexed = modules.loader.indexed_modules(ctx.intern_table); }
+            _                   => { }
         }
         modules.hand_over_packages();
         if (ctx.module_graph.module_count() == 0) {
@@ -1740,7 +1803,7 @@ type struct CompilerInstance {
         // context is logically freed each compile.  Skipping the create avoids
         // that entirely; the null disposes downstream are no-ops.
         match (ctx.options.mode) {
-            CompileMode::Lsp | CompileMode::LspRuns | CompileMode::ForRuns(_) => { }
+            CompileMode::Lsp(_) | CompileMode::LspRuns(_) | CompileMode::ForRuns(_) => { }
             _                                                                 => { compiler::codegen::llvm_types::set_codegen_context_new(); }
         }
 
@@ -1790,8 +1853,8 @@ type struct CompilerInstance {
             ctx.const_table.items = Option::None;
             delete program;
             match (ctx.options.mode) {
-                CompileMode::Lsp => { ctx.checked_program = new CheckedProgram::new(ctx); }
-                _                => { }
+                CompileMode::Lsp(_) => { ctx.checked_program = new CheckedProgram::new(ctx); }
+                _                   => { }
             }
             return this.project_failure_release(ctx);
         }
@@ -1801,7 +1864,7 @@ type struct CompilerInstance {
             // The language server asks about the checked program, and
             // needs of its MIR what is refused as that is built.  No
             // other program calls into what it analyses.
-            CompileMode::Lsp | CompileMode::LspRuns => {
+            CompileMode::Lsp(_) | CompileMode::LspRuns(_) => {
                 CompilerInstance::build_from_hir(ctx, program, true);
                 ctx.runner = Option::None;
                 ctx.const_table.items = Option::None;

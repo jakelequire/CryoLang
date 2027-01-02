@@ -34,6 +34,7 @@ import lsp::server::docs;
 import lsp::server::session;
 import lsp::server::code_runs::{ RunAnswer };
 import lsp::server::diag_render_cache;
+import lsp::handlers::diagnostics::{ DiagnosticPublisher };
 import lsp::handlers::inactive_regions;
 import lsp::handlers::project_reports::{ ProjectReports };
 import lsp::handlers::project_state::{ ProjectState };
@@ -50,8 +51,8 @@ public function did_open(docs: mut &docs::Docs, projects: mut &session::Projects
             const version: i32    = TextFields::i32_field_or(td, "version", 1 as i32);
             const text:    String = TextFields::clone_string_field_or_empty(td, "text");
             mut doc: docs::Document = docs::Document::new(uri, text, version);
-            projects.note_open(&doc);
             docs.insert(doc);
+            projects.note_open();
         }
         Option::None => { }
     }
@@ -71,13 +72,15 @@ public function did_change(docs: mut &docs::Docs, projects: mut &session::Projec
             match (docs.get_mutable(uri.as_str())) {
                 Option::Some(doc_ptr) => {
                     doc_ptr.replace_text(new_text, version);
-                    projects.note_changed(doc_ptr.path.as_str());
+                    doc_ptr.is_untold = doc_ptr.kept_out.is_some();
+                    projects.note_changed(doc_ptr);
                 }
                 Option::None => {
                     // didChange before didOpen - accept it as an open.
                     mut fresh: docs::Document = docs::Document::new(
                         String::from_str(uri.as_str()), new_text, version);
                     docs.insert(fresh);
+                    projects.note_open();
                 }
             }
             mem::drop(uri);
@@ -87,12 +90,12 @@ public function did_change(docs: mut &docs::Docs, projects: mut &session::Projec
 }
 
 
-public function did_save(projects: mut &session::Projects, params: &value::Value) -> void {
+public function did_save(docs: mut &docs::Docs, projects: mut &session::Projects, params: &value::Value) -> void {
     match (params.get(str::Str::from("textDocument"))) {
         Option::Some(td) => {
             mut uri: String = TextFields::clone_string_field_or_empty(td, "uri");
             mut path: String = conv::UriPath::uri_to_fs_path(uri.as_str());
-            projects.note_saved(path.as_str());
+            projects.note_saved(docs, path.as_str());
             mem::drop(path);
             mem::drop(uri);
         }
@@ -104,7 +107,7 @@ public function did_save(projects: mut &session::Projects, params: &value::Value
 /// `workspace/didChangeWatchedFiles`: a `.cryo` file created, changed or
 /// deleted on disk is a reason to analyse its project again, and a
 /// `cryoconfig` to read it again.
-public function did_change_watched_files(projects: mut &session::Projects,
+public function did_change_watched_files(docs: mut &docs::Docs, projects: mut &session::Projects,
                                          params: &value::Value) -> void {
     match (params.get(str::Str::from("changes"))) {
         Option::Some(changes) => {
@@ -116,7 +119,7 @@ public function did_change_watched_files(projects: mut &session::Projects,
                                 mut uri: String = TextFields::clone_string_field_or_empty(ch, "uri");
                                 if (uri.as_str().ends_with(str::Str::from(".cryo"))) {
                                     mut path: String = conv::UriPath::uri_to_fs_path(uri.as_str());
-                                    projects.note_saved(path.as_str());
+                                    projects.note_saved(docs, path.as_str());
                                     mem::drop(path);
                                 } else if (uri.as_str().ends_with(str::Str::from("/cryoconfig"))) {
                                     projects.note_config_changed(conv::UriPath::uri_to_fs_path(uri.as_str()));
@@ -135,6 +138,23 @@ public function did_change_watched_files(projects: mut &session::Projects,
 }
 
 
+/// Show each document whose file is in no build here as such: dimmed, with nothing
+/// reported.
+function tell_of_kept_out(docs: mut &docs::Docs, writer: mut &stdio::Stdout, cache: mut diag_render_cache::DiagRenderCache*) -> void {
+    for (document in docs.by_uri.value_references()) {
+        match (&document.kept_out) {
+            Option::Some(kept) if (document.is_untold) => {
+                inactive_regions::InactiveRegionsPublisher::publish_whole(writer, document, docs);
+                ProjectState::excluded(writer, document, kept);
+                cache.begin_publish(document.uri.as_str());
+                DiagnosticPublisher::publish_empty(writer, document.uri.as_str());
+            }
+            _ => { }
+        }
+    }
+    for (document in docs.by_uri.values_mutable()) { document.is_untold = false; }
+}
+
 /// Run every owed analysis and publish what every analysis that ran says of
 /// its project's files (`ProjectReports`), its state, and the inactive regions
 /// of each open document, those of the library files it holds too: a library
@@ -146,7 +166,13 @@ public function flush(docs: mut &docs::Docs, projects: mut &session::Projects,
                       writer: mut &stdio::Stdout, cache: mut diag_render_cache::DiagRenderCache*,
                       outbound: mut &OutboundRequests) -> void {
     projects.read_configs_again(docs);
+    projects.place_documents(docs);
     projects.release_unanswering(docs);
+    while (!projects.released.is_empty()) {
+        const released: session::Project = projects.released.remove(0);
+        ProjectState::ended(writer, &released, docs);
+    }
+    tell_of_kept_out(docs, writer, cache);
     mut ready: Array<mut session::Project*> = projects.take_unpublished(docs);
     for (mut i: i64 = 0; i < ready.length(); i++) {
         const p: mut session::Project* = ready.get(i).unwrap_or(null);
@@ -156,7 +182,7 @@ public function flush(docs: mut &docs::Docs, projects: mut &session::Projects,
         docs.measure_buffers = (p.last.ctx != null);
         ProjectReports::publish(writer, p, projects, docs, cache);
         for (d in docs.by_uri.value_references()) {
-            if (!p.owns(d.path.as_str()) && !p.holds_library(d.path.as_str())) { continue; }
+            if (!p.answers(d)) { continue; }
             inactive_regions::InactiveRegionsPublisher::publish_for(writer, d.uri.as_str(),
                                                                     a.ctx, d.version, docs);
         }
@@ -188,7 +214,7 @@ public function did_close(docs: mut &docs::Docs, projects: mut &session::Project
         Option::Some(td) => {
             const uri: String = TextFields::clone_string_field_or_empty(td, "uri");
             const closed: Option<String> = match (docs.get(uri.as_str())) {
-                Option::Some(document) => { Option::Some(document.path.clone()) }
+                Option::Some(document) => { Option::Some(document.answered_by.clone()) }
                 Option::None           => { Option::None }
             };
             const is_unsaved: boolean = match (docs.get(uri.as_str())) {
@@ -197,8 +223,8 @@ public function did_close(docs: mut &docs::Docs, projects: mut &session::Project
             };
             docs.remove(uri.as_str());
             match (&closed) {
-                Option::Some(file) => { projects.note_closed(file.as_str(), is_unsaved); }
-                Option::None       => { }
+                Option::Some(key) => { projects.note_closed(key, is_unsaved); }
+                Option::None      => { }
             }
             inactive_regions::InactiveRegionsPublisher::publish_empty(writer, uri.as_str());
             mut u: String = uri;  mem::drop(u);

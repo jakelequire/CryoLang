@@ -110,6 +110,13 @@ type struct DirectoryListings {
 }
 
 type struct ModuleLoader {
+    /// The directory of a project's tests whose files are each compiled alone: a test
+    /// run asks that the compiler refuses them.
+    const REFUSED_TESTS: string = "negative";
+    /// The directory of a project's tests each of whose entries is a project of its own,
+    /// which a test run builds by itself.
+    const TEST_PROJECTS: string = "projects";
+
     project_root: string;
     entry_dir:    string;
     stdlib_root:  string;
@@ -387,6 +394,21 @@ public:
                      entry_path: string) -> boolean {
         Log::debug(LogArea::Loader, f"discovering project from {entry_path}, project root {this.project_root}");
 
+        this.index_roots(intern);
+
+        Log::debug(LogArea::Loader, f"pre-scan complete: {this.ns_map.length()} namespaces indexed");
+        // A library's namespace is what the namespace rule compares, so a
+        // library without one, or with files outside it, is reported alone.
+        const libraries_named: boolean = this.report_libraries_without_namespace(sink);
+        const libraries_whole: boolean = this.report_namespaces_outside_libraries(sink);
+        const is_sound: boolean = libraries_named && libraries_whole && this.report_namespace_clashes(sink) && this.report_module_lines(intern, sink);
+        if (!is_sound && !this.goes_on_refused()) { return false; }
+
+        return this.discover_module(intern, graph, sink, entry_path) && is_sound;
+    }
+
+    /// Index every root the build reads modules from.
+    index_roots(mut &this, intern: mut InternTable*) -> void {
         // Pre-scan: walk the project directory tree and lex every .cryo file
         // to extract its namespace.  This builds the ns_map (namespace -> path)
         // so that resolve_import_path can resolve any import with a simple
@@ -418,16 +440,88 @@ public:
             Log::debug(LogArea::Loader, f"scanning extra root {root}");
             this.scan_all_project_files(intern, root);
         }
+    }
 
-        Log::debug(LogArea::Loader, f"pre-scan complete: {this.ns_map.length()} namespaces indexed");
-        // A library's namespace is what the namespace rule compares, so a
-        // library without one, or with files outside it, is reported alone.
-        const libraries_named: boolean = this.report_libraries_without_namespace(sink);
-        const libraries_whole: boolean = this.report_namespaces_outside_libraries(sink);
-        const is_sound: boolean = libraries_named && libraries_whole && this.report_namespace_clashes(sink) && this.report_module_lines(intern, sink);
-        if (!is_sound && !this.goes_on_refused()) { return false; }
+    /// The files that the lines of the file at `file_path` name, once the roots are
+    /// indexed: those of a build, and those a gate keeps out of it.
+    named_by(mut &this, intern: mut InternTable*, file_path: string) -> NamedFiles {
+        mut named: NamedFiles = NamedFiles { kept: [], left_out: [] };
+        const read: ScannedFile = match (this.scanned_files.remove(&Str::new(file_path))) {
+            Option::Some(indexed) => { indexed }
+            Option::None          => { this.scan_file(intern, file_path) }
+        };
+        for (file in this.files_of_lines(intern, file_path, &read.scan)) {
+            match (this.left_out.get(&ModuleGraph::module_key(file.path))) {
+                Option::Some(part) => { named.left_out.push(LeftOutFile { path: file.path, gate: Gate::on_part(part), gated_in: file.path, line: 0 }); }
+                Option::None       => { named.kept.push(file.path); }
+            }
+        }
+        for (lines in read.scan.left_out.iterate_references()) {
+            mut tokens: [Token] = [];
+            for (mut i: i64 = lines.from; i < lines.to; i++) { tokens.push(read.lexed.tokens[i]); }
+            const scan: ModuleScanResult = ModuleLoader::scan_tokens(intern, file_path, &tokens, null);
+            for (file in this.files_of_lines(intern, file_path, &scan)) {
+                const line: u32 = if (file.at.has_location()) { file.at.start_line } else { read.lexed.tokens[lines.from].line as u32 };
+                named.left_out.push(LeftOutFile { path: file.path, gate: lines.gate, gated_in: file_path, line: line });
+            }
+        }
+        return named;
+    }
 
-        return this.discover_module(intern, graph, sink, entry_path) && is_sound;
+    /// The file of each module that `scan`, which the file at `file_path` has, names.
+    private files_of_lines(mut &this, intern: mut InternTable*, file_path: string, scan: &ModuleScanResult) -> [NamedFile] {
+        mut files: [NamedFile] = [];
+        mut imported: [string] = [];
+        for (mut i: i64 = 0; i < scan.import_count; i++) {
+            imported.push(this.resolve_import_path(intern, scan.import_paths[i], file_path, PathLine::Names));
+            files.push(NamedFile { path: imported[i], at: scan.import_spans[i] });
+        }
+        mut entries: [string] = [];
+        for (mut i: i64 = 0; i < scan.import_item_count; i++) {
+            const owner: i64 = scan.import_of_entry(intern, i);
+            entries.push(this.resolve_import_path(intern, scan.import_items[i], file_path, PathLine::Names));
+            files.push(NamedFile { path: entries[i], at: if (owner < 0) { SourceSpan::none() } else { scan.import_spans[owner] } });
+        }
+        for (mut i: i64 = 0; i < scan.path_rests.length(); i++) {
+            const by_import: i64 = scan.path_imports[i];
+            const owner: string = if (by_import >= 0) { imported[by_import] } else { entries[scan.path_items[i]] };
+            if (owner.length() == 0) { continue; }
+            const key: String = ModuleGraph::module_key(owner);
+            if (!this.scanned_ns.contains_key(&key)) {
+                const declared: SymbolStr = this.scan_file(intern, owner).scan.namespace_name;
+                this.scanned_ns.insert(key, intern.resolve(declared));
+            }
+            files.push(NamedFile { path: this.sub_module_file(intern, owner, scan.path_rests[i]), at: if (by_import >= 0) { scan.import_spans[by_import] } else { SourceSpan::none() } });
+        }
+        for (mut i: i64 = 0; i < scan.export_count; i++) {
+            files.push(NamedFile { path: this.resolve_import_path(intern, scan.export_paths[i], file_path, PathLine::Names), at: scan.export_spans[i] });
+        }
+        for (entry in scan.export_items.iter()) {
+            files.push(NamedFile { path: this.resolve_import_path(intern, entry, file_path, PathLine::Names), at: SourceSpan::none() });
+        }
+        for (mut i: i64 = 0; i < scan.submodule_count; i++) {
+            files.push(NamedFile { path: this.resolve_import_path(intern, scan.submodule_paths[i], file_path, PathLine::Declares), at: scan.submodule_spans[i] });
+        }
+        mut found: [NamedFile] = [];
+        for (file in files.iter()) { if (file.path.length() > 0) { found.push(file); } }
+        return found;
+    }
+
+    /// Whether `file`, a file below the tests folder `tests`, is in no build of the
+    /// project's tests: one that a test run asks the compiler to refuse, or a file of a
+    /// project that is itself a test.
+    static is_outside_tests(tests: Path, file: Path) -> boolean {
+        mut at: Option<Path> = file.parent();
+        loop {
+            const directory: Path = match (at) {
+                Option::Some(found) => { found }
+                Option::None        => { return false; }
+            };
+            if (directory.as_str() == tests.as_str()) { return false; }
+            const name: Str = directory.file_name().unwrap_or(Str::new(""));
+            if (name == ModuleLoader::REFUSED_TESTS || name == ModuleLoader::TEST_PROJECTS) { return true; }
+            at = directory.parent();
+        }
     }
 
     /// Recursively walk `dir`, calling `discover_module` on every `.cryo`
@@ -458,7 +552,7 @@ public:
                         // them), which may not fold into the shared test binary -
                         // one bad file would break the whole build - so
                         // `cmd_test` drives them separately.
-                        if (!name.eq("negative") && this.reads_directory(Str::new(full_path), Str::new(name))) {
+                        if (!name.eq(ModuleLoader::REFUSED_TESTS) && this.reads_directory(Str::new(full_path), Str::new(name))) {
                             // Recurse into subdirectories.
                             if (!this.discover_tests_directory(
                                     intern, graph, sink, full_path)) {
@@ -564,7 +658,7 @@ public:
         if (name.starts_with(Str::new("."))) { return false; }
         if (name == Platform::RUNTIME && this.options != null && !this.options.target.platform.folder.is_empty()
                 && Path::from(path).parent().unwrap_or(Path::from("")).as_str() == this.options.target.platform.folder) { return false; }
-        if (name != "projects") { return true; }
+        if (name != ModuleLoader::TEST_PROJECTS) { return true; }
         const directory: PathBuf = Path::from(path).normalize();
         const tests: PathBuf = this.tests_root.as_path().normalize();
         return !directory.as_path().starts_with(tests.as_path());
@@ -1918,6 +2012,7 @@ public:
         mut submodules: [string] = [];
         mut submodule_spans: [SourceSpan] = [];
         mut submodule_internal: [boolean] = [];
+        mut left_out: [LeftOutLines] = [];
         const len: i64 = tokens.length();
         mut i: i64 = 0;
         // Where the first declaration is, whose paths may go on from an import.
@@ -2118,12 +2213,12 @@ public:
             // Any other braces hold what code decides on, or the code of a macro:
             // a line in them names a module once they are chosen.
             if (tok.kind == TokenType::BangBracket) {
-                mut is_left_out: boolean = false;
+                mut leaving_out: Option<Gate> = Option::None;
                 mut lacked: Option<PlatformPart> = Option::None;
                 while (i < len && tokens[i].kind == TokenType::BangBracket) {
                     match (ModuleLoader::gate_at(tokens, i, options)) {
                         Option::Some(gate) => {
-                            is_left_out = is_left_out || gate.leaves_out(options);
+                            if (leaving_out.is_none() && gate.leaves_out(options)) { leaving_out = Option::Some(gate); }
                             if (lacked.is_none()) { lacked = gate.lacks(options); }
                         }
                         Option::None => { }
@@ -2135,10 +2230,14 @@ public:
                     Option::Some(part) if (i < len && tokens[i].kind == TokenType::KwNamespace) => { lacks = part.name(); }
                     _                                                                           => { }
                 }
-                if (is_left_out && ModuleLoader::at_line(tokens, i)) {
-                    i = ModuleLoader::past_declaration(tokens, i);
-                } else if (i < len && tokens[i].kind == TokenType::LBrace) {
-                    i = if (is_left_out) { ModuleLoader::past_group(tokens, i) } else { i + 1 };
+                const is_braced: boolean = i < len && tokens[i].kind == TokenType::LBrace;
+                match (leaving_out) {
+                    Option::Some(gate) if (is_braced || ModuleLoader::at_line(tokens, i)) => {
+                        const after: i64 = if (is_braced) { ModuleLoader::past_group(tokens, i) } else { ModuleLoader::past_declaration(tokens, i) };
+                        left_out.push(if (is_braced) { LeftOutLines { gate: gate, from: i + 1, to: after - 1 } } else { LeftOutLines { gate: gate, from: i, to: after } });
+                        i = after;
+                    }
+                    _ => { if (is_braced) { i += 1; } }
                 }
                 continue;
             }
@@ -2198,6 +2297,7 @@ public:
             submodule_spans:   submodule_spans,
             submodule_internal: submodule_internal,
             submodule_count:   submodule_count_val,
+            left_out:          left_out,
             uses_fstring:      uses_fstring_val,
             uses_async:        uses_async_val,
         };
@@ -2369,6 +2469,36 @@ private type struct ScannedFile {
     }
 }
 
+/// Lines that a gate leaves out of a file: the tokens from the one at `from` to the one
+/// before `to`.
+type struct LeftOutLines {
+    gate: Gate;
+    from: i64;
+    to:   i64;
+}
+
+/// A file that a line names, and where the line writes its path.
+type struct NamedFile {
+    path: string;
+    at:   SourceSpan;
+}
+
+/// A file that is named only by a line which `gate` keeps out of the build, or that the
+/// gate on its own namespace does.
+type struct LeftOutFile {
+    path:     string;
+    gate:     Gate;
+    /// The file that has the gate, and the line that it keeps out; 0 for the whole file.
+    gated_in: string;
+    line:     u32;
+}
+
+/// The files that one file's lines name.
+type struct NamedFiles {
+    kept:     [string];
+    left_out: [LeftOutFile];
+}
+
 /// Result of scanning a file's tokens for namespace and import declarations.
 /// This avoids needing a full parse during discovery.  Every path is a
 /// spelling as written, so it reaches a lookup only through a door: a
@@ -2428,6 +2558,8 @@ type struct ModuleScanResult {
     /// `submodule_paths`.
     submodule_internal: [boolean];
     submodule_count: i64;
+    /// What gates leave out of the file's lines.
+    left_out:        [LeftOutLines];
     uses_fstring:    boolean;     // file contains at least one f-string (`f"..."`)
     uses_async:      boolean;     // file contains at least one `async` function or closure
 
@@ -2445,7 +2577,7 @@ type struct ModuleScanResult {
         mut scan: ModuleScanResult = ModuleScanResult {
             namespace_name: SymbolStr::empty(), lacks: "", import_paths: [], import_spans: [], import_entry_items: [], import_count: 0, import_items: [], import_item_count: 0,
             import_binds: [], import_item_binds: [], path_imports: [], path_items: [], path_rests: [], export_paths: [], export_spans: [], export_braced: [], export_count: 0,
-            export_items: [], export_item_count: 0, submodule_paths: [], submodule_spans: [], submodule_internal: [], submodule_count: 0, uses_fstring: false, uses_async: false,
+            export_items: [], export_item_count: 0, submodule_paths: [], submodule_spans: [], submodule_internal: [], submodule_count: 0, left_out: [], uses_fstring: false, uses_async: false,
         };
         const written: ImportDecl* = ImportDecl::read_in(DeclarationNode::import_of(line), pass, intern);
         const path: string = intern.resolve(written.module_path);

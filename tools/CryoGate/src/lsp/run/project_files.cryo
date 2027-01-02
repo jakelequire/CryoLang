@@ -143,6 +143,42 @@ public type struct ProjectFileChecks {
         this.expect_clear(server, tally, "until the file is mended", "src/used.cryo");
     }
 
+    /// Files that are in no build here, which the editor dims and the server does not
+    /// analyse.  The gates ask for a system that no run of these checks is on.
+    public left_out(mut &this, server: mut &Server, tally: mut &Tally) -> void {
+        const main: string = "namespace Files;\n![macos]\nimport Files::Mac;\nimport Files::Used;\nfunction main() -> i32 { return Used::used(); }\n";
+        const mac: string = "namespace Files::Mac;\nimport Files::Below;\npublic function used() -> i32 { return \"text\"; }\n";
+        this.write("cryoconfig", ProjectFileChecks::SETTINGS);
+        this.write("src/main.cryo", main);
+        this.write("src/mac.cryo", mac);
+        this.write("src/below.cryo", "namespace Files::Below;\nimport Files::Used;\n");
+        this.write("src/used.cryo", ProjectFileChecks::USED);
+
+        this.open(server, "src/mac.cryo", mac);
+        this.expect_state(server, tally, "a file for another system is not in this build", "excluded", "src/mac.cryo");
+        this.expect_reason(server, tally, "what leaves it out is named, with its place", "src/mac.cryo", "main.cryo:3 has `![macos]`");
+        this.expect_dimmed(server, tally, "all of it is dimmed", "src/mac.cryo", 3);
+        this.expect_clear(server, tally, "nothing is reported in it", "src/mac.cryo");
+        tally.check(!this.was_analysed(server), this.named("and nothing is analysed for it").as_str(), "a cryo/projectState said 'analysing'");
+        const hover: Option<Value> = server.request(Str::new("textDocument/hover"), f"{{\"textDocument\":{{\"uri\":{Frames::quoted(this.uri("src/mac.cryo").as_str())}}},\"position\":{{\"line\":2,\"character\":17}}}}".as_str(), 30);
+        tally.check(hover.is_some() && !this.was_analysed(server), this.named("a question about it is answered at once, with nothing").as_str(), Reading::shown(hover.as_reference()).as_str());
+
+        this.open(server, "src/below.cryo", "namespace Files::Below;\nimport Files::Used;\n");
+        this.expect_state(server, tally, "a file that only it imports is not in this build either", "excluded", "src/below.cryo");
+        this.open(server, "src/used.cryo", ProjectFileChecks::USED);
+        this.expect_state(server, tally, "a file that the build imports as well is", "ready", "src/used.cryo");
+
+        this.open(server, "src/main.cryo", main);
+        this.expect_state(server, tally, "the program is ready", "ready", "src/main.cryo");
+        this.version++;
+        const ungated: String = String::from(main).replace("![macos]\n", "");
+        this.write("src/main.cryo", ungated.as_str());
+        Smoke::change(server, this.uri("src/main.cryo").as_str(), this.version, ungated.as_str(), true);
+        this.expect(server, tally, "once the line that names it has no gate, its mistakes are shown", "src/mac.cryo", ProjectFileChecks::MISMATCH);
+        this.expect_state(server, tally, "and it is a file of the program", "ready", "src/mac.cryo");
+        this.expect_dimmed(server, tally, "and no longer dimmed", "src/mac.cryo", -1);
+    }
+
     /// A project that takes longer than the limit for analysing while typing,
     /// as every project does where the limit is a millisecond.
     public slow(mut &this, server: mut &Server, tally: mut &Tally) -> void {
@@ -239,6 +275,45 @@ public type struct ProjectFileChecks {
             if (!found && (server.ended() || !server.receive_before(&started, ProjectFileChecks::WAIT_MILLISECONDS))) { break; }
         }
         tally.check(found, this.named(check).as_str(), f"no cryo/projectState last says '{state}'".as_str());
+    }
+
+    /// Check that the last said of the state of the project of `name` has `part`
+    /// in its reason.
+    private expect_reason(&this, server: mut &Server, tally: mut &Tally, check: string, name: Str, part: Str) -> void {
+        const said: Option<i64> = this.wait_state(server, 0, "excluded", name);
+        tally.check(this.text_at(server, said, "params.reason").contains(part), this.named(check).as_str(), this.text_at(server, said, "params.reason"));
+    }
+
+    /// Check that the last dimmed of the file `name` comes to be one range from its
+    /// start to the line `last`, or nothing where that is -1.
+    private expect_dimmed(&this, server: mut &Server, tally: mut &Tally, check: string, name: Str, last: i64) -> void {
+        const started: Instant = Instant::now();
+        while (this.dimmed_to(server, name) != last) {
+            if (server.ended() || !server.receive_before(&started, ProjectFileChecks::WAIT_MILLISECONDS)) { break; }
+        }
+        tally.check(this.dimmed_to(server, name) == last, this.named(check).as_str(), f"dimmed to line {this.dimmed_to(server, name)}".as_str());
+    }
+
+    /// The last line of the one range dimmed in the file `name` from its start; -1 where
+    /// nothing is dimmed, and -2 for any other range or none said.
+    private dimmed_to(&this, server: mut &Server, name: Str) -> i64 {
+        const at: i64 = Smoke::newest(server, Str::new("cryo/inactiveRegions"), this.uri(name).as_str()).unwrap_or(-1);
+        const said: &Value = match (server.notifications.get_reference(at)) {
+            Option::Some(found) => { found }
+            Option::None        => { return -2; }
+        };
+        const regions: Array<Value*> = Reading::elements(said, Str::new("params.regions"));
+        if (regions.is_empty()) { return -1; }
+        if (regions.length() > 1 || Reading::integer(regions[0], Str::new("start.line")) != Option::Some(0)) { return -2; }
+        return Reading::integer(regions[0], Str::new("end.line")).unwrap_or(-2);
+    }
+
+    private was_analysed(&this, server: mut &Server) -> boolean {
+        server.take_waiting();
+        for (mut at: i64 = 0; at < server.notifications.length(); at++) {
+            if (this.text_at(server, Option::Some(at), "params.state") == "analysing") { return true; }
+        }
+        return false;
     }
 
     /// The first state `state` of the project of `name` said at or after index

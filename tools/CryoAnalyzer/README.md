@@ -107,6 +107,9 @@ Allow it only for a project you trust, as you would before building it.
 **CryoLSP** in the status bar turns while the open file's project is analysed
 and has a tick once it is. A warning sign means the project could not be
 analysed; point at it for the reason, such as a mistake in the `cryoconfig`.
+For a file that this build leaves out, such as one for another system, it reads
+**Not compiled on Windows**, and names the line that leaves it out when you
+point at it. The whole file is dimmed, and nothing in it is analysed.
 It also says which server runs: its version with the commit, when it was built
 and where it is.
 
