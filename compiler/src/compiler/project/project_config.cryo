@@ -89,13 +89,14 @@ implement enum TargetType {
         };
     }
 
-    /// Parse a target type from a string.  Unrecognized values default to
-    /// `Executable`.
-    static from_string(s_text: Keyword) -> TargetType {
-        const s: string = s_text.as_string();
-        if (s.eq("library")) { return TargetType::Library; }
-        if (s.eq("stdlib"))  { return TargetType::Stdlib; }
-        return TargetType::Executable;
+    /// The target type `text` names; None where it names none.
+    static from_string(text: Keyword) -> Option<TargetType> {
+        return match (text.as_string()) {
+            "executable" => { Option::Some(TargetType::Executable) }
+            "library"    => { Option::Some(TargetType::Library) }
+            "stdlib"     => { Option::Some(TargetType::Stdlib) }
+            _            => { Option::None }
+        };
     }
 }
 
@@ -113,13 +114,14 @@ type enum PanicStrategy {
 
 implement enum PanicStrategy {
 
-    /// Parse a `[compiler] panic` / `--panic=` value.  Anything unrecognized is
-    /// `Abort`, the conservative reading: a typo must not silently hand a build
-    /// an unwinder it never asked for.
-    static from_string(s_text: Keyword) -> PanicStrategy {
-        const s: string = s_text.as_string();
-        if (s.eq("unwind")) { return PanicStrategy::Unwind; }
-        return PanicStrategy::Abort;
+    /// The strategy a `[compiler] panic` or `--panic=` value names; None where
+    /// it names none.
+    static from_string(text: Keyword) -> Option<PanicStrategy> {
+        return match (text.as_string()) {
+            "unwind" => { Option::Some(PanicStrategy::Unwind) }
+            "abort"  => { Option::Some(PanicStrategy::Abort) }
+            _        => { Option::None }
+        };
     }
 
     /// True when `other` should replace this one in a merge: an explicit choice
@@ -994,6 +996,7 @@ type struct ProjectConfig {
                     // [[lib]] -> section "lib", push a fresh LibTarget (the
                     // workspace form, distinct from the singular `[lib]`).
                     current_section = String::from_str(Str::new(trimmed).byte_substring(2, t_len - 2)).into_raw();
+                    if (!ProjectConfig::has_section(Str::new(current_section), true)) { reports.warning(f"[[{current_section}]] is not a section: what it holds is ignored"); }
                     current_vendor_idx = -1;
                     current_native_idx = -1;
                     current_link_idx = -1;
@@ -1013,6 +1016,12 @@ type struct ProjectConfig {
                     const close: i64 = Str::new(trimmed).find_byte(93).unwrap_or(-1);  // 93 = ']'
                     if (close > 1) {
                         current_section = String::from_str(Str::new(trimmed).byte_substring(1, close)).into_raw();
+                        if (!ProjectConfig::has_section(Str::new(current_section), false)) {
+                            reports.warning(f"[{current_section}] is not a section: what it holds is ignored");
+                            if (current_section == "bin") { reports.advice(f"help: write `[[bin]]`, once for each program"); }
+                        }
+                    } else {
+                        config.refuse_line(trimmed);
                     }
                     current_bin_idx = -1;
                     current_lib_idx = -1;
@@ -1060,14 +1069,19 @@ type struct ProjectConfig {
                 continue;
             }
 
+            // `cryo pkg` reads this section, as TOML, where a value may go on
+            // over lines.
+            if (current_section == "package") { continue; }
+
             // Parse key = value
             const eq_pos: i64 = Str::new(trimmed).find_byte(61).unwrap_or(-1);  // 61 = '='
-            if (eq_pos < 0) { continue; }
+            if (eq_pos < 0) { config.refuse_line(trimmed); continue; }
 
             const trimmed_text: Str = Str::new(trimmed);
             const key: string   = String::from_str(trimmed_text.byte_substring(0, eq_pos).trim()).into_raw();
-            const raw_val: string = String::from_str(
-                trimmed_text.byte_substring(eq_pos + 1, trimmed_text.length()).trim()).into_raw();
+            const raw_val: string = String::from_str(ProjectConfig::without_comment(
+                trimmed_text.byte_substring(eq_pos + 1, trimmed_text.length()).trim())).into_raw();
+            if (current_section == "") { reports.warning(f"`{key}` stands above the first section, and is ignored"); continue; }
             // A quoted value is the text between its quotes.
             const quoted: boolean = raw_val.length() >= 2
                                  && Str::new(raw_val).starts_with("\"") && Str::new(raw_val).ends_with("\"");
@@ -1103,7 +1117,7 @@ type struct ProjectConfig {
                 match (key) {
                     "overflow_checks" => {
                         config.profile_tables[current_profile_idx].overflow_checks =
-                            Option::Some(ProjectConfig::parse_bool(val));
+                            Option::Some(config.boolean_value(f"[{current_section}] overflow_checks".into_raw(), val));
                     }
                     _ => { ProjectConfig::report_unknown_key(current_section, key, reports); }
                 }
@@ -1116,7 +1130,12 @@ type struct ProjectConfig {
                     match (key) {
                         "project_name"  => { config.project_name = val; }
                         "output_dir"    => { config.output_dir = val; }
-                        "target_type"   => { config.target_type = TargetType::from_string(Keyword::new(val)); }
+                        "target_type"   => {
+                            match (TargetType::from_string(Keyword::new(val))) {
+                                Option::Some(named) => { config.target_type = named; }
+                                Option::None        => { config.refuse_value("[project] target_type", val, "`executable`, `library` or `stdlib`"); }
+                            }
+                        }
                         "entry_point"   => { config.entry_point = val; }
                         "source_dir"    => { config.source_dir = val; }
                         "target_triple" => { config.target_triple = val; }
@@ -1132,24 +1151,34 @@ type struct ProjectConfig {
                 }
                 "low_level" => {
                     match (key) {
-                        "native_alloc" => { config.native_alloc = ProjectConfig::parse_bool(val); }
+                        "native_alloc" => { config.native_alloc = config.boolean_value("[low_level] native_alloc", val); }
                         _ => { ProjectConfig::report_unknown_key("low_level", key, reports); }
                     }
                 }
                 "compiler" => {
                     match (key) {
-                        "debug"     => { config.debug     = ProjectConfig::parse_bool(val); }
+                        "debug"     => { config.debug     = config.boolean_value("[compiler] debug", val); }
                         "optimize"  => {
-                            config.opt_level = ProjectConfig::parse_opt_level(val);
-                            config.opt_level_explicit = true;
+                            match (ProjectConfig::parse_opt_level(val)) {
+                                Option::Some(level) => { config.opt_level = level; config.opt_level_explicit = true; }
+                                Option::None        => { config.refuse_value("[compiler] optimize", val, "`O0`, `O1`, `O2` or `O3`"); }
+                            }
                         }
-                        "no_std"    => { config.no_std    = ProjectConfig::parse_bool(val); }
-                        "no_core"   => { config.no_core   = ProjectConfig::parse_bool(val); }
-                        "no_runtime" => { config.no_runtime = ProjectConfig::parse_bool(val); }
-                        "panic"     => { config.panic = PanicStrategy::from_string(Keyword::new(val)); }
-                        "emit_llvm" => { config.emit_llvm = ProjectConfig::parse_bool(val); }
+                        "no_std"    => { config.no_std    = config.boolean_value("[compiler] no_std", val); }
+                        "no_core"   => { config.no_core   = config.boolean_value("[compiler] no_core", val); }
+                        "no_runtime" => { config.no_runtime = config.boolean_value("[compiler] no_runtime", val); }
+                        "panic"     => {
+                            match (PanicStrategy::from_string(Keyword::new(val))) {
+                                Option::Some(named) => { config.panic = named; }
+                                Option::None        => { config.refuse_value("[compiler] panic", val, "`unwind` or `abort`"); }
+                            }
+                        }
+                        "emit_llvm" => { config.emit_llvm = config.boolean_value("[compiler] emit_llvm", val); }
                         "codegen_threads" => {
-                            config.codegen_threads = ProjectConfig::parse_codegen_threads(val);
+                            match (ProjectConfig::parse_codegen_threads(val)) {
+                                Option::Some(count) => { config.codegen_threads = count; }
+                                Option::None        => { config.refuse_value("[compiler] codegen_threads", val, "a number of threads, or `auto`"); }
+                            }
                         }
                         "compile_time_memory" => {
                             config.compile_time_memory = ProjectConfig::parse_megabytes(val);
@@ -1181,7 +1210,7 @@ type struct ProjectConfig {
                 }
                 "experimental" => {
                     match (key) {
-                        "cxx_ffi" => { config.cxx_ffi = ProjectConfig::parse_bool(val); }
+                        "cxx_ffi" => { config.cxx_ffi = config.boolean_value("[experimental] cxx_ffi", val); }
                         _ => { ProjectConfig::report_unknown_key("experimental", key, reports); }
                     }
                 }
@@ -1667,48 +1696,92 @@ type struct ProjectConfig {
         return ProjectConfig::find_cryoconfig(parent);
     }
 
-    /// Parse a boolean value from a string.
-    static parse_bool(s_text: string) -> boolean {
-        const s: string = s_text;
-        return match (s) {
-            "false" | "no"  | "0" => { false }
+    /// Report a line that says nothing a cryoconfig can.
+    private refuse_line(mut &this, line: string) -> void {
+        this.reports.error(f"`{line}` is neither a section nor a key with its value");
+        this.reports.advice(f"help: write `[section]`, `key = value` or `# a comment`, each on a line of its own");
+        this.error_count += 1;
+    }
+
+    /// Report that `setting`, a key with its section, cannot be `value`;
+    /// `takes` is what to write instead.
+    private refuse_value(mut &this, setting: string, value: string, takes: string) -> void {
+        this.reports.error(f"{setting} cannot be \"{value}\"");
+        this.reports.advice(f"help: write {takes}");
+        this.error_count += 1;
+    }
+
+    /// The boolean `text` writes for `setting`; any other text is reported, and
+    /// false.
+    private boolean_value(mut &this, setting: string, text: string) -> boolean {
+        return match (text) {
             "true"  | "yes" | "1" => { true  }
-            _                     => { false }  // default to false on unrecognized values
+            "false" | "no"  | "0" => { false }
+            _                     => { this.refuse_value(setting, text, "`true` or `false`"); false }
         };
     }
 
-    /// Parse a `[compiler] optimize` value into an LLVM optimization level
-    /// 0..3. Accepts C-style `O0`/`O1`/`O2`/`O3` (case-insensitive), a bare
-    /// `0`..`3`, and the legacy booleans (`true`/`yes` => O2, `false`/`no` =>
-    /// O0). Anything unrecognized falls back to O2 (the default level).
-    static parse_opt_level(s_text: string) -> u32 {
-        const s: string = s_text;
-        return match (s) {
-            "true"  | "yes"   => { 2 }
-            "false" | "no"    => { 0 }
-            "O0" | "o0" | "0" => { 0 }
-            "O1" | "o1" | "1" => { 1 }
-            "O2" | "o2" | "2" => { 2 }
-            "O3" | "o3" | "3" => { 3 }
-            _                 => { 2 }
+    /// The LLVM optimization level a `[compiler] optimize` value names: `O0` to
+    /// `O3`, the digit alone, or a boolean (`true` is O2, `false` O0).  None
+    /// where it names none.
+    static parse_opt_level(text: string) -> Option<u32> {
+        return match (text) {
+            "O0" | "o0" | "0" | "false" | "no"  => { Option::Some(0) }
+            "O1" | "o1" | "1"                   => { Option::Some(1) }
+            "O2" | "o2" | "2" | "true"  | "yes" => { Option::Some(2) }
+            "O3" | "o3" | "3"                   => { Option::Some(3) }
+            _                                   => { Option::None }
         };
     }
 
-    /// Parse a `[compiler] codegen_threads` value into a worker count.
-    /// `"auto"` / empty => `-1` (use the online CPU count); `"off"` / `"serial"`
-    /// / `"false"` / `"no"` / `0` / `1` => `1` (serial codegen); a bare positive
-    /// integer => that many workers.  Unrecognized text => `-1` (auto).
-    static parse_codegen_threads(s_text: string) -> i64 {
-        const s: string = s_text;
-        if (s.length() == 0 || s == "auto") { return -1; }
-        if (s == "off" || s == "serial" || s == "false" || s == "no") { return 1; }
-        match (u64::parse_radix_prefix(str::Str::from(s_text).as_bytes(), 10)) {
-            Option::Some(run) => {
-                if (run.first < 1) { return 1; }   // 0 => serial
-                return run.first as i64;
+    /// The worker count a `[compiler] codegen_threads` or `--codegen-threads=`
+    /// value names: a number; `auto` or nothing for -1, the online CPU count;
+    /// `off`, `serial`, `false`, `no` or `0` for one thread.  None where it
+    /// names none.
+    static parse_codegen_threads(text: string) -> Option<i64> {
+        return match (text) {
+            "" | "auto"                       => { Option::Some(-1) }
+            "off" | "serial" | "false" | "no" => { Option::Some(1) }
+            _ => {
+                match (u64::parse_radix(str::Str::from(text).as_bytes(), 10)) {
+                    Option::Some(count) if (count <= i32::MAX as u64) => { Option::Some(if (count < 1) { 1 } else { count as i64 }) }
+                    _                                                 => { Option::None }
+                }
             }
-            Option::None => { return -1; }
+        };
+    }
+
+    /// `written`, what follows a key's `=`, without the comment after the
+    /// value: a `#` inside quotes is text.
+    private static without_comment(written: Str) -> Str {
+        mut quote: Option<u8> = Option::None;
+        const bytes: &Slice<u8> = written.as_bytes();
+        for (mut at: i64 = 0; at < written.length(); at++) {
+            const byte: u8 = bytes[at];
+            match (quote) {
+                Option::Some(opened) => { if (byte == opened) { quote = Option::None; } }
+                Option::None => {
+                    if (byte == '#' as u8) { return written.byte_substring(0, at).trim(); }
+                    if (byte == '"' as u8 || byte == '\'' as u8) { quote = Option::Some(byte); }
+                }
+            }
         }
+        return written;
+    }
+
+    /// Whether anything is read from a section whose header is `[name]`, or
+    /// `[[name]]` where `repeated`.  `package` is for `cryo pkg`, which reads
+    /// it by itself.
+    private static has_section(name: Str, repeated: boolean) -> boolean {
+        return match (name) {
+            "lib" => { true }
+            "bin" => { repeated }
+            "project" | "compiler" | "low_level" | "experimental" | "link" | "dependencies" | "profile" | "test" | "package" => { !repeated }
+            _ => {
+                !repeated && (name.starts_with("link.") || name.starts_with("native.")
+                              || name.starts_with("profile.") || name.starts_with("vendor."))
+            }
+        };
     }
 
     /// The most a setting in megabytes says: a terabyte.
@@ -1793,15 +1866,7 @@ type struct ProjectConfig {
     static parse_dependency_value(raw_text: string, dep: mut Dependency*, reports: mut ConfigReports*) -> i64 {
         const value: Str = Str::new(raw_text).trim();
         if (!value.starts_with("\"")) { return ProjectConfig::parse_inline_table_into_dep(raw_text, dep, reports); }
-        // A comment may follow the closing quote, as it may a table's brace.
-        mut end: i64 = value.length();
-        match (value.byte_substring(1, value.length()).find("\"")) {
-            Option::Some(closing) => {
-                if (value.byte_substring(closing + 2, value.length()).trim().starts_with("#")) { end = closing + 2; }
-            }
-            Option::None => { }
-        }
-        const table: String = f"{{ version = {value.byte_substring(0, end)} }}";
+        const table: String = f"{{ version = {value} }}";
         return ProjectConfig::parse_inline_table_into_dep(table.into_raw(), dep, reports);
     }
 
