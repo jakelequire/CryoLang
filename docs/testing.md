@@ -1121,6 +1121,8 @@ can sit.
                  "related": [{"at": "src/b.cryo@marker", "message": "part of the text"}]}]},
     {"name": "...", "method": "references" | "documentHighlight",
      "at": "...", "declaration": true, "expect": ["src/b.cryo@marker", ...]},
+    {"name": "...", "method": "typeDefinition" | "implementation", "at": "...",
+     "expect": ["src/b.cryo@marker", ...]},
     {"name": "...", "method": "documentSymbol", "file": "src/b.cryo",
      "includes": ["Item", "Item/get"], "excludes": ["..."]},
     {"name": "...", "method": "workspaceSymbol", "query": "...",
@@ -1153,7 +1155,7 @@ can sit.
 
 - A diagnostic's `message` is optional; `"code": null` is one with no code,
   the server's own notice of a file not analysed.
-- A references, highlight or rename check compares the set of starts with the
+- A references, highlight, type definition, implementation or rename check compares the set of starts with the
   markers'; every rename edit must replace exactly `old`'s width with
   `new_name`, and a refusal passes only on an error reply holding `refused`.
   `also` names the places that get another text, a `module` line in lower case

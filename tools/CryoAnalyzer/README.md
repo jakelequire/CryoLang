@@ -24,8 +24,9 @@ extension warns when the two differ.
   away (the "Show full diagnostic" lens and quick fix).
 - **Hover** with types and documentation. On a type, `Shift+Alt+M` lists
   its method signatures too.
-- **Go to definition**, **find references**, **highlight** of a name's uses,
-  including into and inside the standard library.
+- **Go to definition**, **go to type definition**, **go to implementations**,
+  **find references**, **highlight** of a name's uses, including into and
+  inside the standard library.
 - **Rename** of locals, functions, types, fields, methods and modules. A
   trait's method is renamed in every implementation too, and a module's file
   and folder get the new name with it.

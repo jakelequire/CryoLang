@@ -1,0 +1,132 @@
+///! `textDocument/implementation`: what implements the target at the position.  Of a trait
+///! that is every block that implements it, and of a type every block for it; of a trait's
+///! method or constant, and of one that implements it, every one that implements it.  A
+///! function that no trait declares is its own.
+namespace lsp::handlers::implementations;
+
+import std::collections::str::{ Str };
+import std::encoding::value::{ Value };
+
+import compiler::analysis::{ Analysis, Target };
+import compiler::ast::{ DeclarationNode, ImplBlock, ProgramNode };
+import compiler::ast::node_locator::{ NodeLocator };
+import compiler::diag::{ SourceSpan };
+import compiler::names::{ DefId, DefKind, SymbolStr };
+import compiler::typeck::{ CompilationContext };
+
+import lsp::handlers::definition::{ Declared };
+import lsp::handlers::identity::{ Asked };
+import lsp::handlers::uses::{ Uses };
+import lsp::server::docs::{ Docs };
+import lsp::server::session::{ Projects };
+
+
+public function handle_implementation(docs: mut &Docs, projects: mut &Projects, params: &Value) -> Value {
+    const asked: Asked = Asked::from(docs, projects, params);
+    if (asked.ctx == null || asked.answer.target.is_nothing()) { return Value::Null; }
+    // Another program has the trait, and need not have the implementation asked about.
+    const target: Target = match (TraitMember::of(asked.ctx, &asked.answer.target)) {
+        Option::Some(member) => { member.in_trait(asked.ctx) }
+        Option::None         => { asked.answer.target }
+    };
+    mut found: [SourceSpan] = Implementations::of(asked.ctx, &target);
+    const declared: SourceSpan = Declared::span_of(asked.ctx, &target);
+    if (declared.has_location()) {
+        for (span in Uses::elsewhere(projects, asked.ctx, declared, Implementations::of).iter()) { found.push(span); }
+    }
+    return docs.locations(&found);
+}
+
+
+/// A method or a constant that the trait `declared_by` declares under `name`,
+/// with everything that implements it.
+type struct TraitMember {
+    declared_by: DefId;
+    name:        SymbolStr;
+
+    /// The trait's member that `target` is or implements, or nothing.
+    static of(ctx: CompilationContext*, target: &Target) -> Option<TraitMember> {
+        const member: DefId = target.def_id();
+        if (!member.is_valid() || ctx.defs.kind_of(member) != DefKind::Method) { return Option::None; }
+        const name: SymbolStr = ctx.defs.leaf_of(member).spelling();
+        const owner: DefId = ctx.defs.parent_of(member);
+        if (DeclarationNode::trait_of(ctx.declared.declaration_of(owner)) != null) {
+            return Option::Some(TraitMember { declared_by: owner, name: name });
+        }
+        const implemented: DefId = ctx.decl_index.entry_trait(ctx.decl_index.entry_of_def(member));
+        return if (implemented.is_valid()) { Option::Some(TraitMember { declared_by: implemented, name: name }) } else { Option::None };
+    }
+
+    /// Whether `target` is the trait's member or implements it.
+    includes(&this, ctx: CompilationContext*, target: &Target) -> boolean {
+        return match (TraitMember::of(ctx, target)) {
+            Option::Some(other) => { other.declared_by == this.declared_by && other.name == this.name }
+            Option::None        => { false }
+        };
+    }
+
+    /// The member where the trait declares it, or nothing.
+    in_trait(&this, ctx: CompilationContext*) -> Target {
+        for (one in this.definitions(ctx).iter()) { if (ctx.defs.parent_of(one) == this.declared_by) { return Target::Def(one); } }
+        return Target::Nothing;
+    }
+
+    /// The trait's member and everything that implements it.
+    definitions(&this, ctx: CompilationContext*) -> [DefId] {
+        mut found: [DefId] = [];
+        for (method in ctx.defs.of_kind(DefKind::Method).iter()) {
+            if (ctx.defs.leaf_of(method).spelling() == this.name && this.includes(ctx, &Target::Def(method))) { found.push(method); }
+        }
+        return found;
+    }
+}
+
+
+/// Finds what implements a target.
+type struct Implementations {
+    /// Where each implementation of `target` is written.
+    static of(ctx: mut CompilationContext*, target: &Target) -> [SourceSpan] {
+        match (TraitMember::of(ctx, target)) {
+            Option::Some(member) => { return Implementations::of_member(ctx, &member); }
+            Option::None         => { }
+        }
+        const named: DefId = target.def_id();
+        if (named.is_valid() && (ctx.defs.kind_of(named) == DefKind::Function || ctx.defs.kind_of(named) == DefKind::Method)) {
+            const own: SourceSpan = Declared::def_span(ctx, named);
+            return if (own.has_location()) { [own] } else { [] };
+        }
+        return Implementations::blocks_of(ctx, target);
+    }
+
+    /// Where the blocks for the type `target` are written, or for a trait, the ones that
+    /// implement it.  A block the compiler wrote is written nowhere.
+    static blocks_of(ctx: CompilationContext*, target: &Target) -> [SourceSpan] {
+        const analysis: Analysis = Analysis::of(ctx);
+        const trait_: DefId = if (DeclarationNode::trait_of(ctx.declared.declaration_of(target.def_id())) != null) { target.def_id() } else { DefId::invalid() };
+        mut spans: [SourceSpan] = [];
+        for (mut i: i64 = 0; i < ctx.module_graph.modules.length(); i++) {
+            const program: ProgramNode* = ctx.module_graph.get_module_ast(i as u32);
+            if (program == null) { continue; }
+            const file: string = ctx.module_graph.modules[i].file_path;
+            for (statement in program.statements.iter()) {
+                const written: DeclarationNode* = NodeLocator::unwrap_decl_stmt(statement).as_decl();
+                const block: ImplBlock* = DeclarationNode::impl_of(written);
+                if (block == null || written.generated || written.span.file == null || !written.span.file.eq(file)) { continue; }
+                const is_one: boolean = if (trait_.is_valid()) { analysis.implemented_trait(block) == trait_ } else { analysis.implementation_head(written).same(target) };
+                if (is_one) { spans.push(if (block.target_type_span.has_location()) { block.target_type_span } else { written.span }); }
+            }
+        }
+        return spans;
+    }
+
+    /// Where each implementation of the trait's `member` is written.
+    private static of_member(ctx: CompilationContext*, member: &TraitMember) -> [SourceSpan] {
+        mut spans: [SourceSpan] = [];
+        for (one in member.definitions(ctx).iter()) {
+            if (ctx.defs.parent_of(one) == member.declared_by) { continue; }
+            const span: SourceSpan = Declared::def_span(ctx, one);
+            if (span.has_location()) { spans.push(span); }
+        }
+        return spans;
+    }
+}

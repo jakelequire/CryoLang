@@ -1,0 +1,88 @@
+///! `textDocument/typeDefinition`: where the type of the value at the position is declared.
+///! Of a type that is made of others, `Option<Shape>`, that is each of them as the type is
+///! written, the outer one first; of a list `[Shape]` what it is a list of; of a function,
+///! those of what it returns.  A name that is a type leads to itself.
+namespace lsp::handlers::type_definition;
+
+import std::encoding::value::{ Value };
+
+import compiler::analysis::{ Analysis, Target };
+import compiler::ast::{ DeclarationNode };
+import compiler::diag::{ SourceSpan };
+import compiler::names::{ DefId, DefKind };
+import compiler::typeck::{ CompilationContext };
+import compiler::types::{ Type, TypeKind, TypeRef };
+
+import lsp::handlers::definition::{ Declared };
+import lsp::handlers::identity::{ Answer, Asked };
+import lsp::server::docs::{ Docs };
+import lsp::server::session::{ Projects };
+
+
+public function handle_type_definition(docs: mut &Docs, projects: mut &Projects, params: &Value) -> Value {
+    const asked: Asked = Asked::from(docs, projects, params);
+    if (asked.ctx == null || asked.answer.target.is_nothing()) { return Value::Null; }
+    mut types: DeclaredTypes = DeclaredTypes { ctx: asked.ctx, spans: [] };
+    types.of(&asked.answer);
+    return docs.locations(&types.spans);
+}
+
+
+/// Where the types that a type is made of are declared, each once.
+type struct DeclaredTypes {
+    ctx:   CompilationContext*;
+    spans: [SourceSpan];
+
+    /// Add those of what `answer` names.
+    of(mut &this, answer: &Answer) -> void {
+        if (answer.ty.is_valid()) { this.add(answer.ty); return; }
+        const analysis: Analysis = Analysis::of(this.ctx);
+        match (&answer.target) {
+            Target::Local(symbol)          => { this.add(Declared::binding_type(this.ctx, symbol)); }
+            Target::Field(owner, position) => { this.add(analysis.field_type(owner, position)); }
+            Target::Variant(owner, _)      => { this.add_declared(Declared::def_span(this.ctx, owner)); }
+            Target::TypeParam(_)           => { this.add_declared(Declared::span_of(this.ctx, &answer.target)); }
+            Target::Def(named)             => {
+                const declaration: DeclarationNode* = this.ctx.declared.declaration_of(named);
+                match (this.ctx.defs.kind_of(named)) {
+                    DefKind::Type                       => { this.add_declared(Declared::def_span(this.ctx, named)); }
+                    DefKind::Function | DefKind::Method => { this.add(analysis.return_type(declaration)); }
+                    DefKind::Value                      => { this.add(analysis.declared_type(declaration)); }
+                    _                                   => { }
+                }
+            }
+            _ => { }
+        }
+    }
+
+    /// Add what `ty` is declared as, then what it is made of.
+    private add(mut &this, ty: TypeRef) -> void {
+        const made: Type* = this.ctx.type_arena.lookup(ty);
+        if (made == null) { return; }
+        const element: TypeRef = this.ctx.type_arena.default_array_element(ty);
+        if (element.is_valid()) { this.add(element); return; }
+        match (made.kind) {
+            TypeKind::GenericParam => {
+                this.add_declared(this.ctx.resolver.get_symbol(made.as_generic_param().param_sym).declaring_span);
+                return;
+            }
+            TypeKind::Function     => { this.add(made.as_function().return_type); return; }
+            TypeKind::Object | TypeKind::VirtualValue => { this.add_declared(Declared::def_span(this.ctx, made.as_object().trait_def)); }
+            _                      => {
+                const named: DefId = this.ctx.decl_index.def_of(ty, this.ctx.type_arena);
+                if (named.is_valid()) { this.add_declared(Declared::def_span(this.ctx, named)); }
+            }
+        }
+        const template: TypeRef = this.ctx.type_arena.inst_generic_base(ty);
+        const count: i64 = if (template.is_valid()) { this.ctx.type_resolver.arguments_shown(ty, template) } else { this.ctx.type_arena.part_count(ty) };
+        for (mut i: i64 = 0; i < count; i++) { this.add(this.ctx.type_arena.part_at(ty, i)); }
+    }
+
+    private add_declared(mut &this, span: SourceSpan) -> void {
+        if (!span.has_location()) { return; }
+        for (known in this.spans.iterate_references()) {
+            if (known.start_line == span.start_line && known.start_col == span.start_col && known.file.eq(span.file)) { return; }
+        }
+        this.spans.push(span);
+    }
+}
