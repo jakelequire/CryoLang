@@ -27,9 +27,10 @@ extension warns when the two differ.
 - **Go to definition**, **go to type definition**, **go to implementations**,
   **find references**, **highlight** of a name's uses, including into and
   inside the standard library.
-- **Rename** of locals, functions, types, fields, methods and modules. A
-  trait's method is renamed in every implementation too, and a module's file
-  and folder get the new name with it.
+- **Rename** of locals, functions, types, fields, methods and modules, in
+  every program of the project, its tests too. A trait's method is renamed in
+  every implementation, and a module's file and folder get the new name with
+  it. Files that have the name and could not be read are listed in a warning.
 - **Completion** of names, import paths and the members of any value, typed a
   moment ago or not, and **signature help**.
 - **Inlay hints** for inferred types, **semantic highlighting**, and

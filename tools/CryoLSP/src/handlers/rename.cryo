@@ -5,8 +5,13 @@
 ///! outside the project (the standard library, a dependency, a vendored
 ///! module), a primitive, `this`, a name that is not a plain
 ///! identifier or is a keyword, a file the analysis read before its unsaved
-///! edits, a name that a file of another analysed project uses, and a new name
-///! the compiler's lookups already answer in a scope the rename reaches.
+///! edits, a name that another project uses, and a new name the compiler's
+///! lookups already answer in a scope the rename reaches.
+///!
+///! A project can have several programs, such as its tests: what each one that is
+///! analysed writes of the name is renamed with it, and each can refuse it
+///! (`Renaming::other_programs`).  Those that no document is open of are analysed for the
+///! rename where a file of theirs holds the name; what stays unread is told of with it.
 ///!
 ///! A trait's method has one name wherever it is written, so it is renamed in
 ///! the trait, in every implementation and at every call together, from
@@ -94,16 +99,28 @@ type struct Renaming {
     /// Why the rename is refused; empty when it is not.
     refusal: String;
     sources: [Source];
+    /// The same rename in each other program of the project that has files with the name
+    /// which this one does not have.
+    others:  [Renaming];
+    /// Each file of the project that holds the name as a word and that no analysis has, so
+    /// that what it means by it is not known.
+    unread:  [String];
+
+    /// The rename of `target`, whose name is written at `at`, before its sites are found.
+    private static of(ctx: mut CompilationContext*, target: Target, at: SourceSpan) -> Renaming {
+        return Renaming {
+            ctx: ctx, target: target, member: Option::None, module: Option::None, old: String::new(),
+            at: at, sites: [], declared: [], home: -1, refusal: String::new(), sources: [], others: [], unread: [],
+        };
+    }
 
     /// The rename at the request's position, refused or not, before any new
-    /// name is known.
+    /// name is known.  For one that `is_final`, the programs of the project that no
+    /// document is open of are analysed.
     static prepare(docs: mut &docs::Docs, projects: mut &session::Projects,
-                          params: &value::Value) -> Renaming {
+                          params: &value::Value, is_final: boolean) -> Renaming {
         const asked: Asked = Asked::from(docs, projects, params);
-        mut r: Renaming = Renaming {
-            ctx: asked.ctx, target: asked.answer.target, member: Option::None, module: Option::None, old: String::new(),
-            at: asked.answer.span, sites: [], declared: [], home: -1, refusal: String::new(), sources: [],
-        };
+        mut r: Renaming = Renaming::of(asked.ctx, asked.answer.target, asked.answer.span);
         if (asked.ctx == null) {
             r.refusal = String::from_string("this file has no analysis yet");
         } else if (r.names_module(docs, projects, &asked)) {
@@ -114,12 +131,33 @@ type struct Renaming {
         } else {
             r.refusal = String::from_string(r.kind_refusal());
             if (!r.refused()) { r.collect(docs); }
-            if (!r.refused()) { r.look_elsewhere(projects); }
+            if (!r.refused() && is_final && r.is_seen_elsewhere()) {
+                r.unread = projects.read_programs_with(docs, projects.folder_of(str::Str::new(r.declared[0].file)).as_str(), r.old.as_str());
+                projects.publish(r.ctx);
+            }
+            if (!r.refused()) { r.other_programs(docs, projects); }
         }
         return r;
     }
 
     refused(&this) -> boolean { return this.refusal.length() > 0; }
+
+    /// Whether another file can name the target.
+    private is_seen_elsewhere(&this) -> boolean {
+        return match (&this.target) {
+            Target::Local(_) | Target::TypeParam(_) => { false }
+            _                                       => { true }
+        };
+    }
+
+    /// What to say of the files that hold the name and were not read, or nothing.
+    warning(&this) -> Option<String> {
+        if (this.unread.is_empty()) { return Option::None; }
+        const more: String = if (this.unread.length() > 3) { f" and {this.unread.length() - 3} more" } else { String::new() };
+        mut listed: String = String::new();
+        for (file in this.unread.iterate_references().take(3)) { listed.append(f"{if (listed.is_empty()) { "" } else { ", " }}{file.as_str()}".as_str()); }
+        return Option::Some(f"`{this.old.as_str()}` is also written in {listed.as_str()}{more.as_str()}, which this rename did not read. Check whether it means the same there.");
+    }
 
     /// Why the kind of target cannot be renamed at all, or "".
     kind_refusal(&this) -> string {
@@ -263,14 +301,52 @@ type struct Renaming {
         }
     }
 
-    /// Refuse a name that a file of another project uses: the rename would leave it there.
-    private look_elsewhere(mut &this, projects: mut &session::Projects) -> void {
+    /// Find the same rename in the other programs that use the name, or refuse it where one
+    /// is of another project: that is not this one's to change.
+    private other_programs(mut &this, docs: &docs::Docs, projects: mut &session::Projects) -> void {
+        const folder: String = projects.folder_of(str::Str::new(this.declared[0].file));
         for (declared in this.declared.iter()) {
-            const others: [SourceSpan] = Uses::elsewhere(projects, this.ctx, declared, Uses::read_of);
-            if (others.is_empty()) { continue; }
-            this.refusal = f"`{this.old.as_str()}` is also used at {others[0].file}:{others[0].start_line}, in another program than this one, and a rename reaches one program";
-            return;
+            mut found: [Renaming] = [];
+            const kept: mut &[Renaming] = &found;
+            const unseen: [SourceSpan] = Uses::elsewhere(projects, this.ctx, declared, (ctx: mut CompilationContext*, target: &Target) -> [SourceSpan] {
+                mut other: Renaming = Renaming::of(ctx, *target, declared);
+                other.collect(docs);
+                // Of one that is refused, what it has not found is asked too.
+                const spans: [SourceSpan] = if (other.refused()) { Uses::read_of(ctx, target) } else { other.spans() };
+                kept.push(other);
+                return spans;
+            });
+            if (unseen.is_empty()) { continue; }
+            for (span in unseen.iter()) {
+                if (projects.folder_of(str::Str::new(span.file)) != folder) {
+                    this.refusal = f"`{this.old.as_str()}` is also used at {span.file}:{span.start_line}, in another project";
+                    return;
+                }
+            }
+            while (!found.is_empty()) {
+                const other: Renaming = found.pop().unwrap();
+                if (other.refused()) { this.refusal = other.refusal.clone(); return; }
+                this.others.push(other);
+            }
+            // The others have every definition that is renamed with the first one they have.
+            if (this.member.is_none()) { return; }
         }
+    }
+
+    private spans(&this) -> [SourceSpan] {
+        mut spans: [SourceSpan] = [];
+        for (site in this.sites.iter()) { spans.push(site.span); }
+        return spans;
+    }
+
+    /// Every place to write the new name in, those in the other programs too.
+    private places(&this) -> [Site] {
+        mut places: [Site] = [];
+        for (site in this.sites.iter()) { places.push(site); }
+        for (other in this.others.iterate_references()) {
+            for (site in other.sites.iter()) { if (!Renaming::is_among(&places, site.span)) { places.push(site); } }
+        }
+        return places;
     }
 
     /// Whether the text of the use `at` of `all`, those of a module, names
@@ -285,9 +361,11 @@ type struct Renaming {
         return false;
     }
 
-    has_site(&this, s: SourceSpan) -> boolean {
-        for (mut i: i64 = 0; i < this.sites.length(); i++) {
-            const t: SourceSpan = this.sites[i].span;
+    has_site(&this, s: SourceSpan) -> boolean { return Renaming::is_among(&this.sites, s); }
+
+    private static is_among(sites: &[Site], s: SourceSpan) -> boolean {
+        for (mut i: i64 = 0; i < sites.length(); i++) {
+            const t: SourceSpan = sites[i].span;
             if (t.start_line == s.start_line && t.start_col == s.start_col && t.file.eq(s.file)) {
                 return true;
             }
@@ -352,7 +430,7 @@ type struct Renaming {
     /// Refuse `new_name` when it is no identifier, is a keyword, or the
     /// compiler already answers it where the rename reaches; or when a file
     /// to rewrite has changed since the analysis read it.
-    check(mut &this, docs: &docs::Docs, new_name: str::Str, moves_files: boolean) -> void {
+    check(mut &this, docs: &docs::Docs, projects: &session::Projects, new_name: str::Str, moves_files: boolean) -> void {
         if (!Renaming::is_identifier(new_name)) {
             this.refusal = f"`{new_name}` is not an identifier";
             return;
@@ -362,11 +440,11 @@ type struct Renaming {
             this.refusal = f"`{new_name}` is a keyword";
             return;
         }
-        for (mut i: i64 = 0; i < this.sites.length(); i++) {
-            match (docs.by_path(str::Str::from(this.sites[i].span.file))) {
+        for (place in this.places().iter()) {
+            match (docs.by_path(str::Str::from(place.span.file))) {
                 Option::Some(doc) => {
                     if (doc.has_snap && doc.text.as_str() != doc.snap_text.as_str()) {
-                        this.refusal = f"{this.sites[i].span.file} has changed since it was analysed; save it before renaming";
+                        this.refusal = f"{place.span.file} has changed since it was analysed; save it before renaming";
                         return;
                     }
                 }
@@ -381,8 +459,13 @@ type struct Renaming {
             }
             Option::None         => { }
         }
-        const name: SymbolStr = this.ctx.intern_table.intern(raw);
-        const clash: SourceSpan = this.collision(name);
+        mut clash: SourceSpan = this.collision(this.ctx.intern_table.intern(raw));
+        for (other in this.others.iterate_references()) {
+            if (clash.has_location()) { break; }
+            projects.publish(other.ctx);
+            clash = other.collision(other.ctx.intern_table.intern(raw));
+        }
+        projects.publish(this.ctx);
         if (clash.start_line != 0) {
             this.refusal = f"`{new_name}` already names something where `{this.old.as_str()}` is used ({clash.file}:{clash.start_line})";
         }
@@ -519,16 +602,17 @@ type struct Renaming {
         // The same in the order they are carried out, which files that move need.
         mut ordered: Array<value::Value> = Array::<value::Value>::new();
         mut done: [i64] = [];
-        for (mut i: i64 = 0; i < this.sites.length(); i++) {
+        const places: [Site] = this.places();
+        for (mut i: i64 = 0; i < places.length(); i++) {
             if (Renaming::listed(&done, i)) { continue; }
-            const file: string = this.sites[i].span.file;
+            const file: string = places[i].span.file;
             mut edits: Array<value::Value> = Array::<value::Value>::new();
-            for (mut j: i64 = i; j < this.sites.length(); j++) {
-                if (!this.sites[j].span.file.eq(file)) { continue; }
+            for (mut j: i64 = i; j < places.length(); j++) {
+                if (!places[j].span.file.eq(file)) { continue; }
                 done.push(j);
                 mut e: value::Object = value::Object::new();
-                e.put("range", docs.range_of_span(this.sites[j].span).to_json());
-                e.put("newText", value::Value::String(this.sites[j].spelling.spell(new_name)));
+                e.put("range", docs.range_of_span(places[j].span).to_json());
+                e.put("newText", value::Value::String(places[j].spelling.spell(new_name)));
                 edits.push(value::Value::Object(e));
             }
             const uri: String = conv::UriPath::uri_string_from_fs_path(file);

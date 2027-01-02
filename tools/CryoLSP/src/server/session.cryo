@@ -59,6 +59,8 @@ import std::encoding::value;
 import std::io::stdio;
 
 import std::alloc::arena;
+import std::fs::directory::{ Directory, DirectoryEntries };
+import std::fs::file::{ File };
 import std::fs::path;
 import std::time::clock::{ Instant };
 
@@ -72,6 +74,7 @@ import compiler::project::{ ProjectConfig };
 import compiler::diag::diagnostic;
 import compiler::diag::{ Severity };
 import compiler::hir::{ HirOwner };
+import compiler::lex::{ Lexer };
 import compiler::driver::{ FileProgram, HostProgram };
 import compiler::driver::instance;
 import compiler::ast::node_arena;
@@ -794,21 +797,12 @@ type struct Projects {
     place_documents(mut &this, docs: mut &docs::Docs) -> void {
         if (!this.place_owed) { return; }
         this.place_owed = false;
-        // What the compiler is given of the buffers ends each text with a NUL.
-        mut texts: Array<String> = Array::<String>::new();
-        mut overlays: [SourceOverride] = [];
+        const buffers: OpenBuffers = OpenBuffers::of(docs);
         mut unplaced: Array<String> = Array::<String>::new();
-        for (document in docs.by_uri.value_references()) {
-            const path: String = PathFinder::build_cstring_buffer(document.path.as_str());
-            const text: String = PathFinder::build_cstring_buffer(document.text.as_str());
-            overlays.push(SourceOverride { path: path.as_pointer() as string, content: text.as_pointer() as string });
-            texts.push(path);
-            texts.push(text);
-            if (document.is_unplaced) { unplaced.push(document.uri.clone()); }
-        }
+        for (document in docs.by_uri.value_references()) { if (document.is_unplaced) { unplaced.push(document.uri.clone()); } }
         for (uri in unplaced.iterate_references()) {
             match (docs.get_mutable(uri.as_str())) {
-                Option::Some(document) => { this.place(document, &overlays); }
+                Option::Some(document) => { this.place(document, &buffers.overlays); }
                 Option::None           => { }
             }
         }
@@ -838,14 +832,7 @@ type struct Projects {
                     document.is_untold = true;
                     document.answered_by = String::new();
                 }
-                FileProgram::Itself(_) => {
-                    document.answered_by = String::from_str(path);
-                    this.make("", path, program.clone());
-                }
-                _ => {
-                    document.answered_by = f"{config}#{program.label()}";
-                    this.make(config.as_str(), document.answered_by.as_str(), program.clone());
-                }
+                _ => { document.answered_by = this.make(&config, path, &program); }
             }
         }
         if (document.answered_by == before) { return; }
@@ -861,13 +848,57 @@ type struct Projects {
         else { p.republish(); }
     }
 
-    /// Make the project of `key` unless there is one.
-    private make(mut &this, config: str::Str, key: str::Str, program: FileProgram) -> void {
-        const named: String = String::from_str(key);
-        if (this.by_key.contains_key(&named)) { return; }
-        const layout: ProjectConfig = if (config.is_empty()) { ProjectConfig::default() } else { this.layout_of(config) };
-        const made: Project = Project::new(key, config, program, layout);
-        this.by_key.insert(named, made);
+    /// The key of the project that is `program`, one of those that the cryoconfig `config`
+    /// builds and the one that has the file `path`; the project is made unless there is one.
+    private make(mut &this, config: &String, path: str::Str, program: &FileProgram) -> String {
+        // A file that is a program itself is of no cryoconfig.
+        const (of, key): (str::Str, String) = match (program) {
+            FileProgram::Itself(_) => { (str::Str::new(""), String::from_str(path)) }
+            _                      => { (config.as_str(), f"{*config}#{program.label()}") }
+        };
+        if (this.by_key.contains_key(&key)) { return key; }
+        const layout: ProjectConfig = if (of.is_empty()) { ProjectConfig::default() } else { this.layout_of(of) };
+        this.by_key.insert(key.clone(), Project::new(key.as_str(), of, program.clone(), layout));
+        return key;
+    }
+
+    /// How long `read_programs_with` starts programs for, in milliseconds.
+    private const PROGRAMS_READ_MILLISECONDS: u64 = 4000;
+
+    /// Analyse the programs of the project at `folder` that have a file with the word `name`
+    /// in it which no analysis has: a program that no document is open of is analysed for
+    /// none else.  They are released at the next flush.  Gives the files that stay unread:
+    /// those of no program of this system, and of the programs there was no time for.
+    read_programs_with(mut &this, docs: mut &docs::Docs, folder: str::Str, name: str::Str) -> [String] {
+        mut unread: [String] = [];
+        const config: String = PathFinder::discover_project_cryoconfig(f"{folder}/cryoconfig".as_str());
+        if (folder.is_empty() || config.is_empty()) { return unread; }
+        const buffers: OpenBuffers = OpenBuffers::of(docs);
+        const started: Instant = Instant::now();
+        for (file in PathFinder::sources_below(folder).iterate_references()) {
+            const path: str::Str = file.as_str();
+            if (!this.others_with(null, path).is_empty()) { continue; }
+            const text: String = match (docs.by_path(path)) {
+                Option::Some(document) => { document.text.clone() }
+                Option::None           => { File::read_text(path::Path::from(path)).unwrap_or(String::new()) }
+            };
+            if (!PathFinder::has_word(text.as_str(), name)) { continue; }
+            if (!this.analysing && started.elapsed().as_milliseconds() < Projects::PROGRAMS_READ_MILLISECONDS) {
+                const program: FileProgram = this.program_of(&config, path, &buffers.overlays);
+                match (&program) {
+                    FileProgram::LeftOut(_) => { }
+                    _ => {
+                        const key: String = this.make(&config, path, &program);
+                        const made: mut Project* = this.with_key(&key);
+                        if (!made.analysed) { Projects::owe(made, path); }
+                        this.release_owed = true;
+                        this.refresh(made, docs);
+                    }
+                }
+            }
+            if (this.others_with(null, path).is_empty()) { unread.push(file.clone()); }
+        }
+        return unread;
     }
 
     /// Which program of the cryoconfig `config` has the file `path`, with `overlays` in
@@ -1293,7 +1324,64 @@ implement trait Drop for Projects {
 // PathFinder - project discovery + path utilities for the LSP.
 // Static methods: they walk the filesystem from a path, holding no state.
 
+/// The text of every open document, as the compiler takes it in place of its file.
+type struct OpenBuffers {
+    /// What `overlays` points into: each path and each text, ended with a NUL.
+    texts:    Array<String>;
+    overlays: [SourceOverride];
+
+    static of(docs: &docs::Docs) -> OpenBuffers {
+        mut made: OpenBuffers = OpenBuffers { texts: Array::<String>::new(), overlays: [] };
+        for (document in docs.by_uri.value_references()) {
+            const path: String = PathFinder::build_cstring_buffer(document.path.as_str());
+            const text: String = PathFinder::build_cstring_buffer(document.text.as_str());
+            made.overlays.push(SourceOverride { path: path.as_pointer() as string, content: text.as_pointer() as string });
+            made.texts.push(path);
+            made.texts.push(text);
+        }
+        return made;
+    }
+}
+
+
 type struct PathFinder {
+
+/// The source files below `folder`, in the order of their paths, but for those of
+/// another project and those that a build wrote.
+static sources_below(folder: str::Str) -> [String] {
+    mut found: [String] = [];
+    if (!folder.is_empty()) { PathFinder::add_sources(path::Path::from(folder), &found); }
+    found.sort();
+    return found;
+}
+
+private static add_sources(folder: path::Path, found: mut &[String]) -> void {
+    const entries: DirectoryEntries = match (Directory::entries(folder)) {
+        Result::Ok(entries) => { entries }
+        Result::Err(_)      => { return; }
+    };
+    for (entry in entries) {
+        const path: path::Path = entry.path();
+        if (entry.is_directory()) {
+            const is_apart: boolean = entry.name().starts_with(".") || entry.name() == "build" || path.join("cryoconfig").as_path().is_file();
+            if (!is_apart) { PathFinder::add_sources(path, found); }
+        } else if (entry.name().ends_with(".cryo")) { found.push(String::from_str(path.as_str())); }
+    }
+}
+
+/// Whether `text` has `word` with no letter of a name on either side.
+static has_word(text: str::Str, word: str::Str) -> boolean {
+    const is_of_name = (at: i64) -> boolean { return Lexer::is_identifier_continue(text.byte_at(at).unwrap_or(32) as char); };
+    mut from: i64 = 0;
+    loop {
+        const at: i64 = match (text.byte_substring(from, text.length()).find(word)) {
+            Option::Some(found) => { from + found }
+            Option::None        => { return false; }
+        };
+        if ((at == 0 || !is_of_name(at - 1)) && !is_of_name(at + word.length())) { return true; }
+        from = at + 1;
+    }
+}
 
 /// Walk parents of `fs_path` looking for a directory that contains
 /// `stdlib/lib.cryo`; return that `stdlib` directory's absolute
