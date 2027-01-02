@@ -425,9 +425,10 @@ Tests and gates
                          built with the compiler under test into build-logs/,
                          after its own self-test).
   make doc-coverage-update Rewrite docs/doc-coverage.txt to the current set.
-  make doc-snippets-check  Every Cryo block of README.md, docs/cryo.md and
-                         docs/testing.md builds, and runs or is refused as
-                         its text says (`cryogate doc-snippets`).
+  make doc-snippets-check  Every Cryo block of README.md, docs/cryo.md,
+                         docs/own-system.md and docs/testing.md builds, and
+                         runs or is refused as its text says
+                         (`cryogate doc-snippets`).
 
 Pins and release
   make pin               Refresh the pins and their sidecars: bin/cryo and

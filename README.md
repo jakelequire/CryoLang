@@ -39,8 +39,9 @@ a reference to it is read, and use a raw pointer outside `unsafe`.
 [Section 15.5 of the reference](./docs/cryo.md#155-memory-safety) lists exactly
 what is checked and what is left to the author.
 
-The language reference is [`docs/cryo.md`](./docs/cryo.md). This README holds the
-install and build instructions.
+The language reference is [`docs/cryo.md`](./docs/cryo.md), and
+[Bring Up Your Own System](./docs/own-system.md) is a guide to an operating system
+written in Cryo. This README holds the install and build instructions.
 
 ---
 
@@ -368,7 +369,8 @@ CryoLang/
 |   +-- CryoGate/         the repository's test and release gates
 |   +-- CryoSmith/        a generator of random valid programs, and an interpreter
 |   +-- CryoDocCoverage/  the standard library's documentation check
-+-- docs/           the language reference, grammar, testing guide and stdlib index
++-- docs/           the language reference, grammar, guides to testing and to a system of
+|                   your own, and the stdlib index
 +-- examples/       nineteen example projects
 +-- tests/          unit, compile-fail and project tests
 +-- scripts/        release and toolchain scripts (scripts/README.md)

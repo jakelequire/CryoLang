@@ -10352,7 +10352,7 @@ stdlib_root   = ""                  # project-pinned stdlib root (see section 23
 
 An executable starts at the `main` its `entry_point` file declares (`function main() -> i32`, or [`async`](#188-async-function-main)). A build that links one from an entry file declaring no `main` is refused (`E0366`). A library has no entry point, a build writing a single object (`-o x.o`) or stopping at its objects (`cryo build --no-link`) links nothing, so whoever links them names the entry, and `cryo test` supplies its own `main`. A build whose linker or archiver fails is refused with `E0706`, naming the command it ran and the file of objects it gave it, with the tool's own output as a note: a symbol declared in an `extern` block and defined in nothing the build links is reported there, by the linker. `llvm-config` answering no link flags for a static build is `E0706` too. A build that finds no C driver, or no archiver, is refused with `E0705`, and one whose LLD or musl is missing with [`E0707`](#233-link). A file the build writes and cannot (a response file, IR text, the library manifest, a copy of the executable) is refused with `E0802`, naming the path.
 
-`target_triple` (e.g. `"x86_64-pc-windows-gnu"`) cross-compiles: it is threaded into LLVM and selects the target ABI and toolchain. For `x86_64-pc-windows-gnu` the build drives a full mingw-w64 link to a `.exe`: from a Linux host with `clang-20 --target=x86_64-w64-mingw32` over the mingw-w64 sysroot, and the environment variable `CRYO_CC` names another driver.  The driver is found by searching `PATH`, not by starting it; what it answers about its toolchain (whether it unwinds through libgcc, and whether the linker it runs by itself is GNU ld) is kept in the stdlib's `.bin/<triple>/toolchain/` and asked again only for a driver that resolves to another program, or to the same program with another size or modification time.  On Linux, `aarch64-unknown-linux-gnu` is linked with `aarch64-linux-gnu-gcc`, and `aarch64-pc-windows-gnu` is linked with `aarch64-w64-mingw32-clang` on Linux and on Windows ([section 23.9](#239-target-files)). For `x86_64-unknown-linux-musl` and for `arm64-apple-macosx` Cryo links alone, on Linux and on Windows ([section 23.9](#239-target-files)). For other triples without a known toolchain (windows-msvc, ...) the host link step is skipped and the object files are left for a manual link. Code is made for x86-64 and ARM64: a triple for another architecture (riscv64, ...) is refused with `E0647`, which gives LLVM's reason, and so is an object file LLVM cannot write. The standard library beyond `std::core` is for Linux and Windows, on x86-64 and ARM64. A program for no system at all, a UEFI program and every other choice about the code and the link is said in a target file ([section 23.9](#239-target-files)). The CLI `--target=TARGET` overrides it.
+`target_triple` (e.g. `"x86_64-pc-windows-gnu"`) cross-compiles: it is threaded into LLVM and selects the target ABI and toolchain. For `x86_64-pc-windows-gnu` the build drives a full mingw-w64 link to a `.exe`: from a Linux host with `clang-20 --target=x86_64-w64-mingw32` over the mingw-w64 sysroot, and the environment variable `CRYO_CC` names another driver.  The driver is found by searching `PATH`, not by starting it; what it answers about its toolchain (whether it unwinds through libgcc, and whether the linker it runs by itself is GNU ld) is kept in the stdlib's `.bin/<triple>/toolchain/` and asked again only for a driver that resolves to another program, or to the same program with another size or modification time.  On Linux, `aarch64-unknown-linux-gnu` is linked with `aarch64-linux-gnu-gcc`, and `aarch64-pc-windows-gnu` is linked with `aarch64-w64-mingw32-clang` on Linux and on Windows ([section 23.9](#239-target-files)). For `x86_64-unknown-linux-musl` and for `arm64-apple-macosx` Cryo links alone, on Linux and on Windows ([section 23.9](#239-target-files)). For other triples without a known toolchain (windows-msvc, ...) the host link step is skipped and the object files are left for a manual link. Code is made for x86-64 and ARM64: a triple for another architecture (riscv64, ...) is refused with `E0647`, which gives LLVM's reason, and so is an object file LLVM cannot write. The standard library beyond `std::core` is for Linux and Windows on x86-64 and ARM64, for macOS on ARM64, and for a system of your own as far as it has the parts. A program for no system at all, a UEFI program and every other choice about the code and the link is said in a target file ([section 23.9](#239-target-files)). The CLI `--target=TARGET` overrides it.
 
 With no `target_triple` and no `--target`, a build targets the host. On Windows the host's ABI follows the C driver the link will run: `x86_64-pc-windows-gnu` when `CRYO_CC` names a gcc (the program it starts, without its directory and `.exe`, is `gcc` or ends in `-gcc`), whether or not that gcc is on `PATH`; otherwise `x86_64-pc-windows-gnu` when `x86_64-w64-mingw32-gcc` is on `PATH`; otherwise `x86_64-pc-windows-msvc` when `lld-link` or `link` is on `PATH`, whose objects are left for a manual link; otherwise `x86_64-pc-windows-gnu`. `cryo version --triple` prints the answer.
 
@@ -10882,18 +10882,37 @@ The registry reads the cryoconfig as TOML, so a library's has every text value i
 
 `target_triple` and `--target=` take the name of a target or the path of a target file, which ends in `.target`. `cryo target list` prints Cryo's own targets and how far each is supported:
 
-| Target                     | Support | What it is                                                                       |
-| -------------------------- | ------- | -------------------------------------------------------------------------------- |
-| `x86_64-pc-windows-gnu`    | tested  | Windows                                                                          |
-| `x86_64-unknown-linux-gnu` | tested  | Linux                                                                            |
-| `x86_64-unknown-linux-musl` | tested | Linux, with the C library in the program                                         |
-| `aarch64-unknown-linux-gnu` | builds | Linux on ARM64                                                                   |
-| `aarch64-pc-windows-gnu`   | builds  | Windows on ARM64                                                                 |
-| `arm64-apple-macosx`       | builds  | macOS on ARM64                                                                   |
-| `x86_64-unknown-none-elf`  | builds  | no system at all: a kernel, or anything else that runs first on the machine      |
-| `aarch64-unknown-none-elf` | builds  | the same on ARM64                                                                |
+| Target                      | Support | What it is                                                                  |
+| --------------------------- | ------- | --------------------------------------------------------------------------- |
+| `x86_64-pc-windows-gnu`     | tested  | Windows                                                                     |
+| `x86_64-unknown-linux-gnu`  | tested  | Linux                                                                       |
+| `x86_64-unknown-linux-musl` | tested  | Linux, with the C library in the program                                    |
+| `aarch64-unknown-linux-gnu` | builds  | Linux on ARM64                                                              |
+| `aarch64-pc-windows-gnu`    | builds  | Windows on ARM64                                                            |
+| `arm64-apple-macosx`        | builds  | macOS on ARM64                                                              |
+| `x86_64-unknown-none-elf`   | builds  | no system at all: a kernel, or anything else that runs first on the machine |
+| `aarch64-unknown-none-elf`  | builds  | the same on ARM64                                                           |
 
-*Tested* means that programs built for the target are run at each check of Cryo itself; *builds* means that they are built there.
+There are two levels of support:
+
+- **Tested**: programs built for the target are run at each check of Cryo itself. A change that breaks one is not made.
+- **Builds**: programs are built for the target at each check, and not run. A change that stops them from building is not made. One that makes them do something else can go unnoticed for a while: the tests are run on such machines by hand, now and then, and not for every change.
+
+The level says how often a target is checked, and not how much of Cryo is there:
+
+| Target                      | Standard library | Linked by                                  | Linked on      | Cryo itself runs there |
+| --------------------------- | ---------------- | ------------------------------------------ | -------------- | ---------------------- |
+| `x86_64-pc-windows-gnu`     | all of it        | a C compiler for mingw-w64                 | Windows, Linux | yes                    |
+| `x86_64-unknown-linux-gnu`  | all of it        | `cc`                                       | Linux          | yes                    |
+| `x86_64-unknown-linux-musl` | all of it        | Cryo alone                                 | Windows, Linux | as on any Linux        |
+| `aarch64-unknown-linux-gnu` | all of it        | `cc`, or `aarch64-linux-gnu-gcc` on x86-64 | Linux          | yes                    |
+| `aarch64-pc-windows-gnu`    | all of it        | `aarch64-w64-mingw32-clang`                | Windows, Linux | not yet                |
+| `arm64-apple-macosx`        | all of it        | Cryo alone                                 | Windows, Linux | not yet                |
+| `x86_64-unknown-none-elf`   | `std::core`      | Cryo alone, as a target file says          | Windows, Linux | no                     |
+| `aarch64-unknown-none-elf`  | `std::core`      | Cryo alone, as a target file says          | Windows, Linux | no                     |
+| a system of your own        | the parts it has | Cryo alone                                 | Windows, Linux | no                     |
+
+Where a target is not linked, a build for it stops at its object files. A target made by a target file is checked as little or as much as you check it. What is special to each target follows below.
 
 A target file makes another target of one of these. It is written as a cryoconfig is, and says only what it changes:
 
@@ -11010,7 +11029,7 @@ No gate of a system holds (`![config(linux)]`, `![config(windows)]`, `![config(u
 
 **The link.** With a `[link]` section the linker that comes with Cryo links the program alone: no C compiler is started, and no start file and no C library comes into it. `[link]` of the cryoconfig still names libraries of the project's own. Such a program starts where its target says, so it needs no `main`. On a target that has a system, the project sets `no_runtime = true`, without which it is refused. Without a `[link]` section a program for no system stops at its object files.
 
-**A system of your own.** A target file can name a system that Cryo does not know, an operating system you write for one, and say where the code is that makes the standard library work there. Programs for it then have `println`, `File`, `HashMap`, threads and the rest, as far as the system has what they need.
+**A system of your own.** A target file can name a system that Cryo does not know, an operating system you write for one, and say where the code is that makes the standard library work there. Programs for it then have `println`, `File`, `HashMap`, threads and the rest, as far as the system has what they need. [Bring Up Your Own System](own-system.md) is a guide to it: it starts with an empty machine, writes a small kernel and ends with programs that use the standard library there.
 
 ```ini
 # floe.target
