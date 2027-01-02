@@ -1,16 +1,182 @@
 ///! `PlatformProgramFile` of macOS. A linker leaves the debug information in the
-///! object files there and has none of it in the program, so there is nothing to
-///! read: a report gives the address of each call.
+///! object files there, so Cryo has the linker put those that hold some into the
+///! program as they are, one after another (`link/carried_objects.cryo` in the
+///! compiler). An object says where its code is only within itself: the function an
+///! address is in is found by its name, which the program and the object both have.
+///!
+///! All of it is part of the program in memory already, and no file is opened.
 
 namespace CryoRt::platform::macos::program_file;
 
+import CryoRt::DebugInfo::Dwarf;
+import CryoRt::DebugInfo::Dwarf::{ CodePlaces };
+import CryoRt::DebugInfo::OwnFile;
 import CryoRt::DebugInfo::OwnFile::{ Image };
+import CryoRt::DebugInfo::Reading::{ Bytes, Reader };
 import CryoRt::platform::contracts::{ PlatformProgramFile };
+import CryoRt::platform::records::{ Field };
 
-type struct ProgramFile { }
+extern "C" {
+    /// The header of a file that is part of the program, which starts with 0, the
+    /// program's own.
+    function _dyld_get_image_header(index: u32) -> u64;
+    function _dyld_get_image_vmaddr_slide(index: u32) -> i64;
+    function getsectiondata(header: u64, segment: string, section: string, length: mut u64*) -> u64;
+}
+
+/// The names in a program or an object, and where each is.
+type struct Names {
+    /// The records, 16 bytes each: where the text is among `texts` in 4 bytes, a
+    /// kind, a section and two bytes more, and the address in 8.
+    records: Bytes;
+    texts:   Bytes;
+
+    const RECORD_SIZE: u64 = 16;
+
+    static none() -> Names { return Names { records: Bytes::none(), texts: Bytes::none() }; }
+
+    count(&this) -> u64 { return this.records.length / Names::RECORD_SIZE; }
+
+    /// Whether the record at `i` names what is in a section: no note for a
+    /// debugger, and nothing that another file has.
+    is_defined(&this, i: u64) -> boolean {
+        const NOTE_OR_KIND: u64 = 0xEE;
+        const IN_SECTION:   u64 = 0x0E;
+        return (OwnFile::number_at(this.records, i * Names::RECORD_SIZE + 4, 1) & NOTE_OR_KIND) == IN_SECTION;
+    }
+
+    address(&this, i: u64) -> u64 { return OwnFile::number_at(this.records, i * Names::RECORD_SIZE + 8, 8); }
+
+    text(&this, i: u64) -> string { return OwnFile::text_at(this.texts, OwnFile::number_at(this.records, i * Names::RECORD_SIZE, 4)); }
+
+    /// Which record has the last address up to `address`; the count of them where
+    /// none has.
+    nearest(&this, address: u64) -> u64 {
+        const count: u64 = this.count();
+        mut found: u64 = count;
+        mut found_at: u64 = 0;
+        for (mut i: u64 = 0; i < count; i++) {
+            const at: u64 = this.address(i);
+            if (at <= address && at >= found_at && this.is_defined(i)) {
+                found = i;
+                found_at = at;
+            }
+        }
+        return found;
+    }
+
+    /// Which record names `text`; the count of them where none does.
+    named(&this, text: string) -> u64 {
+        const count: u64 = this.count();
+        for (mut i: u64 = 0; i < count; i++) {
+            if (this.is_defined(i) && OwnFile::is_same(this.text(i), text)) { return i; }
+        }
+        return count;
+    }
+}
+
+// What the header of a program or an object is followed by: commands, each with its
+// kind and its length in front.
+const HEADER_SIZE:     u64 = 32;
+const COMMAND_COUNT:   u64 = 16;
+const COMMAND_NAMES:   u64 = 2;
+const COMMAND_SEGMENT: u64 = 0x19;
+/// How long the command of a segment is without its sections, and with each more.
+const SEGMENT_SIZE:    u64 = 72;
+const SECTION_SIZE:    u64 = 80;
+
+type struct ProgramFile {
+    /// Read `object`: its names, and its sections of debug information into `image`.
+    private static read_object(object: Bytes, image: mut &Image) -> Names {
+        mut names: Names = Names::none();
+        mut command: u64 = HEADER_SIZE;
+        for (mut left: u64 = OwnFile::number_at(object, COMMAND_COUNT, 4); left > 0; left--) {
+            const kind: u64 = OwnFile::number_at(object, command, 4);
+            if (kind == COMMAND_NAMES) {
+                names.records = object.part(OwnFile::number_at(object, command + 8, 4), OwnFile::number_at(object, command + 12, 4) * Names::RECORD_SIZE);
+                names.texts = object.part(OwnFile::number_at(object, command + 16, 4), OwnFile::number_at(object, command + 20, 4));
+            }
+            if (kind == COMMAND_SEGMENT) {
+                const count: u64 = OwnFile::number_at(object, command + 64, 4);
+                for (mut i: u64 = 0; i < count; i++) {
+                    const section: u64 = command + SEGMENT_SIZE + i * SECTION_SIZE;
+                    ProgramFile::keep(image, object.part(section, 16), object.part(OwnFile::number_at(object, section + 48, 4), OwnFile::number_at(object, section + 40, 8)));
+                }
+            }
+            command = command + OwnFile::number_at(object, command + 4, 4);
+        }
+        return names;
+    }
+
+    /// Take note of `bytes` in `image`, the section `name`. A name that fills its 16
+    /// bytes has no end there, and is none of these.
+    private static keep(image: mut &Image, name: Bytes, bytes: Bytes) -> void {
+        const text: string = OwnFile::text_at(name, 0);
+        if (OwnFile::is_same(text, "__debug_info"))   { image.functions = bytes; }
+        if (OwnFile::is_same(text, "__debug_abbrev")) { image.abbreviations = bytes; }
+        if (OwnFile::is_same(text, "__debug_str"))    { image.texts = bytes; }
+        if (OwnFile::is_same(text, "__debug_line"))   { image.lines = bytes; }
+        if (OwnFile::is_same(text, "__debug_ranges")) { image.ranges = bytes; }
+    }
+
+    /// The program's own names. They are in its last segment, which is in memory
+    /// with the rest of it.
+    private static own_names(header: u64, moved_by: u64) -> Names {
+        mut names: Names = Names::none();
+        // How far from its place in the file the last segment is in memory.
+        mut shift: u64 = 0;
+        mut command: u64 = header + HEADER_SIZE;
+        for (mut left: u32 = Field::u32_at(header + COMMAND_COUNT); left > 0; left--) {
+            const kind: u64 = Field::u32_at(command) as u64;
+            if (kind == COMMAND_SEGMENT) { shift = Field::u64_at(command + 24) + moved_by - Field::u64_at(command + 40); }
+            if (kind == COMMAND_NAMES) {
+                names.records = Bytes { start: Field::u32_at(command + 8) as u64 + shift, length: Field::u32_at(command + 12) as u64 * Names::RECORD_SIZE };
+                names.texts = Bytes { start: Field::u32_at(command + 16) as u64 + shift, length: Field::u32_at(command + 20) as u64 };
+            }
+            command = command + Field::u32_at(command + 4) as u64;
+        }
+        return names;
+    }
+}
 
 implement trait PlatformProgramFile for struct ProgramFile {
-    static open() -> Image { return Image::none(); }
+    /// Its `file` and its `functions` are the objects, each with its length in 8
+    /// bytes before it.
+    static open() -> Image {
+        mut image: Image = Image::none();
+        mut length: u64 = 0;
+        const start: u64 = getsectiondata(_dyld_get_image_header(0), "__CRYO", "__objects", &length);
+        if (start == 0) { return image; }
+        image.file = Bytes { start: start, length: length };
+        image.functions = image.file;
+        image.moved_by = _dyld_get_image_vmaddr_slide(0) as u64;
+        return image;
+    }
 
     static close(_image: &Image) -> void { }
+
+    static places_of(image: &Image, address: u64, found: mut &CodePlaces) -> void {
+        found.count = 0;
+        const header: u64 = _dyld_get_image_header(0);
+        mut code_length: u64 = 0;
+        const code: u64 = getsectiondata(header, "__TEXT", "__text", &code_length);
+        if (address < code || address - code >= code_length) { return; }
+        const own: Names = ProgramFile::own_names(header, image.moved_by);
+        const at: u64 = own.nearest(address - image.moved_by);
+        if (at == own.count()) { return; }
+        const name: string = own.text(at);
+        mut objects: Reader = Reader::over(image.file, 0);
+        while (!objects.is_done()) {
+            const length: u64 = objects.number(8);
+            mut object: Image = Image::none();
+            const names: Names = ProgramFile::read_object(image.file.part(objects.at, length), &object);
+            const there: u64 = names.named(name);
+            if (there < names.count()) {
+                object.moved_by = image.moved_by + own.address(at) - names.address(there);
+                Dwarf::places_of(&object, address, found);
+                if (found.count > 0) { return; }
+            }
+            objects.skip(length);
+        }
+    }
 }

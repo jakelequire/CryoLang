@@ -16,6 +16,7 @@ import std::process::command::{ Command };
 import compiler::codegen::{ PhaseArtifacts };
 import compiler::diag::{ Diagnostic, ErrorCode };
 import compiler::link::{ Linker, ToolCommand };
+import compiler::link::carried_objects::{ CarriedObjects };
 import compiler::options::{ Processor, System, Target };
 import compiler::project::{ Lld, MacosFunctions, Musl, ProjectConfig };
 import compiler::typeck::{ CompilationContext };
@@ -49,6 +50,7 @@ type struct OwnLink {
             ctx.emit_error(ErrorCode::E0802_FILE_WRITE_ERROR, f"could not open linker response file for writing: {list.as_str()}");
             return false;
         }
+        const carried: PathBuf = PathBuf::from(f"{executable.as_str()}.objects".as_str());
         mut link: OwnLink = OwnLink { arguments: [] };
         link.take_target(&ctx.options.target);
         link.arguments.push(String::from("-o"));
@@ -58,18 +60,35 @@ type struct OwnLink {
         // here, the objects in the order their modules are built in: the library's
         // comes before the program's.  Where an archive stands changes nothing.
         const of_the_library: [string] = Linker::prebuilt_library_files(ctx, artifacts);
-        if (is_for_macos) { for (file in of_the_library.iter()) { link.arguments.push(String::from(file)); } }
+        if (is_for_macos) {
+            // The runtime's own comes before both, so that a crash in any other is
+            // reported: asked for by name, it is taken where its archive stands.
+            for (part in ["-u", "___cryo_program_start"]) { link.arguments.push(String::from(part)); }
+            link.take_files(&Linker::runtime_archives(ctx));
+            for (file in of_the_library.iter()) { link.arguments.push(String::from(file)); }
+        }
         link.arguments.push(f"@{list.as_str()}");
         if (!is_for_macos) { for (file in of_the_library.iter()) { link.arguments.push(String::from(file)); } }
         for (input in Linker::project_libraries(ctx)) { link.arguments.push(f"{input.first}{input.second}"); }
-        link.take_files(&Linker::runtime_archives(ctx));
+        if (!is_for_macos) { link.take_files(&Linker::runtime_archives(ctx)); }
         if (!musl.is_empty()) {
             link.arguments.push(f"-L{musl}");
             link.take_files(&Musl::files(musl.as_str(), &Musl::AFTER));
         }
-        if (is_for_macos) { link.arguments.push(functions); }
+        if (is_for_macos) {
+            link.arguments.push(functions);
+            match (CarriedObjects::write(&artifacts.object_files, carried.as_path())) {
+                Result::Ok(count)   => { if (count > 0) { for (part in CarriedObjects::arguments(carried.as_path())) { link.arguments.push(part); } } }
+                Result::Err(reason) => {
+                    ctx.emit_error(ErrorCode::E0802_FILE_WRITE_ERROR, f"could not write {carried.as_str()}: {reason}");
+                    return false;
+                }
+            }
+        }
         Log::debug(LogArea::Link, f"startup order: {artifacts.startup_order()}");
-        return link.start(ctx, Path::from(directory.as_str()).join(Lld::file_name().as_str()).as_path(), list.as_path());
+        const is_linked: boolean = link.start(ctx, Path::from(directory.as_str()).join(Lld::file_name().as_str()).as_path(), list.as_path());
+        if (is_linked && is_for_macos) { ToolCommand::remove_tool_file(carried.as_path()); }
+        return is_linked;
     }
 
     /// Whether the program is to have musl in it: one without Cryo's hosted runtime
