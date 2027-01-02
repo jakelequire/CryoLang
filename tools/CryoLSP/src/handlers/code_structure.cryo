@@ -1,0 +1,322 @@
+///! What of a document folds, and what a selection grows to.
+///!
+///! Both are read off the document's text as it is, its tokens and brackets, so they
+///! answer while the code is half typed; a selection grows through the nodes of the
+///! analysis too, where that has the code.
+namespace lsp::handlers::code_structure;
+
+import std::collections::str::{ Str };
+import std::collections::string::{ String };
+import std::encoding::value::{ Object, Value };
+
+import compiler::ast::{ Node };
+import compiler::diag::{ DiagnosticSink, SourceText };
+import compiler::lex::{ ClosedBrackets, Lexer, Token, TokenType };
+import compiler::typeck::{ CompilationContext };
+
+import lsp::handlers::identity::{ Asked, Locator };
+import lsp::protocol::lsp::{ Position, Range };
+import lsp::server::docs::{ CompilerPos, Docs, Document };
+import lsp::server::request_arena::{ RequestArena };
+import lsp::server::session::{ Projects };
+
+
+/// `textDocument/foldingRange`.
+public function handle_folding(docs: &Docs, params: &Value) -> Value {
+    const document: &Document = match (Asked::document(docs, params)) {
+        Option::Some(found) => { found }
+        Option::None        => { return Value::Null; }
+    };
+    mut listed: [Value] = [];
+    for (fold in CodeStructure::of(document).folds().iter()) {
+        mut range: Object = Object::new();
+        range.put("startLine", Value::integer_value(fold.first));
+        range.put("endLine", Value::integer_value(fold.last));
+        if (fold.kind.is_some()) { range.put("kind", Value::from(fold.kind.unwrap())); }
+        listed.push(Value::Object(range));
+    }
+    return Value::Array(listed);
+}
+
+/// `textDocument/selectionRange`: for each position, the range around it, which has the
+/// one around that for its `parent`, out to the whole document.
+public function handle_selection(docs: mut &Docs, projects: mut &Projects, params: &Value) -> Value {
+    const document: &Document = match (Asked::document(docs, params)) {
+        Option::Some(found) => { found }
+        Option::None        => { return Value::Null; }
+    };
+    const positions: &Value = match (params.get(Str::new("positions"))) {
+        Option::Some(listed) => { listed }
+        Option::None         => { return Value::Null; }
+    };
+    const structure: CodeStructure = CodeStructure::of(document);
+    const ctx: mut CompilationContext* = projects.analysis_for(docs, document.uri.as_str());
+    mut answers: [Value] = [];
+    for (mut asked: i64 = 0; asked < positions.length(); asked++) {
+        const position: &Value = positions.at(asked).unwrap();
+        const (line, character): (u32, u32) = (Asked::u32_field(position, "line"), Asked::u32_field(position, "character"));
+        mut around: [Extent] = structure.around(docs.byte_offset(document, line, character));
+        for (extent in CodeStructure::nodes_at(docs, ctx, document, line, character).iter()) { around.push(extent); }
+        mut inner: Value = Value::Null;
+        const nested: [Extent] = Extent::nested(around);
+        for (mut i: i64 = nested.length() - 1; i >= 0; i--) {
+            const extent: Extent = nested[i];
+            mut range: Object = Object::new();
+            range.put("range", Range::new(docs.position_of_byte(document, extent.start), docs.position_of_byte(document, extent.end)).to_json());
+            if (!inner.is_null()) { range.put("parent", inner); }
+            inner = Value::Object(range);
+        }
+        answers.push(inner);
+    }
+    return Value::Array(answers);
+}
+
+
+/// Bytes of a document.
+type struct Extent with [Clone] {
+    start: i64;
+    end:   i64;
+
+    private holds(&this, other: &Extent) -> boolean { return this.start <= other.start && other.end <= this.end; }
+
+    private length(&this) -> i64 { return this.end - this.start; }
+
+    /// Those of `extents` that hold all smaller ones, each once, the smallest first.
+    static nested(mut extents: [Extent]) -> [Extent] {
+        extents.sort_by_key((extent: &Extent) -> i64 { return extent.length(); });
+        mut kept: [Extent] = [];
+        for (extent in extents.iter()) {
+            if (extent.length() <= 0) { continue; }
+            if (!kept.is_empty()) {
+                const last: Extent = kept[kept.length() - 1];
+                if (!extent.holds(&last) || extent.length() == last.length()) { continue; }
+            }
+            kept.push(extent);
+        }
+        return kept;
+    }
+}
+
+implement trait Copy for struct Extent { }
+
+
+/// A token by the bytes it is written in.
+type struct Piece {
+    kind: TokenType;
+    at:   Extent;
+}
+
+implement trait Copy for struct Piece { }
+implement trait Clone for struct Piece { clone(&this) -> Piece { return *this; } }
+
+
+/// Lines that fold to the first of them.
+type struct Fold {
+    first: i64;
+    last:  i64;
+    /// What the editor folds by name: `imports`, `comment` or `region`.
+    kind:  Option<string>;
+}
+
+implement trait Copy for struct Fold { }
+
+
+/// The tokens of a document, comments among them, and its brackets.
+type struct CodeStructure {
+    document: &Document;
+    pieces:   [Piece];
+    /// Each bracket and the one that closes it, by their places in `pieces`.
+    brackets: [(i64, i64)];
+
+    static of(document: &Document) -> CodeStructure {
+        const text: Str = document.text.as_str();
+        const pieces: [Piece] = RequestArena::within(() -> [Piece] { return CodeStructure::read(text); });
+        mut brackets: [(i64, i64)] = [];
+        mut open: [i64] = [];
+        for (mut i: i64 = 0; i < pieces.length(); i++) {
+            if (ClosedBrackets::opens(pieces[i].kind)) { open.push(i); }
+            else if (ClosedBrackets::closes(pieces[i].kind)) { brackets.push((open.pop().unwrap(), i)); }
+        }
+        return CodeStructure { document: document, pieces: pieces, brackets: brackets };
+    }
+
+    /// The tokens of `text`, where every bracket is closed: one that is not in the text is
+    /// so where its block seems to end, in no bytes.
+    private static read(text: Str) -> [Piece] {
+        mut unheard: DiagnosticSink = DiagnosticSink::new();
+        mut lexer: Lexer = Lexer::new("<structure>", String::with_null(text).into_raw(), &unheard);
+        const places: SourceText = SourceText::of(String::from_str(text));
+        mut pieces: [Piece] = [];
+        for (token in ClosedBrackets::of(lexer.lex()).iter()) {
+            if (token.kind == TokenType::EOF) { continue; }
+            const start: i64 = places.offset_of(token.line as u32, token.column as u32);
+            if (start < 0) { continue; }
+            mut end: i64 = start + (token.source_length as i64);
+            // A comment that ends its line holds the `\r` before the line's end.
+            while (end > start && text.byte_at(end - 1).unwrap_or(0) == 13) { end--; }
+            pieces.push(Piece { kind: token.kind, at: Extent { start: start, end: end } });
+        }
+        return pieces;
+    }
+
+    private static is_comment(kind: TokenType) -> boolean {
+        return kind == TokenType::Comment || kind == TokenType::DocCommentLine || kind == TokenType::DocCommentBlock;
+    }
+
+    private static is_text(kind: TokenType) -> boolean { return kind == TokenType::StringLiteral || kind == TokenType::FStringLiteral; }
+
+    private line_of(&this, offset: i64) -> i64 { return this.document.line_index.position_of(offset).line as i64; }
+
+    private text_of(&this, extent: &Extent) -> Str { return this.document.text.as_str().byte_substring(extent.start, extent.end); }
+
+    /// Whether nothing is written before the piece at `index` on its line.
+    private begins_line(&this, index: i64) -> boolean {
+        return index == 0 || this.line_of(this.pieces[index - 1].at.end) != this.line_of(this.pieces[index].at.start);
+    }
+
+    // -- Folding --
+
+    /// What folds, by the line it begins at, and of those that begin at one the longest.
+    folds(&this) -> [Fold] {
+        mut found: [Fold] = [];
+        for ((opening, closing) in this.brackets.iter()) {
+            found.push(Fold { first: this.line_of(this.pieces[opening].at.start), last: this.end_of(opening, closing), kind: Option::None });
+        }
+        for (piece in this.pieces.iterate_references()) {
+            if (CodeStructure::is_text(piece.kind)) { found.push(Fold { first: this.line_of(piece.at.start), last: this.line_of(piece.at.end), kind: Option::None }); }
+        }
+        this.fold_comments(&found);
+        this.fold_imports(&found);
+        found.retain((fold: &Fold) -> boolean { return fold.last > fold.first; });
+        found.sort_by_key((fold: &Fold) -> (i64, i64) { return (fold.first, -fold.last); });
+        mut kept: [Fold] = [];
+        for (fold in found.iter()) { if (kept.is_empty() || kept[kept.length() - 1].first != fold.first) { kept.push(fold); } }
+        return kept;
+    }
+
+    /// The last line that goes with the one where the bracket at `opening` is: what closes
+    /// it stays in sight where it begins a line.  A list with the `{` of a block after it on
+    /// its last line, as the parameters of a function may be, ends with the block.
+    private end_of(&this, opening: i64, closing: i64) -> i64 {
+        const line: i64 = this.line_of(this.pieces[closing].at.start);
+        if (this.pieces[opening].kind != TokenType::LBrace && line > this.line_of(this.pieces[opening].at.start)) {
+            for (mut i: i64 = closing + 1; i < this.pieces.length() && this.line_of(this.pieces[i].at.start) == line; i++) {
+                if (this.pieces[i].kind != TokenType::LBrace) { continue; }
+                match (this.brackets.iterate_references().find((pair: &&(i64, i64)) -> boolean { return pair.0 == i; })) {
+                    Option::Some(block) if (this.line_of(this.pieces[block.1].at.start) > line) => { return this.end_of(block.0, block.1); }
+                    _                                                                           => { }
+                }
+            }
+        }
+        return if (this.begins_line(closing)) { line - 1 } else { line };
+    }
+
+    /// Add the comments that stand on lines of their own, those on lines one below the
+    /// other as one, and what lies between `#region` and `#endregion`.
+    private fold_comments(&this, found: mut &[Fold]) -> void {
+        mut regions: [i64] = [];
+        mut run: Option<Fold> = Option::None;
+        for (mut i: i64 = 0; i < this.pieces.length(); i++) {
+            if (!CodeStructure::is_comment(this.pieces[i].kind) || !this.begins_line(i)) { continue; }
+            const (first, last): (i64, i64) = (this.line_of(this.pieces[i].at.start), this.line_of(this.pieces[i].at.end));
+            const said: Str = this.text_of(&this.pieces[i].at).strip_prefix("//").unwrap_or(Str::new("")).trim();
+            const is_start: boolean = said == "#region" || said.starts_with("#region ");
+            const is_end: boolean = said == "#endregion" || said.starts_with("#endregion ");
+            if (is_start) { regions.push(first); }
+            if (is_end && !regions.is_empty()) { found.push(Fold { first: regions.pop().unwrap(), last: last, kind: Option::Some("region") }); }
+            const is_marker: boolean = is_start || is_end;
+            match (run) {
+                Option::Some(before) if (!is_marker && before.last + 1 == first) => { run = Option::Some(Fold { first: before.first, last: last, kind: before.kind }); }
+                _ => {
+                    if (run.is_some()) { found.push(run.unwrap()); }
+                    run = if (is_marker) { Option::None } else { Option::Some(Fold { first: first, last: last, kind: Option::Some("comment") }) };
+                }
+            }
+        }
+        if (run.is_some()) { found.push(run.unwrap()); }
+    }
+
+    /// Add each row of imports with nothing but comments between them.
+    private fold_imports(&this, found: mut &[Fold]) -> void {
+        mut row: Option<Fold> = Option::None;
+        mut i: i64 = 0;
+        while (i < this.pieces.length()) {
+            if (CodeStructure::is_comment(this.pieces[i].kind)) { i++; continue; }
+            if (this.pieces[i].kind != TokenType::KwImport) {
+                if (row.is_some()) { found.push(row.unwrap()); }
+                row = Option::None;
+                i++;
+                continue;
+            }
+            const first: i64 = this.line_of(this.pieces[i].at.start);
+            while (i < this.pieces.length() && this.pieces[i].kind != TokenType::Semicolon) { i++; }
+            if (i == this.pieces.length()) { break; }
+            const last: i64 = this.line_of(this.pieces[i].at.end);
+            row = Option::Some(Fold { first: if (row.is_some()) { row.unwrap().first } else { first }, last: last, kind: Option::Some("imports") });
+            i++;
+        }
+        if (row.is_some()) { found.push(row.unwrap()); }
+    }
+
+    // -- Selection --
+
+    /// What the text holds around the byte `offset`, in no order: the word, the text or the
+    /// comment, what each pair of brackets holds and the pair with it, and the whole.
+    around(&this, offset: i64) -> [Extent] {
+        mut found: [Extent] = [this.word_at(offset), Extent { start: 0, end: this.document.text.length() }];
+        const is_around = (extent: &Extent) -> boolean { return extent.start <= offset && offset <= extent.end; };
+        for (piece in this.pieces.iterate_references()) {
+            if (!is_around(&piece.at)) { continue; }
+            if (CodeStructure::is_comment(piece.kind)) { found.push(piece.at); }
+            if (CodeStructure::is_text(piece.kind)) {
+                found.push(piece.at);
+                const written: Str = this.text_of(&piece.at);
+                match ((written.find("\""), written.find_last("\""))) {
+                    (Option::Some(from), Option::Some(to)) => {
+                        const inside: Extent = Extent { start: piece.at.start + from + 1, end: piece.at.start + to };
+                        if (is_around(&inside)) { found.push(inside); }
+                    }
+                    _ => { }
+                }
+            }
+        }
+        for ((opening, closing) in this.brackets.iter()) {
+            const whole: Extent = Extent { start: this.pieces[opening].at.start, end: this.pieces[closing].at.end };
+            if (!is_around(&whole)) { continue; }
+            found.push(whole);
+            if (closing == opening + 1) { continue; }
+            const inside: Extent = Extent { start: this.pieces[opening + 1].at.start, end: this.pieces[closing - 1].at.end };
+            if (is_around(&inside)) { found.push(inside); }
+        }
+        return found;
+    }
+
+    /// The word that the byte `offset` is in or at an end of; empty where there is none.
+    private word_at(&this, offset: i64) -> Extent {
+        const text: Str = this.document.text.as_str();
+        const is_of_word = (at: i64) -> boolean { return Lexer::is_identifier_continue(text.byte_at(at).unwrap_or(32) as char); };
+        mut word: Extent = Extent { start: offset, end: offset };
+        while (word.start > 0 && is_of_word(word.start - 1)) { word.start--; }
+        while (word.end < text.length() && is_of_word(word.end)) { word.end++; }
+        return word;
+    }
+
+    /// The nodes of the analysis `ctx` around the position in `document`.
+    static nodes_at(docs: &Docs, ctx: CompilationContext*, document: &Document, line: u32, character: u32) -> [Extent] {
+        mut found: [Extent] = [];
+        if (ctx == null) { return found; }
+        const module_: i64 = ctx.module_graph.find_module_by_path(document.path.as_str());
+        const at: CompilerPos = docs.to_compiler(document.uri.as_str(), line, character);
+        if (module_ < 0 || at.line == 0) { return found; }
+        mut locator: Locator = Locator::new(ctx, at.line, at.col);
+        locator.descend(ctx.module_graph.get_module_ast(module_ as u32));
+        const offset: i64 = docs.byte_offset(document, line, character);
+        for (node in locator.chain.iter()) {
+            if (!node.span().has_location() || ctx.module_graph.find_module_by_path(Str::new(node.span().file)) != module_) { continue; }
+            const range: Range = docs.range_of_span(node.span());
+            const extent: Extent = Extent { start: docs.byte_offset(document, range.start.line, range.start.character), end: docs.byte_offset(document, range.end.line, range.end.character) };
+            if (extent.start <= offset && offset <= extent.end) { found.push(extent); }
+        }
+        return found;
+    }
+}

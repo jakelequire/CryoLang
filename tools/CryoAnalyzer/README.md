@@ -34,7 +34,11 @@ extension warns when the two differ.
   moment ago or not, and **signature help**.
 - **Inlay hints** for inferred types, **semantic highlighting**, and
   **document and workspace symbols**.
-- **Format Document**: the layout `cryo fmt` gives a file.
+- **Format Document**: the layout `cryo fmt` gives a file, and **Format
+  Selection** the same for the selected statements.
+- **Folding** of blocks, comments, imports and `// #region` to
+  `// #endregion`, and **Expand Selection** along the code: a name, the call
+  it is in, the statement, the block.
 - Code under a `![target(...)]` for another OS is dimmed.
 - Cryo code blocks are highlighted in the Markdown preview.
 

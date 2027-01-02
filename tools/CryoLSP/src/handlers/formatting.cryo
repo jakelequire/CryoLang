@@ -3,48 +3,70 @@
 ///! out gets no edit, and so does one the formatter leaves as it is (it does
 ///! not lex, or its brackets do not balance) - an edit in progress is
 ///! usually both, and formatting it on save must not fail the save.
+///!
+///! `textDocument/rangeFormatting`: the same layout for the statements that the selected
+///! lines are of, and every other line as it is.
 
 namespace lsp::handlers::formatting;
 
-import std::core::option;
-import std::core::result::{ Result };
-import std::collections::str;
-import std::collections::array::{ Array };
-import std::encoding::value;
-import compiler::format::{ SourceFormatter };
-import lsp::server::docs;
-import lsp::protocol::lsp;
+import std::collections::str::{ Str };
+import std::collections::string::{ String };
+import std::encoding::value::{ Object, Value };
+
+import compiler::format::{ LaidOutLines, SourceFormatter };
+import lsp::handlers::identity::{ Asked };
+import lsp::protocol::lsp::{ Position, Range };
+import lsp::server::docs::{ Docs, Document };
+import lsp::server::request_arena::{ RequestArena };
 
 
 /// Handle a `textDocument/formatting` request: an array of text edits.
-public function handle_formatting(docs: &docs::Docs, params: &value::Value) -> value::Value {
-    mut edits: Array<value::Value> = Array::<value::Value>::new();
-    const text_document: &value::Value = match (params.get(str::Str::from("textDocument"))) {
+public function handle_formatting(docs: &Docs, params: &Value) -> Value {
+    const document: &Document = match (Asked::document(docs, params)) {
         Option::Some(found) => { found }
-        Option::None => { return value::Value::Array(edits); }
+        Option::None        => { return Value::Array([]); }
     };
-    const uri_value: &value::Value = match (text_document.get(str::Str::from("uri"))) {
-        Option::Some(found) => { found }
-        Option::None => { return value::Value::Array(edits); }
-    };
-    const uri: str::Str = uri_value.as::<str::Str>().unwrap_or(str::Str::from(""));
-    const doc: &docs::Document = match (docs.get(uri)) {
-        Option::Some(found) => { found }
-        Option::None => { return value::Value::Array(edits); }
-    };
+    const text: Str = document.text.as_str();
+    return Formatting::edit(docs, document, RequestArena::within(() -> Option<LaidOutLines> { return SourceFormatter::format_lines(text, 0, document.line_index.line_count()).ok(); }));
+}
 
-    match (SourceFormatter::format(doc.text.as_str())) {
-        Result::Err(_) => {}
-        Result::Ok(laid_out) => {
-            if (laid_out.as_str() != doc.text.as_str()) {
-                const whole: lsp::Range = lsp::Range::new(lsp::Position::new(0, 0),
-                                                          docs.position_of_byte(doc, doc.text.length()));
-                mut edit: value::Object = value::Object::new();
-                edit.put("range", whole.to_json());
-                edit.put("newText", value::Value::from(laid_out.as_str()));
-                edits.push(value::Value::Object(edit));
-            }
-        }
+/// Handle a `textDocument/rangeFormatting` request: an array of text edits.
+public function handle_range_formatting(docs: &Docs, params: &Value) -> Value {
+    const document: &Document = match (Asked::document(docs, params)) {
+        Option::Some(found) => { found }
+        Option::None        => { return Value::Array([]); }
+    };
+    const selected: &Value = match (params.get(Str::new("range"))) {
+        Option::Some(found) => { found }
+        Option::None        => { return Value::Array([]); }
+    };
+    const (start, end): (Position, Position) = (Formatting::position(selected, "start"), Formatting::position(selected, "end"));
+    // A selection that ends where a line begins has nothing of that line.
+    const last: i64 = if (end.character == 0 && end.line > start.line) { end.line as i64 - 1 } else { end.line as i64 };
+    const text: Str = document.text.as_str();
+    return Formatting::edit(docs, document, RequestArena::within(() -> Option<LaidOutLines> { return SourceFormatter::format_lines(text, start.line as i64, last).ok(); }));
+}
+
+
+type struct Formatting {
+    static position(range: &Value, name: string) -> Position {
+        return match (range.get(Str::new(name))) {
+            Option::Some(found) => { Position::new(Asked::u32_field(found, "line"), Asked::u32_field(found, "character")) }
+            Option::None        => { Position::new(0, 0) }
+        };
     }
-    return value::Value::Array(edits);
+
+    /// The edits that lay `document` out as `laid_out` says: one, or none where there is
+    /// nothing to change.
+    static edit(docs: &Docs, document: &Document, laid_out: Option<LaidOutLines>) -> Value {
+        const lines: LaidOutLines = match (laid_out) {
+            Option::Some(lines) => { lines }
+            Option::None        => { return Value::Array([]); }
+        };
+        if (lines.text.as_str() == document.text.as_str().byte_substring(lines.start, lines.end)) { return Value::Array([]); }
+        mut edit: Object = Object::new();
+        edit.put("range", Range::new(docs.position_of_byte(document, lines.start), docs.position_of_byte(document, lines.end)).to_json());
+        edit.put("newText", Value::from(lines.text.as_str()));
+        return Value::Array([Value::Object(edit)]);
+    }
 }

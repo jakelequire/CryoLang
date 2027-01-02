@@ -1148,7 +1148,13 @@ can sit.
      "content": "the whole text shown" | "message": "part of why there is none",
      "offered": "the title of the action offered there"},
     {"name": "...", "method": "formatting", "file": "src/main.cryo",
-     "expect": "the whole laid-out text" | null}
+     "expect": "the whole laid-out text" | null},
+    {"name": "...", "method": "rangeFormatting", "from": "src/b.cryo@marker",
+     "to": "src/b.cryo@marker", "expect": "the whole text then" | null},
+    {"name": "...", "method": "foldingRange", "file": "src/main.cryo",
+     "expect": ["5-10 imports", "13-15", ...]},
+    {"name": "...", "method": "selectionRange", "at": "...",
+     "expect": ["the smallest text selected", "the next", ...]}
   ]
 }
 ```
@@ -1167,6 +1173,9 @@ can sit.
 - A symbol check names a nested symbol by its path, `Parent/child`, and a
   document symbol check also fails on a symbol whose `selectionRange` is not
   inside its `range` (an editor refuses the whole answer otherwise).
+- A folding check lists the first and the last line of every fold of the file,
+  counted from 1, with its kind where it has one. A selection check lists the text of each range
+  around the position, but for the whole document, which must come last.
 - A semantic-tokens check names, per position, the token that must start
   there - its type, then modifiers it must carry (it may carry more) - or
   `null` for none; an inlay-hints check names the hint's label there, and in

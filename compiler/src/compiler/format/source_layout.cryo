@@ -114,10 +114,24 @@ type struct LayoutRefusal {
     in_source: boolean;
 }
 
+/// What is to stand in place of some lines of a file: the bytes from `start` to `end`.
+type struct LaidOutLines with [Clone] {
+    start: i64;
+    end:   i64;
+    text:  String;
+}
+
 type struct SourceFormatter {
     /// Lay out `source` (a whole file).  `Err` says why the file was left as
     /// it is.
     static format(source: Str) -> Result<String, LayoutRefusal> {
+        return Result::Ok(SourceFormatter::format_lines(source, 0, source.length())?.text);
+    }
+
+    /// Lay out the statements of `source` that the lines from `first` to `last` are of,
+    /// counted from 0, as the layout of the whole file has them.  Of a file whose every
+    /// line is among them that is its layout.
+    static format_lines(source: Str, first: i64, last: i64) -> Result<LaidOutLines, LayoutRefusal> {
         mut sink: DiagnosticSink = DiagnosticSink::new();
         mut lexer: Lexer = Lexer::new("<format>", String::with_null(source).into_raw(), &sink);
         const tokens: [Token] = lexer.lex();
@@ -134,14 +148,31 @@ type struct SourceFormatter {
             Result::Err(reason) => { return Result::Err(LayoutRefusal { reason: reason, in_source: true }); }
         }
 
-        const output: String = SourceFormatter::render(source, text_start, &lines);
+        const (from, to): (i64, i64) = SourceFormatter::whole_statements(&lines, first, last);
+        const start: i64 = if (from == 0) { 0 } else { lines[from].start };
+        const end: i64 = if (to + 1 < lines.length()) { lines[to + 1].start } else { source.length() };
+        const text: String = SourceFormatter::render(source, text_start, &lines, from, to);
+        const output: String = f"{source.byte_substring(0, start)}{text.as_str()}{source.byte_substring(end, source.length())}";
         if (!SourceFormatter::same_tokens(&tokens, output.as_str())) {
             return Result::Err(LayoutRefusal {
                 reason: String::from("formatting would change the file's tokens (a formatter defect)"),
                 in_source: false,
             });
         }
-        return Result::Ok(output);
+        return Result::Ok(LaidOutLines { start: start, end: end, text: text });
+    }
+
+    /// The lines from `first` to `last`, and with them the rest of the statements they are
+    /// of: a line that continues another moves with it.
+    private static whole_statements(lines: &[SourceLine], first: i64, last: i64) -> (i64, i64) {
+        const end: i64 = lines.length() - 1;
+        mut from: i64 = if (first < 0) { 0 } else if (first > end) { end } else { first };
+        mut to: i64 = if (last > end) { end } else if (last < from) { from } else { last };
+        if (lines[from].role != LineRole::Blank) { while (from > 0 && lines[from].role != LineRole::Structural) { from--; } }
+        for (mut next: i64 = to + 1; next <= end && lines[next].role != LineRole::Structural; next++) {
+            if (lines[next].role != LineRole::Blank) { to = next; }
+        }
+        return (from, to);
     }
 
     /// `source`, a piece of code, on one line and without its comments: what
@@ -529,10 +560,11 @@ type struct SourceFormatter {
         return n >= tokens.length() || tokens[n].kind == TokenType::EOF || tokens[n].line != line;
     }
 
-    /// The laid-out file.
-    static render(source: Str, text_start: i64, lines: &[SourceLine]) -> String {
+    /// The lines from `from` to `to` laid out, with what is before the text where that is
+    /// the first.
+    static render(source: Str, text_start: i64, lines: &[SourceLine], from: i64, to: i64) -> String {
         mut out: String = String::with_capacity(source.length() + 64);
-        out.append(source.byte_substring(0, text_start));
+        if (from == 0) { out.append(source.byte_substring(0, text_start)); }
 
         // The terminator a last line without one is given.
         mut terminator: Str = Str::new("\n");
@@ -543,13 +575,13 @@ type struct SourceFormatter {
             }
         }
 
-        // The last line that is not blank: everything after it goes.
-        mut last: i64 = lines.length() - 1;
-        while (last >= 0 && lines[last].role == LineRole::Blank) { last = last - 1; }
+        // The file's last line that is not blank: everything after it goes.
+        mut last: i64 = to;
+        if (to == lines.length() - 1) { while (last >= 0 && lines[last].role == LineRole::Blank) { last = last - 1; } }
 
         mut blank_run: i64 = 0;
-        mut started: boolean = false;
-        for (mut l: i64 = 0; l <= last; l++) {
+        mut started: boolean = from > 0;
+        for (mut l: i64 = from; l <= last; l++) {
             const line: SourceLine = lines[l];
             if (line.role == LineRole::Blank) {
                 if (!started) { continue; }
