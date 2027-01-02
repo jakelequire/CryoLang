@@ -24,6 +24,7 @@ namespace compiler::codegen::ops::intrinsic_emitter;
 
 import compiler::codegen::{ AbiClassifier, AbiKind, LBasicBlock, LBuilder, LIntPredicate, LLinkage, llvm, LModule, LType, LTypeKind, LValue };
 import compiler::names::{ IntrinsicKind };
+import compiler::options::{ System };
 import compiler::diag::{ ProgramFileNames, SourceSpan };
 import std::ffi::libc;
 import compiler::types::{ MangledName };
@@ -41,6 +42,9 @@ type struct IntrinsicEmitter {
     /// freestanding configuration and allocates through its `__cryo_alloc`.
     /// Wired from `ctx.options.freestanding()`.
     no_runtime:  boolean;
+    /// The system the program is built for, whose C library lays out a
+    /// directory's entries.
+    system:      System;
     /// The name a `Location`'s file is written under.
     file_names:  ProgramFileNames;
 
@@ -61,6 +65,7 @@ type struct IntrinsicEmitter {
             builder:      null,
             abi:          null,
             no_runtime:   false,
+            system:       System::Other,
             file_names:   ProgramFileNames::new(""),
             function_name:       "",
             function_name_global: LValue::null(),
@@ -122,11 +127,12 @@ type struct IntrinsicEmitter {
     }
 
     wire(mut &this, llvm_module: LModule*, builder: LBuilder*,
-         abi: AbiClassifier*, no_runtime: boolean, file_names: ProgramFileNames) -> void {
+         abi: AbiClassifier*, no_runtime: boolean, system: System, file_names: ProgramFileNames) -> void {
         this.llvm_module = llvm_module;
         this.builder     = builder;
         this.abi         = abi;
         this.no_runtime  = no_runtime;
+        this.system      = system;
         this.file_names  = file_names;
     }
 
@@ -876,9 +882,14 @@ type struct IntrinsicEmitter {
         // GEP entry, +offset -> ptr to d_name.  `d_name` sits at byte 19 in
         // glibc's `struct dirent` but at byte 8 in mingw-w64's (which has no
         // d_off/d_type fields: long d_ino[4] + u16 d_reclen[2] + u16
-        // d_namlen[2] = 8).  Reading the glibc offset on Windows yields
+        // d_namlen[2] = 8).  macOS has the length of the name between
+        // glibc's fields.  Reading the glibc offset on Windows yields
         // garbage names and breaks module discovery.
-        const dn_off: u64 = this.abi.is_windows() ? 8 : 19;
+        const dn_off: u64 = match (this.system) {
+            System::Windows => { 8 }
+            System::Macos   => { 21 }
+            System::Linux | System::None | System::Custom | System::Other => { 19 }
+        };
         const off: LValue = LType::const_int(LType::i64(), dn_off, false);
         const idx_buf: mut void* = libc::malloc(8);
         const idx_slots: mut (mut void*)* = idx_buf as mut (mut void*)*;
@@ -896,8 +907,8 @@ type struct IntrinsicEmitter {
         const i8_ty: LType = LType::i8();
         const i32_ty: LType = LType::i32();
         const ptr_ty: LType = LType::pointer_to(i8_ty);
-        // GEP entry, +18 -> ptr to d_type (i8)
-        const off: LValue = LType::const_int(LType::i64(), 18, false);
+        // GEP entry, +18 (macOS: +20) -> ptr to d_type (i8)
+        const off: LValue = LType::const_int(LType::i64(), if (this.system == System::Macos) { 20 } else { 18 }, false);
         const idx_buf: mut void* = libc::malloc(8);
         const idx_slots: mut (mut void*)* = idx_buf as mut (mut void*)*;
         idx_slots[0] = off.raw;
@@ -971,9 +982,9 @@ type struct IntrinsicEmitter {
     /// Pluck the next variadic argument of type `ty` from the va_list `va`
     /// points at.
     ///
-    /// Windows lowers through the LLVM `va_arg` INSTRUCTION: its va_list is a
-    /// bare `char*` and the backend's align-and-bump expansion is correct at
-    /// every -O level.  SysV-amd64 must NOT use the instruction: the X86
+    /// Windows and macOS lower through the LLVM `va_arg` INSTRUCTION: their
+    /// va_list is a bare `char*` and the backend's align-and-bump expansion is
+    /// correct at every -O level.  SysV-amd64 must NOT use the instruction: the X86
     /// backend's -O0 expansion reloads the va_list pointer from a stack slot
     /// that is never written (reproduced with a bare `va_arg ptr %p, i64`
     /// through `llc-20 -O0`: the in-register branch does an "8-byte Reload"
@@ -982,10 +993,10 @@ type struct IntrinsicEmitter {
     /// unoptimized builds.  clang never emits the instruction for SysV for
     /// exactly this reason; mirror it with the inline register-save-area
     /// walk in `emit_va_arg_sysv`.  Nor has LLVM code for the instruction on
-    /// ARM64.
+    /// ARM64 with ARM's own list.
     emit_va_arg(mut &this, va: LValue, ty: LType, is_fp: boolean) -> LValue {
         return match (this.abi.kind) {
-            AbiKind::Win64 | AbiKind::WindowsAapcs64 => { this.builder.build_va_arg(va, ty, "va.arg") }
+            AbiKind::Win64 | AbiKind::WindowsAapcs64 | AbiKind::AppleAapcs64 => { this.builder.build_va_arg(va, ty, "va.arg") }
             AbiKind::SysVAmd64                       => { this.emit_va_arg_sysv(va, ty, is_fp) }
             AbiKind::Aapcs64                         => { this.emit_va_arg_aapcs64(va, ty, is_fp) }
         };

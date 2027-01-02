@@ -1,0 +1,268 @@
+///! How macOS tells a program of a crash: by a signal, on the thread that made
+///! the fault.
+
+namespace CryoRt::platform::macos::crashes;
+
+import CryoRt::Panic::Calls;
+import CryoRt::Panic::Calls::{ RecordedCalls };
+import CryoRt::Panic::Crash;
+import CryoRt::Panic::Crash::{ AccessKind };
+import CryoRt::platform::records::{ Field };
+import CryoRt::Sys;
+
+extern "C" {
+    function sigaction(signal: i32, action: u8*, before: mut u8*) -> i32;
+    function sigaltstack(stack: u8*, before: mut u8*) -> i32;
+    function raise(signal: i32) -> i32;
+    function alarm(seconds: u32) -> u32;
+    function fflush(stream: mut void*) -> i32;
+    function mmap(address: i64, length: u64, protection: i32, flags: i32, file: i32, offset: i64) -> i64;
+    function munmap(address: i64, length: u64) -> i32;
+    /// Set `cursor` to the frame whose registers are in `registers`.
+    function unw_init_local(cursor: mut u64*, registers: u64*) -> i32;
+    /// Go to the frame that called; above 0 where there was one.
+    function unw_step(cursor: mut u64*) -> i32;
+    function unw_get_reg(cursor: u64*, register: i32, value: mut u64*) -> i32;
+}
+
+const SIGILL:  i32 = 4;
+const SIGTRAP: i32 = 5;
+const SIGFPE:  i32 = 8;
+const SIGBUS:  i32 = 10;
+const SIGSEGV: i32 = 11;
+const SIGALRM: i32 = 14;
+
+/// `struct sigaction`.
+type struct SignalAction {
+    handler: u64;
+    mask:    u32;
+    flags:   i32;
+
+    /// The system's own action, which for these signals ends the program.
+    static of_system() -> SignalAction { return SignalAction { handler: 0, mask: 0, flags: 0 }; }
+}
+
+/// `stack_t`.
+type struct SignalStack {
+    start: u64;
+    size:  u64;
+    flags: i32;
+
+    /// How large the one is that a thread's report is written on, since its own
+    /// may be what is used up.
+    const SIZE: u64 = 0x20000;
+
+    static none() -> SignalStack {
+        const SS_DISABLE: i32 = 4;
+        return SignalStack { start: 0, size: SignalStack::SIZE, flags: SS_DISABLE };
+    }
+}
+
+/// The registers of the thread that made the fault, in the `mcontext_t` that a
+/// `ucontext_t` leads to, and what the processor says of it.
+type struct FaultContext {
+    address: u64;
+
+    /// Where a `ucontext_t` has the address of the `mcontext_t`.
+    const MACHINE_CONTEXT: u64 = 48;
+
+    /// The address the fault was made with (`FAR_EL1`).
+    const FAULT_ADDRESS: u64 = 0;
+    /// What the fault was (`ESR_EL1`), a `u32`.
+    const SYNDROME:      u64 = 8;
+    /// The first of the registers: x0 to x28, the frame pointer, the one that
+    /// holds where a call returns to, the stack pointer and the instruction.
+    const REGISTERS:     u64 = 16;
+
+    /// How many registers there are, and the places of some among them.
+    const REGISTER_COUNT: u64 = 33;
+    const LINK:           u64 = 30;
+    const STACK_POINTER:  u64 = 31;
+    const INSTRUCTION:    u64 = 32;
+
+    // The kinds of fault, from the highest bits of the syndrome.
+    const INSTRUCTION_ABORT:       u64 = 0x20;
+    const INSTRUCTION_NOT_ALIGNED: u64 = 0x22;
+    const DATA_ABORT:              u64 = 0x24;
+    const STACK_NOT_ALIGNED:       u64 = 0x26;
+    /// No fault: the thread was in a call of the system.
+    const SYSTEM_CALL:             u64 = 0x15;
+
+    static of(context: u64) -> FaultContext { return FaultContext { address: Field::u64_at(context + FaultContext::MACHINE_CONTEXT) }; }
+
+    register(&this, index: u64) -> u64 { return Field::u64_at(this.address + FaultContext::REGISTERS + index * 8); }
+
+    fault_address(&this) -> u64 { return Field::u64_at(this.address + FaultContext::FAULT_ADDRESS); }
+
+    private syndrome(&this) -> u64 { return Field::u32_at(this.address + FaultContext::SYNDROME) as u64; }
+
+    private kind(&this) -> u64 { return this.syndrome() >> 26; }
+
+    /// Whether `signal` is for a fault of the thread, and was not sent by a
+    /// program, which macOS does not say. The syndrome is that of the last time
+    /// the thread went into the system. So a signal sent to a thread that waits
+    /// there is always told from a fault, and one sent while it runs most often.
+    is_of_fault(&this, signal: i32) -> boolean {
+        return match (signal) {
+            SIGSEGV | SIGBUS => { this.is_access() || this.is_fetch() || this.kind() == FaultContext::STACK_NOT_ALIGNED }
+            _                => { this.kind() != FaultContext::SYSTEM_CALL }
+        };
+    }
+
+    /// Whether the fault was made reading or writing memory.
+    is_access(&this) -> boolean { return this.kind() == FaultContext::DATA_ABORT; }
+
+    is_write(&this) -> boolean {
+        const WRITES: u64 = 1 << 6;
+        return this.is_access() && (this.syndrome() & WRITES) != 0;
+    }
+
+    /// Whether the fault was made reading an instruction.
+    is_fetch(&this) -> boolean { return this.kind() == FaultContext::INSTRUCTION_ABORT || this.kind() == FaultContext::INSTRUCTION_NOT_ALIGNED; }
+
+    /// Whether the address is none that memory can have: it has more than the 47
+    /// bits a program's space has, or is not a multiple of what it has to be.
+    has_no_address(&this) -> boolean {
+        const STATUS:      u64 = 63;
+        const NOT_ALIGNED: u64 = 0x21;
+        if (this.kind() == FaultContext::STACK_NOT_ALIGNED || this.kind() == FaultContext::INSTRUCTION_NOT_ALIGNED) { return true; }
+        return (this.is_access() && (this.syndrome() & STATUS) == NOT_ALIGNED) || (this.fault_address() >> 47) != 0;
+    }
+
+    /// Fill `calls` with where the thread was, and the calls that led there. From
+    /// an address that is no code, that is the call that went there.
+    ///
+    /// The unwinder is given the thread's registers, since it need not find its
+    /// way from a signal's handler to what the signal interrupted.
+    record_calls(&this, calls: mut RecordedCalls*) -> void {
+        // The unwinder's registers are in the same order, and the others follow:
+        // where a stack keeps its frames depends on none of those.
+        mut registers: [u64; 68] = [0; 68];
+        for (mut i: u64 = 0; i < FaultContext::REGISTER_COUNT; i++) { registers[i] = this.register(i); }
+        if (this.is_fetch()) { registers[FaultContext::INSTRUCTION] = registers[FaultContext::LINK] - 1; }
+        calls.count = 0;
+        calls.is_crash = true;
+        calls.add(registers[FaultContext::INSTRUCTION]);
+        // More than any version of the unwinder needs.
+        mut cursor: [u64; 256] = [0; 256];
+        if (unw_init_local(&cursor[0], &registers[0]) == 0) {
+            const INSTRUCTION_REGISTER: i32 = -1;
+            mut returns_to: u64 = 0;
+            while (unw_step(&cursor[0]) > 0 && unw_get_reg(&cursor[0], INSTRUCTION_REGISTER, &returns_to) == 0 && returns_to != 0) { calls.add(returns_to); }
+        }
+        calls.shown = calls.count;
+    }
+}
+
+mut is_started: boolean = false;
+
+/// The signal that ends the program.
+mut ending_signal: i32 = 0;
+
+/// Have the program's crashes reported.  Called as the program starts, and by
+/// `main`, which is what puts this file into the program.
+![constructor] ![no_mangle]
+function __cryo_program_start() -> void {
+    if (is_started) { return; }
+    is_started = true;
+    __cryo_thread_start();
+    Crashes::report_signal(SIGSEGV);
+    Crashes::report_signal(SIGBUS);
+    Crashes::report_signal(SIGILL);
+    Crashes::report_signal(SIGFPE);
+    Crashes::report_signal(SIGTRAP);
+}
+
+/// Run first on every thread the program starts, the main one's too: gives it
+/// the stack a report is written on.  A thread that has none is not told of a
+/// stack that is used up.
+![no_mangle]
+function __cryo_thread_start() -> void {
+    const PROT_READ_WRITE:       i32 = 3;
+    const MAP_PRIVATE_ANONYMOUS: i32 = 0x1002;
+    const start: i64 = mmap(0, SignalStack::SIZE, PROT_READ_WRITE, MAP_PRIVATE_ANONYMOUS, -1, 0);
+    if (start == -1) { return; }
+    const stack: SignalStack = SignalStack { start: start as u64, size: SignalStack::SIZE, flags: 0 };
+    sigaltstack(&stack as u8*, null);
+}
+
+/// Run last on every thread the program starts: gives that stack back.
+![no_mangle]
+function __cryo_thread_end() -> void {
+    const none: SignalStack = SignalStack::none();
+    mut before: SignalStack = SignalStack::none();
+    // Only the one given above has that size.
+    if (sigaltstack(&none as u8*, &before as mut u8*) == 0 && before.start != 0 && before.size == SignalStack::SIZE) { munmap(before.start as i64, before.size); }
+}
+
+/// What is done about the signals of a crash.
+type struct Crashes {
+    /// Have `handler` called for `signal`, unless what started the program, or
+    /// what is linked with it, has said what becomes of it.
+    static report_signal(signal: i32) -> void {
+        const SA_ONSTACK: i32 = 1;
+        const SA_NODEFER: i32 = 0x10;
+        const SA_SIGINFO: i32 = 0x40;
+        mut action: SignalAction = SignalAction::of_system();
+        if (sigaction(signal, null, &action as mut u8*) != 0 || action.handler != 0) { return; }
+        action.handler = Crashes::handler as u64;
+        action.flags = SA_SIGINFO | SA_ONSTACK | SA_NODEFER;
+        sigaction(signal, &action as u8*, null);
+    }
+
+    /// Have the system end the program for `signal`.  Going back to what made the
+    /// fault would do so too, but not where a program sent the signal, and
+    /// nothing tells the two apart for certain.
+    private static end_by(signal: i32) -> void {
+        const action: SignalAction = SignalAction::of_system();
+        sigaction(signal, &action as u8*, null);
+        raise(signal);
+    }
+
+    /// Called by the system on the thread that made the fault.
+    private static handler(signal: i32, _information: u64, context: u64) -> void {
+        if (Crash::may_report() && FaultContext::of(context).is_of_fault(signal)) {
+            Crashes::report_fault(signal, FaultContext::of(context));
+            // What the program printed is written out.  Another thread may hold a
+            // stream for good, so this is given two seconds.
+            ending_signal = signal;
+            mut late: SignalAction = SignalAction::of_system();
+            late.handler = Crashes::end_late as u64;
+            sigaction(SIGALRM, &late as u8*, null);
+            alarm(2);
+            fflush(null);
+            alarm(0);
+        }
+        Crashes::end_by(signal);
+    }
+
+    /// Called by the system when those two seconds are over.
+    private static end_late(_signal: i32) -> void { Crashes::end_by(ending_signal); }
+
+    /// Memory that is not there is a `SIGSEGV`, and memory that may not be used so
+    /// a `SIGBUS`: which of them it was says nothing more than the processor does.
+    private static report_fault(signal: i32, context: FaultContext) -> void {
+        const address: u64 = context.fault_address();
+        const stack_pointer: u64 = context.register(FaultContext::STACK_POINTER);
+        // A thread's stack ends in memory nothing may use, which a function that
+        // starts there runs into close to where its stack pointer is.
+        const NEAR: u64 = 65536;
+        const is_overflow: boolean = context.is_access() && address + NEAR >= stack_pointer && address < stack_pointer + NEAR;
+        if (is_overflow) { Sys::write_cstr(Crash::STACK_OVERFLOW); }
+        mut calls: RecordedCalls = Calls::no_calls();
+        context.record_calls(&calls);
+        if (is_overflow) {
+            Calls::write_calls(&calls);
+            return;
+        }
+        match (signal) {
+            SIGTRAP                         => { Calls::write_crash_report(Crash::OPENING, Crash::TRAPPED, &calls); }
+            SIGILL                          => { Calls::write_crash_report(Crash::OPENING, Crash::UNKNOWN_INSTRUCTION, &calls); }
+            SIGFPE                          => { Calls::write_crash_report(Crash::OPENING, Crash::NO_QUOTIENT, &calls); }
+            _ if (context.has_no_address()) => { Calls::write_crash_report(Crash::OPENING, Crash::NOT_AN_ADDRESS, &calls); }
+            _ if (context.is_fetch())       => { Crash::report_access(AccessKind::Execute, address, &calls); }
+            _ if (context.is_write())       => { Crash::report_access(AccessKind::Write, address, &calls); }
+            _                               => { Crash::report_access(AccessKind::Read, address, &calls); }
+        }
+    }
+}

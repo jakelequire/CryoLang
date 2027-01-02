@@ -261,7 +261,7 @@ type struct Target {
     static built_in() -> [string] {
         return [
             "x86_64-pc-windows-gnu", "x86_64-unknown-linux-gnu", "x86_64-unknown-linux-musl", "aarch64-unknown-linux-gnu",
-            "aarch64-pc-windows-gnu", "x86_64-unknown-none-elf", "aarch64-unknown-none-elf",
+            "aarch64-pc-windows-gnu", "arm64-apple-macosx", "x86_64-unknown-none-elf", "aarch64-unknown-none-elf",
         ];
     }
 
@@ -381,7 +381,7 @@ type struct Target {
     support(&this) -> Support {
         return match (this.system) {
             System::None => { Support::Builds }
-            System::Linux | System::Windows if (this.processor == Option::Some(Processor::Aarch64)) => { Support::Builds }
+            System::Linux | System::Windows | System::Macos if (this.processor == Option::Some(Processor::Aarch64)) => { Support::Builds }
             _            => { Support::Tested }
         };
     }
@@ -401,6 +401,32 @@ type struct Target {
         };
     }
 
+    /// Whether objects for this target can say of a definition that the linker
+    /// keeps one of several.  Mach-O says it with a weak definition alone.
+    has_comdats(&this) -> boolean { return this.system != System::Macos; }
+
+    /// Whether an object file for this target can have a section `name`.  In
+    /// Mach-O it is in a segment, which is named first, and neither name is
+    /// longer than 16 bytes.
+    can_name_section(&this, name: string) -> boolean {
+        if (this.system != System::Macos) { return true; }
+        const LONGEST: i64 = 16;
+        return match (Str::new(name).split_once(",")) {
+            Option::Some(parts) => { !parts.first.is_empty() && parts.first.length() <= LONGEST && !parts.second.is_empty() && parts.second.length() <= LONGEST && !parts.second.contains(",") }
+            Option::None        => { false }
+        };
+    }
+
+    /// Whether every function that calls another has a frame pointer, as Apple's
+    /// rules for ARM64 ask.
+    keeps_frame_pointers(&this) -> boolean { return this.system == System::Macos; }
+
+    /// The processor that code is made for, as LLVM names it: the oldest that
+    /// every machine of the target has.
+    oldest_processor(&this) -> string {
+        return if (this.system == System::Macos && this.processor == Option::Some(Processor::Aarch64)) { "apple-m1" } else { "generic" };
+    }
+
     /// Whether a program has musl in it, the C library that comes with Cryo.  It
     /// comes for x86-64.
     has_musl(&this) -> boolean {
@@ -410,7 +436,34 @@ type struct Target {
 
     /// Whether Cryo's linker links the target's programs alone, with nothing of a
     /// C toolchain of this machine's.
-    is_linked_by_cryo(&this) -> boolean { return this.links_by_itself() || this.has_musl() || this.system == System::Custom; }
+    is_linked_by_cryo(&this) -> boolean { return this.links_by_itself() || this.has_musl() || this.system == System::Custom || this.takes_macos_functions(); }
+
+    /// Whether a program takes what it calls of the system from macOS's own
+    /// library, which the linker is given a list of.
+    takes_macos_functions(&this) -> boolean {
+        return this.system == System::Macos && this.processor == Option::Some(Processor::Aarch64) && Target::names_macos(Str::new(this.triple));
+    }
+
+    /// Whether `triple`, one of Apple's, names macOS and none of its other systems.
+    private static names_macos(triple: Str) -> boolean { return triple.contains("macos") || triple.contains("darwin"); }
+
+    /// The oldest macOS a program runs on: the one that the triple names
+    /// (`arm64-apple-macosx14.0`), and otherwise the first on ARM64.  A version
+    /// behind `darwin` is the kernel's, and says nothing here.
+    oldest_macos(&this) -> String {
+        const FIRST: string = "11.0";
+        const written: Str = match (Str::new(this.triple).split_once("macosx")) {
+            Option::Some(parts) => { parts.second }
+            Option::None        => { match (Str::new(this.triple).split_once("macos")) { Option::Some(parts) => { parts.second } Option::None => { Str::new("") } } }
+        };
+        return String::from_str(if (written.is_empty()) { Str::new(FIRST) } else { written });
+    }
+
+    /// The triple as LLVM is given it.  One for macOS says the version: without one
+    /// LLVM takes a macOS that had no threads' own storage.
+    llvm_triple(&this) -> string {
+        return if (this.takes_macos_functions()) { f"arm64-apple-macosx{this.oldest_macos()}".into_raw() } else { this.triple };
+    }
 
     /// Whether the target says itself how its programs are linked.  A program then
     /// starts where the target says and needs no `main`, and has no C library.  One
@@ -422,9 +475,10 @@ type struct Target {
     }
 
     /// Whether each function is given a section of its own, by which the
-    /// linker leaves out what nothing reaches.
+    /// linker leaves out what nothing reaches.  A linker for Mach-O takes every
+    /// function for itself without that.
     separates_functions(&this) -> boolean {
-        return this.is_windows() || this.system == System::None || this.is_linked_by_cryo();
+        return this.has_comdats() && (this.is_windows() || this.system == System::None || this.is_linked_by_cryo());
     }
 
     /// What `--target=` takes to name this target, in whatever directory.
@@ -467,7 +521,8 @@ type struct Target {
     /// The processor and the system, `x86_64-linux`, `x86_64-windows`: equal for
     /// every spelling of one target, since each host's LLVM has its own for the
     /// same machine.  Linux with musl is apart from Linux with the system's C
-    /// library, since the C code of one does not fit the other.  Windows with
+    /// library, since the C code of one does not fit the other.  macOS is so
+    /// without its version, and with one name for the 64-bit ARM.  Windows with
     /// Microsoft's C library is a target of its own, for which no C compiler here
     /// builds; it and one of any other system answer the triple.
     system_name(&this) -> String {
@@ -476,6 +531,7 @@ type struct Target {
             System::Windows if (this.environment != Environment::Msvc) => { f"{processor}-windows" }
             System::Linux if (this.environment == Environment::Musl) => { f"{processor}-linux-musl" }
             System::Linux => { f"{processor}-linux" }
+            System::Macos if (Target::names_macos(Str::new(this.triple))) => { f"{this.processor_name()}-macos" }
             _             => { String::from_string(this.triple) }
         };
     }

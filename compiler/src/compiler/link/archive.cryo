@@ -1,9 +1,9 @@
 /// The archive of a library for a target that Cryo's linker links alone, written
 /// without an archiver: such a build needs no C toolchain on the machine.
 ///
-/// It is the archive of every ELF system: a line that says what the file is, then
-/// its members, each behind a header of 60 bytes of text and filled up to an even
-/// length.  The first member, `/`, lists the symbols the objects define, with where
+/// It is the archive of every ELF system, which LLD takes for Mach-O too: a line
+/// that says what the file is, then its members, each behind a header of 60 bytes
+/// of text and filled up to an even length.  The first member, `/`, lists the symbols the objects define, with where
 /// the object of each begins; `//` holds the file names too long for a header.
 
 namespace compiler::link::archive;
@@ -52,7 +52,8 @@ type struct ObjectArchive {
             written = f"/{at}";
         }
         ObjectArchive::put(&this.members, written.as_str(), "100644", content);
-        this.list_symbols(content, begins);
+        const MACH_O: i64 = 0xFEEDFACF;
+        if (content.length() > 4 && ObjectArchive::number(content, 0, 4) == MACH_O) { this.list_mach_o_symbols(content, begins); } else { this.list_symbols(content, begins); }
     }
 
     /// Put a member behind what `text` holds.  It carries no time and no owner, so
@@ -83,13 +84,41 @@ type struct ObjectArchive {
                 const binding: i64 = ObjectArchive::number(object, symbol + 4, 1) >> 4;
                 const defined_in: i64 = ObjectArchive::number(object, symbol + 6, 2);
                 if (binding == LOCAL || defined_in == 0) { continue; }
-                const name: i64 = names + ObjectArchive::number(object, symbol, 4);
-                mut after: i64 = name;
-                while (object[after] != 0) { after++; }
-                this.symbols.append(object.subslice(name, after + 1));
-                this.places.push(begins);
+                this.list_name(object, names + ObjectArchive::number(object, symbol, 4), begins);
             }
         }
+    }
+
+    /// The same of a Mach-O file, one of whose commands says where its symbols are.
+    private list_mach_o_symbols(mut &this, object: &Slice<u8>, begins: i64) -> void {
+        const HEADER: i64 = 32;
+        const SYMBOL_TABLE: i64 = 2;
+        const OF_A_DEBUGGER: i64 = 0xE0;
+        const KIND: i64 = 0x0E;
+        const IS_EXTERNAL: i64 = 1;
+        mut command: i64 = HEADER;
+        for (_ in 0..ObjectArchive::number(object, 16, 4)) {
+            if (ObjectArchive::number(object, command, 4) == SYMBOL_TABLE) {
+                const first: i64 = ObjectArchive::number(object, command + 8, 4);
+                const names: i64 = ObjectArchive::number(object, command + 16, 4);
+                for (i in 0..ObjectArchive::number(object, command + 12, 4)) {
+                    const symbol: i64 = first + i * 16;
+                    const type_: i64 = ObjectArchive::number(object, symbol + 4, 1);
+                    // No kind is a symbol that another object defines.
+                    if ((type_ & OF_A_DEBUGGER) != 0 || (type_ & IS_EXTERNAL) == 0 || (type_ & KIND) == 0) { continue; }
+                    this.list_name(object, names + ObjectArchive::number(object, symbol, 4), begins);
+                }
+            }
+            command += ObjectArchive::number(object, command + 4, 4);
+        }
+    }
+
+    /// List the symbol whose name is at `name` in `object`, which begins at `begins`.
+    private list_name(mut &this, object: &Slice<u8>, name: i64, begins: i64) -> void {
+        mut after: i64 = name;
+        while (object[after] != 0) { after++; }
+        this.symbols.append(object.subslice(name, after + 1));
+        this.places.push(begins);
     }
 
     /// The number of `size` bytes at `at`, its lowest byte first.

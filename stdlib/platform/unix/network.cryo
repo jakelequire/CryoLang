@@ -14,12 +14,27 @@ import std::net::address::ip::{ IpAddress };
 import std::net::address::socket_address::{ SocketAddress };
 import std::platform::network::{ ConnectStatus, PlatformNetwork, SocketKind };
 import std::platform::socket_addresses::{ SystemAddress };
+![macos] import std::platform::macos::calls;
 
-/// The number that stands for IPv6.
+/// How the address of an IPv6 socket begins.
+![linux]
 private const IPV6_FAMILY: i64 = libc::AddressFamily::AF_INET6 as i64;
+![macos]
+private const IPV6_FAMILY: i64 = (libc::AddressFamily::AF_INET6 as i64 << 8) | libc::SIZEOF_SOCKADDR_IN6 as i64;
 
 /// Where a `struct addrinfo` has the address.
+![linux]
 private const ADDRESS_AT: i64 = 24;
+![macos]
+private const ADDRESS_AT: i64 = 32;
+
+/// What a write is given so that no signal comes of one that nobody reads.
+![linux]
+private const QUIETLY: i32 = libc::MSG_NOSIGNAL;
+/// What a write is given so that no signal comes of one that nobody reads: the
+/// socket says so itself there.
+![macos]
+private const QUIETLY: i32 = 0;
 
 /// The sockets of Linux and its like.
 internal type struct Network {
@@ -34,13 +49,52 @@ internal type struct Network {
         return if (answer < 0) { Result::Err(IoError::last_os_error()) } else { Result::Ok(()) };
     }
 
+    /// The socket that a call answered with, closed by `exec` and without waits, or
+    /// the call's error.
+    ![macos]
+    private static prepared(socket: i32) -> Result<i32, IoError> {
+        if (socket < 0) { return Result::Err(IoError::last_os_error()); }
+        if (calls::set_flags(socket, libc::O_CLOEXEC | libc::O_NONBLOCK)) { return Result::Ok(socket); }
+        const error: IoError = IoError::last_os_error();
+        libc::close(socket);
+        return Result::Err(error);
+    }
+
     private static set(socket: i32, level: libc::SocketLevel, option: i32, enabled: boolean) -> Result<(), IoError> {
         const value: i32 = if (enabled) { 1 } else { 0 };
         return Network::done(libc::setsockopt(socket, level, option, &value as u8*, 4));
     }
+
+    /// The connection is asked for again, which tells how the first time went.
+    private static ask_again(socket: i32, remote: &SocketAddress) -> ConnectStatus {
+        return match (Network::connect(socket, remote)) {
+            Result::Ok(_)      => { ConnectStatus::Connected }
+            Result::Err(error) => {
+                match (error.os_code) {
+                    libc::EISCONN     => { ConnectStatus::Connected }
+                    libc::EINPROGRESS => { ConnectStatus::Pending }
+                    libc::EALREADY    => { ConnectStatus::Pending }
+                    libc::EINTR       => { ConnectStatus::Pending }
+                    _                 => { ConnectStatus::Failed(error) }
+                }
+            }
+        };
+    }
+
+    /// Why the connection of `socket` failed, which is told once.
+    ![macos]
+    private static kept_failure(socket: i32) -> Option<IoError> {
+        mut reason: i32 = 0;
+        mut length: u32 = 4;
+        if (libc::getsockopt(socket, libc::SocketLevel::SOL_SOCKET, libc::SO_ERROR, &reason as mut u8*, &length) < 0) {
+            return Option::Some(IoError::last_os_error());
+        }
+        return if (reason == 0) { Option::None } else { Option::Some(IoError::from_errno(reason)) };
+    }
 }
 
 implement trait PlatformNetwork for struct Network {
+    ![linux]
     static open(kind: SocketKind, is_ipv6: boolean) -> Result<i32, IoError> {
         const family: libc::AddressFamily = if (is_ipv6) { libc::AddressFamily::AF_INET6 } else { libc::AddressFamily::AF_INET };
         const flags: i32 = libc::SOCK_CLOEXEC | libc::SOCK_NONBLOCK;
@@ -49,6 +103,25 @@ implement trait PlatformNetwork for struct Network {
             SocketKind::Datagram => { libc::socket(family, libc::SOCK_DGRAM | flags, libc::Protocol::IPPROTO_UDP) }
         };
         return if (socket < 0) { Result::Err(IoError::last_os_error()) } else { Result::Ok(socket) };
+    }
+
+    ![macos]
+    static open(kind: SocketKind, is_ipv6: boolean) -> Result<i32, IoError> {
+        const family: libc::AddressFamily = if (is_ipv6) { libc::AddressFamily::AF_INET6 } else { libc::AddressFamily::AF_INET };
+        const socket: i32 = match (kind) {
+            SocketKind::Stream   => { libc::socket(family, libc::SOCK_STREAM, libc::Protocol::IPPROTO_IP) }
+            SocketKind::Datagram => { libc::socket(family, libc::SOCK_DGRAM, libc::Protocol::IPPROTO_UDP) }
+        };
+        const made: i32 = Network::prepared(socket)?;
+        // What a listening socket accepts has this from it. It could not be asked
+        // for there, where a connection may have ended already.
+        match (Network::set(made, libc::SocketLevel::SOL_SOCKET, libc::SO_NOSIGPIPE, true)) {
+            Result::Ok(_)      => { return Result::Ok(made); }
+            Result::Err(error) => {
+                libc::close(made);
+                return Result::Err(error);
+            }
+        }
     }
 
     static close(socket: i32) -> void { file_descriptor::close_file_descriptor(socket); }
@@ -74,10 +147,19 @@ implement trait PlatformNetwork for struct Network {
 
     static listen(socket: i32, backlog: i32) -> Result<(), IoError> { return Network::done(libc::listen(socket, backlog)); }
 
+    ![linux]
     static accept(socket: i32) -> Result<i32, IoError> {
         loop {
             const answer: i32 = libc::accept4(socket, null, null, libc::SOCK_CLOEXEC | libc::SOCK_NONBLOCK);
             if (!Network::is_interrupted(answer as i64)) { return Result::Ok(Network::counted(answer as i64)? as i32); }
+        }
+    }
+
+    ![macos]
+    static accept(socket: i32) -> Result<i32, IoError> {
+        loop {
+            const answer: i32 = libc::accept(socket, null, null);
+            if (!Network::is_interrupted(answer as i64)) { return Network::prepared(answer); }
         }
     }
 
@@ -86,19 +168,23 @@ implement trait PlatformNetwork for struct Network {
         return Network::done(libc::connect(socket, address.as_pointer(), address.length));
     }
 
-    /// The connection is asked for again, which tells how the first time went.
+    ![linux]
+    static connect_status(socket: i32, remote: &SocketAddress) -> ConnectStatus { return Network::ask_again(socket, remote); }
+
+    /// Why a connection failed is kept in the socket there, and asking again
+    /// does not tell it. Asking tells why none was begun, which is not kept.
+    ![macos]
     static connect_status(socket: i32, remote: &SocketAddress) -> ConnectStatus {
-        return match (Network::connect(socket, remote)) {
-            Result::Ok(_)      => { ConnectStatus::Connected }
-            Result::Err(error) => {
-                match (error.os_code) {
-                    libc::EISCONN     => { ConnectStatus::Connected }
-                    libc::EINPROGRESS => { ConnectStatus::Pending }
-                    libc::EALREADY    => { ConnectStatus::Pending }
-                    libc::EINTR       => { ConnectStatus::Pending }
-                    _                 => { ConnectStatus::Failed(error) }
-                }
-            }
+        match (Network::kept_failure(socket)) {
+            Option::Some(error) => { return ConnectStatus::Failed(error); }
+            Option::None        => { }
+        }
+        const status: ConnectStatus = Network::ask_again(socket, remote);
+        // It may have failed since it was looked for, and asking then answers that
+        // the socket is connected.
+        return match (Network::kept_failure(socket)) {
+            Option::Some(error) => { ConnectStatus::Failed(error) }
+            Option::None        => { status }
         };
     }
 
@@ -118,7 +204,7 @@ implement trait PlatformNetwork for struct Network {
 
     static send(socket: i32, bytes: &Slice<u8>) -> Result<i64, IoError> {
         loop {
-            const answer: i64 = libc::send(socket, bytes.as_pointer(), bytes.length() as u64, libc::MSG_NOSIGNAL);
+            const answer: i64 = libc::send(socket, bytes.as_pointer(), bytes.length() as u64, QUIETLY);
             if (!Network::is_interrupted(answer)) { return Network::counted(answer); }
         }
     }
@@ -140,7 +226,7 @@ implement trait PlatformNetwork for struct Network {
     static send_to(socket: i32, bytes: &Slice<u8>, destination: &SocketAddress) -> Result<i64, IoError> {
         const address: SystemAddress<IPV6_FAMILY> = SystemAddress::of(destination);
         loop {
-            const answer: i64 = libc::sendto(socket, bytes.as_pointer(), bytes.length() as u64, libc::MSG_NOSIGNAL,
+            const answer: i64 = libc::sendto(socket, bytes.as_pointer(), bytes.length() as u64, QUIETLY,
                                              address.as_pointer(), address.length);
             if (!Network::is_interrupted(answer)) { return Network::counted(answer); }
         }

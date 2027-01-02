@@ -106,7 +106,7 @@ import std::collections::str::{ Str };
 import std::core::error::{ Error };
 import std::core::fmt::display::{ Debug, Display, Formatter };
 import std::core::fmt::error::{ FormatError };
-import std::ffi::libc::{ memcpy, strlen };
+import std::ffi::libc::{ memcpy, strlen, EPERM, EAGAIN, ENOMEM };
 import std::platform::memory::{ Memory };
 import std::platform::threads::{ ThreadEntry, Threads };
 import std::core::atomic::{ Atomic, MemoryOrder };
@@ -399,10 +399,10 @@ implement enum SpawnError {
     /// Map a `pthread_create` errno return to a `SpawnError`.
     public static from_errno(code: i32) -> SpawnError {
         return match (code) {
-            1  => { SpawnError::PermissionDenied }  // EPERM
-            11 => { SpawnError::ResourceLimit }     // EAGAIN
-            12 => { SpawnError::OutOfMemory }       // ENOMEM
-            _  => { SpawnError::Other }
+            EPERM  => { SpawnError::PermissionDenied }
+            EAGAIN => { SpawnError::ResourceLimit }
+            ENOMEM => { SpawnError::OutOfMemory }
+            _      => { SpawnError::Other }
         };
     }
 }
@@ -454,7 +454,7 @@ public const MAX_THREAD_NAME: u64 = 15;
 /// A configurable thread spawn: set a stack size and/or an OS-visible
 /// thread name, then `spawn` (panics on failure) or `try_spawn` (returns
 /// a `Result`). Configuration is applied through a `pthread_attr_t`; the
-/// name is set with `pthread_setname_np` once the thread is running.
+/// thread gives itself the name before it runs the body.
 ///
 ///   ```cryo
 ///   const n: i32 = 21;
@@ -523,22 +523,22 @@ public type struct Builder {
     /// Spawn with the configured attributes, returning `Err(SpawnError)`
     /// if the OS rejects the configuration (e.g. an out-of-range stack
     /// size) or cannot create the thread.
+    ///
+    ///   ```cryo
+    ///   match (thread::Builder::new().stack_size(bytes).try_spawn(work)) {
+    ///       Result::Ok(handle) => { handle.join().unwrap(); }
+    ///       Result::Err(error) => { println(error); }
+    ///   }
+    ///   ```
     public try_spawn<F, T>(this, body: F) -> Result<JoinHandle<T>, SpawnError>
     where F: () -> T + Send, T: Send {
-        mut result: Result<JoinHandle<T>, SpawnError> =
-            spawn_with_attributes::<F, T>(body, this.stack_bytes);
-
-        match (result) {
-            Result::Ok(h) => {
-                if (this.name_len > 0) {
-                    // Best-effort: a naming failure does not invalidate the
-                    // live thread.
-                    Threads::set_name(h.tid, &this.name_buf[0]);
-                }
-                return Result::Ok(h);
-            }
-            Result::Err(e) => { return Result::Err(e); }
-        }
+        const name: [u8; 16] = this.name_buf;
+        const is_named: boolean = this.name_len > 0;
+        // The thread names itself, since not every system lets another do it.
+        return spawn_with_attributes(move () -> T {
+            if (is_named) { Threads::set_name(&name[0]); }
+            return body();
+        }, this.stack_bytes);
     }
 }
 

@@ -2,7 +2,8 @@
 /// (`Target.is_linked_by_cryo`): Cryo's linker is started alone, and nothing of a
 /// C toolchain of this machine's, neither a start file nor a library, comes into
 /// the program.  One for Linux with musl has the C library that comes with Cryo in
-/// it; one whose target says itself how it is linked has none.
+/// it; one for macOS finds the system's when it starts; one whose target says
+/// itself how it is linked has none.
 
 namespace compiler::link::own_link;
 
@@ -15,8 +16,9 @@ import std::process::command::{ Command };
 import compiler::codegen::{ PhaseArtifacts };
 import compiler::diag::{ Diagnostic, ErrorCode };
 import compiler::link::{ Linker, ToolCommand };
+import compiler::link::carried_objects::{ CarriedObjects };
 import compiler::options::{ Processor, System, Target };
-import compiler::project::{ Lld, Musl, ProjectConfig };
+import compiler::project::{ Lld, MacosFunctions, Musl, ProjectConfig };
 import compiler::typeck::{ CompilationContext };
 import compiler::utils::{ Log, LogArea };
 
@@ -36,27 +38,57 @@ type struct OwnLink {
             ctx.emit_diagnostic(Musl::missing(&ctx.options.target));
             return false;
         }
+        const is_for_macos: boolean = ctx.options.target.takes_macos_functions();
+        const functions: String = if (is_for_macos) { MacosFunctions::path(ctx.options.stdlib_root) } else { String::new() };
+        if (is_for_macos && functions.is_empty()) {
+            ctx.emit_diagnostic(MacosFunctions::missing());
+            return false;
+        }
         ProjectConfig::mkdir_p(ctx.project_config.profile_dir().as_path());
         const list: PathBuf = PathBuf::from(f"{executable.as_str()}.rsp".as_str());
         if (!ToolCommand::write_rsp_file(list.as_path(), &artifacts.object_files)) {
             ctx.emit_error(ErrorCode::E0802_FILE_WRITE_ERROR, f"could not open linker response file for writing: {list.as_str()}");
             return false;
         }
+        const carried: PathBuf = PathBuf::from(f"{executable.as_str()}.objects".as_str());
         mut link: OwnLink = OwnLink { arguments: [] };
         link.take_target(&ctx.options.target);
         link.arguments.push(String::from("-o"));
         link.arguments.push(String::from_str(executable.as_str()));
         if (!musl.is_empty()) { link.take_files(&Musl::files(musl.as_str(), &Musl::before(&ctx.options.target))); }
+        // Mach-O has no priority for startup code, which runs as the files stand
+        // here, the objects in the order their modules are built in: the library's
+        // comes before the program's.  Where an archive stands changes nothing.
+        const of_the_library: [string] = Linker::prebuilt_library_files(ctx, artifacts);
+        if (is_for_macos) {
+            // The runtime's own comes before both, so that a crash in any other is
+            // reported: asked for by name, it is taken where its archive stands.
+            for (part in ["-u", "___cryo_program_start"]) { link.arguments.push(String::from(part)); }
+            link.take_files(&Linker::runtime_archives(ctx));
+            for (file in of_the_library.iter()) { link.arguments.push(String::from(file)); }
+        }
         link.arguments.push(f"@{list.as_str()}");
-        for (file in Linker::prebuilt_library_files(ctx, artifacts).iter()) { link.arguments.push(String::from(file)); }
+        if (!is_for_macos) { for (file in of_the_library.iter()) { link.arguments.push(String::from(file)); } }
         for (input in Linker::project_libraries(ctx)) { link.arguments.push(f"{input.first}{input.second}"); }
-        link.take_files(&Linker::runtime_archives(ctx));
+        if (!is_for_macos) { link.take_files(&Linker::runtime_archives(ctx)); }
         if (!musl.is_empty()) {
             link.arguments.push(f"-L{musl}");
             link.take_files(&Musl::files(musl.as_str(), &Musl::AFTER));
         }
+        if (is_for_macos) {
+            link.arguments.push(functions);
+            match (CarriedObjects::write(&artifacts.object_files, carried.as_path())) {
+                Result::Ok(count)   => { if (count > 0) { for (part in CarriedObjects::arguments(carried.as_path())) { link.arguments.push(part); } } }
+                Result::Err(reason) => {
+                    ctx.emit_error(ErrorCode::E0802_FILE_WRITE_ERROR, f"could not write {carried.as_str()}: {reason}");
+                    return false;
+                }
+            }
+        }
         Log::debug(LogArea::Link, f"startup order: {artifacts.startup_order()}");
-        return link.start(ctx, Path::from(directory.as_str()).join(Lld::file_name().as_str()).as_path(), list.as_path());
+        const is_linked: boolean = link.start(ctx, Path::from(directory.as_str()).join(Lld::file_name().as_str()).as_path(), list.as_path());
+        if (is_linked && is_for_macos) { ToolCommand::remove_tool_file(carried.as_path()); }
+        return is_linked;
     }
 
     /// Whether the program is to have musl in it: one without Cryo's hosted runtime
@@ -77,6 +109,17 @@ type struct OwnLink {
 
     /// The arguments that say what `target` does of its link.
     private take_target(mut &this, target: &Target) -> void {
+        if (target.takes_macos_functions()) {
+            // The linker is one file for every format.  What the program defines is
+            // hidden from the libraries it loads, as on every other system: left
+            // open, each instance of generic code would be looked for in all of them
+            // at every start.
+            const oldest: String = target.oldest_macos();
+            for (part in ["-flavor", "darwin", "-arch", "arm64", "-platform_version", "macos", oldest.as_c_string() as string, oldest.as_c_string() as string, "-dead_strip", "-no_exported_symbols"]) {
+                this.arguments.push(String::from(part));
+            }
+            return;
+        }
         if (target.is_windows()) {
             for (part in ["-m", "i386pep"]) { this.arguments.push(String::from(part)); }
         } else {
@@ -140,6 +183,9 @@ type struct OwnLink {
             return if (OwnLink::takes_a_library_of_another(printed)) {
                 told.help("every library of a program for this target is a static one (`lib<name>.a`) built for musl, and those of a Linux system are built for its own C library: build the library for musl, and name its directory in `[link] search`")
             } else { told };
+        }
+        if (target.takes_macos_functions() && printed.contains("undefined symbol: ")) {
+            return told.help(f"what a program calls of macOS is found in a list of names that comes with Cryo, and nothing there or in the program has this one: for a library of macOS, or a function of the system that the list lacks, name a list with it (a `.tbd` file) under `static` in `[link.{target.system_name()}]` of the cryoconfig");
         }
         if (target.system == System::Custom && printed.contains("undefined symbol: ")) {
             return told.help(f"a program for `{target.platform.system}` has no C library in it, so nothing defines what one would: use the standard library in its place, or name a library that is built for the system under `static` in `[link]` of the cryoconfig");
