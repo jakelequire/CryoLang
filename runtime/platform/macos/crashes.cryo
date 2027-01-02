@@ -85,6 +85,8 @@ type struct FaultContext {
     const INSTRUCTION_NOT_ALIGNED: u64 = 0x22;
     const DATA_ABORT:              u64 = 0x24;
     const STACK_NOT_ALIGNED:       u64 = 0x26;
+    /// No fault: the thread was in a call of the system.
+    const SYSTEM_CALL:             u64 = 0x15;
 
     static of(context: u64) -> FaultContext { return FaultContext { address: Field::u64_at(context + FaultContext::MACHINE_CONTEXT) }; }
 
@@ -95,6 +97,17 @@ type struct FaultContext {
     private syndrome(&this) -> u64 { return Field::u32_at(this.address + FaultContext::SYNDROME) as u64; }
 
     private kind(&this) -> u64 { return this.syndrome() >> 26; }
+
+    /// Whether `signal` is for a fault of the thread, and was not sent by a
+    /// program, which macOS does not say. The syndrome is that of the last time
+    /// the thread went into the system. So a signal sent to a thread that waits
+    /// there is always told from a fault, and one sent while it runs most often.
+    is_of_fault(&this, signal: i32) -> boolean {
+        return match (signal) {
+            SIGSEGV | SIGBUS => { this.is_access() || this.is_fetch() || this.kind() == FaultContext::STACK_NOT_ALIGNED }
+            _                => { this.kind() != FaultContext::SYSTEM_CALL }
+        };
+    }
 
     /// Whether the fault was made reading or writing memory.
     is_access(&this) -> boolean { return this.kind() == FaultContext::DATA_ABORT; }
@@ -207,8 +220,8 @@ type struct Crashes {
     }
 
     /// Called by the system on the thread that made the fault.
-    private static handler(signal: i32, information: u64, context: u64) -> void {
-        if (Crash::may_report() && !Crashes::is_sent(information)) {
+    private static handler(signal: i32, _information: u64, context: u64) -> void {
+        if (Crash::may_report() && FaultContext::of(context).is_of_fault(signal)) {
             Crashes::report_fault(signal, FaultContext::of(context));
             // What the program printed is written out.  Another thread may hold a
             // stream for good, so this is given two seconds.
@@ -221,13 +234,6 @@ type struct Crashes {
             alarm(0);
         }
         Crashes::end_by(signal);
-    }
-
-    /// Whether a program sent the signal: it has a sender then, which a fault
-    /// has not.
-    private static is_sent(information: u64) -> boolean {
-        const SENDER: u64 = 12;
-        return Field::u32_at(information + SENDER) != 0;
     }
 
     /// Called by the system when those two seconds are over.
