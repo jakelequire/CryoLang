@@ -702,6 +702,8 @@ void              LLVMAddCallSiteAttribute(LLVMValueRef C, unsigned Idx,
  * value cast as a function, or NULL when the cast fails. */
 LLVMAttributeRef  LLVMGetEnumAttributeAtIndex(LLVMValueRef F, unsigned Idx,
                                               unsigned KindID);
+LLVMAttributeRef  LLVMGetStringAttributeAtIndex(LLVMValueRef F, unsigned Idx,
+                                                const char *K, unsigned KLen);
 LLVMTypeRef       LLVMGetTypeAttributeValue(LLVMAttributeRef A);
 LLVMValueRef      LLVMIsAFunction(LLVMValueRef V);
 

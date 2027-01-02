@@ -4,14 +4,13 @@ This document describes how Cryo lowers function signatures and call sites
 to LLVM IR, as actually implemented in the compiler.
 
 Conventions: **SysV x86-64, Win64 (Microsoft x64), AAPCS64 (ARM64) and what
-Windows makes of it on ARM64**.
+Windows and Apple make of it on ARM64**.
 `AbiKind::of` picks between them from the target, and `classify_param` /
 `classify_return` dispatch to the matching rules; nothing in the rest of codegen
 knows what platform it is generating for. Sections 1-5 describe the SysV path,
 the most elaborate of them; section 2a says where Microsoft x64 differs, section
-2b where ARM64 does and section 2c what is different there on Windows. macOS
-changes ARM's own convention too, in its own way, so `AbiKind::of` has none for
-it on ARM64, and a build for it is refused (`E0647`).
+2b where ARM64 does, and sections 2c and 2d what is different there on Windows and
+on macOS. A target whose processor has no convention here is refused (`E0647`).
 
 ## 1. Seam architecture
 
@@ -271,6 +270,32 @@ differences:
 
 Reference: [Overview of ARM64 ABI conventions](https://learn.microsoft.com/en-us/cpp/build/arm64-windows-abi-conventions).
 
+## 2d. Classification rules (ARM64 macOS)
+
+`AbiKind::AppleAapcs64` goes through `classify_aapcs64` as well. These are the
+differences:
+
+- **Numbers of less than 32 bits fill the register.** Who passes one, or returns
+  one, extends it by its sign, and the other side relies on that. So a parameter
+  and a result of such a type carry `signext` or `zeroext`, on the function and on
+  every call of it.
+- **A struct of less than 8 bytes is passed as an `i64`**, and returned in a
+  number of its own size. An enum without payloads is the number it is stored as.
+- **The boundary of the type counts**, as on Windows: a struct that declares
+  `![align(16)]` for itself is an `i128`. Floats never carry `alignstack(16)`.
+- **Every argument past the named ones is on the stack**, each in slots of 8
+  bytes, or of 16 for an `i128`. LLVM does that by itself for a function declared
+  with `...`, so a C function with variable arguments may not be declared without.
+  `va_arg` is LLVM's instruction.
+- **Every function that calls another keeps its frame pointer**
+  (`"frame-pointer"="non-leaf"`), which `LModule::keep_frame_pointers` adds.
+
+Clang 20 puts an aligned struct of two `double`s past the named arguments in slots
+of 8 bytes, and its `va_arg` looks for it at the next boundary of 16. Cryo passes it
+as Clang does.
+
+Reference: [Writing ARM64 code for Apple platforms](https://developer.apple.com/documentation/xcode/writing-arm64-code-for-apple-platforms).
+
 ## 3. Eightbyte slot classification
 
 For each <= 8 byte half of an aggregate ("eightbyte bucket"),
@@ -307,8 +332,9 @@ kind IDs (`LLVMGetEnumAttributeKindForName`) once per process and exposes:
 
 - `apply_sret_attribute(fn_val, pointee_ty)` - attach to LLVM param slot 0
 - `apply_sret_call_attribute(call_val, pointee_ty)` - call-site mirror
-- `slot_attribute(plan)` - what a parameter's slot carries: `byval(%T)`, `alignstack(16)` or nothing
-- `apply_signature_attributes(fn_val, sret_pointee, param_plans)` - all of a function's, from its plans
+- `slot_attribute(plan)` - what a parameter's slot carries: `byval(%T)`, `alignstack(16)`, `signext`, `zeroext` or nothing
+- `result_attribute(plan)` - what the result carries: `signext`, `zeroext` or nothing
+- `apply_signature_attributes(fn_val, plan)` - all of a function's, from its `SignaturePlan`
 - `apply_byval_call_attribute(call_val, llvm_idx, pointee_ty)` - `byval(%T)` on one call
 - `apply_call_site_attrs_from_plan(call_val, plan*)` - bulk apply from a `SignaturePlan`, for function-pointer call sites where attribute queries don't work
 
@@ -389,7 +415,7 @@ sret slot; ret void`).
 | Target | Alloca type | What it holds |
 |---|---|---|
 | SysV x86-64 | `[24 x i8]` | `__va_list_tag[1]` — gp_offset, fp_offset, overflow_arg_area*, reg_save_area* |
-| Win64, ARM64 Windows | `i8*` | a single `char*` pointing at the next variadic argument |
+| Win64, ARM64 Windows, ARM64 macOS | `i8*` | a single `char*` pointing at the next variadic argument |
 | ARM64 | `[4 x i64]` | `__stack`, `__gr_top`, `__vr_top`, and the two `i32` offsets `__gr_offs` and `__vr_offs` |
 
 The sizes are exactly what `@llvm.va_start.p0` expects to initialize, so the
@@ -401,7 +427,7 @@ wrong:
 
 - **SysV**: `va_list` is `__va_list_tag[1]`, which decays to `__va_list_tag*`.
   Forwarding the alloca pointer directly is correct.
-- **Win64, ARM64 Windows**: `va_list` is `char*`. The alloca *holds* that pointer, so it must be
+- **Win64, ARM64 Windows, ARM64 macOS**: `va_list` is `char*`. The alloca *holds* that pointer, so it must be
   **loaded** before forwarding. Passing the alloca address would hand the callee
   a `char**` and crash on the first variadic read.
 - **ARM64**: `va_list` is a struct of 32 bytes, so it travels as any larger than
