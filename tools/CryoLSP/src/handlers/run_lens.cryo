@@ -1,0 +1,97 @@
+///! The lenses that run a program and a test, above the name of its `main` and of each
+///! function marked `![test]`.
+///!
+///! The editor carries them out.  `cryo.runProgram` is given what `cryo build` builds, the
+///! project's directory or the file, and the executable that then is there;
+///! `cryo.runTest` the project's directory, the test's name as `cryo test` has it, and
+///! whether it is one that runs only when asked for.
+namespace lsp::handlers::run_lens;
+
+import std::collections::str::{ Str };
+import std::collections::string::{ String };
+import std::encoding::value::{ Object, Value };
+import std::fs::path::{ Path, PathBuf };
+
+import compiler::analysis::{ Analysis };
+import compiler::ast::{ DeclarationNode, NodeLocator, ProgramNode };
+import compiler::ast::node::{ Node };
+import compiler::ast::node_locator;
+import compiler::declarations::{ FunctionEffects };
+import compiler::driver::{ FileProgram };
+import compiler::host_llvm::{ HostLlvm };
+import compiler::link::{ Linker };
+import compiler::names::{ DefId };
+import compiler::options::{ Target };
+import compiler::typeck::{ CompilationContext };
+
+import lsp::protocol::lsp::{ Range };
+import lsp::server::docs::{ Docs };
+import lsp::server::session::{ Project };
+
+
+type struct RunLenses {
+    ctx:     CompilationContext*;
+    project: const Project*;
+    docs:    &Docs;
+
+    /// Add to `lenses` those of the file `path`, which `project` answers for with the
+    /// analysis `ctx`.
+    static append(lenses: mut &[Value], ctx: CompilationContext*, project: const Project*, docs: &Docs, path: Str) -> void {
+        const module_index: i64 = ctx.module_graph.find_module_by_path(path);
+        if (module_index < 0 || ctx.module_graph == null || !project.holds_own(path)) { return; }
+        const program: ProgramNode* = ctx.module_graph.get_module_ast(module_index as u32);
+        const here: Target = HostLlvm::target();
+        // What is built for another machine does not run on this one.
+        if (program == null || ctx.options.target.system != here.system || ctx.options.target.processor != here.processor) { return; }
+        const made: RunLenses = RunLenses { ctx: ctx, project: project, docs: docs };
+        for (statement in program.statements.iter()) {
+            const item: Node = NodeLocator::unwrap_decl_stmt(statement);
+            const declared: DeclarationNode* = item.as_decl();
+            if (declared == null || declared.generated) { continue; }
+            const definition: DefId = Analysis::of(ctx).declared_def(declared);
+            if (!definition.is_valid()) { continue; }
+            const command: Option<Value> = if (made.is_main(definition)) { made.runs_program(path) } else { made.runs_test(definition) };
+            if (command.is_none()) { continue; }
+            mut lens: Object = Object::new();
+            lens.put("range", docs.range_of_span(node_locator::name_span_of(item)).to_json());
+            lens.put("command", command.unwrap());
+            lenses.push(Value::Object(lens));
+        }
+    }
+
+    /// Whether the program starts in the function `definition`, as it is written.
+    private is_main(&this, definition: DefId) -> boolean {
+        return this.ctx.names.is_entry_function(definition) || definition == this.ctx.names.written_main;
+    }
+
+    private runs_program(&this, path: Str) -> Option<Value> {
+        const built: String = match (&this.project.program) {
+            FileProgram::Only | FileProgram::Binary(_) => { this.directory() }
+            FileProgram::Itself(_)                     => { String::from_str(path) }
+            _                                          => { return Option::None; }
+        };
+        if (this.ctx.project_config == null || !this.ctx.project_config.requires_entry_point()) { return Option::None; }
+        const executable: PathBuf = Linker::bin_artifact_path_for_target(this.ctx.project_config, this.ctx);
+        return Option::Some(RunLenses::command("Run", "cryo.runProgram", [Value::String(built), Value::from(executable.as_str())]));
+    }
+
+    private runs_test(&this, definition: DefId) -> Option<Value> {
+        const asked: &FunctionEffects = this.ctx.decl_index.function_effects(definition)?;
+        if (!asked.test || this.project.config.is_empty()) { return Option::None; }
+        const name: string = this.ctx.resolve_str(this.ctx.defs.path_of(definition).spelling());
+        return Option::Some(RunLenses::command("Run test", "cryo.runTest", [Value::String(this.directory()), Value::from(name), Value::Bool(asked.ignored)]));
+    }
+
+    /// The directory of the project's cryoconfig.
+    private directory(&this) -> String {
+        return String::from_str(Path::from(this.project.config.as_str()).parent().unwrap_or(Path::from(".")).as_str());
+    }
+
+    private static command(title: string, name: string, arguments: [Value]) -> Value {
+        mut command: Object = Object::new();
+        command.put("title", Value::from(title));
+        command.put("command", Value::from(name));
+        command.put("arguments", Value::Array(arguments));
+        return Value::Object(command);
+    }
+}

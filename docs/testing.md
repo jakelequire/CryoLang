@@ -1155,6 +1155,9 @@ can sit.
     {"name": "...", "method": "incomingCalls" | "outgoingCalls", "at": "...",
      "expect": [{"name": "sum", "at": "src/b.cryo@marker",
                  "calls": ["src/main.cryo@marker", ...]}, ...] | null},
+    {"name": "...", "method": "codeLens", "file": "src/main.cryo",
+     "expect": [{"at": "src/main.cryo@marker", "title": "Run", "command": "cryo.runProgram",
+                 "arguments": ["./", "./build/name"]}, ...]},
     {"name": "...", "method": "foldingRange", "file": "src/main.cryo",
      "expect": ["5-10 imports", "13-15", ...]},
     {"name": "...", "method": "selectionRange", "at": "...",
@@ -1179,6 +1182,9 @@ can sit.
   inside its `range` (an editor refuses the whole answer otherwise).
 - A call check names each function at the other end of a call, where its name is
   written, and each call of it; `null` says that the position is of no function.
+- A lens check names every lens of the file; what one without `arguments` passes is
+  not compared. An argument that begins with `./` is a
+  path below the fixture; a program's is written without `.exe`.
 - A folding check lists the first and the last line of every fold of the file,
   counted from 1, with its kind where it has one. A selection check lists the text of each range
   around the position, but for the whole document, which must come last.
