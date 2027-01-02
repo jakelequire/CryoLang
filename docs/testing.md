@@ -1196,7 +1196,9 @@ can sit.
 
 The protocol checks - the lifecycle, the error replies, requests behind an
 analysis, a file outside any project, a jump into the standard library - are
-written in `tools/CryoGate/src/lsp/run/smoke.cryo`.
+written in `tools/CryoGate/src/lsp/run/smoke.cryo`, and those of a project
+beyond its open files - its other files, files in no build here, a library in
+the open folder, its `cryoconfig` - in `project_files.cryo` beside it.
 
 Adding a check: write the marker, add the check, run
 `cryogate lsp-smoke <server> --fixture <name>`, and show the check failing on

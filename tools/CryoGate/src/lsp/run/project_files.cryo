@@ -179,6 +179,67 @@ public type struct ProjectFileChecks {
         this.expect_dimmed(server, tally, "and no longer dimmed", "src/mac.cryo", -1);
     }
 
+    /// A library that a program depends on, both in the folder that is open: each is
+    /// analysed, whichever is opened first.
+    public own_library(mut &this, server: mut &Server, tally: mut &Tally) -> void {
+        const main: string = "namespace Files;\nimport Lender;\nfunction main() -> i32 { return Lender::lend(); }\n";
+        const lender: string = "namespace Lender;\npublic function lend() -> i32 { return 0; }\n";
+        const broken: string = "namespace Lender;\npublic function lend() -> i32 { return \"text\"; }\n";
+        const spoiled: string = "`Lender` does not compile";
+        const library: string = "lender/src/lib.cryo";
+        this.write("cryoconfig", f"{ProjectFileChecks::SETTINGS}\n[dependencies]\nlender = {{ path = \"lender\" }}\n".as_str());
+        this.write("src/main.cryo", main);
+        this.write("lender/cryoconfig", "[project]\nproject_name = \"lender\"\noutput_dir   = \"build\"\n\n[lib]\nname = \"lender\"\nsource_dir = \"src\"\n");
+        this.write(library, lender);
+
+        this.open(server, "src/main.cryo", main);
+        this.expect_state(server, tally, "a program with a library beside it is ready", "ready", "src/main.cryo");
+        this.open(server, library, lender);
+        this.expect_state(server, tally, "the library opened beside it is ready", "ready", library);
+        this.version++;
+        Smoke::change(server, this.uri(library).as_str(), this.version, broken, false);
+        this.expect(server, tally, "a mistake typed into the library is shown in it", library, ProjectFileChecks::MISMATCH);
+        this.write(library, broken);
+        this.version++;
+        Smoke::change(server, this.uri(library).as_str(), this.version, broken, true);
+        this.expect(server, tally, "once saved, the import of the library says that it does not compile", "src/main.cryo", spoiled);
+        this.expect(server, tally, "and the library still shows the mistake", library, ProjectFileChecks::MISMATCH);
+
+        this.change_folders(server, false);
+        this.expect_clear(server, tally, "a library outside the folders that are open is no project of its own", library);
+        this.change_folders(server, true);
+        this.expect(server, tally, "in a folder opened later, it is one again", library, ProjectFileChecks::MISMATCH);
+
+        this.write(library, lender);
+        this.version++;
+        Smoke::change(server, this.uri(library).as_str(), this.version, lender, true);
+        this.expect_clear(server, tally, "mended, the library says nothing", library);
+        this.expect_clear(server, tally, "nor does the import", "src/main.cryo");
+        const at: String = Smoke::at_position(this.uri(library).as_str(), &Smoke::find_position(lender, Str::new("lend()"), 1));
+        const uses: Option<Value> = server.request(Str::new("textDocument/references"), at.as_str(), 60);
+        const shown: String = Reading::shown(uses.as_reference());
+        tally.check(shown.as_str().contains("src/main.cryo"), this.named("references in the library reach the program").as_str(), shown.as_str());
+        const renamed: Option<Value> = server.request(Str::new("textDocument/prepareRename"), at.as_str(), 60);
+        const refused: String = Reading::shown(renamed.as_reference());
+        tally.check(refused.as_str().contains("is also used at"), this.named("a name of the library that the program uses is not renamed in one of them").as_str(), refused.as_str());
+
+        this.close(server, "src/main.cryo");
+        this.close(server, library);
+        this.write(library, broken);
+        this.open(server, library, broken);
+        this.expect(server, tally, "the library opened first shows its mistake", library, ProjectFileChecks::MISMATCH);
+        this.open(server, "src/main.cryo", main);
+        this.expect(server, tally, "the program opened after it says so at the import", "src/main.cryo", spoiled);
+        this.expect(server, tally, "and the library goes on showing it", library, ProjectFileChecks::MISMATCH);
+    }
+
+    /// Tell the server that the folder around the project was opened, or closed.
+    private change_folders(&this, server: mut &Server, is_open: boolean) -> void {
+        const folder: String = f"[{{\"uri\":{Frames::quoted(Locations::uri_for(this.directory.as_path().parent().unwrap_or(this.directory.as_path()).as_str()).as_str())},\"name\":\"open\"}}]";
+        const change: String = if (is_open) { f"\"added\":{folder},\"removed\":[]" } else { f"\"added\":[],\"removed\":{folder}" };
+        server.notify(Str::new("workspace/didChangeWorkspaceFolders"), f"{{\"event\":{{{change}}}}}".as_str());
+    }
+
     /// A project that takes longer than the limit for analysing while typing,
     /// as every project does where the limit is a millisecond.
     public slow(mut &this, server: mut &Server, tally: mut &Tally) -> void {
@@ -228,8 +289,9 @@ public type struct ProjectFileChecks {
     private uri(&this, name: Str) -> String { return Locations::uri_for(this.path(name).as_path().as_str()); }
 
     private write(&this, name: Str, text: Str) -> void {
-        const _: boolean = Directory::create_all(this.path("src").as_path()).is_ok();
-        const _: boolean = File::write_text(this.path(name).as_path(), text).is_ok();
+        const path: PathBuf = this.path(name);
+        const _: boolean = Directory::create_all(path.as_path().parent().unwrap_or(this.directory.as_path())).is_ok();
+        const _: boolean = File::write_text(path.as_path(), text).is_ok();
     }
 
     private change_on_disk(&this, server: mut &Server, name: Str, text: Str) -> void {
