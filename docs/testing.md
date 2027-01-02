@@ -1179,7 +1179,11 @@ can sit.
 - A formatting check passes on one edit replacing the whole of the file's
   text with `expect`, or with `null` on no edit at all.
 - A completion check may carry `"details": {"label": "text"}` (the item's
-  detail holds the text), `"documented": true` (every keyword offered has a
+  detail holds the text) and `"documentation"` likewise, `"imported":
+  [{"label", "from", "writes", "at"}]` (the item is offered from that module
+  with one change beside the name, that text at that marker),
+  `"not_imported": ["label"]` (offered with no such change), `"cut_short":
+  true` (the list says that more is to come), `"documented": true` (every keyword offered has a
   documentation, and one is offered) and `"trigger": ":"` (sent as the editor
   sends one the typed character triggered).
 - Any check may carry `"edit": {"file", "from", "to"}`: the document is

@@ -5,7 +5,8 @@
 ///! (`B::Item::`), a module path after `import`, or a bare name.  What was
 ///! written before the cursor is resolved through the doors, in the scope
 ///! the analysis has at the cursor; what can follow it is enumerated by
-///! identity (`members`).  The value before a `.` is what the compiler says it
+///! identity (`members`).  Below the bare names in scope are those that an
+///! import would bring there, which taking one writes (`missing_imports`).  The value before a `.` is what the compiler says it
 ///! is, which checks the function it is in up to the cursor (`typed_code`).  No
 ///! analysis of the program runs for a completion.
 namespace lsp::handlers::completion;
@@ -25,6 +26,7 @@ import compiler::modules::{ ModulePath };
 import compiler::lex::{ Lexer };
 import compiler::names::{ DefId, LangItem, QualifiedName, SymbolID, SymbolStr };
 import compiler::resolver::{ ScopeID, Symbol, SymbolKind };
+import compiler::resolver::library_names::{ LibraryNameKind };
 import compiler::types::{ OverloadId, TypeKind, TypeRef };
 import compiler::types;
 import compiler::types::type_base;
@@ -35,6 +37,7 @@ import lsp::handlers::definition::{ Declared };
 import lsp::handlers::hover::{ Shown };
 import lsp::handlers::identity::{ Asked, Locator };
 import lsp::handlers::members::{ Member, Members };
+import lsp::handlers::missing_imports::{ ImportableKind, ImportableName, MissingImports };
 import lsp::handlers::names::{ Names, Place };
 import lsp::handlers::signature_help::{ Offered, OpenCall, Signatures };
 import lsp::handlers::typed_code::{ ReachedType, TypedCode };
@@ -72,6 +75,7 @@ public function handle_completion(docs: mut &docs::Docs, projects: mut &session:
             const end: i64 = Columns::wire_to_byte(line, asked.character, docs.utf8);
             const pos: docs::CompilerPos = docs.scope_pos(asked.uri, asked.line, asked.character);
             c.document = Option::Some(doc);
+            c.docs = docs;
             c.line_start = doc.line_index.line_start(asked.line);
             c.module_index = asked.module_idx;
             c.complete(line, end, pos);
@@ -128,6 +132,10 @@ type struct Completer {
     document:     Option<&docs::Document> = Option::None;
     line_start:   i64 = 0;
     module_index: i64 = -1;
+    /// The open documents, which say where an import goes; null where none is offered.
+    docs:         const docs::Docs* = null;
+    /// Whether there is more to offer once more of the name is written.
+    is_cut_short: boolean = false;
 
     static new(ctx: mut CompilationContext*, module_idx: i64) -> Completer {
         mut m: ModulePath = ModulePath::none();
@@ -173,6 +181,7 @@ type struct Completer {
             this.in_attribute = true;
             this.words_of_attribute("");
             this.bare();
+            this.not_imported(line.byte_substring(p, end));
             return;
         }
         match (AttributeWord::around(line, p)) {
@@ -201,7 +210,10 @@ type struct Completer {
         this.bare();
         if (p >= 1 && b[p - 1] == '#' as u8) {
             for (known in CompileTimeWord::all().iter()) { this.push_documented(known.word, known.written, CK_KEYWORD); }
-        } else { this.keywords(); }
+        } else {
+            this.keywords();
+            this.not_imported(line.byte_substring(p, end));
+        }
         for (known in CompileTimeWord::functions().iter()) { this.push_documented(known.word, known.written, CK_FUNCTION); }
     }
 
@@ -663,6 +675,8 @@ type struct Completer {
             // never reaches: they are written through `this` or the type.
             const k: SymbolKind = this.ctx.resolver.get_symbol(seen[i]).kind;
             if (k == SymbolKind::Field || k == SymbolKind::EnumVariant) { continue; }
+            // A module is bound under its whole path too, which is no bare name.
+            if (k == SymbolKind::Namespace && str::Str::new(this.ctx.intern_table.resolve(this.ctx.resolver.get_symbol(seen[i]).name)).contains("::")) { continue; }
             if (this.declared_after_cursor(seen[i])) { continue; }
             this.symbol_item(seen[i]);
         }
@@ -677,6 +691,54 @@ type struct Completer {
             if (p == this.module || !this.ctx.module_graph.imports(this.module, p)) { continue; }
             const full: string = this.ctx.intern_table.shown(p.decl_name());
             this.push(QualifiedName::leaf_of(full), str::Str::from(""), CK_MODULE);
+        }
+    }
+
+    /// The names beginning with `start` that are in no scope here, each with the import
+    /// that brings it there.
+    not_imported(mut &this, start: str::Str) -> void {
+        if (this.ctx == null || this.docs == null || !this.module.is_valid()) { return; }
+        if (start.length() < MissingImports::LETTERS_NEEDED) { this.is_cut_short = true; return; }
+        const missing: MissingImports = MissingImports::of(this.ctx, this.module);
+        for (one in missing.beginning_with(start, this.in_attribute).iterate_references()) {
+            mut shown: Shown = Shown::new(null, this.names);
+            mut label: String = one.name.clone();
+            mut is_macro: boolean = false;
+            const kind: i64 = match (one.meant) {
+                ImportableKind::Declared(id)    => {
+                    const symbol: Symbol = this.ctx.resolver.get_symbol(id);
+                    shown.def(symbol.def);
+                    is_macro = symbol.kind == SymbolKind::Macro;
+                    this.kind_of(&symbol)
+                }
+                ImportableKind::OfLibrary(what) => {
+                    shown.text = f"{what.noun()} {one.through}::{one.name}";
+                    is_macro = what == LibraryNameKind::Macro;
+                    match (what) {
+                        LibraryNameKind::Type     => { CK_CLASS }
+                        LibraryNameKind::Trait    => { CK_INTERFACE }
+                        LibraryNameKind::Function => { CK_FUNCTION }
+                        LibraryNameKind::Macro    => { CK_FUNCTION }
+                        LibraryNameKind::Constant => { CK_CONSTANT }
+                    }
+                }
+            };
+            if (is_macro) { label.append(this.mark); }
+            if (this.labels.get_reference(&label).is_some()) { continue; }
+            const change: value::Value = match (missing.change_for(one, this.docs)) {
+                Option::Some(change) => { change }
+                Option::None         => { return; }
+            };
+            mut item: value::Object = Completer::item(label.as_str(), "", shown.text.as_str(), DeclarationNode::documentation_text(shown.doc.as_str()).as_str(), kind);
+            mut beside: value::Object = value::Object::new();
+            beside.put("description", value::Value::String(one.through.clone()));
+            item.put("labelDetails", value::Value::Object(beside));
+            // After every letter a name has: what is in scope is listed first.
+            item.put("sortText", value::Value::String(f"~{label}"));
+            mut changes: Array<value::Value> = Array::<value::Value>::new();
+            changes.push(change);
+            item.put("additionalTextEdits", value::Value::Array(changes));
+            this.items.push(value::Value::Object(item));
         }
     }
 
@@ -704,26 +766,33 @@ type struct Completer {
         }
         if (if (s.kind == SymbolKind::Attribute) { !this.in_attribute && !this.in_import } else { this.in_attribute && s.kind != SymbolKind::Namespace }) { return; }
         mut shown: Shown = Shown::new(null, this.names);
-        mut kind: i64 = CK_VARIABLE;
         match (s.kind) {
             SymbolKind::Variable  => {
                 if (s.def.is_valid()) { shown.def(s.def); } else { shown.local(s.id, Declared::binding_type(this.ctx, s.id)); }
             }
             SymbolKind::Parameter => { shown.local(s.id, Declared::binding_type(this.ctx, s.id)); }
-            SymbolKind::Constant  => { kind = CK_CONSTANT; shown.def(s.def); }
-            SymbolKind::Function  => { kind = CK_FUNCTION; shown.def(s.def); }
-            SymbolKind::Intrinsic => { kind = CK_FUNCTION; shown.def(s.def); }
-            SymbolKind::Macro     => { kind = CK_FUNCTION; label.append(this.mark); shown.def(s.def); }
-            SymbolKind::Attribute => { kind = CK_FUNCTION; shown.def(s.def); }
-            SymbolKind::Type      => { kind = this.type_kind(s.def); shown.def(s.def); }
-            SymbolKind::TypeAlias => { kind = CK_CLASS; shown.def(s.def); }
-            SymbolKind::EnumVariant => { kind = CK_ENUM_MEMBER; }
-            SymbolKind::Namespace => { kind = CK_MODULE; }
-            SymbolKind::GenericParam => { kind = CK_TYPE_PARAM; }
-            SymbolKind::Field     => { kind = CK_FIELD; }
-            _                     => { return; }
+            SymbolKind::Macro     => { label.append(this.mark); shown.def(s.def); }
+            SymbolKind::Constant | SymbolKind::Function | SymbolKind::Intrinsic | SymbolKind::Attribute
+            | SymbolKind::Type | SymbolKind::TypeAlias => { shown.def(s.def); }
+            SymbolKind::EnumVariant | SymbolKind::Namespace | SymbolKind::GenericParam | SymbolKind::Field => { }
+            SymbolKind::Import | SymbolKind::Refused => { return; }
         }
-        this.push(label.as_str(), shown.text.as_str(), kind);
+        this.push_shown(label.as_str(), &shown, this.kind_of(&s));
+    }
+
+    /// The protocol's kind of what `symbol` declares.
+    private kind_of(&this, symbol: &Symbol) -> i64 {
+        return match (symbol.kind) {
+            SymbolKind::Constant     => { CK_CONSTANT }
+            SymbolKind::Function | SymbolKind::Intrinsic | SymbolKind::Macro | SymbolKind::Attribute => { CK_FUNCTION }
+            SymbolKind::Type         => { this.type_kind(symbol.def) }
+            SymbolKind::TypeAlias    => { CK_CLASS }
+            SymbolKind::EnumVariant  => { CK_ENUM_MEMBER }
+            SymbolKind::Namespace    => { CK_MODULE }
+            SymbolKind::GenericParam => { CK_TYPE_PARAM }
+            SymbolKind::Field        => { CK_FIELD }
+            SymbolKind::Variable | SymbolKind::Parameter | SymbolKind::Import | SymbolKind::Refused => { CK_VARIABLE }
+        };
     }
 
     type_kind(&this, d: DefId) -> i64 {
@@ -748,29 +817,29 @@ type struct Completer {
             Member::Field(o, i) => {
                 if (Members::field_decl(this.ctx, o, i) == null) { return; }
                 shown.field(o, i);
-                this.push(Members::field_name(this.ctx, o, i), shown.text.as_str(),CK_FIELD);
+                this.push_shown(Members::field_name(this.ctx, o, i), &shown, CK_FIELD);
             }
             Member::Variant(o, i) => {
                 if (Members::variant_decl(this.ctx, o, i) == null) { return; }
                 shown.variant(o, i);
-                this.push(Members::variant_name(this.ctx, o, i), shown.text.as_str(),CK_ENUM_MEMBER);
+                this.push_shown(Members::variant_name(this.ctx, o, i), &shown, CK_ENUM_MEMBER);
             }
             Member::Method(md) => {
                 const method_def: DefId = Analysis::of(this.ctx).declared_def(md.func);
                 if (method_def.is_valid()) { shown.def(method_def); }
                 const kind: i64 = if (md.is_static) { CK_FUNCTION } else { CK_METHOD };
-                this.push(DeclarationNode::fn_of(md.func).name.text(this.ctx.intern_table, CodePass::as_written()), shown.text.as_str(),kind);
+                this.push_shown(DeclarationNode::fn_of(md.func).name.text(this.ctx.intern_table, CodePass::as_written()), &shown, kind);
             }
             Member::Constant(d) => {
                 shown.def(d);
-                this.push(this.ctx.intern_table.shown(this.ctx.defs.leaf_of(d)), shown.text.as_str(),CK_CONSTANT);
+                this.push_shown(this.ctx.intern_table.shown(this.ctx.defs.leaf_of(d)), &shown, CK_CONSTANT);
             }
             Member::Added(d, is_static) => {
                 const name: string = this.ctx.intern_table.shown(this.ctx.defs.leaf_of(d));
                 // Two underscores mark what a module has for its own use.
                 if (str::Str::new(name).starts_with(str::Str::new("__")) && this.ctx.names.declaring_module(d) != this.module) { return; }
                 shown.def(d);
-                this.push(name, shown.text.as_str(), if (is_static) { CK_FUNCTION } else { CK_METHOD });
+                this.push_shown(name, &shown, if (is_static) { CK_FUNCTION } else { CK_METHOD });
             }
         }
     }
@@ -789,6 +858,11 @@ type struct Completer {
     /// hides an outer one of the same name.
     push(mut &this, label: str::Str, detail: str::Str, kind: i64) -> void { this.push_item(label, "", detail, "", kind); }
 
+    /// `push`, for a declaration: as a hover shows it, and with what its comment says.
+    private push_shown(mut &this, label: str::Str, shown: &Shown, kind: i64) -> void {
+        this.push_item(label, "", shown.text.as_str(), DeclarationNode::documentation_text(shown.doc.as_str()).as_str(), kind);
+    }
+
     /// `push`, for one that the editor shows `documentation` of, as markdown.
     push_documented(mut &this, label: str::Str, documentation: str::Str, kind: i64) -> void { this.push_item(label, "", "", documentation, kind); }
 
@@ -803,6 +877,10 @@ type struct Completer {
             Option::None    => { }
         }
         this.labels.insert(key, 0);
+        this.items.push(value::Value::Object(Completer::item(label, text, detail, documentation, kind)));
+    }
+
+    private static item(label: str::Str, text: str::Str, detail: str::Str, documentation: str::Str, kind: i64) -> value::Object {
         mut o: value::Object = value::Object::new();
         o.put("label", value::Value::String(String::from_str(label)));
         o.put("kind", value::Value::integer_value(kind));
@@ -811,14 +889,14 @@ type struct Completer {
             o.put("detail", value::Value::String(String::from_str(detail)));
         }
         if (documentation.length() > 0) { o.put("documentation", lsp::MarkupContent::markdown(String::from_str(documentation)).to_json()); }
-        this.items.push(value::Value::Object(o));
+        return o;
     }
 
     reply(mut &this) -> value::Value {
         mut items: Array<value::Value> = Array::<value::Value>::new();
         mem::swap(&items, &this.items);
         mut out: value::Object = value::Object::new();
-        out.put("isIncomplete", value::Value::Bool(false));
+        out.put("isIncomplete", value::Value::Bool(this.is_cut_short));
         out.put("items", value::Value::Array(items));
         return value::Value::Object(out);
     }

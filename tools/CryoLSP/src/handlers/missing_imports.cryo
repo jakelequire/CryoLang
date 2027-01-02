@@ -1,0 +1,151 @@
+///! The names that a file could use and does not import, each with the change
+///! that imports it: completion offers them below what is in scope.
+///!
+///! They are what the program's modules export, and what the modules of the
+///! standard library declare that the program does not hold.  A name that
+///! several modules offer is imported through the one with the shortest path,
+///! as the fix of a refused name writes it.
+namespace lsp::handlers::missing_imports;
+
+import std::collections::array::{ Array };
+import std::collections::hashset::{ HashSet };
+import std::collections::str::{ Str };
+import std::collections::string::{ String };
+import std::core::option::{ Option };
+import std::encoding::value::{ Object, Value };
+
+import compiler::ast::{ DeclarationNode, ImportDecl, ProgramNode };
+import compiler::diag::{ SourceSpan };
+import compiler::modules::{ ModulePath };
+import compiler::names::{ DefId, SymbolID };
+import compiler::resolver::{ Symbol, SymbolKind };
+import compiler::resolver::library_names::{ LibraryNameKind, LibraryNames, LibraryOffer };
+import compiler::typeck::{ CompilationContext };
+
+import lsp::protocol::lsp::{ Position, Range };
+import lsp::server::docs::{ Docs };
+
+/// A name that an import brings into scope.
+type struct ImportableName {
+    name:    String;
+    /// The module it is imported from.
+    through: String;
+    /// What it is: a symbol of the program, or a kind of name of the library.
+    meant:   ImportableKind;
+}
+
+type enum ImportableKind {
+    Declared(SymbolID);
+    OfLibrary(LibraryNameKind);
+}
+
+/// The names that the module `module_` does not import.
+type struct MissingImports {
+    private ctx:     mut CompilationContext*;
+    private module_: ModulePath;
+
+    /// How much of a name is written before the ones that are not imported are
+    /// offered: a program and the library have thousands of them.
+    const LETTERS_NEEDED: i64 = 2;
+
+    static of(ctx: mut CompilationContext*, module_: ModulePath) -> MissingImports { return MissingImports { ctx: ctx, module_: module_ }; }
+
+    /// Those that begin with `start`, capitals or not: attributes where
+    /// `of_attributes`, and everything but them elsewhere.
+    beginning_with(&this, start: Str, of_attributes: boolean) -> Array<ImportableName> {
+        mut found: Array<ImportableName> = Array::<ImportableName>::new();
+        this.add_declared(start, of_attributes, &found);
+        if (!of_attributes) { this.add_of_library(start, &found); }
+        return found;
+    }
+
+    private add_declared(&this, start: Str, of_attributes: boolean, found: mut &Array<ImportableName>) -> void {
+        const is_local: boolean = this.ctx.module_graph.is_local(this.module_);
+        for (mut at: u32 = 0; at < this.ctx.module_graph.module_count(); at++) {
+            const offering: ModulePath = this.ctx.module_graph.get_module(at as i64).path();
+            if (offering == this.module_ || this.ctx.declared.is_prelude_ns(offering)) { continue; }
+            // A library imports nothing of the program that uses it.
+            if (!is_local && this.ctx.module_graph.is_local(offering)) { continue; }
+            if (this.ctx.names.hidden_from(this.ctx.names.module_def_of(offering), this.module_)) { continue; }
+            const through: Str = Str::new(this.ctx.intern_table.shown(offering.decl_name()));
+            for (exported in this.ctx.resolver.get_exports(offering)) {
+                const name: Str = Str::new(this.ctx.intern_table.resolve(this.ctx.resolver.get_symbol(exported).name));
+                if (!LibraryNames::begins_with(name, start)) { continue; }
+                const declared: SymbolID = this.ctx.resolver.declaration_of(exported);
+                const symbol: Symbol = this.ctx.resolver.get_symbol(declared);
+                if ((symbol.kind == SymbolKind::Attribute) != of_attributes || !MissingImports::is_imported_by_name(symbol.kind)) { continue; }
+                if (this.ctx.names.hidden_from(symbol.def, this.module_)) { continue; }
+                MissingImports::keep_shortest(found, name, declared, symbol.def, through, this.ctx);
+            }
+        }
+    }
+
+    /// Whether a name of this kind stands on its own once a brace import names it.
+    private static is_imported_by_name(kind: SymbolKind) -> boolean {
+        return match (kind) {
+            SymbolKind::Variable | SymbolKind::Constant | SymbolKind::Function | SymbolKind::Intrinsic
+            | SymbolKind::Macro | SymbolKind::Attribute | SymbolKind::Type | SymbolKind::TypeAlias => { true }
+            SymbolKind::Parameter | SymbolKind::Field | SymbolKind::EnumVariant | SymbolKind::GenericParam
+            | SymbolKind::Namespace | SymbolKind::Import | SymbolKind::Refused => { false }
+        };
+    }
+
+    /// Add `name`, which the module `through` offers, or take `through` for it where
+    /// that is the shorter way to the same declaration.
+    private static keep_shortest(found: mut &Array<ImportableName>, name: Str, declared: SymbolID, definition: DefId, through: Str, ctx: CompilationContext*) -> void {
+        for (mut at: i64 = 0; at < found.length(); at++) {
+            const is_same: boolean = match (found[at].meant) {
+                // Functions of one name are imported together.
+                ImportableKind::Declared(other) => { other == declared || ctx.defs.parent_of(ctx.resolver.get_symbol(other).def) == ctx.defs.parent_of(definition) }
+                ImportableKind::OfLibrary(_)    => { false }
+            };
+            if (!is_same || found[at].name.as_str() != name) { continue; }
+            if (LibraryNames::is_before(through, found[at].through.as_str())) { found[at].through = String::from_str(through); }
+            return;
+        }
+        found.push(ImportableName { name: String::from_str(name), through: String::from_str(through), meant: ImportableKind::Declared(declared) });
+    }
+
+    private add_of_library(&this, start: Str, found: mut &Array<ImportableName>) -> void {
+        const library: LibraryNames* = this.ctx.names.offered_by_library();
+        if (library == null) { return; }
+        mut held: HashSet<Str> = HashSet::<Str>::new();
+        for (mut at: u32 = 0; at < this.ctx.module_graph.module_count(); at++) {
+            held.insert(Str::new(this.ctx.intern_table.shown(this.ctx.module_graph.get_module(at as i64).path().decl_name())));
+        }
+        for (offer in library.offers_beginning_with(start).iterate_references()) {
+            // What the program holds is offered as the program has it.
+            if (held.contains(&Str::new(offer.declared_in))) { continue; }
+            found.push(ImportableName { name: String::from(offer.name), through: String::from(offer.through), meant: ImportableKind::OfLibrary(offer.kind) });
+        }
+    }
+
+    /// The change to the module's file that imports `wanted`: its name added to the
+    /// braces of the import that the file has of that module, or an import on a line of
+    /// its own below the others.  None in a file that has neither an import nor a
+    /// `namespace` line.
+    change_for(&this, wanted: &ImportableName, docs: &Docs) -> Option<Value> {
+        const program: ProgramNode* = this.ctx.module_graph.get_module_ast(this.ctx.module_graph.find_module_index(this.module_) as u32);
+        if (program == null) { return Option::None; }
+        for (written in program.statements.iter()) {
+            const declaration: DeclarationNode* = written.as_decl();
+            const line: ImportDecl* = DeclarationNode::import_of(declaration);
+            if (line == null || line.is_export || declaration.generated || !declaration.attached_directives.is_empty() || line.specific_imports.is_empty()) { continue; }
+            if (Str::new(this.ctx.intern_table.resolve(line.module_path)) != wanted.through.as_str()) { continue; }
+            const last: i64 = line.specific_imports.length() - 1;
+            const entry: SourceSpan = if (line.specific_aliases[last].is_empty()) { line.specific_spans[last] } else { line.specific_alias_spans[last] };
+            return Option::Some(MissingImports::insertion(docs.range_of_span(entry).end, f", {wanted.name}"));
+        }
+        const after: u32 = program.import_anchor_line();
+        if (after == 0) { return Option::None; }
+        const below: SourceSpan = SourceSpan::new(program.span.file, after + 1, 1, after + 1, 1);
+        return Option::Some(MissingImports::insertion(docs.range_of_span(below).start, f"import {wanted.through}::{{ {wanted.name} }};\n"));
+    }
+
+    private static insertion(at: Position, text: String) -> Value {
+        mut edit: Object = Object::new();
+        edit.put("range", Range::new(at, at).to_json());
+        edit.put("newText", Value::String(text));
+        return Value::Object(edit);
+    }
+}
